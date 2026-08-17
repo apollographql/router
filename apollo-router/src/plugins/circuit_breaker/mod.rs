@@ -359,7 +359,7 @@ const CIRCUIT_BREAKER_OPEN_MESSAGE: &str =
 /// The error returned while a circuit is open. Its code comes from the connector error, so that
 /// rejected subgraph and connector requests cannot drift apart.
 fn circuit_breaker_open_error() -> graphql::Error {
-    graphql::Error::builder()
+    graphql::Error::request_error_builder()
         .message(CIRCUIT_BREAKER_OPEN_MESSAGE)
         .extension_code(Error::CircuitBreakerOpen.code())
         .build()

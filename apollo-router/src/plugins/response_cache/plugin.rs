@@ -1514,7 +1514,7 @@ impl CacheService {
                         .id(request.id)
                         .context(request.context)
                         .error(
-                            graphql::Error::builder()
+                            graphql::Error::request_error_builder()
                                 .message(format!("cannot get cache-control header: {err}"))
                                 .extension_code("INVALID_CACHE_CONTROL_HEADER")
                                 .build(),
@@ -5581,12 +5581,12 @@ mod tests {
 
     fn error_with_path(message: &str, path: Option<Path>) -> Error {
         match path {
-            Some(path) => Error::builder()
+            Some(path) => Error::execution_error_builder()
                 .message(message)
                 .path(path)
                 .extension_code("TEST")
                 .build(),
-            None => Error::builder()
+            None => Error::request_error_builder()
                 .message(message)
                 .extension_code("TEST")
                 .build(),

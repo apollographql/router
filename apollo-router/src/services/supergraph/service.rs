@@ -130,7 +130,7 @@ impl Service<SupergraphRequest> for SupergraphService {
             // (including telemetry), and that would break backwards compatibility.
             tracing::error!(code = "INTERNAL_SERVER_ERROR", err = %error);
             let errors = vec![
-                crate::error::Error::builder()
+                crate::error::Error::request_error_builder()
                     .message("internal server error")
                     .extension_code("INTERNAL_SERVER_ERROR")
                     .build(),
@@ -281,7 +281,7 @@ async fn service_call(
                 let mut response = SupergraphResponse::new_from_graphql_response(
                     graphql::Response::builder()
                         .errors(vec![
-                            crate::error::Error::builder()
+                            crate::error::Error::request_error_builder()
                                 .message(error_message)
                                 .extension_code(error_code)
                                 .build(),

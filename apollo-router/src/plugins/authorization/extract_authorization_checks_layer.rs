@@ -109,7 +109,7 @@ where
 fn internal_error(req: supergraph::Request, message: &str, code: &str) -> supergraph::Response {
     supergraph::Response::builder()
         .errors(vec![
-            Error::builder()
+            Error::request_error_builder()
                 .message(message.to_string())
                 .extension_code(code)
                 .build(),

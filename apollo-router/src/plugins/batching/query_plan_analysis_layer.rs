@@ -82,7 +82,7 @@ where
             let mut response = execution::Response::new_from_graphql_response(
                 graphql::Response::builder()
                     .error(
-                        crate::error::Error::builder()
+                        crate::error::Error::request_error_builder()
                             .message(
                                 "Deferred responses and subscriptions aren't supported in batches",
                             )

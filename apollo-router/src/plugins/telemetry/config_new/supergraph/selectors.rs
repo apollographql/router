@@ -1580,7 +1580,11 @@ mod test {
             on_graphql_error: true,
         };
         let chunk_with_errors = graphql::Response::builder()
-            .error(graphql::Error::builder().message("oops").build())
+            .error(
+                graphql::Error::request_error_builder()
+                    .message("oops")
+                    .build(),
+            )
             .build();
         assert_eq!(
             selector_true.on_response_event(&chunk_with_errors, &crate::Context::default()),
@@ -1613,7 +1617,7 @@ mod test {
         let response = crate::graphql::Response::builder()
             .data(serde_json_bytes::json!({"products": [{"id": "a"}]}))
             .errors(vec![
-                crate::graphql::Error::builder()
+                crate::graphql::Error::request_error_builder()
                     .message("not found")
                     .extension_code("NOT_FOUND")
                     .build(),

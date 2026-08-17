@@ -382,7 +382,7 @@ impl ConnectorCacheService {
                             .body(
                                 graphql::Response::builder()
                                     .error(
-                                        graphql::Error::builder()
+                                        graphql::Error::request_error_builder()
                                             .message(format!(
                                                 "cannot get cache-control header: {err}"
                                             ))

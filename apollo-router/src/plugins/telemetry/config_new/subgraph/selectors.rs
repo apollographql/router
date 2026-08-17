@@ -2181,7 +2181,7 @@ mod test {
             selector.on_response(
                 &crate::services::SubgraphResponse::fake_builder()
                     .errors(vec![
-                        crate::graphql::Error::builder()
+                        crate::graphql::Error::request_error_builder()
                             .message("not found")
                             .extension_code("NOT_FOUND")
                             .build()
@@ -2201,7 +2201,7 @@ mod test {
         };
         let response_with_error = crate::services::SubgraphResponse::fake_builder()
             .error(
-                graphql::Error::builder()
+                graphql::Error::request_error_builder()
                     .message("not found")
                     .extension_code("NOT_FOUND")
                     .build(),
