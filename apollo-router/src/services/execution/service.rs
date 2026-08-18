@@ -503,13 +503,14 @@ impl ExecutionService {
                     .is_some_and(|data| !data.is_null());
                 if has_data || !errors.is_empty() || !extensions.is_empty() {
                     Some(
-                        IncrementalResponse::builder()
+                        IncrementalResponse::defer_payload_builder()
                             .and_label(rewritten_label.clone())
                             .and_data(sub_response.data)
                             .and_path(sub_response.path)
                             .errors(errors)
                             .extensions(extensions)
-                            .build(),
+                            .build()
+                            .expect("errors are only execution errors"),
                     )
                 } else {
                     None
