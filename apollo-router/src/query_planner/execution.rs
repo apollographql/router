@@ -105,7 +105,11 @@ impl QueryPlan {
             );
         }
 
-        Response::builder().data(value).errors(errors).build()
+        Response::execution_builder()
+            .data(value)
+            .errors(errors)
+            .build()
+            .expect("errors are all execution errors")
     }
 
     pub fn contains_mutations(&self) -> bool {

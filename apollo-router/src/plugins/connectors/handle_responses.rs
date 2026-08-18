@@ -427,10 +427,11 @@ pub(crate) fn aggregate_responses(
         response: http::Response::builder()
             .extension(has_declared_errors)
             .body(
-                graphql::Response::builder()
+                graphql::Response::execution_builder()
                     .data(data)
                     .errors(errors)
-                    .build(),
+                    .build()
+                    .expect("errors are all execution errors"),
             )
             .unwrap(),
     })
