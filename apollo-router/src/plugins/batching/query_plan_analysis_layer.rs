@@ -80,15 +80,9 @@ where
                 "BATCHING_SUBSCRIPTION_UNSUPPORTED"
             };
             let mut response = execution::Response::new_from_graphql_response(
-                graphql::Response::builder()
-                    .error(
-                        crate::error::Error::request_error_builder()
-                            .message(
-                                "Deferred responses and subscriptions aren't supported in batches",
-                            )
-                            .extension_code(code)
-                            .build(),
-                    )
+                graphql::Response::request_error_builder()
+                    .message("Deferred responses and subscriptions aren't supported in batches")
+                    .extension_code(code)
                     .build(),
                 req.context,
             );
