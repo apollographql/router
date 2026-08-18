@@ -495,10 +495,11 @@ mod tests {
                 .body(graphql::Request::builder().build())
                 .unwrap();
 
-            let events: BoxGqlStream = Box::pin(
-                futures::stream::iter(1u64..)
-                    .map(|n| graphql::Response::builder().data(json!({ "n": n })).build()),
-            );
+            let events: BoxGqlStream = Box::pin(futures::stream::iter(1u64..).map(|n| {
+                graphql::Response::data_builder()
+                    .data(json!({ "n": n }))
+                    .build()
+            }));
             let (stream_tx, stream_rx) = mpsc::channel(1);
             stream_tx.try_send(events).unwrap();
 

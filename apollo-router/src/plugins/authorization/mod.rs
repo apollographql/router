@@ -685,7 +685,7 @@ impl PluginPrivate for AuthorizationPlugin {
                     // responding with execution errors and a fake/incorrect `data: null`. We
                     // maintain backwards compatibility for the time being.
                     // Tracked in ROUTER-2063.
-                    let mut response = graphql::Response::builder().data(Value::Null).build();
+                    let mut response = graphql::Response::data_builder().data(Value::Null).build();
                     unauthorized.update_response_with_unauthorized_path_errors(&mut response);
 
                     return Ok(ControlFlow::Break(

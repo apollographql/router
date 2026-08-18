@@ -937,7 +937,7 @@ impl ConnectorCacheService {
 
             let response = connect::Response {
                 response: http::Response::builder()
-                    .body(graphql::Response::builder().data(data).build())
+                    .body(graphql::Response::data_builder().data(data).build())
                     .unwrap(),
             };
 

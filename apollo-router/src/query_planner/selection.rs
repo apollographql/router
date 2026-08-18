@@ -270,7 +270,7 @@ mod tests {
     macro_rules! select {
         ($schema:expr, $content:expr $(,)?) => {{
             let schema = Schema::parse(&$schema, &Default::default()).unwrap();
-            let response = Response::builder()
+            let response = Response::data_builder()
                 .data($content)
                 .build();
             // equivalent to "... on OtherStuffToIgnore {} ... on User { __typename id job { name } }"

@@ -103,6 +103,18 @@ impl Response {
         Self::builder().error(error).build()
     }
 
+    /// Returns a builder that builds a GraphQL response with data and optional extensions.
+    ///
+    /// Data can be null but must be present.
+    ///
+    /// GraphQL Errors are not supported by this builder.
+    ///
+    /// [Execution Result]: https://spec.graphql.org/September2025/#sec-Execution-Result
+    #[builder(visibility = "pub")]
+    fn data_new(data: Value, extensions: Map<ByteString, Value>) -> Self {
+        Self::builder().data(data).extensions(extensions).build()
+    }
+
     /// DO NOT USE!
     #[builder(visibility = "pub")]
     fn new(
@@ -579,7 +591,7 @@ mod tests {
         let response = Response::from_bytes("{\"data\":null}".into()).unwrap();
         assert_eq!(
             response,
-            Response::builder().data(Some(Value::Null)).build(),
+            Response::data_builder().data(Some(Value::Null)).build(),
         );
     }
 
