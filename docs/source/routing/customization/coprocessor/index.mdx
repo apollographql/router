@@ -263,6 +263,17 @@ coprocessor:
     pool_idle_timeout: 30s  # default: 15s; set to null to disable
 ```
 
+#### Connection max age
+
+The router stops reusing a connection to your coprocessor once it reaches `connection_max_age`, 5 minutes by default, so it picks up DNS changes without a restart. It works the same way as the [traffic shaping option](/router/configuration/traffic-shaping/#connection-max-age).
+
+```yaml title="router.yaml"
+coprocessor:
+  url: http://service.example.com
+  client:
+    connection_max_age: 1m  # default: 5m; set to null to disable
+```
+
 ## Coprocessor request format
 
 The router communicates with your coprocessor via HTTP POST requests (called **coprocessor requests**). The body of each coprocessor request is a JSON object with properties that describe either the current client request or the current router response.

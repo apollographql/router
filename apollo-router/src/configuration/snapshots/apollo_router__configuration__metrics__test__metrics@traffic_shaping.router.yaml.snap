@@ -1,8 +1,12 @@
 ---
 source: apollo-router/src/configuration/metrics.rs
-assertion_line: 704
 expression: "& metrics.non_zero()"
 ---
+- name: apollo.router.config.connection_max_age
+  data:
+    datapoints:
+      - value: 1
+        attributes: {}
 - name: apollo.router.config.http2
   data:
     datapoints:

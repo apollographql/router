@@ -1,0 +1,3 @@
+traffic_shaping:
+  all:
+    connection_max_age: null

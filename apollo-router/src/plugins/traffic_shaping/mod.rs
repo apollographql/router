@@ -37,7 +37,9 @@ use self::deduplication::QueryDeduplicationLayer;
 use self::timeout::ConnectorSourceTimeoutLayer;
 use self::timeout::SubgraphTimeoutLayer;
 use crate::configuration::shared::DnsResolutionStrategy;
+use crate::configuration::shared::default_connection_max_age;
 use crate::configuration::shared::default_pool_idle_timeout;
+use crate::configuration::shared::validate_connection_max_age;
 use crate::configuration::shared::without_default;
 use crate::graphql;
 use crate::layers::DEFAULT_BUFFER_SIZE;
@@ -61,21 +63,38 @@ trait Merge {
     fn merge(&self, fallback: Option<&Self>) -> Self;
 }
 
-/// `pool_idle_timeout` as written in one block: `None` if omitted (inherit from `all`, then
-/// [`default_pool_idle_timeout`]), `Some(None)` for `null` (no idle eviction).
-type PoolIdleTimeout = Option<Option<apollo_configuration::types::Duration>>;
+/// A client field as written in one block, where an override has to be able to switch off a
+/// value it would otherwise inherit: `None` if omitted (inherit from `all`, then the default),
+/// `Some(None)` for `null` (off), `Some(Some(_))` for a value.
+type Inheritable<T> = Option<Option<T>>;
 
-fn deserialize_pool_idle_timeout<'de, D: serde::Deserializer<'de>>(
+fn deserialize_inheritable<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<PoolIdleTimeout, D::Error> {
+) -> Result<Inheritable<apollo_configuration::types::Duration>, D::Error> {
     use serde::Deserialize as _;
     Option::<apollo_configuration::types::Duration>::deserialize(deserializer).map(Some)
 }
 
-fn resolve_pool_idle_timeout(pool_idle_timeout: PoolIdleTimeout) -> Option<Duration> {
-    pool_idle_timeout
+fn resolve_inheritable(
+    value: Inheritable<apollo_configuration::types::Duration>,
+    default: fn() -> Option<Duration>,
+) -> Option<Duration> {
+    value
         .map(|inner| inner.map(|duration| *duration))
-        .unwrap_or_else(default_pool_idle_timeout)
+        .unwrap_or_else(default)
+}
+
+fn validate_inheritable_connection_max_age(
+    connection_max_age: &Inheritable<apollo_configuration::types::Duration>,
+    errors: apollo_configuration::ErrorCollector<'_>,
+) {
+    validate_connection_max_age(
+        &connection_max_age
+            .as_ref()
+            .and_then(Option::as_ref)
+            .map(|duration| **duration),
+        errors,
+    );
 }
 
 /// Traffic shaping options
@@ -98,10 +117,10 @@ struct Shaping {
     /// Specify a timeout for idle sockets being kept-alive in the client's connection pool.
     /// Defaults to 15 seconds; `null` disables idle eviction. A `subgraphs.<name>` block that
     /// omits it uses the value from `all`.
-    #[serde(deserialize_with = "deserialize_pool_idle_timeout")]
+    #[serde(deserialize_with = "deserialize_inheritable")]
     #[config(default)]
     #[schemars(with = "Option<String>", transform = without_default)]
-    pool_idle_timeout: PoolIdleTimeout,
+    pool_idle_timeout: Inheritable<apollo_configuration::types::Duration>,
     /// Configure the interval for HTTP/2 keep-alive pings. Requires HTTP/2 to be enabled. If
     /// unset (the default), keep-alive pings are disabled.
     #[schemars(with = "Option<String>", default)]
@@ -110,6 +129,14 @@ struct Shaping {
     /// `experimental_http2_keep_alive_interval` to be set. Defaults to 20 seconds.
     #[schemars(with = "Option<String>", default)]
     experimental_http2_keep_alive_timeout: Option<apollo_configuration::types::Duration>,
+    /// Stop reusing a pooled connection once it is this old. Requests already in flight on it
+    /// finish; the next request opens a new connection, which resolves DNS again. Each
+    /// connection's limit is jittered down by up to 20%. Defaults to 5 minutes; must be greater
+    /// than zero; `null` turns it off. A `subgraphs.<name>` block that omits it uses the value from `all`.
+    #[serde(deserialize_with = "deserialize_inheritable")]
+    #[config(default, validate = validate_inheritable_connection_max_age)]
+    #[schemars(with = "Option<String>", transform = without_default)]
+    connection_max_age: Inheritable<apollo_configuration::types::Duration>,
 }
 
 #[apollo_configuration::configuration]
@@ -159,6 +186,11 @@ impl Merge for Shaping {
                     .experimental_http2_keep_alive_timeout
                     .as_ref()
                     .or(fallback.experimental_http2_keep_alive_timeout.as_ref())
+                    .cloned(),
+                connection_max_age: self
+                    .connection_max_age
+                    .as_ref()
+                    .or(fallback.connection_max_age.as_ref())
                     .cloned(),
             },
         }
@@ -210,10 +242,10 @@ struct ConnectorShaping {
     /// Specify a timeout for idle sockets being kept-alive in the client's connection pool.
     /// Defaults to 15 seconds; `null` disables idle eviction. A `sources.<name>` block that omits
     /// it uses the value from `connector.all`.
-    #[serde(deserialize_with = "deserialize_pool_idle_timeout")]
+    #[serde(deserialize_with = "deserialize_inheritable")]
     #[config(default)]
     #[schemars(with = "Option<String>", transform = without_default)]
-    pool_idle_timeout: PoolIdleTimeout,
+    pool_idle_timeout: Inheritable<apollo_configuration::types::Duration>,
     /// Configure the interval for HTTP/2 keep-alive pings. Requires HTTP/2 to be enabled. If
     /// unset (the default), keep-alive pings are disabled.
     #[schemars(with = "Option<String>", default)]
@@ -222,6 +254,14 @@ struct ConnectorShaping {
     /// `experimental_http2_keep_alive_interval` to be set. Defaults to 20 seconds.
     #[schemars(with = "Option<String>", default)]
     experimental_http2_keep_alive_timeout: Option<apollo_configuration::types::Duration>,
+    /// Stop reusing a pooled connection once it is this old. Requests already in flight on it
+    /// finish; the next request opens a new connection, which resolves DNS again. Each
+    /// connection's limit is jittered down by up to 20%. Defaults to 5 minutes; must be greater
+    /// than zero; `null` turns it off. A `sources.<name>` block that omits it uses the value from `all`.
+    #[serde(deserialize_with = "deserialize_inheritable")]
+    #[config(default, validate = validate_inheritable_connection_max_age)]
+    #[schemars(with = "Option<String>", transform = without_default)]
+    connection_max_age: Inheritable<apollo_configuration::types::Duration>,
 }
 
 impl Merge for ConnectorShaping {
@@ -260,6 +300,11 @@ impl Merge for ConnectorShaping {
                     .experimental_http2_keep_alive_timeout
                     .as_ref()
                     .or(fallback.experimental_http2_keep_alive_timeout.as_ref())
+                    .cloned(),
+                connection_max_age: self
+                    .connection_max_age
+                    .as_ref()
+                    .or(fallback.connection_max_age.as_ref())
                     .cloned(),
             },
         }
@@ -679,7 +724,7 @@ impl From<Shaping> for crate::configuration::shared::Client {
         Self {
             http2: shaping.http2.unwrap_or_default(),
             dns_resolution_strategy: shaping.dns_resolution_strategy,
-            pool_idle_timeout: resolve_pool_idle_timeout(shaping.pool_idle_timeout),
+            pool_idle_timeout: resolve_inheritable(shaping.pool_idle_timeout, default_pool_idle_timeout),
             experimental_http2_keep_alive_interval: shaping
                 .experimental_http2_keep_alive_interval
                 .as_deref()
@@ -688,6 +733,10 @@ impl From<Shaping> for crate::configuration::shared::Client {
                 .experimental_http2_keep_alive_timeout
                 .as_deref()
                 .copied(),
+            connection_max_age: resolve_inheritable(
+                shaping.connection_max_age,
+                default_connection_max_age,
+            ),
         }
     }
 }
@@ -697,7 +746,7 @@ impl From<ConnectorShaping> for crate::configuration::shared::Client {
         Self {
             http2: shaping.experimental_http2.unwrap_or_default(),
             dns_resolution_strategy: shaping.dns_resolution_strategy,
-            pool_idle_timeout: resolve_pool_idle_timeout(shaping.pool_idle_timeout),
+            pool_idle_timeout: resolve_inheritable(shaping.pool_idle_timeout, default_pool_idle_timeout),
             experimental_http2_keep_alive_interval: shaping
                 .experimental_http2_keep_alive_interval
                 .as_deref()
@@ -706,6 +755,10 @@ impl From<ConnectorShaping> for crate::configuration::shared::Client {
                 .experimental_http2_keep_alive_timeout
                 .as_deref()
                 .copied(),
+            connection_max_age: resolve_inheritable(
+                shaping.connection_max_age,
+                default_connection_max_age,
+            ),
         }
     }
 }
@@ -1634,6 +1687,123 @@ mod test {
                 .experimental_http2_keep_alive_timeout,
             Some(Duration::from_secs(10)),
             "timeout is inherited from all"
+        );
+    }
+
+    async fn shaping_from_yaml(yaml: &str) -> TrafficShaping {
+        let config = yaml_serde::from_str::<Config>(yaml).unwrap();
+        TrafficShaping::new(PluginInit::fake_builder().config(config).build())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn connection_max_age_defaults_to_five_minutes() {
+        let shaping = shaping_from_yaml("{}").await;
+        let five_minutes = Some(Duration::from_secs(300));
+        assert_eq!(
+            shaping.subgraph_client_config("any").connection_max_age,
+            five_minutes
+        );
+        assert_eq!(
+            shaping.connector_client_config("any").connection_max_age,
+            five_minutes
+        );
+    }
+
+    #[tokio::test]
+    async fn subgraphs_inherit_override_or_opt_out_of_connection_max_age() {
+        let shaping = shaping_from_yaml(
+            r#"
+        all:
+          connection_max_age: 2m
+        subgraphs:
+          overridden:
+            connection_max_age: 30s
+          opted_out:
+            connection_max_age: null
+          other_settings_only:
+            timeout: 10s
+        "#,
+        )
+        .await;
+
+        let max_age = |name| shaping.subgraph_client_config(name).connection_max_age;
+        assert_eq!(max_age("overridden"), Some(Duration::from_secs(30)));
+        assert_eq!(max_age("opted_out"), None);
+        assert_eq!(
+            max_age("other_settings_only"),
+            Some(Duration::from_secs(120)),
+            "a block that omits the field inherits it from `all`"
+        );
+        assert_eq!(max_age("unlisted"), Some(Duration::from_secs(120)));
+    }
+
+    #[tokio::test]
+    async fn turning_connection_max_age_off_in_all_reaches_every_subgraph() {
+        let shaping = shaping_from_yaml(
+            r#"
+        all:
+          connection_max_age: null
+        subgraphs:
+          other_settings_only:
+            timeout: 10s
+        "#,
+        )
+        .await;
+
+        let max_age = |name| shaping.subgraph_client_config(name).connection_max_age;
+        assert_eq!(max_age("other_settings_only"), None);
+        assert_eq!(max_age("unlisted"), None);
+    }
+
+    #[tokio::test]
+    async fn connector_sources_inherit_override_or_opt_out_of_connection_max_age() {
+        let shaping = shaping_from_yaml(
+            r#"
+        connector:
+          all:
+            connection_max_age: 2m
+          sources:
+            subgraph.overridden:
+              connection_max_age: 10s
+            subgraph.opted_out:
+              connection_max_age: null
+            subgraph.other_settings_only:
+              timeout: 10s
+        "#,
+        )
+        .await;
+
+        let max_age = |name| shaping.connector_client_config(name).connection_max_age;
+        assert_eq!(max_age("subgraph.overridden"), Some(Duration::from_secs(10)));
+        assert_eq!(max_age("subgraph.opted_out"), None);
+        assert_eq!(
+            max_age("subgraph.other_settings_only"),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(max_age("subgraph.unlisted"), Some(Duration::from_secs(120)));
+    }
+
+    #[rstest::rstest]
+    #[case::in_all("traffic_shaping:\n  all:\n    connection_max_age: 0s\n")]
+    #[case::in_a_subgraph(
+        "traffic_shaping:\n  subgraphs:\n    products:\n      connection_max_age: 0s\n"
+    )]
+    #[case::in_a_connector_source(
+        "traffic_shaping:\n  connector:\n    sources:\n      products.api:\n        connection_max_age: 0s\n"
+    )]
+    #[case::on_the_coprocessor_client(
+        "coprocessor:\n  url: http://127.0.0.1:8081\n  client:\n    connection_max_age: 0s\n"
+    )]
+    fn a_zero_connection_max_age_is_rejected(#[case] yaml: &str) {
+        let error = yaml
+            .parse::<crate::Configuration>()
+            .expect_err("a zero connection_max_age should be rejected")
+            .to_string();
+        assert!(
+            error.contains("use `null` to disable"),
+            "unexpected error: {error}"
         );
     }
 

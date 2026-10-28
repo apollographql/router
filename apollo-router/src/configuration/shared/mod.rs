@@ -14,6 +14,13 @@ const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// NOTE: hyper_util's default keep-alive timeout is 20s, so we use the same value here
 pub(crate) const DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Default maximum age for a pooled connection in HttpClientService
+///
+/// Bounds how long a DNS change (a GSLB failover, say) takes to reach a busy connection: about
+/// this long, plus the record's TTL. One reconnect per pooled connection every few minutes is
+/// cheap; never reconnecting is how routers end up pinned to a datacenter that has been drained.
+const DEFAULT_CONNECTION_MAX_AGE: Duration = Duration::from_secs(5 * 60);
+
 /// HTTP client configuration
 #[apollo_configuration::configuration]
 #[derive(PartialEq)]
@@ -50,13 +57,22 @@ pub(crate) struct Client {
     // std's Duration has no Validate impl; callers build Client with it directly.
     #[config(skip_validate)]
     pub(crate) experimental_http2_keep_alive_timeout: Option<Duration>,
+
+    /// Stop reusing a pooled connection once it is this old. Requests already in flight on it
+    /// finish; the next request opens a new connection, which resolves DNS again. Each
+    /// connection's limit is jittered down by up to 20%. Defaults to 5 minutes; must be greater
+    /// than zero; `null` turns it off.
+    #[serde(deserialize_with = "humantime_serde::deserialize")]
+    #[schemars(with = "Option<String>", transform = without_default)]
+    #[config(default = default_connection_max_age(), validate = validate_connection_max_age)]
+    pub(crate) connection_max_age: Option<Duration>,
 }
 
 #[buildstructor::buildstructor]
 impl Client {
-    /// An omitted or `None` `pool_idle_timeout` gets the 15s default, including through
-    /// `and_pool_idle_timeout(None)`. To disable idle eviction, construct `Client` directly with
-    /// `pool_idle_timeout: None`.
+    /// An omitted or `None` `pool_idle_timeout` or `connection_max_age` gets its default,
+    /// including through `and_pool_idle_timeout(None)`. To turn either off, construct `Client`
+    /// directly with that field set to `None`.
     #[builder]
     pub(crate) fn new(
         http2: Option<Http2Config>,
@@ -64,6 +80,7 @@ impl Client {
         pool_idle_timeout: Option<Duration>,
         experimental_http2_keep_alive_interval: Option<Duration>,
         experimental_http2_keep_alive_timeout: Option<Duration>,
+        connection_max_age: Option<Duration>,
     ) -> Self {
         Self {
             http2: http2.unwrap_or_default(),
@@ -71,6 +88,7 @@ impl Client {
             pool_idle_timeout: pool_idle_timeout.or_else(default_pool_idle_timeout),
             experimental_http2_keep_alive_interval,
             experimental_http2_keep_alive_timeout,
+            connection_max_age: connection_max_age.or_else(default_connection_max_age),
         }
     }
 }
@@ -79,6 +97,21 @@ impl Client {
 /// would be misleading: a `{secs, nanos}` object, or `null`, which means "disable".
 pub(crate) fn without_default(schema: &mut schemars::Schema) {
     schema.remove("default");
+}
+
+/// The default for `connection_max_age`, wherever a client's config leaves it out.
+pub(crate) fn default_connection_max_age() -> Option<Duration> {
+    Some(DEFAULT_CONNECTION_MAX_AGE)
+}
+
+/// Zero would retire every connection after one request; `null` is the way to turn the limit off.
+pub(crate) fn validate_connection_max_age(
+    connection_max_age: &Option<Duration>,
+    mut errors: apollo_configuration::ErrorCollector<'_>,
+) {
+    if connection_max_age.is_some_and(|max_age| max_age.is_zero()) {
+        errors.report_simple("connection_max_age must be greater than zero; use `null` to disable");
+    }
 }
 
 /// Returns the hardcoded default pool idle timeout for keep-alive sockets in a client's connection
@@ -173,6 +206,15 @@ mod tests {
     ) {
         let client: Client = yaml_serde::from_str(yaml).unwrap();
         assert_eq!(client.experimental_http2_keep_alive_interval, expected);
+    }
+
+    #[rstest]
+    #[case::minutes("connection_max_age: 1m", Some(Duration::from_secs(60)))]
+    #[case::explicit_null("connection_max_age: null", None)]
+    #[case::omitted("{}", Some(Duration::from_secs(300)))]
+    fn connection_max_age_deserializes(#[case] yaml: &str, #[case] expected: Option<Duration>) {
+        let client: Client = yaml_serde::from_str(yaml).unwrap();
+        assert_eq!(client.connection_max_age, expected);
     }
 
     #[rstest]

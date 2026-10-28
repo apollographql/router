@@ -986,6 +986,13 @@ expression: "&schema"
       "additionalProperties": false,
       "description": "HTTP client configuration",
       "properties": {
+        "connection_max_age": {
+          "description": "Stop reusing a pooled connection once it is this old. Requests already in flight on it\nfinish; the next request opens a new connection, which resolves DNS again. Each\nconnection's limit is jittered down by up to 20%. Defaults to 5 minutes; must be greater\nthan zero; `null` turns it off.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "dns_resolution_strategy": {
           "anyOf": [
             {
@@ -2770,6 +2777,13 @@ expression: "&schema"
             }
           ],
           "description": "Enable compression for connectors (available compressions are deflate, br, gzip)"
+        },
+        "connection_max_age": {
+          "description": "Stop reusing a pooled connection once it is this old. Requests already in flight on it\nfinish; the next request opens a new connection, which resolves DNS again. Each\nconnection's limit is jittered down by up to 20%. Defaults to 5 minutes; must be greater\nthan zero; `null` turns it off. A `sources.<name>` block that omits it uses the value from `all`.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "dns_resolution_strategy": {
           "anyOf": [
@@ -10508,6 +10522,13 @@ expression: "&schema"
             }
           ],
           "description": "Enable compression for subgraphs (available compressions are deflate, br, gzip)"
+        },
+        "connection_max_age": {
+          "description": "Stop reusing a pooled connection once it is this old. Requests already in flight on it\nfinish; the next request opens a new connection, which resolves DNS again. Each\nconnection's limit is jittered down by up to 20%. Defaults to 5 minutes; must be greater\nthan zero; `null` turns it off. A `subgraphs.<name>` block that omits it uses the value from `all`.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "deduplicate_query": {
           "default": null,

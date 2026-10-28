@@ -277,6 +277,29 @@ traffic_shaping:
 
 Set this option in the `all` block, per subgraph under `subgraphs`, or per source under `connector.sources`. A per-subgraph or per-source block that omits it uses the value from the `all` block (or `connector.all`). Setting it to `null` there disables idle eviction for that subgraph or source, even if the `all` block sets a value.
 
+### Connection max age
+
+The router only resolves a subgraph's hostname when it opens a new connection, and the connection pool only evicts connections that sit idle. A busy connection—and an HTTP/2 connection is almost always busy—stays open until the server closes it. Without a limit, a DNS change, for example a global load balancer failing over to another data center, would never reach it.
+
+So the router stops reusing a connection once it reaches `connection_max_age`, 5 minutes by default. Requests already in flight on it finish normally, and the next request opens a new connection, which resolves DNS again. It works the same way over HTTP/1.1 and HTTP/2.
+
+```yaml title="router.yaml"
+traffic_shaping:
+  all:
+    connection_max_age: 1m  # default: 5m; set to null to disable
+  subgraphs:
+    inventory:
+      connection_max_age: null  # opt this subgraph out
+```
+
+- Each connection's limit is jittered down by up to 20%, so connections opened together aren't all replaced together.
+- Like idle eviction, it's lazy: a connection is retired when a request picks it up, or gets its response, after its limit. The request that finds it expired still goes out on it, and a connection with no traffic is left to `pool_idle_timeout`.
+- The value must be greater than zero. Set it to `null` to turn it off, for example for a subgraph whose connections are expensive to set up.
+- A new connection after a DNS change still uses the cached address until the DNS record's TTL expires, so expect the switch to take up to the max age plus the TTL.
+- Unix socket subgraphs aren't affected, since they don't use DNS.
+
+Set this option in the `all` block, per subgraph under `subgraphs`, or per source under `connector.sources`, the same way as [`pool_idle_timeout`](#connection-pool).
+
 ### Ordering
 
 Traffic shaping always executes these steps in the same order, to ensure a consistent behavior. Declaration order in the configuration will not affect the runtime order:

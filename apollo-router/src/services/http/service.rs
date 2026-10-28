@@ -38,6 +38,9 @@ use tracing::Span;
 use super::HttpRequest;
 use super::HttpResponse;
 use super::ServiceTarget;
+use super::connection_max_age::ConnectionMaxAgeLayer;
+use super::connection_max_age::ConnectionMaxAgeService;
+use super::connection_max_age::MaxAgeConnector;
 use super::connection_timing::ConnectionTimingConnector;
 use crate::Configuration;
 use crate::axum_factory::compression::Compressor;
@@ -156,9 +159,13 @@ where
 
 type HTTPClient = Decompression<
     WireBodySizeService<
-        hyper_util::client::legacy::Client<
-            ConnectionTimingConnector<HttpsConnector<HttpConnector<AsyncHyperResolver>>>,
-            RouterBody,
+        ConnectionMaxAgeService<
+            hyper_util::client::legacy::Client<
+                MaxAgeConnector<
+                    ConnectionTimingConnector<HttpsConnector<HttpConnector<AsyncHyperResolver>>>,
+                >,
+                RouterBody,
+            >,
         >,
     >,
 >;
@@ -421,6 +428,7 @@ impl HttpClientService {
             .https_or_http();
 
         let pool_idle_timeout = client_config.pool_idle_timeout;
+        let connection_max_age = client_config.connection_max_age;
         let http2_keep_alive_interval = client_config.experimental_http2_keep_alive_interval;
         let http2_keep_alive_timeout = client_config
             .experimental_http2_keep_alive_timeout
@@ -456,10 +464,9 @@ impl HttpClientService {
                 // connections are detected before a request is made on them
                 .http2_keep_alive_while_idle(true);
         }
-        let http_client = client_builder.build(ConnectionTimingConnector::new(
-            connector,
-            service_target.clone(),
-            "tcp",
+        let http_client = client_builder.build(MaxAgeConnector::new(
+            ConnectionTimingConnector::new(connector, service_target.clone(), "tcp"),
+            connection_max_age,
         ));
 
         #[cfg(unix)]
@@ -485,6 +492,7 @@ impl HttpClientService {
             http_client: ServiceBuilder::new()
                 .layer(DecompressionLayer::new())
                 .layer(WireBodySizeLayer)
+                .layer(ConnectionMaxAgeLayer::new(connection_max_age))
                 .service(http_client),
             #[cfg(unix)]
             unix_client,

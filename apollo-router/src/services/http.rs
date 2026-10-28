@@ -6,6 +6,7 @@ use tower::BoxError;
 use super::router::body::RouterBody;
 use crate::Context;
 
+pub(crate) mod connection_max_age;
 pub(crate) mod connection_timing;
 pub(crate) mod service;
 #[cfg(test)]

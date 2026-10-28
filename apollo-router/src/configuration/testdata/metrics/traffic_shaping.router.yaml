@@ -12,4 +12,5 @@ traffic_shaping:
       capacity: 100
       interval: 1s
     http2: enable
+    connection_max_age: 5m
 

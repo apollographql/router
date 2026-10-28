@@ -587,6 +587,12 @@ impl InstrumentData {
         );
 
         populate_config_instrument!(
+            apollo.router.config.connection_max_age,
+            // Only a duration counts: `null` opts out.
+            "$..*[?(@.connection_max_age ~= '.+')]"
+        );
+
+        populate_config_instrument!(
             apollo.router.config.otlp_tracing_protocol,
             "$.telemetry.apollo.otlp_tracing_protocol"
         );

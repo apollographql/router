@@ -1854,3 +1854,276 @@ mod redis_tls_config {
         let _connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
     }
 }
+
+mod connection_max_age {
+    use std::future::Future;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::metrics::FutureMetricsExt;
+
+    const MAX_AGE: Duration = Duration::from_secs(60);
+    /// Jitter only ever shortens a connection's life, to no less than 80% of the max age.
+    const BEFORE_EARLIEST_EXPIRY: Duration = Duration::from_secs(47);
+    const AFTER_LATEST_EXPIRY: Duration = Duration::from_secs(61);
+
+    /// Plaintext server that counts accepted TCP connections and passes each handler call the
+    /// index of the connection it arrived on. It speaks HTTP/1 and HTTP/2 (prior knowledge).
+    async fn serve_counting<Handler, Fut>(
+        listener: TcpListener,
+        connection_count: Arc<AtomicUsize>,
+        handle: Handler,
+    ) -> std::io::Result<()>
+    where
+        Handler: (Fn(usize, Request<Incoming>) -> Fut) + Clone + Send + Sync + 'static,
+        Fut: Future<Output = Result<http::Response<Body>, Infallible>> + Send + 'static,
+    {
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let connection = connection_count.fetch_add(1, Ordering::SeqCst);
+            let handle = handle.clone();
+            tokio::spawn(async move {
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .serve_connection_with_upgrades(
+                        TokioIo::new(stream),
+                        hyper::service::service_fn(move |request| handle(connection, request)),
+                    )
+                    .await;
+            });
+        }
+    }
+
+    async fn ok() -> Result<http::Response<Body>, Infallible> {
+        Ok(http::Response::builder()
+            .header(CONTENT_TYPE, APPLICATION_JSON.essence_str())
+            .status(StatusCode::OK)
+            .body(r#"{"data":null}"#.into())
+            .unwrap())
+    }
+
+    /// Starts a server and returns its URL and its accepted-connection count.
+    async fn start_server<Handler, Fut>(handle: Handler) -> (Uri, Arc<AtomicUsize>)
+    where
+        Handler: (Fn(usize, Request<Incoming>) -> Fut) + Clone + Send + Sync + 'static,
+        Fut: Future<Output = Result<http::Response<Body>, Infallible>> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Uri::from_str(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let connection_count = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(serve_counting(listener, connection_count.clone(), handle));
+        (url, connection_count)
+    }
+
+    fn make_service(http2: Http2Config, max_age: Option<Duration>) -> HttpClientService {
+        HttpClientService::test_new(
+            "test",
+            rustls::ClientConfig::builder()
+                .with_native_roots()
+                .expect("read native TLS root certificates")
+                .with_no_client_auth(),
+            crate::configuration::shared::Client {
+                // Set directly: the builder turns `None` into the default.
+                connection_max_age: max_age,
+                ..crate::configuration::shared::Client::builder()
+                    .http2(http2)
+                    .build()
+            },
+        )
+        .expect("can create HttpClientService")
+    }
+
+    /// Sends a request, checks it succeeded, and drains the body so that an HTTP/1 connection
+    /// goes back to the pool.
+    async fn send_and_drain(service: &mut HttpClientService, url: &Uri) {
+        tower::ServiceExt::ready(service).await.unwrap();
+        let response = send_request(service.clone(), url.clone(), r#"{"query":"{ a }"}"#).await;
+        assert_eq!(response.http_response.status(), StatusCode::OK);
+        let _ = router::body::into_bytes(response.http_response.into_body())
+            .await
+            .unwrap();
+        // The connection task has to run to see the end of the body and return an HTTP/1
+        // connection to the pool. Under paused time this sleep returns as soon as every task is
+        // idle, so it waits for exactly that and nothing else.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    #[rstest]
+    #[case::http1(Http2Config::Disable)]
+    #[case::http2(Http2Config::Http2Only)]
+    #[tokio::test(start_paused = true)]
+    async fn connections_are_reused_until_they_reach_the_max_age(#[case] http2: Http2Config) {
+        async move {
+            let (url, connections) = start_server(|_, _| ok()).await;
+            let mut service = make_service(http2, Some(MAX_AGE));
+
+            send_and_drain(&mut service, &url).await;
+            tokio::time::advance(BEFORE_EARLIEST_EXPIRY).await;
+            send_and_drain(&mut service, &url).await;
+            assert_eq!(connections.load(Ordering::SeqCst), 1, "still young: reused");
+
+            tokio::time::advance(AFTER_LATEST_EXPIRY - BEFORE_EARLIEST_EXPIRY).await;
+            send_and_drain(&mut service, &url).await;
+            assert_eq!(
+                connections.load(Ordering::SeqCst),
+                1,
+                "an expired connection still serves the request that finds it expired"
+            );
+
+            send_and_drain(&mut service, &url).await;
+            assert_eq!(connections.load(Ordering::SeqCst), 2, "then it is replaced");
+            assert_histogram_count!(
+                "apollo.router.connection.acquire.duration",
+                2u64,
+                "subgraph.name" = "test",
+                "network.transport" = "tcp"
+            );
+        }
+        .with_metrics()
+        .await;
+    }
+
+    #[rstest]
+    #[case::http1(Http2Config::Disable)]
+    #[case::http2(Http2Config::Http2Only)]
+    #[tokio::test(start_paused = true)]
+    async fn without_a_max_age_connections_are_reused_indefinitely(#[case] http2: Http2Config) {
+        let (url, connections) = start_server(|_, _| ok()).await;
+        let mut service = make_service(http2, None);
+
+        for _ in 0..3 {
+            send_and_drain(&mut service, &url).await;
+            tokio::time::advance(Duration::from_secs(24 * 60 * 60)).await;
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+
+    /// An HTTP/2 connection retired while another request is in flight on it lets that request
+    /// finish.
+    #[tokio::test(start_paused = true)]
+    async fn an_in_flight_http2_request_survives_its_connection_expiring() {
+        let slow_arrived = Arc::new(Notify::new());
+        let release_slow = Arc::new(Notify::new());
+        let (url, connections) = start_server({
+            let slow_arrived = slow_arrived.clone();
+            let release_slow = release_slow.clone();
+            move |_, request: Request<Incoming>| {
+                let slow_arrived = slow_arrived.clone();
+                let release_slow = release_slow.clone();
+                async move {
+                    if request.uri().path() == "/slow" {
+                        slow_arrived.notify_one();
+                        release_slow.notified().await;
+                    }
+                    ok().await
+                }
+            }
+        })
+        .await;
+        let mut service = make_service(Http2Config::Http2Only, Some(MAX_AGE));
+        let slow_url = Uri::from_str(&format!("{url}slow")).unwrap();
+
+        let slow = tokio::spawn(try_send_request(
+            service.clone(),
+            slow_url,
+            r#"{"query":"{ slow }"}"#,
+        ));
+        slow_arrived.notified().await;
+        tokio::time::advance(AFTER_LATEST_EXPIRY).await;
+
+        // Multiplexed onto the slow request's connection, which it then retires.
+        send_and_drain(&mut service, &url).await;
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+        release_slow.notify_one();
+        let slow = slow.await.unwrap().expect("the in-flight request completes");
+        assert_eq!(slow.http_response.status(), StatusCode::OK);
+
+        send_and_drain(&mut service, &url).await;
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+    }
+
+    /// When the old peer blackholes traffic, nothing ever closes the connection: requests on it
+    /// just hang. An expired connection must stop taking requests as soon as one is sent on it,
+    /// not when that request finally times out, or every request multiplexed onto it meanwhile
+    /// hangs too.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_connection_stops_taking_requests_while_one_on_it_hangs() {
+        let hanging_arrived = Arc::new(Notify::new());
+        let (url, connections) = start_server({
+            let hanging_arrived = hanging_arrived.clone();
+            move |connection, request: Request<Incoming>| {
+                let hanging_arrived = hanging_arrived.clone();
+                async move {
+                    if connection == 0 && request.uri().path() == "/after-blackhole" {
+                        hanging_arrived.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    ok().await
+                }
+            }
+        })
+        .await;
+        let mut service = make_service(Http2Config::Http2Only, Some(MAX_AGE));
+
+        send_and_drain(&mut service, &url).await;
+        tokio::time::advance(AFTER_LATEST_EXPIRY).await;
+
+        let blackholed = Uri::from_str(&format!("{url}after-blackhole")).unwrap();
+        let hanging = tokio::spawn(try_send_request(
+            service.clone(),
+            blackholed,
+            r#"{"query":"{ a }"}"#,
+        ));
+        hanging_arrived.notified().await;
+
+        // Paused time would jump straight to this timeout while the new connection's real TCP
+        // handshake is still in flight.
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(5), send_and_drain(&mut service, &url))
+            .await
+            .expect("the next request goes to a new connection, not the one that hangs");
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+        hanging.abort();
+    }
+
+    /// A request dropped mid-flight, by a timeout above the client say, still retires its
+    /// connection if the deadline has passed by then.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_expires_during_a_cancelled_request_is_retired() {
+        let hanging_arrived = Arc::new(Notify::new());
+        let (url, connections) = start_server({
+            let hanging_arrived = hanging_arrived.clone();
+            move |_, request: Request<Incoming>| {
+                let hanging_arrived = hanging_arrived.clone();
+                async move {
+                    if request.uri().path() == "/hang" {
+                        hanging_arrived.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    ok().await
+                }
+            }
+        })
+        .await;
+        let mut service = make_service(Http2Config::Http2Only, Some(MAX_AGE));
+        send_and_drain(&mut service, &url).await;
+
+        let hang = Uri::from_str(&format!("{url}hang")).unwrap();
+        let hanging = tokio::spawn(try_send_request(
+            service.clone(),
+            hang,
+            r#"{"query":"{ a }"}"#,
+        ));
+        hanging_arrived.notified().await;
+        // Still young when the request was sent; expired by the time it's dropped.
+        tokio::time::advance(AFTER_LATEST_EXPIRY).await;
+        hanging.abort();
+        let _ = hanging.await;
+
+        send_and_drain(&mut service, &url).await;
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+    }
+}

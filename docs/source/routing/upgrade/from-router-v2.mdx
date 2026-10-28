@@ -399,6 +399,32 @@ coprocessor:
     http2: enable
 ```
 
+If the server supports HTTP/2, prefer `http2: http2only` to `enable`. With `enable`, each time a connection reaches its [maximum age](#connections-are-retired-after-5-minutes-by-default), the router briefly opens one connection per in-flight request before settling back on one.
+
+### Connections are retired after 5 minutes by default
+
+The router now stops reusing a pooled connection to a subgraph, connector source or coprocessor once it's about 5 minutes old, set by the new [`connection_max_age`](/graphos/routing/performance/traffic-shaping#connection-max-age) option. Requests already in flight on it finish normally, and the next request opens a new connection, which resolves DNS again.
+
+Previously, a connection was reused until it sat idle past `pool_idle_timeout` or the server closed it. A busy connection could stay open indefinitely, so after a DNS change, such as a global load balancer failing over to another data center, the router kept sending traffic to the old address until it restarted.
+
+What you may notice:
+
+- About one new connection per busy pooled connection every 4 to 5 minutes. The count of `apollo.router.connection.acquire.duration` rises, and alerts on connection or TLS handshake rates may fire. Connections idle for less than `pool_idle_timeout` were already being replaced more often than this.
+- With `http2: enable` over TLS, each expiry briefly opens one connection per in-flight request. Use `http2only` where the server supports HTTP/2.
+- Unix socket subgraphs and WebSocket subscriptions aren't affected.
+
+**Upgrade step**:
+
+- No action is needed for most deployments.
+- To keep the previous behavior, for example for a subgraph whose connections are expensive to set up, set `connection_max_age: null` for that client. A value of `0` is rejected.
+
+```yaml title="router.yaml"
+traffic_shaping:
+  subgraphs:
+    inventory:
+      connection_max_age: null
+```
+
 ### Client batches are limited to 10 operations by default
 
 When [query batching](/graphos/routing/performance/query-batching) is enabled, `batching.maximum_size` now defaults to `10` and can no longer be turned off. Router v2.x accepted batches of any size unless you set a limit.
