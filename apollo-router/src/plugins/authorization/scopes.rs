@@ -507,7 +507,18 @@ impl transform::Visitor for ScopeFilteringVisitor<'_> {
             .map(|fragment| fragment.fragment.type_condition.clone())
         {
             Some(condition) => condition,
-            None => return Ok(None),
+            None => {
+                // fragment_definition dropped this fragment as unauthorized. The spread is
+                // removed with it, and the query has to be marked so the filtered document is
+                // used instead of the original.
+                if self
+                    .fragments_unauthorized_paths
+                    .contains_key(node.fragment_name.as_str())
+                {
+                    self.query_requires_scopes = true;
+                }
+                return Ok(None);
+            }
         };
 
         let fragment_is_authorized = self
