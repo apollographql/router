@@ -190,5 +190,6 @@ pub(crate) async fn test_http_client_service_with_limits(
         HttpClientTarget::Subgraph(name.into()),
         inputs,
         required_stage_plugins_with_limits(limits).await,
+        None,
     )
 }
