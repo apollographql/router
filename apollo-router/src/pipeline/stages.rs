@@ -30,6 +30,8 @@ use crate::layers::unconstrained_buffer::UnconstrainedBuffer;
 use crate::plugins::authorization::AuthorizationPlugin;
 use crate::plugins::batching::BatchingPlugin;
 use crate::plugins::circuit_breaker::CircuitBreaker;
+use crate::plugins::connectors::mcp_session;
+use crate::plugins::connectors::mcp_session::McpSessionLayer;
 use crate::plugins::connectors::request_limit::RequestLimitLayer;
 use crate::plugins::connectors::tracing::connect_spec_version_instrument;
 use crate::plugins::connectors::tracing::connect_stream_mode_instrument;
@@ -164,10 +166,14 @@ impl HttpClientTarget {
 }
 
 /// Builds the HTTP client service stack for `target` around the [`HttpClientService`] built from `inputs`.
+///
+/// `mcp_sessions` is set for a connector source configured to hold MCP sessions. It goes
+/// innermost, so it sees requests exactly as they are sent.
 pub(crate) fn build_http_client_service(
     target: HttpClientTarget,
     inputs: HttpClientInputs,
     plugins: Arc<Plugins>,
+    mcp_sessions: Option<McpSessionLayer>,
 ) -> http::BoxCloneService {
     let name = target.subgraph_name();
     ServiceBuilder::new()
@@ -183,6 +189,7 @@ pub(crate) fn build_http_client_service(
         .rust_plugins(plugins, |plugin, service| {
             plugin.http_client_service(name, service)
         })
+        .option_layer(mcp_sessions)
         .service(HttpClientService::new(inputs))
         .boxed_clone()
 }
@@ -192,6 +199,7 @@ pub(crate) fn build_http_client_service(
 pub(crate) fn build_http_services(
     client_inputs: HttpClientInputsMaps,
     plugins: &Arc<Plugins>,
+    configuration: &Configuration,
 ) -> (
     IndexMap<String, http::BoxCloneService>,
     IndexMap<String, http::BoxCloneService>,
@@ -207,17 +215,21 @@ pub(crate) fn build_http_services(
                 HttpClientTarget::Subgraph(name.as_str().into()),
                 inputs,
                 plugins.clone(),
+                None,
             );
             (name, service)
         })
         .collect();
+    let mut mcp_sessions = mcp_session::layers(configuration);
     let connector_services = connector_inputs
         .into_iter()
         .map(|(source, inputs)| {
+            let mcp_sessions = mcp_sessions.remove(&source);
             let service = build_http_client_service(
                 HttpClientTarget::ConnectorSource(source.as_str().into()),
                 inputs,
                 plugins.clone(),
+                mcp_sessions,
             );
             (source, service)
         })
