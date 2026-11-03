@@ -265,7 +265,7 @@ fn http_client(
         &mut http::service::DnsResolverCache::default(),
     )
     .unwrap();
-    build_http_client_service(target, inputs, plugins.clone())
+    build_http_client_service(target, inputs, plugins.clone(), None)
 }
 
 async fn answer(connection: &mut tower_test::mock::Handle<HttpRequest, HttpResponse>) {
@@ -389,7 +389,7 @@ impl Sources {
         let configuration = Configuration::default();
         let schema = Schema::parse(CONNECT_SUPERGRAPH, &configuration).unwrap();
         let client_inputs = parse_http_client_inputs(&plugins, &schema, &configuration).unwrap();
-        let (_, http_services) = build_http_services(client_inputs, &plugins);
+        let (_, http_services) = build_http_services(client_inputs, &plugins, &configuration);
         let services = build_connector_request_services(http_services, &plugins);
         (Self { schema, services }, connection)
     }

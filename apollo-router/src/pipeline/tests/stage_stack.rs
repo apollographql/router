@@ -173,5 +173,6 @@ pub(crate) async fn test_http_client_service_with(
         HttpClientTarget::Subgraph(name.into()),
         inputs,
         required_stage_plugins_with(plugins).await,
+        None,
     )
 }
