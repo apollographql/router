@@ -1259,3 +1259,130 @@ mod config_parsing {
         assert_eq!(old_flags, new_flags);
     }
 }
+
+mod union_member_named_fragment {
+    use apollo_federation::composition::CompositionOptions;
+    use apollo_federation::composition::compose;
+    use apollo_federation::subgraph::typestate::Subgraph;
+
+    use super::*;
+    use crate::plugins::authorization::AuthorizationPlugin;
+    use crate::plugins::authorization::Conf;
+    use crate::query_planner::QueryKey;
+
+    // Authorization directives aren't valid on unions, so the field returning the union is
+    // unprotected and only the protected member's fragment can trigger filtering.
+    const NAMED_FRAGMENT_QUERY: &str = r#"
+        query {
+            search {
+                __typename
+                ... on PublicItem { id title }
+                ...UserFields
+            }
+        }
+        fragment UserFields on ProtectedUser { id name ssn }
+    "#;
+
+    fn supergraph(protected_user_directives: &str) -> String {
+        let sdl = format!(
+            r#"
+            extend schema
+              @link(
+                url: "https://specs.apollo.dev/federation/v2.6"
+                import: ["@authenticated", "@requiresScopes", "@policy"]
+              )
+
+            type Query {{ search: [SearchResult] }}
+            union SearchResult = PublicItem | ProtectedUser
+            type PublicItem {{ id: ID! title: String }}
+            type ProtectedUser {protected_user_directives} {{ id: ID! name: String ssn: String }}
+            "#
+        );
+        let subgraph =
+            Subgraph::parse("user", "http://user/graphql", &sdl).expect("parse subgraph");
+        compose(vec![subgraph], CompositionOptions::default())
+            .expect("compose supergraph")
+            .schema()
+            .schema()
+            .serialize()
+            .to_string()
+    }
+
+    #[test]
+    fn filters_each_directive() {
+        for directive in [
+            "@authenticated",
+            r#"@requiresScopes(scopes: [["admin"]])"#,
+            r#"@policy(policies: [["admin_policy"]])"#,
+        ] {
+            let schema =
+                crate::spec::Schema::parse(&supergraph(directive), &Default::default()).unwrap();
+            let key = QueryKey {
+                filtered_query: NAMED_FRAGMENT_QUERY.to_string(),
+                original_query: NAMED_FRAGMENT_QUERY.to_string(),
+                operation_name: None,
+                metadata: CacheKeyMetadata::default(),
+                plan_options: Default::default(),
+            };
+            let result =
+                AuthorizationPlugin::filter_query(&Conf::default(), &key, &schema).unwrap();
+            assert!(
+                result.is_some(),
+                "{directive} was not enforced through a named fragment"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn does_not_return_protected_member() {
+        let service = TestHarness::builder()
+            .configuration_json(serde_json::json!({
+                "authorization": { "directives": { "enabled": true } }
+            }))
+            .unwrap()
+            .schema(&supergraph(
+                r#"@authenticated @requiresScopes(scopes: [["admin"]]) @policy(policies: [["admin_policy"]])"#,
+            ))
+            .subgraph_hook(|_name, _service| {
+                let (mock, mut handle) =
+                    tower_test::mock::pair::<subgraph::Request, subgraph::Response>();
+                tokio::spawn(async move {
+                    while let Some((req, responder)) = handle.next_request().await {
+                        responder.send_response(
+                            subgraph::Response::fake_builder()
+                                .context(req.context)
+                                .data(serde_json::json!({ "search": [{
+                                    "__typename": "ProtectedUser",
+                                    "id": "1",
+                                    "name": "Alice",
+                                    "ssn": "123-45-6789"
+                                }] }))
+                                .build(),
+                        );
+                    }
+                });
+                mock.boxed()
+            })
+            .build_router()
+            .await
+            .unwrap();
+
+        let request = supergraph::Request::fake_builder()
+            .query(NAMED_FRAGMENT_QUERY)
+            .build()
+            .unwrap();
+        let mut response = service
+            .oneshot(router::Request::try_from(request).unwrap())
+            .await
+            .unwrap();
+        let bytes = response.next_response().await.unwrap().unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(
+            body.pointer("/errors/0/extensions/code"),
+            Some(&serde_json::json!("UNAUTHORIZED_FIELD_OR_TYPE")),
+            "body: {body}"
+        );
+        assert_eq!(body.pointer("/data/search/0/ssn"), None, "body: {body}");
+    }
+}

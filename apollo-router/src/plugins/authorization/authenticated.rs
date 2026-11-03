@@ -422,7 +422,18 @@ impl transform::Visitor for AuthenticatedVisitor<'_> {
             .map(|fragment| fragment.fragment.type_condition.clone())
         {
             Some(condition) => condition,
-            None => return Ok(None),
+            None => {
+                // fragment_definition dropped this fragment as unauthorized. The spread is
+                // removed with it, and the query has to be marked so the filtered document is
+                // used instead of the original.
+                if self
+                    .fragments_unauthorized_paths
+                    .contains_key(node.fragment_name.as_str())
+                {
+                    self.query_requires_authentication = true;
+                }
+                return Ok(None);
+            }
         };
 
         let fragment_requires_authentication = self
@@ -506,6 +517,9 @@ impl transform::Visitor for AuthenticatedVisitor<'_> {
 mod tests {
     use apollo_compiler::Schema;
     use apollo_compiler::ast;
+    use apollo_federation::composition::CompositionOptions;
+    use apollo_federation::composition::compose;
+    use apollo_federation::subgraph::typestate::Subgraph;
     use multimap::MultiMap;
     use serde_json_bytes::json;
     use tower::ServiceExt;
@@ -1154,6 +1168,36 @@ mod tests {
             result: doc,
             paths
         });
+    }
+
+    #[test]
+    fn union_member_named_fragment_requires_authentication() {
+        let subgraph = Subgraph::parse(
+            "subgraph",
+            "http://subgraph/graphql",
+            r#"
+            extend schema
+              @link(url: "https://specs.apollo.dev/federation/v2.5", import: ["@authenticated"])
+            type Query { uni: I! }
+            union I = A | B
+            type A { id: ID }
+            type B @authenticated { id: ID }
+            "#,
+        )
+        .expect("parse subgraph");
+        let supergraph =
+            compose(vec![subgraph], CompositionOptions::default()).expect("compose supergraph");
+        let schema = supergraph.schema().schema();
+        let map = schema.implementers_map();
+
+        let inline = "{ uni { ... on B { id } } }";
+        let named = "{ uni { ...F } } fragment F on B { id }";
+        for query in [inline, named] {
+            let doc = ast::Document::parse(query, "query.graphql").unwrap();
+            let mut visitor = AuthenticatedVisitor::new(schema, &map, false).unwrap();
+            transform::document(&mut visitor, &doc).unwrap();
+            assert!(visitor.query_requires_authentication, "{query}");
+        }
     }
 
     static RENAMED_SCHEMA: &str = r#"
