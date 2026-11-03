@@ -478,14 +478,13 @@ pub(crate) enum ShapingTarget<'a> {
 ///
 /// 1. admission: a buffer, error responses, load shedding and rate limit (the stage places the
 ///    buffer itself)
-/// 2. deduplication (subgraphs only)
-/// 3. timeout, which answers its own errors
-/// 4. compression
-/// 5. backpressure buffer
+/// 2. timeout, which answers its own errors
+/// 3. compression
+/// 4. backpressure buffer
 ///
-/// The timeout sits below deduplication, so a request joined to an identical one in flight is
-/// bounded by that one's timeout. The [`admission`] module explains the order of the admission
-/// parts.
+/// Subgraph deduplication is placed separately, beneath every plugin hook, so its key covers the
+/// headers the hooks add. Each request joined to a fetch is still bounded by its own timeout. The
+/// [`admission`] module explains the order of the admission parts.
 impl TrafficShaping {
     /// This subgraph's shaping: its own block merged over `all`, or `all` alone.
     fn subgraph_shaping(&self, name: &str) -> Option<Shaping> {

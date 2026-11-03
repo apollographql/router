@@ -233,6 +233,8 @@ traffic_shaping:
     deduplicate_query: true # Enable query deduplication for all subgraphs.
 ```
 
+Deduplication runs after subgraph request hooks in coprocessors, Rhai scripts, and plugins, so the comparison includes any headers or body changes those hooks make, such as an authorization header derived from a JWT. Request and response hooks run for every request, and requests the hooks make different are not shared.
+
 ### HTTP/2
 
 <HttpConnection type="subgraph" />

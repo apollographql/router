@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use apollo_federation::query_plan::query_planner::QueryPlanner;
 use indexmap::IndexMap;
+use tower::BoxError;
+use tower::Service;
 use tower::ServiceBuilder;
 use tower::ServiceExt;
 
@@ -78,6 +80,7 @@ use crate::services::router::parse_query::ParseQueryLayer;
 use crate::services::router::service::DisplayRouterRequestLayer;
 use crate::services::router::service::RouterToSupergraphRequestLayer;
 use crate::services::router::tower_compat::APQCachingLayer;
+use crate::services::subgraph;
 use crate::services::subgraph::service::BufferedSubgraphService;
 use crate::services::supergraph;
 use crate::services::supergraph::service::SupergraphService;
@@ -205,6 +208,33 @@ pub(crate) fn build_subgraph_service(
     let subscription_config = subscription_plugin_config(plugins).map(Arc::new);
     let apq_enabled = configuration.apq.subgraph.get(name).enabled;
 
+    let transport = ServiceBuilder::new()
+        .layer(SubscriptionSubgraphLayer::new(
+            configuration.notify.clone(),
+            subscription_config,
+            Arc::from(name),
+        ))
+        .layer(SubgraphApqLayer::new(apq_enabled))
+        .layer(content_negotiation::SubgraphContentNegotiationLayer::default())
+        .service(SubgraphService::new(name, http_service));
+    wrap_subgraph_service(name, transport, plugins)
+}
+
+/// Builds every layer of one subgraph's stack above `transport`, the service that sends the
+/// request. Tests put a mock here so it sits beneath every hook and every shaping layer, as the
+/// subgraph does.
+pub(crate) fn wrap_subgraph_service<S>(
+    name: &str,
+    transport: S,
+    plugins: &Arc<Plugins>,
+) -> BufferedSubgraphService
+where
+    S: Service<subgraph::Request, Response = subgraph::Response, Error = BoxError>
+        + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+{
     // Box *inside* the buffer, as [`build_connector_request_services`] does: it erases the
     // stack's type without a second box on the way out of [`SubgraphServices::get`], which
     // runs once per fetch node per request.
@@ -231,16 +261,11 @@ pub(crate) fn build_subgraph_service(
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.rate_limit_layer(ShapingTarget::Subgraph(name))
         })
-        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-            t.subgraph_deduplication_layer(name)
-        })
         // The circuit judges execution, never admission: what admission turns away never
         // reaches it, and the timeout and every plugin hook are beneath it, so an expired
-        // timeout or a failing coprocessor counts against the subgraph. Below deduplication,
-        // one call to the subgraph is one sample, and every joined request shares its answer.
+        // timeout or a failing coprocessor counts against the subgraph.
         .apply_plugin_layer(plugins, |c: &CircuitBreaker| c.subgraph_circuit_layer(name))
-        // Below deduplication, one timeout covers every request joined to the same fetch, and it
-        // bounds the plugins and the call beneath it.
+        // The timeout bounds the plugins and the call beneath it.
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| t.subgraph_timeout_layer(name))
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_compression_layer(name)
@@ -251,14 +276,13 @@ pub(crate) fn build_subgraph_service(
         .rust_plugins(plugins.clone(), |plugin, service| {
             plugin.subgraph_service(name, service)
         })
-        .layer(SubscriptionSubgraphLayer::new(
-            configuration.notify.clone(),
-            subscription_config,
-            Arc::from(name),
-        ))
-        .layer(SubgraphApqLayer::new(apq_enabled))
-        .layer(content_negotiation::SubgraphContentNegotiationLayer::default())
-        .service(SubgraphService::new(name, http_service))
+        // Extensibility layers like Rhai, coprocessors, and user plugins can add headers that
+        // make subgraph requests unsafe to combine, such as auth headers. Deduplication only
+        // runs after they have completed, so its key covers what the subgraph receives.
+        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
+            t.subgraph_deduplication_layer(name)
+        })
+        .service(transport)
         .boxed_clone();
 
     // We apply the buffered() here separately so it works on an inner BoxCloneService, which makes

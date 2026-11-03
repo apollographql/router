@@ -2,20 +2,15 @@
 //! the layers those builders place.
 //!
 //! A [`tower_test::mock`] sits beneath every placed layer, so its handle sees what the target
-//! actually receives. For a subgraph, a stub plugin returns the mock from its hook. For a connector
-//! source, the mock is the source's HTTP client.
+//! actually receives. For a subgraph, the mock is the transport beneath every plugin hook. For a
+//! connector source, the mock is the source's HTTP client.
 
 use std::sync::Arc;
 
-use tower::BoxError;
 use tower::ServiceExt;
-use tower_test::mock::Mock;
 
-use crate::Configuration;
 use crate::pipeline::build_connector_request_services;
-use crate::pipeline::build_subgraph_services;
-use crate::plugin::PluginInit;
-use crate::plugin::PluginUnstable;
+use crate::pipeline::stages::wrap_subgraph_service;
 use crate::services::Plugins;
 use crate::services::SubgraphRequest;
 use crate::services::SubgraphResponse;
@@ -23,7 +18,6 @@ use crate::services::SubgraphServices;
 use crate::services::connector::request_service;
 use crate::services::http::HttpRequest;
 use crate::services::http::HttpResponse;
-use crate::services::subgraph;
 
 /// The plugins both stages require, in the order the router registers them, then each of
 /// `plugins`, built from its config and keyed by full name such as `apollo.traffic_shaping`.
@@ -47,30 +41,6 @@ async fn stage_plugins(plugins: &[(&str, serde_json::Value)]) -> Plugins {
 
 pub(crate) type Handle = tower_test::mock::Handle<SubgraphRequest, SubgraphResponse>;
 
-/// Replaces the subgraph service with `mock`.
-struct StubSubgraph {
-    mock: Mock<SubgraphRequest, SubgraphResponse>,
-}
-
-#[async_trait::async_trait]
-impl PluginUnstable for StubSubgraph {
-    type Config = ();
-
-    async fn new(_: PluginInit<Self::Config>) -> Result<Self, BoxError> {
-        unreachable!("inserted into the plugin registry directly")
-    }
-
-    fn subgraph_service(
-        &self,
-        _subgraph_name: &str,
-        _service: subgraph::BoxCloneService,
-    ) -> subgraph::BoxCloneService {
-        self.mock.clone().boxed_clone()
-    }
-
-    fn unstable_method(&self) {}
-}
-
 /// The services for subgraph `name`, built with `plugins` configured, and the handle of the mock
 /// that stands in for the subgraph.
 pub(crate) async fn subgraph_services(
@@ -78,17 +48,11 @@ pub(crate) async fn subgraph_services(
     plugins: &[(&str, serde_json::Value)],
 ) -> (SubgraphServices, Handle) {
     let (mock, handle) = tower_test::mock::pair();
-    let mut plugins = stage_plugins(plugins).await;
-    plugins.insert("stub".to_string(), Box::new(StubSubgraph { mock }));
-
-    let http_services = [(
-        name.to_string(),
-        crate::services::http::test_http_client_service(name),
-    )]
-    .into_iter()
-    .collect();
-    let services =
-        build_subgraph_services(http_services, &Arc::new(plugins), &Configuration::default());
+    let plugins = Arc::new(stage_plugins(plugins).await);
+    let service = wrap_subgraph_service(name, mock, &plugins);
+    let services = SubgraphServices {
+        services: Arc::new([(name.to_string(), service)].into_iter().collect()),
+    };
     (services, handle)
 }
 
