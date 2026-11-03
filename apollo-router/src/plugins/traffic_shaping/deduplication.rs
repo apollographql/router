@@ -300,8 +300,11 @@ where
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
+    use axum::response::IntoResponse;
     use futures::FutureExt;
+    use http::StatusCode;
     use serde_json_bytes::json;
     use tower::Service;
     use tower::ServiceExt;
@@ -632,5 +635,88 @@ mod tests {
         }
         .with_metrics()
         .await;
+    }
+
+    #[tokio::test]
+    async fn requests_differing_only_in_hook_headers_are_not_joined() {
+        let scripts = tempfile::tempdir().expect("create script dir");
+        std::fs::write(
+            scripts.path().join("tenant.rhai"),
+            r#"
+            fn subgraph_service(service, subgraph) {
+                service.map_request(|request| {
+                    request.subgraph.headers["x-tenant"] = request.headers["x-tenant"];
+                });
+            }
+            "#,
+        )
+        .expect("write script");
+
+        // Each request is held at the subgraph until the other one arrives too. If one were
+        // joined to the other's fetch, the barrier would never fill. The subgraph is a real
+        // server because deduplication sits beneath every plugin hook, so a hook standing in
+        // for the subgraph would skip it.
+        let both_in_flight = Arc::new(tokio::sync::Barrier::new(2));
+        let subgraph = axum::Router::new().fallback(move |headers: http::HeaderMap| {
+            let both_in_flight = both_in_flight.clone();
+            async move {
+                if tokio::time::timeout(Duration::from_secs(5), both_in_flight.wait())
+                    .await
+                    .is_err()
+                {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "a request was joined to another tenant's fetch",
+                    )
+                        .into_response();
+                }
+                let tenant = headers["x-tenant"].to_str().unwrap().to_string();
+                axum::Json(serde_json::json!({ "data": { "topProducts": [{ "name": tenant }] } }))
+                    .into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind subgraph");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, subgraph).await });
+
+        let service = crate::TestHarness::builder()
+            .schema(include_str!("../../../testing_schema.graphql"))
+            .configuration_json(serde_json::json!({
+                "traffic_shaping": { "all": { "deduplicate_query": true } },
+                "rhai": { "scripts": scripts.path(), "main": "tenant.rhai" },
+                "override_subgraph_url": { "products": url }
+            }))
+            .unwrap()
+            .with_subgraph_network_requests()
+            .build_supergraph()
+            .await
+            .unwrap();
+
+        let query = |tenant: &'static str| {
+            let service = service.clone();
+            async move {
+                let request = crate::services::supergraph::Request::fake_builder()
+                    .header("x-tenant", tenant)
+                    .query("{ topProducts { name } }")
+                    .build()
+                    .unwrap();
+                let mut response = service.oneshot(request).await.unwrap();
+                response.next_response().await.unwrap()
+            }
+        };
+        let (a, b) = tokio::join!(query("a"), query("b"));
+
+        assert_eq!(
+            a.data,
+            Some(json!({ "topProducts": [{ "name": "a" }] })),
+            "{a:?}"
+        );
+        assert_eq!(
+            b.data,
+            Some(json!({ "topProducts": [{ "name": "b" }] })),
+            "{b:?}"
+        );
     }
 }
