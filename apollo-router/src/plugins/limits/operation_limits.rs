@@ -67,8 +67,7 @@ pub(crate) fn check(
         return Ok(());
     };
 
-    let mut fragment_cache = HashMap::new();
-    let measured = count(document, &mut fragment_cache, &operation.selection_set);
+    let measured = count(document, &operation.selection_set);
 
     // Keep a record of the measurements
     *query_metrics_in = measured;
@@ -114,8 +113,30 @@ enum Computation<T> {
     Done(T),
 }
 
-/// Recursively measure the given selection set against each limit
-fn count<'a>(
+/// Measure the given selection set against each limit
+///
+/// The number of root fields is the number of distinct response names across the selection set and
+/// its fragments (both named and inline).
+fn count(
+    document: &executable::ExecutableDocument,
+    selection_set: &executable::SelectionSet,
+) -> OperationLimits<u32> {
+    let mut fragment_cache = HashMap::default();
+    let mut counts = count_inner(document, &mut fragment_cache, selection_set);
+
+    counts.root_fields = selection_set
+        .root_fields(document)
+        .map(|f| f.response_name())
+        .collect::<HashSet<_>>()
+        .len() as u32;
+
+    counts
+}
+
+/// Recursively calculates all operation limits besides `root_fields` (computed by `count`).
+/// The given cache is only populated by this function. Thus, all operation limits in the cache will
+/// have `root_fields` values of `0`.
+fn count_inner<'a>(
     document: &'a executable::ExecutableDocument,
     fragment_cache: &mut HashMap<&'a Name, Computation<OperationLimits<u32>>>,
     selection_set: &'a executable::SelectionSet,
@@ -130,7 +151,7 @@ fn count<'a>(
     for selection in &selection_set.selections {
         match selection {
             executable::Selection::Field(field) => {
-                let nested = count(document, fragment_cache, &field.selection_set);
+                let nested = count_inner(document, fragment_cache, &field.selection_set);
                 counts.depth = counts.depth.max(nested.depth.saturating_add(1));
                 counts.height = counts.height.saturating_add(nested.height);
                 counts.aliases = counts.aliases.saturating_add(nested.aliases);
@@ -143,11 +164,10 @@ fn count<'a>(
                 let not_seen_before = fields_seen.insert(used_name);
                 if not_seen_before {
                     counts.height = counts.height.saturating_add(1);
-                    counts.root_fields = counts.root_fields.saturating_add(1);
                 }
             }
             executable::Selection::InlineFragment(fragment) => {
-                let nested = count(document, fragment_cache, &fragment.selection_set);
+                let nested = count_inner(document, fragment_cache, &fragment.selection_set);
                 counts.depth = counts.depth.max(nested.depth);
                 counts.height = counts.height.saturating_add(nested.height);
                 counts.aliases = counts.aliases.saturating_add(nested.aliases);
@@ -159,7 +179,8 @@ fn count<'a>(
                     None => {
                         if let Some(definition) = document.fragments.get(name) {
                             fragment_cache.insert(name, Computation::InProgress);
-                            nested = count(document, fragment_cache, &definition.selection_set);
+                            nested =
+                                count_inner(document, fragment_cache, &definition.selection_set);
                             fragment_cache.insert(name, Computation::Done(nested));
                         } else {
                             // Undefined fragment. The operation invalid
@@ -185,4 +206,131 @@ fn count<'a>(
         }
     }
     counts
+}
+
+#[cfg(test)]
+mod tests {
+    use apollo_compiler::ExecutableDocument;
+    use apollo_compiler::Schema;
+
+    use super::OperationLimits;
+    use super::check;
+
+    const SCHEMA: &str = r#"
+        type Query { a: Int b: Int c: Int obj: Obj, q: Query }
+        type Obj { f: Int g: Int h: Int }
+        type Mutation { m1: Int m2: Int }
+    "#;
+
+    fn root_fields(query: &str) -> u32 {
+        let schema = Schema::parse_and_validate(SCHEMA, "schema.graphql").unwrap();
+        let document =
+            ExecutableDocument::parse_and_validate(&schema, query, "query.graphql").unwrap();
+        let mut measured = OperationLimits::default();
+        check(&mut measured, OperationLimits::default(), &document, None).unwrap();
+        measured.root_fields
+    }
+
+    // Baseline: repeated field without alias is deduplicated today.
+    #[test]
+    fn direct_duplicate_field_counts_once() {
+        assert_eq!(root_fields("{ a a }"), 1);
+    }
+
+    #[test]
+    fn inline_fragment_without_type_condition() {
+        assert_eq!(root_fields("{ ... { a b } }"), 2);
+    }
+
+    #[test]
+    fn inline_fragment_with_type_condition() {
+        assert_eq!(root_fields("{ ... on Query { a b } }"), 2);
+    }
+
+    #[test]
+    fn named_fragment() {
+        assert_eq!(root_fields("{ ...F } fragment F on Query { a b }"), 2);
+    }
+
+    #[test]
+    fn nested_inline_fragments() {
+        assert_eq!(root_fields("{ ... { ... { a } b } }"), 2);
+    }
+
+    #[test]
+    fn named_fragment_inside_inline_fragment() {
+        assert_eq!(
+            root_fields("{ ... { ...F c } } fragment F on Query { a b }"),
+            3
+        );
+    }
+
+    #[test]
+    fn mutation_root_fields_in_fragment() {
+        assert_eq!(
+            root_fields("mutation { ...M } fragment M on Mutation { m1 m2 }"),
+            2
+        );
+    }
+
+    #[test]
+    fn typename_in_fragment_counts_like_direct_typename() {
+        assert_eq!(
+            root_fields("{ ... { __typename a } }"),
+            root_fields("{ __typename a }")
+        );
+    }
+
+    // Each alias is a separate usage per the docs, inside or outside fragments.
+    #[test]
+    fn aliases_across_fragment_boundary_each_count() {
+        assert_eq!(root_fields("{ x: a ... { y: a } }"), 2);
+    }
+
+    // Fragments below a root field must not add to the root count.
+    #[test]
+    fn fragment_in_nested_selection_does_not_add_root_fields() {
+        assert_eq!(root_fields("{ obj { ... { f g h } } }"), 1);
+    }
+
+    // Counting is static, so skipped fragments still count (conservative).
+    #[test]
+    fn skipped_fragment_still_counts() {
+        assert_eq!(root_fields("{ a ... @skip(if: true) { b c } }"), 3);
+    }
+
+    // The probes below expect GraphQL field merging: the same response name is one root field.
+    #[test]
+    fn same_field_direct_and_in_inline_fragment_counts_once() {
+        assert_eq!(root_fields("{ a ... { a } }"), 1);
+    }
+
+    #[test]
+    fn same_named_fragment_spread_twice_counts_once() {
+        assert_eq!(root_fields("{ ...F ...F } fragment F on Query { a b }"), 2);
+    }
+
+    #[test]
+    fn fragment_reached_directly_and_through_another_fragment_counts_once() {
+        assert_eq!(
+            root_fields("{ ...G ...F } fragment G on Query { ...F c } fragment F on Query { a b }"),
+            3
+        );
+    }
+
+    #[test]
+    fn fragment_first_spread_below_root_still_counts_at_root() {
+        assert_eq!(
+            root_fields("{ q { ...F } ...F } fragment F on Query { a b c }"),
+            4
+        );
+    }
+
+    #[test]
+    fn fragment_first_spread_below_root_matches_reversed_order() {
+        assert_eq!(
+            root_fields("{ q { ...F } ...F } fragment F on Query { a b c }"),
+            root_fields("{ ...F q { ...F } } fragment F on Query { a b c }")
+        );
+    }
 }
