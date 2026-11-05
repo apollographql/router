@@ -75,6 +75,7 @@ expression: "&connectors"
                 connect_query_params: None,
                 stream: None,
                 subscription: false,
+                mcp: None,
             },
         ),
         selection: JSONSelection {
@@ -360,6 +361,7 @@ expression: "&connectors"
                 connect_query_params: None,
                 stream: None,
                 subscription: false,
+                mcp: None,
             },
         ),
         selection: JSONSelection {
