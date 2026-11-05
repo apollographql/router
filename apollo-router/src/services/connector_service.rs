@@ -33,6 +33,8 @@ use crate::plugins::connectors::handle_responses::aggregate_responses;
 use crate::plugins::connectors::make_requests::make_requests;
 use crate::plugins::connectors::tracing::CONNECTOR_TYPE_HTTP;
 #[cfg(test)]
+use crate::plugins::connectors::tracing::connect_mcp_instrument;
+#[cfg(test)]
 use crate::plugins::connectors::tracing::connect_spec_version_instrument;
 #[cfg(test)]
 use crate::plugins::connectors::tracing::connect_stream_mode_instrument;
@@ -318,6 +320,7 @@ pub(crate) struct ConnectorServices {
     pub(crate) _connect_spec_version_instrument: Option<ObservableGauge<u64>>,
     pub(crate) _connect_stream_mode_instrument: Option<ObservableGauge<u64>>,
     pub(crate) _connector_subscriptions_instrument: Option<ObservableGauge<u64>>,
+    pub(crate) _connect_mcp_instrument: Option<ObservableGauge<u64>>,
     /// Pre-built services for each connector.
     pub(crate) services: Arc<
         HashMap<String, UnconstrainedBuffer<ConnectRequest, BoxFuture<'static, ServiceResult>>>,
@@ -336,6 +339,7 @@ impl ConnectorServices {
                 schema.connectors.as_ref(),
             ),
             _connector_subscriptions_instrument: connector_subscriptions_instrument(&schema),
+            _connect_mcp_instrument: connect_mcp_instrument(schema.connectors.as_ref()),
             services: Default::default(),
         }
     }

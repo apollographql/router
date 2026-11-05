@@ -33,6 +33,7 @@ use crate::plugins::circuit_breaker::CircuitBreaker;
 use crate::plugins::connectors::mcp_session;
 use crate::plugins::connectors::mcp_session::McpSessionLayer;
 use crate::plugins::connectors::request_limit::RequestLimitLayer;
+use crate::plugins::connectors::tracing::connect_mcp_instrument;
 use crate::plugins::connectors::tracing::connect_spec_version_instrument;
 use crate::plugins::connectors::tracing::connect_stream_mode_instrument;
 use crate::plugins::connectors::tracing::connector_subscriptions_instrument;
@@ -526,6 +527,7 @@ fn build_connector_services(
         ),
         _connect_stream_mode_instrument: connect_stream_mode_instrument(schema.connectors.as_ref()),
         _connector_subscriptions_instrument: connector_subscriptions_instrument(&schema),
+        _connect_mcp_instrument: connect_mcp_instrument(schema.connectors.as_ref()),
         services: Arc::new(services),
     }
 }
