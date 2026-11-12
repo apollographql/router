@@ -1491,6 +1491,11 @@ mod test {
             authorization: Default::default(),
             executable_document: None,
             id: SubgraphRequestId(String::new()),
+<<<<<<< HEAD
+=======
+            is_deferred_fetch: false,
+            is_aliased_entities_fetch: false,
+>>>>>>> 974f0de (QP execution: fix entity fetches with per-entity `@fromContext` values (backport #9071) (#10788))
         };
 
         service.ready().await?.call(req).await?;
@@ -1920,6 +1925,11 @@ mod test {
             authorization: Default::default(),
             executable_document: None,
             id: SubgraphRequestId(String::new()),
+<<<<<<< HEAD
+=======
+            is_deferred_fetch: false,
+            is_aliased_entities_fetch: false,
+>>>>>>> 974f0de (QP execution: fix entity fetches with per-entity `@fromContext` values (backport #9071) (#10788))
         };
         service.modify_subgraph_request(&mut request);
         let headers = request
@@ -1992,6 +2002,11 @@ mod test {
             authorization: Default::default(),
             executable_document: None,
             id: SubgraphRequestId(String::new()),
+<<<<<<< HEAD
+=======
+            is_deferred_fetch: false,
+            is_aliased_entities_fetch: false,
+>>>>>>> 974f0de (QP execution: fix entity fetches with per-entity `@fromContext` values (backport #9071) (#10788))
         };
         service.modify_subgraph_request(&mut request);
         let headers = request
@@ -2074,6 +2089,11 @@ mod test {
             authorization: Default::default(),
             executable_document: None,
             id: SubgraphRequestId(String::new()),
+<<<<<<< HEAD
+=======
+            is_deferred_fetch: false,
+            is_aliased_entities_fetch: false,
+>>>>>>> 974f0de (QP execution: fix entity fetches with per-entity `@fromContext` values (backport #9071) (#10788))
         }
     }
 

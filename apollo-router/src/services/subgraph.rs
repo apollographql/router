@@ -82,6 +82,22 @@ pub struct Request {
 
     /// unique id for this request
     pub(crate) id: SubgraphRequestId,
+<<<<<<< HEAD
+=======
+
+    /// Whether this subgraph fetch is part of the deferred portion of an
+    /// `@defer` query plan. Populated by the fetch service from the query
+    /// plan execution walker; used by the `is_deferred` subgraph telemetry
+    /// selector to split primary vs deferred fetch metrics.
+    pub(crate) is_deferred_fetch: bool,
+
+    /// Whether the subgraph operation was rewritten into one aliased `_entities_<i>` copy per
+    /// entity, each with its own `$representations_<i>` variable, because the entities in this
+    /// fetch have different `@fromContext` values. Populated by the fetch service. Plugins that
+    /// rely on the plain `_entities` / `representations` request and response shape (such as
+    /// entity caching) must skip such requests.
+    pub(crate) is_aliased_entities_fetch: bool,
+>>>>>>> 974f0de (QP execution: fix entity fetches with per-entity `@fromContext` values (backport #9071) (#10788))
 }
 
 #[buildstructor::buildstructor]
@@ -115,6 +131,11 @@ impl Request {
             authorization: Default::default(),
             executable_document,
             id: SubgraphRequestId::new(),
+<<<<<<< HEAD
+=======
+            is_deferred_fetch: false,
+            is_aliased_entities_fetch: false,
+>>>>>>> 974f0de (QP execution: fix entity fetches with per-entity `@fromContext` values (backport #9071) (#10788))
         }
     }
 
@@ -223,6 +244,11 @@ impl Clone for Request {
             authorization: self.authorization.clone(),
             executable_document: self.executable_document.clone(),
             id: self.id.clone(),
+<<<<<<< HEAD
+=======
+            is_deferred_fetch: self.is_deferred_fetch,
+            is_aliased_entities_fetch: self.is_aliased_entities_fetch,
+>>>>>>> 974f0de (QP execution: fix entity fetches with per-entity `@fromContext` values (backport #9071) (#10788))
         }
     }
 }
