@@ -523,6 +523,10 @@ fn specs_compose_in_consistent_order() {
 }
 
 mod transitive_auth {
+    use apollo_federation::composition::CompositionFailure;
+    use apollo_federation::supergraph::Satisfiable;
+    use apollo_federation::supergraph::Supergraph;
+
     use crate::composition::ServiceDefinition;
     use crate::composition::assert_composition_errors;
     use crate::composition::compose_as_fed2_subgraphs;
@@ -1537,6 +1541,627 @@ mod transitive_auth {
             &[(
                 "MISSING_TRANSITIVE_AUTH_REQUIREMENTS",
                 r#"[Subgraph1] Field "T.requiresExtra" does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive data in inline fragment type condition "A" from @requires selection set."#,
+            )],
+        );
+    }
+
+    /// Subgraph2 computes `T.y` via `@requires(fields: "... on I { x }")`, where `T` and `U`
+    /// implement `I`.
+    fn interface_type_condition_type_defs(
+        t_x_auth: &str,
+        u_type_auth: &str,
+        u_x_auth: &str,
+    ) -> [String; 2] {
+        [
+            format!(
+                r#"
+                  type Query {{
+                    t: T
+                  }}
+
+                  interface I {{
+                    id: ID!
+                    x: String
+                  }}
+
+                  type T implements I @key(fields: "id") {{
+                    id: ID!
+                    x: String {t_x_auth}
+                  }}
+
+                  type U implements I @key(fields: "id") {u_type_auth} {{
+                    id: ID!
+                    x: String {u_x_auth}
+                  }}
+                "#
+            ),
+            r#"
+              interface I {
+                id: ID!
+                x: String
+              }
+
+              type T implements I @key(fields: "id") {
+                id: ID!
+                x: String @external
+                y: String @requires(fields: "... on I { x }")
+              }
+            "#
+            .to_string(),
+        ]
+    }
+
+    fn compose_interface_type_condition(
+        [subgraph1, subgraph2]: &[String; 2],
+    ) -> Result<Supergraph<Satisfiable>, CompositionFailure> {
+        compose_as_fed2_subgraphs(&[
+            ServiceDefinition {
+                name: "Subgraph1",
+                type_defs: subgraph1,
+            },
+            ServiceDefinition {
+                name: "Subgraph2",
+                type_defs: subgraph2,
+            },
+        ])
+    }
+
+    // On `T`, `... on I` can't narrow the type any further, so the interface's auth (propagated
+    // from `U`) doesn't apply to it.
+    #[test]
+    fn requires_with_interface_type_condition_works_when_auth_is_on_another_implementation_type() {
+        let type_defs = interface_type_condition_type_defs("", "@authenticated", "");
+        let _ =
+            compose_interface_type_condition(&type_defs).expect("Expected composition to succeed");
+    }
+
+    #[test]
+    fn requires_with_interface_type_condition_works_when_auth_is_on_another_implementation_field() {
+        let type_defs = interface_type_condition_type_defs("", "", "@authenticated");
+        let _ =
+            compose_interface_type_condition(&type_defs).expect("Expected composition to succeed");
+    }
+
+    #[test]
+    fn requires_with_interface_type_condition_does_not_work_when_field_is_protected() {
+        let type_defs = interface_type_condition_type_defs("@authenticated", "@authenticated", "");
+        assert_composition_errors(
+            &compose_interface_type_condition(&type_defs),
+            &[(
+                "MISSING_TRANSITIVE_AUTH_REQUIREMENTS",
+                r#"[Subgraph2] Field "T.y" does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive field "T.x" data from @requires selection set."#,
+            )],
+        );
+    }
+
+    /// Subgraph1 owns `interface Node` and its implementations; Subgraph2 adds `Node.leaked`
+    /// through `@interfaceObject`, computed via `@requires` from `Node.secret`.
+    fn interface_object_requires_type_defs(
+        public_user_type_auth: &str,
+        secret_user_type_auth: &str,
+        secret_auth: &str,
+        leaked_auth: &str,
+    ) -> [String; 2] {
+        interface_object_requires_type_defs_with_fields(
+            "secret",
+            public_user_type_auth,
+            secret_user_type_auth,
+            secret_auth,
+            leaked_auth,
+        )
+    }
+
+    /// Same as [`interface_object_requires_type_defs`], with a custom `@requires` selection.
+    fn interface_object_requires_type_defs_with_fields(
+        requires_fields: &str,
+        public_user_type_auth: &str,
+        secret_user_type_auth: &str,
+        secret_auth: &str,
+        leaked_auth: &str,
+    ) -> [String; 2] {
+        [
+            format!(
+                r#"
+                  type Query {{
+                    publicUser: PublicUser
+                    secretUser: SecretUser
+                  }}
+
+                  interface Node @key(fields: "id") {{
+                    id: ID!
+                    secret: String
+                  }}
+
+                  type PublicUser implements Node @key(fields: "id") {public_user_type_auth} {{
+                    id: ID!
+                    secret: String {secret_auth}
+                  }}
+
+                  type SecretUser implements Node @key(fields: "id") {secret_user_type_auth} {{
+                    id: ID!
+                    secret: String {secret_auth}
+                  }}
+                "#
+            ),
+            format!(
+                r#"
+                  type Node @key(fields: "id") @interfaceObject {{
+                    id: ID!
+                    secret: String @external
+                    leaked: String @requires(fields: "{requires_fields}") {leaked_auth}
+                  }}
+                "#
+            ),
+        ]
+    }
+
+    fn compose_interface_object_requires(
+        [subgraph1, subgraph2]: &[String; 2],
+    ) -> Result<Supergraph<Satisfiable>, CompositionFailure> {
+        compose_as_fed2_subgraphs(&[
+            ServiceDefinition {
+                name: "Subgraph1",
+                type_defs: subgraph1,
+            },
+            ServiceDefinition {
+                name: "Subgraph2",
+                type_defs: subgraph2,
+            },
+        ])
+    }
+
+    // Type-level auth on one implementation propagates to the supergraph interface, but clients
+    // query `leaked` through each implementation, so it must not cover the other implementations.
+    #[test]
+    fn requires_on_interface_object_does_not_work_when_auth_is_on_one_implementation_type() {
+        for auth in [
+            "@authenticated",
+            r#"@requiresScopes(scopes: [["S1"]])"#,
+            r#"@policy(policies: [["P1"]])"#,
+        ] {
+            let type_defs = interface_object_requires_type_defs("", auth, auth, "");
+            assert_composition_errors(
+                &compose_interface_object_requires(&type_defs),
+                &[(
+                    "MISSING_TRANSITIVE_AUTH_REQUIREMENTS",
+                    r#"[Subgraph2] Field "Node.leaked" (via implementation "PublicUser") does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive field "PublicUser.secret" data from @requires selection set."#,
+                )],
+            );
+        }
+    }
+
+    // On an implementation, `... on Node` can't narrow the type any further, so its fields must be
+    // verified against the implementation's fields rather than the interface's.
+    #[test]
+    fn requires_on_interface_object_with_type_condition_does_not_work_when_auth_is_on_one_implementation_type()
+     {
+        for auth in [
+            "@authenticated",
+            r#"@requiresScopes(scopes: [["S1"]])"#,
+            r#"@policy(policies: [["P1"]])"#,
+        ] {
+            let type_defs = interface_object_requires_type_defs_with_fields(
+                "... on Node { secret }",
+                "",
+                auth,
+                auth,
+                "",
+            );
+            assert_composition_errors(
+                &compose_interface_object_requires(&type_defs),
+                &[(
+                    "MISSING_TRANSITIVE_AUTH_REQUIREMENTS",
+                    r#"[Subgraph2] Field "Node.leaked" (via implementation "PublicUser") does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive field "PublicUser.secret" data from @requires selection set."#,
+                )],
+            );
+        }
+    }
+
+    // The interface's type-level auth comes from `SecretUser` only, so the `Node` type condition
+    // must not be required on `PublicUser.leaked`.
+    #[test]
+    fn requires_on_interface_object_with_type_condition_works_when_implementation_field_is_unprotected()
+     {
+        let type_defs = interface_object_requires_type_defs_with_fields(
+            "... on Node { secret }",
+            "",
+            "@authenticated",
+            "",
+            "",
+        );
+        let _ =
+            compose_interface_object_requires(&type_defs).expect("Expected composition to succeed");
+    }
+
+    #[test]
+    fn requires_on_interface_object_with_type_condition_works_with_explicit_auth_on_the_interface_object_field()
+     {
+        let type_defs = interface_object_requires_type_defs_with_fields(
+            "... on Node { secret }",
+            "",
+            r#"@requiresScopes(scopes: [["S1"]])"#,
+            "@authenticated",
+            "@authenticated",
+        );
+        let _ =
+            compose_interface_object_requires(&type_defs).expect("Expected composition to succeed");
+    }
+
+    /// Subgraph1 narrows `pet` on `PublicUser` to `Cat`; Subgraph2 reads `Node.pet` through
+    /// `@requires`.
+    fn interface_object_requires_covariant_field_type_defs(
+        cat_name_auth: &str,
+        requires_fields: &str,
+    ) -> [String; 2] {
+        [
+            format!(
+                r#"
+                  type Query {{
+                    publicUser: PublicUser
+                  }}
+
+                  interface Node @key(fields: "id") {{
+                    id: ID!
+                    pet: Pet
+                  }}
+
+                  union Pet = Cat | Dog
+
+                  type Cat @shareable {{
+                    name: String {cat_name_auth}
+                  }}
+
+                  type Dog @shareable {{
+                    bark: String
+                  }}
+
+                  type PublicUser implements Node @key(fields: "id") {{
+                    id: ID!
+                    pet: Cat
+                  }}
+
+                  type SecretUser implements Node @key(fields: "id") @authenticated {{
+                    id: ID!
+                    pet: Pet
+                  }}
+                "#
+            ),
+            format!(
+                r#"
+                  union Pet = Cat | Dog
+
+                  type Cat @shareable {{
+                    name: String {cat_name_auth}
+                  }}
+
+                  type Dog @shareable {{
+                    bark: String
+                  }}
+
+                  type Node @key(fields: "id") @interfaceObject {{
+                    id: ID!
+                    pet: Pet @external
+                    leaked: String @requires(fields: "{requires_fields}")
+                  }}
+                "#
+            ),
+        ]
+    }
+
+    // `... on Dog` can't apply to `PublicUser.pet: Cat`, which must not break the check on
+    // `PublicUser`.
+    #[test]
+    fn requires_on_interface_object_works_with_field_type_narrowed_by_implementation() {
+        let type_defs =
+            interface_object_requires_covariant_field_type_defs("", "pet { ... on Dog { bark } }");
+        let _ =
+            compose_interface_object_requires(&type_defs).expect("Expected composition to succeed");
+    }
+
+    #[test]
+    fn requires_on_interface_object_does_not_work_with_field_type_narrowed_by_implementation() {
+        let type_defs = interface_object_requires_covariant_field_type_defs(
+            "@authenticated",
+            "pet { ... on Cat { name } ... on Dog { bark } }",
+        );
+        assert_composition_errors(
+            &compose_interface_object_requires(&type_defs),
+            &[(
+                "MISSING_TRANSITIVE_AUTH_REQUIREMENTS",
+                r#"[Subgraph2] Field "Node.leaked" (via implementation "PublicUser") does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive field "Cat.name" data from @requires selection set."#,
+            )],
+        );
+    }
+
+    // When merging already failed, the implementations may lack interface fields, so they're not
+    // checked and the merge errors are reported as is.
+    #[test]
+    fn requires_on_interface_object_reports_merge_errors_when_implementations_miss_fields() {
+        let subgraph1 = ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+              type Query {
+                publicUser: PublicUser
+              }
+
+              interface Node @key(fields: "id") {
+                id: ID!
+              }
+
+              type PublicUser implements Node @key(fields: "id") {
+                id: ID!
+              }
+
+              type SecretUser implements Node @key(fields: "id") @authenticated {
+                id: ID!
+              }
+
+              type OtherUser implements Node @key(fields: "id") {
+                id: ID!
+              }
+            "#,
+        };
+
+        let subgraph2 = ServiceDefinition {
+            name: "Subgraph2",
+            type_defs: r#"
+              type Node @key(fields: "id") @interfaceObject {
+                id: ID!
+                secret: String @external
+                leaked: String @requires(fields: "secret") @authenticated
+              }
+            "#,
+        };
+
+        let subgraph3 = ServiceDefinition {
+            name: "Subgraph3",
+            type_defs: r#"
+              type Query {
+                other: OtherUser
+              }
+
+              interface Node {
+                id: ID!
+                secret: String
+              }
+
+              type OtherUser implements Node @key(fields: "id") {
+                id: ID!
+                secret: String
+              }
+            "#,
+        };
+
+        let result = compose_as_fed2_subgraphs(&[subgraph1, subgraph2, subgraph3]);
+        assert_composition_errors(
+            &result,
+            &[
+                (
+                    "INTERFACE_FIELD_NO_IMPLEM",
+                    r#"Interface field "Node.secret" is declared in subgraph "Subgraph3" but type "PublicUser", which implements "Node" only in subgraph "Subgraph1" does not have field "secret"."#,
+                ),
+                (
+                    "INTERFACE_FIELD_NO_IMPLEM",
+                    r#"Interface field "Node.secret" is declared in subgraph "Subgraph3" but type "SecretUser", which implements "Node" only in subgraph "Subgraph1" does not have field "secret"."#,
+                ),
+            ],
+        );
+    }
+
+    // `PublicUser.pet: Pet` isn't a subtype of `Node.pet: Cat`, which only GraphQL validation of
+    // the supergraph reports, after the transitive auth check. Narrowing `pet { name }` onto
+    // `PublicUser` fails, which must not turn the validation error into an internal one.
+    #[test]
+    fn requires_on_interface_object_reports_validation_error_when_implementation_field_type_mismatches()
+     {
+        let subgraph1 = ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+              type Query {
+                publicUser: PublicUser
+              }
+
+              interface Node @key(fields: "id") {
+                id: ID!
+                pet: Cat
+              }
+
+              type Cat @shareable {
+                name: String
+              }
+
+              type PublicUser implements Node @key(fields: "id") {
+                id: ID!
+                pet: Cat @shareable
+              }
+
+              type SecretUser implements Node @key(fields: "id") @authenticated {
+                id: ID!
+                pet: Cat
+              }
+            "#,
+        };
+
+        let subgraph2 = ServiceDefinition {
+            name: "Subgraph2",
+            type_defs: r#"
+              type Cat @shareable {
+                name: String
+              }
+
+              type Node @key(fields: "id") @interfaceObject {
+                id: ID!
+                pet: Cat @external
+                leaked: String @requires(fields: "pet { name }")
+              }
+            "#,
+        };
+
+        let subgraph3 = ServiceDefinition {
+            name: "Subgraph3",
+            type_defs: r#"
+              union Pet = Cat | Dog
+
+              type Cat @shareable {
+                name: String
+              }
+
+              type Dog @shareable {
+                bark: String
+              }
+
+              type PublicUser @key(fields: "id") {
+                id: ID!
+                pet: Pet @shareable
+              }
+            "#,
+        };
+
+        let result = compose_as_fed2_subgraphs(&[subgraph1, subgraph2, subgraph3]);
+        let errors = &result.expect_err("Expected composition to fail").errors;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code().definition().code(), "INVALID_GRAPHQL");
+        assert!(
+            errors[0].to_string().contains(
+                "interface field `Node.pet` expects type `Cat` but `PublicUser.pet` of type `Pet` is not a proper subtype"
+            ),
+            "{}",
+            errors[0]
+        );
+    }
+
+    // When merging reports an unrelated error, `... on I` is still narrowed away on `T`, so the
+    // interface's auth (propagated from `U`) isn't reported on top of the merge error.
+    #[test]
+    fn requires_with_interface_type_condition_reports_only_merge_errors_when_merging_fails() {
+        let [subgraph1, subgraph2] = interface_type_condition_type_defs("", "@authenticated", "");
+        let result = compose_as_fed2_subgraphs(&[
+            ServiceDefinition {
+                name: "Subgraph1",
+                type_defs: &subgraph1,
+            },
+            ServiceDefinition {
+                name: "Subgraph2",
+                type_defs: &subgraph2,
+            },
+            ServiceDefinition {
+                name: "Subgraph3",
+                type_defs: r#"
+                  interface I {
+                    id: ID!
+                    x: String
+                    z: String
+                  }
+
+                  type V implements I @key(fields: "id") {
+                    id: ID!
+                    x: String
+                    z: String
+                  }
+                "#,
+            },
+        ]);
+        assert_composition_errors(
+            &result,
+            &[
+                (
+                    "INTERFACE_FIELD_NO_IMPLEM",
+                    r#"Interface field "I.z" is declared in subgraph "Subgraph3" but type "T", which implements "I" only in subgraphs "Subgraph1" and "Subgraph2" does not have field "z"."#,
+                ),
+                (
+                    "INTERFACE_FIELD_NO_IMPLEM",
+                    r#"Interface field "I.z" is declared in subgraph "Subgraph3" but type "U", which implements "I" only in subgraph "Subgraph1" does not have field "z"."#,
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn requires_on_interface_object_does_not_work_when_implementation_types_have_different_auth() {
+        let type_defs = interface_object_requires_type_defs(
+            r#"@requiresScopes(scopes: [["S1"]])"#,
+            r#"@requiresScopes(scopes: [["S2"]])"#,
+            r#"@requiresScopes(scopes: [["S2"]])"#,
+            "",
+        );
+        assert_composition_errors(
+            &compose_interface_object_requires(&type_defs),
+            &[(
+                "MISSING_TRANSITIVE_AUTH_REQUIREMENTS",
+                r#"[Subgraph2] Field "Node.leaked" (via implementation "PublicUser") does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive field "PublicUser.secret" data from @requires selection set."#,
+            )],
+        );
+    }
+
+    #[test]
+    fn requires_on_interface_object_works_when_auth_is_on_all_implementation_types() {
+        let type_defs = interface_object_requires_type_defs(
+            "@authenticated",
+            "@authenticated",
+            "@authenticated",
+            "",
+        );
+        let _ =
+            compose_interface_object_requires(&type_defs).expect("Expected composition to succeed");
+    }
+
+    #[test]
+    fn requires_on_interface_object_works_with_explicit_auth_on_the_interface_object_field() {
+        let type_defs = interface_object_requires_type_defs(
+            "",
+            "@authenticated",
+            "@authenticated",
+            "@authenticated",
+        );
+        let _ =
+            compose_interface_object_requires(&type_defs).expect("Expected composition to succeed");
+    }
+
+    #[test]
+    fn context_on_interface_object_does_not_work_when_auth_is_on_one_implementation_type() {
+        let subgraph1 = ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+              interface Node @key(fields: "id") {
+                id: ID!
+              }
+
+              type PublicUser implements Node @key(fields: "id") {
+                id: ID!
+              }
+
+              type SecretUser implements Node @key(fields: "id") @authenticated {
+                id: ID!
+              }
+            "#,
+        };
+
+        let subgraph2 = ServiceDefinition {
+            name: "Subgraph2",
+            type_defs: r#"
+              type Query {
+                holder: Holder
+              }
+
+              type Holder @key(fields: "id") @context(name: "context") {
+                id: ID!
+                node: Node
+                prop: String @authenticated
+              }
+
+              type Node @key(fields: "id") @interfaceObject {
+                id: ID!
+                leaked(a: String @fromContext(field: "$context { prop }")): String
+              }
+            "#,
+        };
+
+        let result = compose_as_fed2_subgraphs(&[subgraph1, subgraph2]);
+        assert_composition_errors(
+            &result,
+            &[(
+                "MISSING_TRANSITIVE_AUTH_REQUIREMENTS",
+                r#"[Subgraph2] Field "Node.leaked" (via implementation "PublicUser") does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive field "Holder.prop" data from @fromContext selection set."#,
             )],
         );
     }
