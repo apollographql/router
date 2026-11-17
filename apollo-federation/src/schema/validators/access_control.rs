@@ -151,11 +151,16 @@ pub(crate) fn validate_transitive_access_control_requirements_in_the_supergraph(
         }
     }
 
-    let validator = AccessControlValidator::new(
+    let mut validator = AccessControlValidator::new(
         supergraph_schema,
         join_spec_definition,
         subgraph_names_to_join_spec_name,
     )?;
+    // Checking implementations assumes that each implementation has every field of its interfaces.
+    // If merge validation already reported errors, that may not hold, and composition fails anyway.
+    // GraphQL validation of the supergraph runs later, so no errors here doesn't mean the
+    // supergraph is valid.
+    validator.merge_reported_errors = !errors.is_empty();
     for requires_coordinate in fields_with_requires {
         errors.extend(validator.validate_requires(requires_coordinate)?);
     }
@@ -174,6 +179,9 @@ struct AccessControlValidator<'validator> {
     requires_scopes_directive_name: Option<Name>,
     policy_directive_name: Option<Name>,
     contexts: IndexMap<String, IndexSet<Name>>,
+    /// Whether merge validation reported errors before this check. When true, implementations of
+    /// interface fields aren't checked.
+    merge_reported_errors: bool,
 }
 
 impl<'validator> AccessControlValidator<'validator> {
@@ -270,6 +278,7 @@ impl<'validator> AccessControlValidator<'validator> {
             requires_scopes_directive_name,
             policy_directive_name,
             contexts,
+            merge_reported_errors: false,
         })
     }
 
@@ -277,8 +286,29 @@ impl<'validator> AccessControlValidator<'validator> {
         &self,
         requires_position: ObjectOrInterfaceFieldDefinitionPosition,
     ) -> Result<Vec<CompositionError>, FederationError> {
-        let auth_requirements_on_requires = self
-            .calculate_auth_requirements_to_verify(&requires_position, &REQUIRES_DIRECTIVE_NAME)?;
+        let mut errors = self.validate_requires_on(&requires_position, &requires_position)?;
+        // Composition already fails, so skip the implementations to avoid repeating the error.
+        if !errors.is_empty() {
+            return Ok(errors);
+        }
+        for implementation_position in self.implementation_positions(&requires_position)? {
+            errors.extend(self.validate_requires_on(&requires_position, &implementation_position)?);
+        }
+        Ok(errors)
+    }
+
+    /// Verifies the `@requires` selections of `requires_position` against the auth requirements of
+    /// `auth_position`, which is either `requires_position` itself or one of its implementations.
+    fn validate_requires_on(
+        &self,
+        requires_position: &ObjectOrInterfaceFieldDefinitionPosition,
+        auth_position: &ObjectOrInterfaceFieldDefinitionPosition,
+    ) -> Result<Vec<CompositionError>, FederationError> {
+        let auth_requirements_on_requires = self.calculate_auth_requirements_to_verify(
+            requires_position,
+            auth_position,
+            &REQUIRES_DIRECTIVE_NAME,
+        )?;
         let join_directives_on_requires = requires_position
             .get_applied_directives(&self.valid_schema.schema, &self.join_field_directive_name);
         let mut errors = vec![];
@@ -287,12 +317,32 @@ impl<'validator> AccessControlValidator<'validator> {
                 .join_spec_definition
                 .field_directive_arguments(join_directive_on_requires)?;
             if let Some(requires_field_set) = join_field_args.requires {
-                let field_set = parse_field_set(
+                let parsed_field_set = parse_field_set(
                     &self.valid_schema,
                     requires_position.type_name().into(),
                     requires_field_set,
                     false,
                 )?;
+                // Narrow the selections onto `auth_position`'s type, as the query planner does, so
+                // they resolve to the fields actually read for it. On an object type, a fragment
+                // such as `... on Node` can't narrow it further, so it's removed instead of being
+                // checked against the interface, whose auth combines all implementations.
+                // Fragments that can't apply (e.g. under a field whose type an implementation
+                // narrows) are dropped.
+                //
+                // Narrowing can fail when the supergraph is invalid in a way that's only reported
+                // later, e.g. an implementation field whose type isn't a subtype of the interface
+                // field's. The selection is then checked as parsed, against the interface's fields,
+                // whose auth combines the implementations', instead of failing with an internal
+                // error or being skipped. If that check passes, composition goes on to report the
+                // validation error.
+                let field_set = match parsed_field_set.flatten_unnecessary_fragments(
+                    &auth_position.parent().into(),
+                    &self.valid_schema,
+                ) {
+                    Ok(narrowed_field_set) => narrowed_field_set,
+                    Err(_) => parsed_field_set,
+                };
                 if let Err(e) = self.verify_auth_requirements_on_selection_set(
                     &field_set,
                     &auth_requirements_on_requires,
@@ -310,8 +360,29 @@ impl<'validator> AccessControlValidator<'validator> {
         &self,
         context_position: ObjectOrInterfaceFieldDefinitionPosition,
     ) -> Result<Vec<CompositionError>, FederationError> {
+        let mut errors = self.validate_from_context_on(&context_position, &context_position)?;
+        // Composition already fails, so skip the implementations to avoid repeating the error.
+        if !errors.is_empty() {
+            return Ok(errors);
+        }
+        for implementation_position in self.implementation_positions(&context_position)? {
+            errors.extend(
+                self.validate_from_context_on(&context_position, &implementation_position)?,
+            );
+        }
+        Ok(errors)
+    }
+
+    /// Verifies the `@fromContext` selections of `context_position` against the auth requirements
+    /// of `auth_position`, which is either `context_position` itself or one of its implementations.
+    fn validate_from_context_on(
+        &self,
+        context_position: &ObjectOrInterfaceFieldDefinitionPosition,
+        auth_position: &ObjectOrInterfaceFieldDefinitionPosition,
+    ) -> Result<Vec<CompositionError>, FederationError> {
         let auth_requirements_on_context = self.calculate_auth_requirements_to_verify(
-            &context_position,
+            context_position,
+            auth_position,
             &FROM_CONTEXT_DIRECTIVE_NAME,
         )?;
         let join_directives_on_from_context = context_position
@@ -335,7 +406,8 @@ impl<'validator> AccessControlValidator<'validator> {
                                 let error =
                                     SingleFederationError::MissingTransitiveAuthRequirements {
                                         message: format!(
-                                            "Field \"{context_position}\" does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive data in context {} from @fromContext selection set.",
+                                            "{} does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive data in context {} from @fromContext selection set.",
+                                            auth_requirements_on_context.describe_field(),
                                             context_arg.context
                                         ),
                                     };
@@ -373,8 +445,38 @@ impl<'validator> AccessControlValidator<'validator> {
         Ok(errors)
     }
 
+    /// Returns the field of each implementation when `position` is an interface field, and nothing
+    /// otherwise.
+    ///
+    /// In the supergraph, an `@interfaceObject` field with `@requires` or `@fromContext` is an
+    /// interface field, but clients reach it through the implementations. An interface's
+    /// type-level auth can come from only some implementations, or combine theirs, so passing the
+    /// check on the interface field doesn't mean each implementation's requirements cover the
+    /// transitive data.
+    fn implementation_positions(
+        &self,
+        position: &ObjectOrInterfaceFieldDefinitionPosition,
+    ) -> Result<Vec<ObjectOrInterfaceFieldDefinitionPosition>, FederationError> {
+        let ObjectOrInterfaceFieldDefinitionPosition::Interface(interface_field) = position else {
+            return Ok(vec![]);
+        };
+        if self.merge_reported_errors {
+            return Ok(vec![]);
+        }
+        Ok(self
+            .valid_schema
+            .possible_runtime_types(interface_field.parent().into())?
+            .into_iter()
+            .map(|object_type| object_type.field(interface_field.field_name.clone()).into())
+            .collect())
+    }
+
+    /// Calculates the auth requirements of `target_position`, which is either `reported_position`
+    /// or one of its implementations. Errors name `reported_position`, the field that the user
+    /// wrote, and the implementation when it differs.
     fn calculate_auth_requirements_to_verify(
         &self,
+        reported_position: &ObjectOrInterfaceFieldDefinitionPosition,
         target_position: &ObjectOrInterfaceFieldDefinitionPosition,
         target_directive: &Name,
     ) -> Result<AuthRequirements, FederationError> {
@@ -418,7 +520,9 @@ impl<'validator> AccessControlValidator<'validator> {
             .transpose()?
             .flatten();
         Ok(AuthRequirements {
-            field_coordinate: target_position.to_string(),
+            field_coordinate: reported_position.to_string(),
+            implementation: (target_position != reported_position)
+                .then(|| target_position.type_name().clone()),
             directive: target_directive.clone(),
             requirements: AuthRequirementsOnElement {
                 is_authenticated: requires_authenticated,
@@ -478,8 +582,9 @@ impl<'validator> AccessControlValidator<'validator> {
             Err(FederationError::SingleFederationError(
                 SingleFederationError::MissingTransitiveAuthRequirements {
                     message: format!(
-                        "Field \"{}\" does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive field \"{field_position}\" data from @{} selection set.",
-                        auth_requirements.field_coordinate, auth_requirements.directive
+                        "{} does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive field \"{field_position}\" data from @{} selection set.",
+                        auth_requirements.describe_field(),
+                        auth_requirements.directive
                     ),
                 },
             ))
@@ -498,8 +603,9 @@ impl<'validator> AccessControlValidator<'validator> {
             Err(FederationError::SingleFederationError(
                 SingleFederationError::MissingTransitiveAuthRequirements {
                     message: format!(
-                        "Field \"{}\" does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive data in inline fragment type condition \"{condition_position}\" from @{} selection set.",
-                        auth_requirements.field_coordinate, auth_requirements.directive
+                        "{} does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive data in inline fragment type condition \"{condition_position}\" from @{} selection set.",
+                        auth_requirements.describe_field(),
+                        auth_requirements.directive
                     ),
                 },
             ))
@@ -673,12 +779,28 @@ static EMPTY_DNF_SET: LazyLock<BTreeSet<BTreeSet<String>>> = LazyLock::new(|| {
 
 #[derive(Debug)]
 struct AuthRequirements {
+    /// The field with `@requires` or `@fromContext`, as the user wrote it.
     field_coordinate: String,
+    /// The implementation whose requirements are verified, when the field is an `@interfaceObject`
+    /// field checked on one of the implementations it stands in for.
+    implementation: Option<Name>,
     directive: Name,
     requirements: AuthRequirementsOnElement,
 }
 
 impl AuthRequirements {
+    /// Describes the field for error messages, e.g. `Field "Node.leaked" (via implementation
+    /// "PublicUser")`.
+    fn describe_field(&self) -> String {
+        match &self.implementation {
+            Some(implementation) => format!(
+                "Field \"{}\" (via implementation \"{implementation}\")",
+                self.field_coordinate
+            ),
+            None => format!("Field \"{}\"", self.field_coordinate),
+        }
+    }
+
     fn satisfies(&self, other: &Option<AuthRequirementsOnElement>) -> bool {
         // auth requirements on element have to be an implication of type + field requirements
         other
