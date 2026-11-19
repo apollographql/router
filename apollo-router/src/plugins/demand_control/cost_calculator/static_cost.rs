@@ -517,6 +517,13 @@ impl StaticCostCalculator {
                 &fetch_node.operation,
                 variables,
             ),
+            // One request, whose operation is every part's `_entities`
+            // field: it costs what the parts would cost on their own.
+            PlanNode::EntityBatch(batch) => self.estimated_cost_of_operation(
+                &batch.fetch.service_name,
+                &batch.fetch.operation,
+                variables,
+            ),
             PlanNode::Subscription { primary, rest: _ } => self.estimated_cost_of_operation(
                 &primary.service_name,
                 &primary.operation,

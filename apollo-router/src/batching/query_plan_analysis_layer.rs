@@ -171,6 +171,8 @@ fn plan_node_query_hashes(
                     }
                 }
                 PlanNode::Flatten(node) => new_targets.push(&node.node),
+                // Entity fetches, like those with `requires`: never batched.
+                PlanNode::EntityBatch(_) => {}
                 PlanNode::Defer { .. } | PlanNode::Subscription { .. } => {
                     return Err(BatchingUnsupportedError);
                 }

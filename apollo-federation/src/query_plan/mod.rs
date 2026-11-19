@@ -10,6 +10,7 @@ use crate::query_plan::query_planner::QueryPlanningStatistics;
 
 pub(crate) mod conditions;
 pub(crate) mod display;
+pub(crate) mod entity_batch;
 pub(crate) mod fetch_dependency_graph;
 pub(crate) mod fetch_dependency_graph_processor;
 pub mod generate;
@@ -57,6 +58,8 @@ pub enum PlanNode {
     Defer(DeferNode),
     #[from(ConditionNode, Box<ConditionNode>)]
     Condition(Box<ConditionNode>),
+    #[from(EntityBatchNode, Box<EntityBatchNode>)]
+    EntityBatch(Box<EntityBatchNode>),
 }
 
 /// How a fetch communicates with its data source. Extensible for future
@@ -112,6 +115,54 @@ pub struct FetchNode {
     /// an argument to a resolver. Note value setters are currently unused here, but may be used in
     /// the future.
     pub context_rewrites: Vec<Arc<FetchDataRewrite>>,
+}
+
+/// Several entity fetches to one subgraph sent as a single request. Each
+/// part is an `_entities` field of the request's operation under its own
+/// alias, with its representations in a variable of its own, and stands for
+/// the fetch in `part.fetch` flattened at `part.path`: executing the batch has
+/// the same effect as executing those fetches in parallel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntityBatchNode {
+    pub subgraph_name: Arc<str>,
+    /// The request's operation: one aliased `_entities` field per part.
+    pub operation_document: serializable_document::SerializableDocument,
+    pub operation_name: Option<Name>,
+    /// Client variables the operation uses.
+    pub variable_usages: Vec<Name>,
+    pub parts: Vec<EntityBatchPart>,
+}
+
+impl EntityBatchNode {
+    /// The plan the batch stands for: its parts' fetches, flattened at their
+    /// paths, run in parallel.
+    pub fn unbatched(&self) -> PlanNode {
+        PlanNode::Parallel(ParallelNode {
+            nodes: self
+                .parts
+                .iter()
+                .map(|part| {
+                    PlanNode::Flatten(FlattenNode {
+                        path: part.path.clone(),
+                        node: Box::new(PlanNode::Fetch(part.fetch.clone())),
+                    })
+                })
+                .collect(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntityBatchPart {
+    /// Response key of the part's `_entities` field.
+    pub alias: Name,
+    /// The variable the part's representations are sent in.
+    pub representations_variable: Name,
+    /// Where in the response the part's entities are.
+    pub path: Vec<FetchDataPathElement>,
+    /// The fetch the part stands for, as it would be sent on its own. Its
+    /// `requires`, rewrites and `id` apply to the part.
+    pub fetch: Box<FetchNode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -282,6 +333,7 @@ impl PlanNode {
             Self::Flatten(_) => "Flatten",
             Self::Defer(_) => "Defer",
             Self::Condition(_) => "Condition",
+            Self::EntityBatch(_) => "EntityBatch",
         }
     }
 }

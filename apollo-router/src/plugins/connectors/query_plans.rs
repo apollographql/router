@@ -87,6 +87,15 @@ pub(crate) fn replace_connector_service_names(
             PlanNode::Flatten(flatten) => {
                 recurse(&mut flatten.node, replacements);
             }
+            PlanNode::EntityBatch(batch) => {
+                for node in std::iter::once(&mut batch.fetch)
+                    .chain(batch.parts.iter_mut().map(|part| &mut part.fetch))
+                {
+                    if let Some(service_name) = replacements.get(&node.service_name) {
+                        node.service_name = service_name.clone().into();
+                    }
+                }
+            }
             PlanNode::Defer { primary, deferred } => {
                 if let Some(primary) = primary.node.as_mut() {
                     recurse(primary, replacements);

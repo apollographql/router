@@ -165,6 +165,24 @@ The first option that works is kept. If the pass reaches a field it cannot plan,
 
 The greedy strategy plans faster than the search, and its plan does not depend on the fuel budget. It can choose plans with more fetches than the search would find, because it never reconsiders an earlier choice.
 
+#### Entity batches
+
+With the greedy strategy, entity fetches to the same subgraph that run at the same time are sent as one request, shown in the query plan as an `EntityBatch` node. For example, if a fetch returns objects at `products` and at `products.seller`, and fields of both come from the same subgraph, the router sends a single request to that subgraph instead of two:
+
+```graphql
+query (
+  $representations_0: [_Any!]!
+  $representations_1: [_Any!]!
+) {
+  _entities_0: _entities(representations: $representations_0) { ... on Seller { name } }
+  _entities_1: _entities(representations: $representations_1) { ... on Product { price } }
+}
+```
+
+Each part of the batch keeps its own `_entities` field, so the subgraph resolves it exactly as it would resolve the separate request, and the router merges each part's entities and errors into the response as it would for the separate fetch. A subgraph that receives a batch must accept several aliased `_entities` fields in one operation, which every Federation-compatible subgraph library does.
+
+The response cache does not cache entity batches: requests to a subgraph that are sent as a batch reach the subgraph on every request.
+
 ```yaml title="router.yaml"
 supergraph:
   query_planning:

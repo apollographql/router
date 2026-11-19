@@ -223,6 +223,7 @@ impl FetchService {
             current_dir,
             context,
             is_deferred,
+            is_entity_batch,
         } = request;
 
         let FetchNode {
@@ -300,7 +301,10 @@ impl FetchService {
         // of the fetch; on the subgraph request it's `is_deferred_fetch` to make
         // clear that it describes *this* fetch (not a query-level flag).
         subgraph_request.is_deferred_fetch = is_deferred;
-        subgraph_request.is_aliased_entities_fetch = variables.contextual_arguments.is_some();
+        // Plugins that only understand a single `_entities` field (the response
+        // cache) leave aliased ones alone.
+        subgraph_request.is_aliased_entities_fetch =
+            variables.contextual_arguments.is_some() || is_entity_batch;
         Box::pin(async move {
             Ok(fetch_node
                 .subgraph_fetch(

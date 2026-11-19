@@ -92,6 +92,7 @@ fn collect_fetches(plan: &crate::query_plan::QueryPlan) -> Vec<&crate::query_pla
         use crate::query_plan::PlanNode;
         match node {
             PlanNode::Fetch(fetch) => out.push(fetch),
+            PlanNode::EntityBatch(batch) => batch.parts.iter().for_each(|p| out.push(&p.fetch)),
             PlanNode::Sequence(seq) => seq.nodes.iter().for_each(|n| walk(n, out)),
             PlanNode::Parallel(par) => par.nodes.iter().for_each(|n| walk(n, out)),
             PlanNode::Flatten(flat) => walk(&flat.node, out),

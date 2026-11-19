@@ -729,6 +729,13 @@ impl QueryPlanner {
             Some(PlanNode::Flatten(inner)) => Some(TopLevelPlanNode::Flatten(inner)),
             Some(PlanNode::Defer(inner)) => Some(TopLevelPlanNode::Defer(inner)),
             Some(PlanNode::Condition(inner)) => Some(TopLevelPlanNode::Condition(inner)),
+            // Entity fetches come after the fetch that produced the entities,
+            // so a batch is never the whole plan; keep the plan valid anyway.
+            Some(node @ PlanNode::EntityBatch(_)) => {
+                Some(TopLevelPlanNode::Sequence(SequenceNode {
+                    nodes: vec![node],
+                }))
+            }
             None => None,
         };
 

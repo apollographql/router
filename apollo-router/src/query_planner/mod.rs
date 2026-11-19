@@ -18,6 +18,7 @@ use crate::spec::SchemaHash;
 
 mod caching_query_planner;
 mod convert;
+mod entity_batch;
 mod execution;
 pub(crate) mod fetch;
 mod labeler;
@@ -32,6 +33,7 @@ pub(crate) mod warmup;
 pub(crate) const FETCH_SPAN_NAME: &str = "fetch";
 pub(crate) const SUBSCRIBE_SPAN_NAME: &str = "subscribe";
 pub(crate) const FLATTEN_SPAN_NAME: &str = "flatten";
+pub(crate) const ENTITY_BATCH_SPAN_NAME: &str = "entity_batch";
 pub(crate) const SEQUENCE_SPAN_NAME: &str = "sequence";
 pub(crate) const PARALLEL_SPAN_NAME: &str = "parallel";
 pub(crate) const DEFER_SPAN_NAME: &str = "defer";

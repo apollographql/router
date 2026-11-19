@@ -2991,3 +2991,182 @@ async fn conditional_key_and_requires_inputs_next_to_unconditional_hop() {
         }
     }
 }
+
+/// Two entity fetches to `b`, at `ts` and `ts.u`, that can run at the same
+/// time: the greedy strategy batches them.
+fn entity_batch_schema() -> String {
+    supergraph_schema(
+        r#"
+        enum join__Graph {
+            A @join__graph(name: "a", url: "http://localhost/a")
+            B @join__graph(name: "b", url: "http://localhost/b")
+        }
+
+        type Query @join__type(graph: A) @join__type(graph: B) {
+            ts: [T!]! @join__field(graph: A)
+        }
+
+        type T @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+            id: ID!
+            u: U @join__field(graph: A)
+            x: Int @join__field(graph: B)
+        }
+
+        type U @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+            id: ID!
+            y: Int @join__field(graph: B)
+        }
+        "#,
+    )
+}
+
+/// Entity fetches the greedy strategy batches into one request must give the
+/// client the same response as the same fetches sent one by one: same data,
+/// same errors at the same paths. Each case runs the query with the BULB
+/// strategy, which sends one request per fetch, and with the greedy strategy,
+/// which sends the fetches to `b` as one `EntityBatch`.
+#[tokio::test]
+async fn entity_batch_gives_the_same_response_as_separate_fetches() {
+    let schema = entity_batch_schema();
+    let query = "{ ts { id x u { id y } } }";
+
+    async fn run(
+        schema: &str,
+        query: &str,
+        strategy: &str,
+        a_query: serde_json::Value,
+        b_entities: serde_json::Value,
+    ) -> (serde_json::Value, HashMap<String, u64>) {
+        let config = serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "supergraph": {
+                "query_planning": {
+                    "incremental_planner": { "enabled": true, "strategy": strategy },
+                },
+            },
+            "experimental_mock_subgraphs": {
+                "a": { "query": a_query },
+                "b": { "entities": b_entities },
+            },
+        });
+        let service = TestHarness::builder()
+            .configuration_json(config)
+            .unwrap()
+            .schema(schema)
+            .build_supergraph()
+            .await
+            .unwrap();
+        let request = supergraph::Request::fake_builder()
+            .context(Context::new())
+            .query(query)
+            .build()
+            .unwrap();
+        let mut stream = service.oneshot(request).await.unwrap();
+        let response = stream.next_response().await.unwrap();
+        let subgraph_calls = stream
+            .context
+            .get("apollo::experimental_mock_subgraphs::subgraph_call_count")
+            .unwrap()
+            .unwrap_or_default();
+        (serde_json::to_value(&response).unwrap(), subgraph_calls)
+    }
+
+    let all_entities = serde_json::json!([
+        { "__typename": "T", "id": "1", "x": 10 },
+        { "__typename": "T", "id": "2", "x": 20 },
+        { "__typename": "U", "id": "u1", "y": 100 },
+    ]);
+    let cases = [
+        (
+            "every entity found, two T sharing one U",
+            serde_json::json!({ "ts": [
+                { "__typename": "T", "id": "1", "u": { "__typename": "U", "id": "u1" } },
+                { "__typename": "T", "id": "2", "u": { "__typename": "U", "id": "u1" } },
+            ] }),
+            all_entities.clone(),
+            serde_json::json!({ "data": { "ts": [
+                { "id": "1", "x": 10, "u": { "id": "u1", "y": 100 } },
+                { "id": "2", "x": 20, "u": { "id": "u1", "y": 100 } },
+            ] } }),
+            (2, 1),
+        ),
+        (
+            // `b` has no `U`: the error is the second part's, and lands at
+            // the paths of the `U` objects; the first part's data is merged.
+            "an entity of one part missing",
+            serde_json::json!({ "ts": [
+                { "__typename": "T", "id": "1", "u": { "__typename": "U", "id": "u1" } },
+            ] }),
+            serde_json::json!([{ "__typename": "T", "id": "1", "x": 10 }]),
+            serde_json::Value::Null,
+            (2, 1),
+        ),
+        (
+            // No `U` anywhere: the second part has no representations.
+            "one part with no entities",
+            serde_json::json!({ "ts": [
+                { "__typename": "T", "id": "1", "u": null },
+                { "__typename": "T", "id": "2", "u": null },
+            ] }),
+            all_entities.clone(),
+            serde_json::json!({ "data": { "ts": [
+                { "id": "1", "x": 10, "u": null },
+                { "id": "2", "x": 20, "u": null },
+            ] } }),
+            // Neither strategy sends the fetch for `U`.
+            (1, 1),
+        ),
+    ];
+
+    for (case, a_query, b_entities, expected, (separate_b_calls, batched_b_calls)) in cases {
+        let (separate, separate_calls) =
+            run(&schema, query, "bulb", a_query.clone(), b_entities.clone()).await;
+        let (batched, batched_calls) = run(&schema, query, "greedy", a_query, b_entities).await;
+        if !expected.is_null() {
+            assert_eq!(separate, expected, "{case}");
+        }
+        assert_eq!(batched, separate, "{case}");
+        assert_eq!(separate_calls.get("b"), Some(&separate_b_calls), "{case}");
+        assert_eq!(batched_calls.get("b"), Some(&batched_b_calls), "{case}");
+    }
+}
+
+/// A plan with an entity batch read back from the plan cache is the plan
+/// that was stored.
+#[test]
+fn entity_batch_survives_the_plan_cache() {
+    let config: Configuration = serde_json::from_value(serde_json::json!({
+        "supergraph": {
+            "query_planning": {
+                "incremental_planner": { "enabled": true, "strategy": "greedy" },
+            },
+        },
+    }))
+    .unwrap();
+    let schema = Schema::parse(&entity_batch_schema(), &config).unwrap();
+    let planner = query_planner::QueryPlannerService::create_planner(&schema, &config).unwrap();
+    let document = apollo_compiler::ExecutableDocument::parse_and_validate(
+        planner.api_schema().schema(),
+        "{ ts { id x u { id y } } }",
+        "query.graphql",
+    )
+    .unwrap();
+    let plan = planner
+        .build_query_plan(&document, None, Default::default())
+        .unwrap();
+    let node = super::convert::convert_root_query_plan_node(&plan).unwrap();
+    let PlanNode::Sequence { nodes } = &node else {
+        panic!("expected a sequence: {node:?}");
+    };
+    let PlanNode::EntityBatch(batch) = &nodes[1] else {
+        panic!("expected an entity batch: {:?}", nodes[1]);
+    };
+    assert_eq!(batch.parts.len(), 2);
+
+    let json = serde_json::to_string(&node).unwrap();
+    let mut cached: PlanNode = serde_json::from_str(&json).unwrap();
+    cached
+        .init_parsed_operations(&query_planner::build_subgraph_schemas(&planner))
+        .unwrap();
+    assert_eq!(cached, node);
+}

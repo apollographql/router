@@ -186,3 +186,108 @@ fn greedy_falls_back_to_search_when_the_pass_cannot_plan() {
     "###
     );
 }
+
+#[test]
+fn greedy_batches_parallel_entity_fetches_to_the_same_subgraph() {
+    // `x` and `y` both come from `b`, for objects at two different places in
+    // `a`'s response. The two entity fetches can run at the same time, so
+    // they are sent as one request.
+    let planner = planner!(
+        config = greedy_config(),
+        a: r#"
+          type Query {
+            t: T
+          }
+
+          type T @key(fields: "id") {
+            id: ID!
+            u: U
+          }
+
+          type U @key(fields: "id") {
+            id: ID!
+          }
+        "#,
+        b: r#"
+          type T @key(fields: "id") {
+            id: ID!
+            x: Int
+          }
+
+          type U @key(fields: "id") {
+            id: ID!
+            y: Int
+          }
+        "#,
+    );
+    let plan = assert_plan!(
+        &planner,
+        r#"
+          {
+            t {
+              x
+              u {
+                y
+              }
+            }
+          }
+        "#,
+        @r###"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "a") {
+          {
+            t {
+              __typename
+              id
+              u {
+                __typename
+                id
+              }
+            }
+          }
+        },
+        EntityBatch(service: "b") {
+          _entities_0(path: "t.u") {
+            {
+              ... on U {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on U {
+                y
+              }
+            }
+          },
+          _entities_1(path: "t") {
+            {
+              ... on T {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on T {
+                x
+              }
+            }
+          },
+        },
+      },
+    }
+    "###
+    );
+    let Some(apollo_federation::query_plan::TopLevelPlanNode::Sequence(sequence)) = &plan.node
+    else {
+        panic!("expected a sequence");
+    };
+    let apollo_federation::query_plan::PlanNode::EntityBatch(batch) = &sequence.nodes[1] else {
+        panic!("expected an entity batch");
+    };
+    insta::assert_snapshot!(
+        batch.operation_document.as_serialized(),
+        @"query($representations_0: [_Any!]!, $representations_1: [_Any!]!) { _entities_0: _entities(representations: $representations_0) { ... on U { y } } _entities_1: _entities(representations: $representations_1) { ... on T { x } } }"
+    );
+}

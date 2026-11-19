@@ -358,6 +358,13 @@ pub(crate) fn find_fetch_nodes_for_subgraph<'plan>(
                         fetch_nodes.push(&**inner)
                     }
                 }
+                PlanNode::EntityBatch(inner) => {
+                    for part in &inner.parts {
+                        if part.fetch.subgraph_name.as_ref() == subgraph_name {
+                            fetch_nodes.push(&part.fetch)
+                        }
+                    }
+                }
                 PlanNode::Sequence(inner) => {
                     for item in &inner.nodes {
                         visit_node(subgraph_name, fetch_nodes, Some(item))

@@ -323,9 +323,19 @@ fn finalize(
         // exercise the validating path.
         skip_validation: true,
     };
-    let (plan, cost) = result
+    let (mut plan, cost) = result
         .graph
         .to_query_plan_with_defer(&mut build_ctx, defer_info.as_ref())?;
+    // The greedy strategy sends entity fetches to the same subgraph that run
+    // in parallel as one request.
+    if parameters.config.incremental_planner.strategy == IncrementalPlannerStrategy::Greedy
+        && let Some(plan) = plan.as_mut()
+    {
+        crate::query_plan::entity_batch::batch_entity_fetches(
+            plan,
+            parameters.federated_query_graph.subgraph_schemas(),
+        )?;
+    }
     naming.counter = build_ctx.operation_counter;
     naming.fetch_id_counter = build_ctx.fetch_id_counter;
 

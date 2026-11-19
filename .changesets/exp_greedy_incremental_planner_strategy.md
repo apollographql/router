@@ -10,4 +10,6 @@ supergraph:
       strategy: greedy
 ```
 
+With the greedy strategy, entity fetches to the same subgraph that run at the same time are sent as one request: an `EntityBatch` query plan node, whose operation has one aliased `_entities` field per fetch. Each fetch's entities and errors are merged into the response exactly as if it had been sent on its own. The response cache does not cache these requests.
+
 The default, `strategy: bulb`, keeps the existing behavior.

@@ -1066,7 +1066,7 @@ mod tests {
                         check_query_plan_coverage(node, parent_label, subselections)
                     }
                 }
-                PlanNode::Fetch(_) => {}
+                PlanNode::Fetch(_) | PlanNode::EntityBatch(_) => {}
                 PlanNode::Flatten(flatten) => {
                     check_query_plan_coverage(&flatten.node, parent_label, subselections)
                 }

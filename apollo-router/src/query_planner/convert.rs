@@ -37,9 +37,52 @@ impl From<&'_ next::PlanNode> for plan::PlanNode {
             next::PlanNode::Flatten(node) => node.into(),
             next::PlanNode::Defer(node) => node.into(),
             next::PlanNode::Condition(node) => node.as_ref().into(),
+            next::PlanNode::EntityBatch(node) => node.as_ref().into(),
         }
     }
 }
+
+impl From<&'_ next::EntityBatchNode> for plan::PlanNode {
+    fn from(value: &'_ next::EntityBatchNode) -> Self {
+        let next::EntityBatchNode {
+            subgraph_name,
+            operation_document,
+            operation_name,
+            variable_usages,
+            parts,
+        } = value;
+        let fetch = super::fetch::FetchNode {
+            service_name: subgraph_name.clone(),
+            requires: Vec::new(),
+            variable_usages: variable_usages.iter().map(|v| v.clone().into()).collect(),
+            operation: operation_document.clone(),
+            operation_name: operation_name.clone().map(|n| n.into()),
+            operation_kind: super::fetch::OperationKind::Query,
+            id: None,
+            input_rewrites: None,
+            output_rewrites: None,
+            context_rewrites: None,
+            schema_aware_hash: Default::default(),
+            authorization: Default::default(),
+        };
+        let parts = parts
+            .iter()
+            .map(|part| {
+                let plan::PlanNode::Fetch(fetch) = (&part.fetch).into() else {
+                    unreachable!("a fetch node converts to a fetch node")
+                };
+                plan::EntityBatchPart {
+                    alias: part.alias.to_string(),
+                    representations_variable: part.representations_variable.to_string(),
+                    path: crate::json_ext::Path(vec(&part.path)),
+                    fetch,
+                }
+            })
+            .collect();
+        Self::EntityBatch(plan::EntityBatchNode { fetch, parts })
+    }
+}
+
 impl From<&'_ Box<next::PlanNode>> for plan::PlanNode {
     fn from(value: &'_ Box<next::PlanNode>) -> Self {
         value.as_ref().into()
