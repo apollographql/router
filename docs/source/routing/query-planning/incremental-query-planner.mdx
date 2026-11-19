@@ -151,6 +151,27 @@ supergraph:
 | `beam_width` | `16` | How many of the cheapest options for each field are considered together when revisiting choices. Wider values explore more alternatives per pass. Narrower values use less memory but need more backtracking to reach the same alternatives. |
 | `fuel` | `5000` | How much additional effort the planner can spend improving on its first plan. `0` returns the first complete plan. |
 | `timeout` | none | Optional time limit for planning a single operation, for example `500ms` or `5s`. When the limit is reached, the planner returns the best plan found so far. |
+| `strategy` | `bulb` | How the planner chooses a subgraph for each field. `bulb` runs the search described above. `greedy` plans in a single pass with no search, see [Greedy strategy](#greedy-strategy). |
+
+### Greedy strategy
+
+With `strategy: greedy`, the planner makes one pass over the operation and never revisits a choice. At each field it does not try the options to compare them. Instead it ranks them in this order:
+
+1. How many fetch steps it takes until the field can be fetched. Staying in the subgraph that fetched the parent object takes none. Fetching the field from another subgraph takes one more than the slowest of the `@key` and `@requires` fields that fetch needs.
+2. Whether the plan already fetches from that subgraph at the same place in the response, so that fields going to the same subgraph share one fetch.
+3. The same preferences the search uses, such as `@provides` and keys that are already available.
+
+The first option that works is kept. If the pass reaches a field it cannot plan, the planner plans the whole operation with the search instead, so `strategy: greedy` never fails an operation that `bulb` can plan. `beam_width`, `fuel`, and `timeout` only apply to operations planned by the search.
+
+The greedy strategy plans faster than the search, and its plan does not depend on the fuel budget. It can choose plans with more fetches than the search would find, because it never reconsiders an earlier choice.
+
+```yaml title="router.yaml"
+supergraph:
+  query_planning:
+    incremental_planner:
+      enabled: true
+      strategy: greedy
+```
 
 ### Tuning recommendations
 

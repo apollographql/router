@@ -188,7 +188,9 @@ impl InstrumentData {
             opt.fuel,
             "$[?(@.fuel)]",
             opt.timeout,
-            "$[?(@.timeout)]"
+            "$[?(@.timeout)]",
+            opt.strategy.greedy,
+            "$[?(@.strategy == 'greedy')]"
         );
         populate_config_instrument!(
             apollo.router.config.authentication.jwt,

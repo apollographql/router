@@ -1427,6 +1427,29 @@ mod tests {
     }
 
     #[test(tokio::test)]
+    async fn test_greedy_strategy_evaluates_one_plan_and_spends_no_fuel() {
+        async {
+            let config = Configuration::from_str(indoc::indoc! {"
+                supergraph:
+                  query_planning:
+                    incremental_planner:
+                      enabled: true
+                      strategy: greedy
+            "})
+            .expect("valid configuration");
+            plan_example_query(config).await;
+
+            // The greedy pass plans the example query on its own, without
+            // falling back to the search.
+            assert_histogram_sum!("apollo.router.query_planning.plan.evaluated_plans", 1);
+            assert_histogram_not_exists!("apollo.router.query_planning.plan.fuel_consumed", u64);
+            assert_histogram_not_exists!("apollo.router.query_planning.plan.fuel_remaining", u64);
+        }
+        .with_metrics()
+        .await;
+    }
+
+    #[test(tokio::test)]
     async fn test_no_fuel_histograms_without_incremental_planner() {
         async {
             plan_example_query(Configuration::default()).await;

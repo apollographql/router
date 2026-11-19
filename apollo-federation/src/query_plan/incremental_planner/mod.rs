@@ -52,6 +52,7 @@ use crate::operation::SelectionSet;
 use crate::query_graph::QueryGraphNodeType;
 use crate::query_plan::PlanNode;
 use crate::query_plan::QueryPlanCost;
+use crate::query_plan::query_planner::IncrementalPlannerStrategy;
 use crate::query_plan::query_planner::SubgraphOperationCompression;
 use crate::query_plan::query_planning_traversal::QueryPlanningParameters;
 use crate::schema::position::CompositeTypeDefinitionPosition;
@@ -186,6 +187,28 @@ fn run_bulb_and_finalize(
     );
 
     let fuel = config.fuel;
+    if parameters.config.incremental_planner.strategy == IncrementalPlannerStrategy::Greedy {
+        let mut state = initial.snapshot();
+        let check = || parameters.check_cancellation();
+        if search_space.plan_greedily(&mut state, &check)? {
+            debug!(
+                fetch_nodes = state.graph.node_count(),
+                fetch_edges = state.graph.edge_count(),
+                "greedy pass complete",
+            );
+            let evaluated = &parameters.statistics.evaluated_plan_count;
+            evaluated.set(evaluated.get() + 1);
+            return finalize(
+                state,
+                parameters,
+                selection_set,
+                root_kind,
+                naming,
+                has_defers,
+            );
+        }
+        debug!("greedy pass could not plan the operation, falling back to BULB search");
+    }
     let (result, stats) = bulb_search(
         search_space,
         initial,
@@ -219,8 +242,7 @@ fn run_bulb_and_finalize(
         return Err(crate::error::SingleFederationError::PlanningCancelled.into());
     }
 
-    let (mut result, stats) =
-        unwrap_plan(result, stats, !parameters.disabled_subgraphs.is_empty())?;
+    let (result, stats) = unwrap_plan(result, stats, !parameters.disabled_subgraphs.is_empty())?;
 
     debug!(
         pending_remaining = result.pending.len(),
@@ -252,6 +274,25 @@ fn run_bulb_and_finalize(
         )));
     }
 
+    finalize(
+        result,
+        parameters,
+        selection_set,
+        root_kind,
+        naming,
+        has_defers,
+    )
+}
+
+/// Materialize a complete plan state into a `BulbPlan`.
+fn finalize(
+    mut result: PlanState,
+    parameters: &QueryPlanningParameters,
+    selection_set: &SelectionSet,
+    root_kind: SchemaRootDefinitionKind,
+    naming: &mut OperationNaming,
+    has_defers: bool,
+) -> Result<BulbPlan, FederationError> {
     result
         .graph
         .absorb_covered_connector_fetches(&parameters.connector_index);

@@ -6031,6 +6031,11 @@ expression: "&schema"
           "minimum": 0,
           "type": "integer"
         },
+        "strategy": {
+          "$ref": "#/$defs/IncrementalPlannerStrategy",
+          "default": "bulb",
+          "description": "How the planner decides which subgraph each field is fetched from."
+        },
         "timeout": {
           "default": null,
           "description": "Optional wall-clock time limit for the search. When set, the search\nreturns the best complete plan found so far once the limit is reached.",
@@ -6041,6 +6046,21 @@ expression: "&schema"
         }
       },
       "type": "object"
+    },
+    "IncrementalPlannerStrategy": {
+      "description": "How the incremental planner decides which subgraph each field is fetched\nfrom.",
+      "oneOf": [
+        {
+          "const": "bulb",
+          "description": "Beam search with bounded backtracking. `beam_width`, `fuel` and\n`timeout` apply.",
+          "type": "string"
+        },
+        {
+          "const": "greedy",
+          "description": "A single pass with no search: each field stays in the subgraph that\nfetched its parent when it can, and otherwise goes to the subgraph\nthat can have it ready in the fewest fetch steps, preferring one\nalready fetched from at that place in the response. Operations the\npass cannot plan are planned by the beam search instead.",
+          "type": "string"
+        }
+      ]
     },
     "Insert": {
       "anyOf": [
@@ -7691,6 +7711,7 @@ expression: "&schema"
             "beam_width": 16,
             "enabled": false,
             "fuel": 5000,
+            "strategy": "bulb",
             "timeout": null
           },
           "description": "Configuration for the incremental (BULB) query planner, which\nbuilds plans field-by-field with bounded backtracking instead of\nexhaustively enumerating plan candidates."
@@ -10930,6 +10951,7 @@ expression: "&schema"
               "beam_width": 16,
               "enabled": false,
               "fuel": 5000,
+              "strategy": "bulb",
               "timeout": null
             },
             "warmed_up_queries": null
@@ -12411,6 +12433,7 @@ expression: "&schema"
             "beam_width": 16,
             "enabled": false,
             "fuel": 5000,
+            "strategy": "bulb",
             "timeout": null
           },
           "warmed_up_queries": null

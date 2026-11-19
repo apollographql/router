@@ -175,6 +175,9 @@ pub struct IncrementalPlannerConfig {
     /// Leave unset (the default) for fully deterministic, fuel-bounded
     /// planning.
     pub timeout: Option<Duration>,
+
+    /// How the planner decides where each field is fetched from.
+    pub strategy: IncrementalPlannerStrategy,
 }
 
 impl Default for IncrementalPlannerConfig {
@@ -184,8 +187,24 @@ impl Default for IncrementalPlannerConfig {
             beam_width: 16,
             fuel: 5_000,
             timeout: None,
+            strategy: Default::default(),
         }
     }
+}
+
+/// How the incremental planner decides where each field is fetched from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]
+pub enum IncrementalPlannerStrategy {
+    /// Beam search with bounded backtracking, scoring every option by trying
+    /// it. `beam_width`, `fuel` and `timeout` apply.
+    #[default]
+    Bulb,
+    /// One pass, no search: each field stays in the subgraph that fetched its
+    /// parent if it can, and otherwise goes to the subgraph that can have it
+    /// ready in the fewest fetch steps, preferring one already fetched from at
+    /// that place in the response. Options are ranked without being tried.
+    /// Falls back to `Bulb` for an operation the pass cannot plan.
+    Greedy,
 }
 
 #[derive(Debug, Clone, Default, Hash, Serialize)]

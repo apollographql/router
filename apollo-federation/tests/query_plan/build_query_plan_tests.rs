@@ -40,6 +40,7 @@ mod entities;
 mod fetch_operation_names;
 mod field_merging_with_skip_and_include;
 mod fragment_autogeneration;
+mod greedy_planner;
 mod handles_fragments_with_directive_conditions;
 mod handles_operations_with_directives;
 mod incremental_planner;

@@ -613,6 +613,18 @@ impl FetchGraph {
         self.add_entity_group_with_defer(subgraph, merge_at, defer_ref)
     }
 
+    /// Whether the entity fetch group for (subgraph, merge_at, defer_ref)
+    /// exists.
+    pub(crate) fn has_entity_group(
+        &self,
+        subgraph: &Arc<str>,
+        merge_at: &[FetchDataPathElement],
+        defer_ref: Option<&String>,
+    ) -> bool {
+        let key = GroupKey::Entity(subgraph.clone(), merge_at.to_vec(), defer_ref.cloned());
+        self.registered_group(&key).is_some()
+    }
+
     /// Whether a directed edge from `parent` to `child` exists.
     pub(crate) fn has_edge(&self, parent: NodeIndex, child: NodeIndex) -> bool {
         self.find_edge(parent, child).is_some()

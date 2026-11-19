@@ -98,7 +98,23 @@ pub(crate) fn test_planner(
     let supergraph = compose(function_path, subgraph_names_and_schemas);
     let supergraph = apollo_federation::Supergraph::new_with_router_specs(&supergraph)
         .expect("valid supergraph");
-    QueryPlanner::new(&supergraph, config).expect("can create query planner")
+    QueryPlanner::new(&supergraph, planner_override(config)).expect("can create query planner")
+}
+
+/// `APOLLO_FEDERATION_TEST_PLANNER=bulb|greedy` plans every test with the
+/// incremental planner and that strategy. Snapshots are written for the
+/// legacy planner and will not match, so run it with `INSTA_FORCE_PASS=1`:
+/// what it checks is that every plan is generated and passes `check_plan`.
+fn planner_override(mut config: QueryPlannerConfig) -> QueryPlannerConfig {
+    use apollo_federation::query_plan::query_planner::IncrementalPlannerStrategy;
+    let strategy = match std::env::var("APOLLO_FEDERATION_TEST_PLANNER").as_deref() {
+        Ok("bulb") => IncrementalPlannerStrategy::Bulb,
+        Ok("greedy") => IncrementalPlannerStrategy::Greedy,
+        _ => return config,
+    };
+    config.incremental_planner.enabled = true;
+    config.incremental_planner.strategy = strategy;
+    config
 }
 
 /// A legacy planner paired with an incremental (BULB) planner over the same

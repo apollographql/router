@@ -536,6 +536,12 @@ impl Configuration {
                         .beam_width,
                     fuel: self.supergraph.query_planning.incremental_planner.fuel,
                     timeout: self.supergraph.query_planning.incremental_planner.timeout,
+                    strategy: self
+                        .supergraph
+                        .query_planning
+                        .incremental_planner
+                        .strategy
+                        .into(),
                 },
         }
     }
@@ -1112,6 +1118,9 @@ pub(crate) struct IncrementalPlanner {
     #[serde(deserialize_with = "humantime_serde::deserialize", default)]
     #[schemars(with = "Option<String>", default)]
     pub(crate) timeout: Option<Duration>,
+
+    /// How the planner decides which subgraph each field is fetched from.
+    pub(crate) strategy: IncrementalPlannerStrategy,
 }
 
 impl Default for IncrementalPlanner {
@@ -1121,6 +1130,35 @@ impl Default for IncrementalPlanner {
             beam_width: 16,
             fuel: 5_000,
             timeout: None,
+            strategy: Default::default(),
+        }
+    }
+}
+
+/// How the incremental planner decides which subgraph each field is fetched
+/// from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum IncrementalPlannerStrategy {
+    /// Beam search with bounded backtracking. `beam_width`, `fuel` and
+    /// `timeout` apply.
+    #[default]
+    Bulb,
+    /// A single pass with no search: each field stays in the subgraph that
+    /// fetched its parent when it can, and otherwise goes to the subgraph
+    /// that can have it ready in the fewest fetch steps, preferring one
+    /// already fetched from at that place in the response. Operations the
+    /// pass cannot plan are planned by the beam search instead.
+    Greedy,
+}
+
+impl From<IncrementalPlannerStrategy>
+    for apollo_federation::query_plan::query_planner::IncrementalPlannerStrategy
+{
+    fn from(strategy: IncrementalPlannerStrategy) -> Self {
+        match strategy {
+            IncrementalPlannerStrategy::Bulb => Self::Bulb,
+            IncrementalPlannerStrategy::Greedy => Self::Greedy,
         }
     }
 }

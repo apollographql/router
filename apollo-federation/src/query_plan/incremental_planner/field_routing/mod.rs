@@ -16,6 +16,7 @@ mod conditions;
 mod connect;
 pub(super) mod context;
 mod fork;
+mod greedy;
 mod requires;
 pub(super) mod response_keys;
 mod routing;
@@ -155,6 +156,9 @@ pub(super) struct PlannerCaches {
     /// Whether a field resolves in more than one subgraph, by (parent
     /// type, field). Asked on every dispatch along a shareable path.
     pub(super) fields_in_multiple_subgraphs: RefCell<HashMap<(Name, Name), bool>>,
+    /// Greedy planner: steps until each field is ready, per query graph
+    /// node (see `greedy::RouteCosts`).
+    pub(super) route_costs: RefCell<HashMap<NodeIndex, Arc<greedy::RouteCosts>>>,
 }
 
 impl PlannerCaches {
@@ -169,6 +173,7 @@ impl PlannerCaches {
             guard_hits: std::cell::Cell::new(0),
             possible_type_names: RefCell::new(HashMap::new()),
             fields_in_multiple_subgraphs: RefCell::new(HashMap::new()),
+            route_costs: RefCell::new(HashMap::new()),
         }
     }
 }

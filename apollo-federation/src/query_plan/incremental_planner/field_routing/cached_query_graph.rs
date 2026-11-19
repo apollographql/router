@@ -59,6 +59,10 @@ impl CachedQueryGraph {
         }
     }
 
+    pub(super) fn override_conditions(&self) -> &OverrideConditions {
+        &self.override_conditions
+    }
+
     /// Slots for [`Self::subgraph_index`]: one per subgraph schema, plus one
     /// for the federated root source, the only source without one.
     pub(super) fn subgraph_count(&self) -> usize {
