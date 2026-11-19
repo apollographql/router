@@ -322,6 +322,9 @@ fn finalize(
         // generate_fragments_unchecked; unit tests flip this flag to
         // exercise the validating path.
         skip_validation: true,
+        steps: (parameters.config.incremental_planner.strategy
+            == IncrementalPlannerStrategy::Greedy)
+            .then_some(parameters.config.incremental_planner.merge),
     };
     let (mut plan, cost) = result
         .graph

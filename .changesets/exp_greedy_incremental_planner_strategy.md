@@ -10,6 +10,8 @@ supergraph:
       strategy: greedy
 ```
 
-With the greedy strategy, entity fetches to the same subgraph that run at the same time are sent as one request: an `EntityBatch` query plan node, whose operation has one aliased `_entities` field per fetch. Each fetch's entities and errors are merged into the response exactly as if it had been sent on its own. The response cache does not cache these requests.
+With the greedy strategy, the plan runs in steps, and entity fetches to the same subgraph that run at the same step are sent as one request: an `EntityBatch` query plan node, whose operation has one aliased `_entities` field per fetch. Each fetch's entities and errors are merged into the response exactly as if it had been sent on its own. The response cache does not cache these requests.
+
+A fetch can run at any step between the fetches it depends on and the fetches that depend on it. The `merge` option picks one: `slack` (the default) moves entity fetches to the same subgraph onto the same step where it can, so more of them are batched, without adding steps to the plan; `asap` runs every fetch at the first step it can.
 
 The default, `strategy: bulb`, keeps the existing behavior.

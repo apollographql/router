@@ -4,6 +4,7 @@
 
 pub(crate) mod plan_builder;
 pub(crate) mod selection_builder;
+mod steps;
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;

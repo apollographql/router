@@ -178,6 +178,10 @@ pub struct IncrementalPlannerConfig {
 
     /// How the planner decides where each field is fetched from.
     pub strategy: IncrementalPlannerStrategy,
+
+    /// With the greedy strategy, which step each fetch runs at, within the
+    /// steps it can run at without making the plan deeper.
+    pub merge: GreedyMerge,
 }
 
 impl Default for IncrementalPlannerConfig {
@@ -188,6 +192,7 @@ impl Default for IncrementalPlannerConfig {
             fuel: 5_000,
             timeout: None,
             strategy: Default::default(),
+            merge: Default::default(),
         }
     }
 }
@@ -205,6 +210,22 @@ pub enum IncrementalPlannerStrategy {
     /// that place in the response. Options are ranked without being tried.
     /// Falls back to `Bulb` for an operation the pass cannot plan.
     Greedy,
+}
+
+/// With the greedy strategy, plans run in steps: every fetch of a step runs
+/// at the same time, after every fetch of the step before. Entity fetches to
+/// the same subgraph at one step are sent as one request. A fetch can run at
+/// any step from just after its last dependency to just before its first
+/// dependent; this picks the step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]
+pub enum GreedyMerge {
+    /// Every fetch runs at the first step it can.
+    Asap,
+    /// Entity fetches to one subgraph are moved within their steps so that
+    /// as many as possible run at the same step. The plan is no deeper than
+    /// with `Asap`.
+    #[default]
+    Slack,
 }
 
 #[derive(Debug, Clone, Default, Hash, Serialize)]

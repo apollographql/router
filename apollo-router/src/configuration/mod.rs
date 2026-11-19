@@ -542,6 +542,12 @@ impl Configuration {
                         .incremental_planner
                         .strategy
                         .into(),
+                    merge: self
+                        .supergraph
+                        .query_planning
+                        .incremental_planner
+                        .merge
+                        .into(),
                 },
         }
     }
@@ -1121,6 +1127,11 @@ pub(crate) struct IncrementalPlanner {
 
     /// How the planner decides which subgraph each field is fetched from.
     pub(crate) strategy: IncrementalPlannerStrategy,
+
+    /// With `strategy: greedy`, which step each fetch runs at. The plan runs
+    /// in steps, and entity fetches to one subgraph at the same step are sent
+    /// as one request.
+    pub(crate) merge: GreedyMerge,
 }
 
 impl Default for IncrementalPlanner {
@@ -1131,6 +1142,7 @@ impl Default for IncrementalPlanner {
             fuel: 5_000,
             timeout: None,
             strategy: Default::default(),
+            merge: Default::default(),
         }
     }
 }
@@ -1159,6 +1171,30 @@ impl From<IncrementalPlannerStrategy>
         match strategy {
             IncrementalPlannerStrategy::Bulb => Self::Bulb,
             IncrementalPlannerStrategy::Greedy => Self::Greedy,
+        }
+    }
+}
+
+/// With the greedy strategy, which step each fetch runs at. A fetch can run
+/// at any step from just after the fetches it depends on to just before the
+/// fetches that depend on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GreedyMerge {
+    /// Every fetch runs at the first step it can.
+    Asap,
+    /// Entity fetches to the same subgraph are moved within the steps they
+    /// can run at so that as many as possible run at the same step and are
+    /// sent as one request. The plan has as many steps as with `asap`.
+    #[default]
+    Slack,
+}
+
+impl From<GreedyMerge> for apollo_federation::query_plan::query_planner::GreedyMerge {
+    fn from(merge: GreedyMerge) -> Self {
+        match merge {
+            GreedyMerge::Asap => Self::Asap,
+            GreedyMerge::Slack => Self::Slack,
         }
     }
 }

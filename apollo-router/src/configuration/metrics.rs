@@ -190,7 +190,9 @@ impl InstrumentData {
             opt.timeout,
             "$[?(@.timeout)]",
             opt.strategy.greedy,
-            "$[?(@.strategy == 'greedy')]"
+            "$[?(@.strategy == 'greedy')]",
+            opt.merge.asap,
+            "$[?(@.merge == 'asap')]"
         );
         populate_config_instrument!(
             apollo.router.config.authentication.jwt,

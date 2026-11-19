@@ -3131,6 +3131,111 @@ async fn entity_batch_gives_the_same_response_as_separate_fetches() {
     }
 }
 
+/// `b` returns `ts.u`; `c` resolves `T.z` and `U.y`. The fetch of `z` can run
+/// beside `b`'s fetch or after it, beside the fetch of `u.y`: only
+/// `merge: slack` moves it there and batches the two fetches to `c`.
+#[tokio::test]
+async fn slack_batch_gives_the_same_response_as_separate_fetches() {
+    let schema = supergraph_schema(
+        r#"
+        enum join__Graph {
+            A @join__graph(name: "a", url: "http://localhost/a")
+            B @join__graph(name: "b", url: "http://localhost/b")
+            C @join__graph(name: "c", url: "http://localhost/c")
+        }
+
+        type Query @join__type(graph: A) @join__type(graph: B) @join__type(graph: C) {
+            ts: [T!]! @join__field(graph: A)
+        }
+
+        type T
+            @join__type(graph: A, key: "id")
+            @join__type(graph: B, key: "id")
+            @join__type(graph: C, key: "id")
+        {
+            id: ID!
+            u: U @join__field(graph: B)
+            z: Int @join__field(graph: C)
+        }
+
+        type U @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+            id: ID!
+            y: Int @join__field(graph: C)
+        }
+        "#,
+    );
+
+    async fn run(
+        schema: &str,
+        incremental_planner: serde_json::Value,
+    ) -> (serde_json::Value, HashMap<String, u64>) {
+        let config = serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "supergraph": {
+                "query_planning": { "incremental_planner": incremental_planner },
+            },
+            "experimental_mock_subgraphs": {
+                "a": { "query": { "ts": [
+                    { "__typename": "T", "id": "1" },
+                    { "__typename": "T", "id": "2" },
+                ] } },
+                "b": { "entities": [
+                    { "__typename": "T", "id": "1", "u": { "__typename": "U", "id": "u1" } },
+                    { "__typename": "T", "id": "2", "u": null },
+                ] },
+                "c": { "entities": [
+                    { "__typename": "T", "id": "1", "z": 1 },
+                    { "__typename": "T", "id": "2", "z": 2 },
+                    { "__typename": "U", "id": "u1", "y": 100 },
+                ] },
+            },
+        });
+        let service = TestHarness::builder()
+            .configuration_json(config)
+            .unwrap()
+            .schema(schema)
+            .build_supergraph()
+            .await
+            .unwrap();
+        let request = supergraph::Request::fake_builder()
+            .context(Context::new())
+            .query("{ ts { id z u { id y } } }")
+            .build()
+            .unwrap();
+        let mut stream = service.oneshot(request).await.unwrap();
+        let response = stream.next_response().await.unwrap();
+        let subgraph_calls = stream
+            .context
+            .get("apollo::experimental_mock_subgraphs::subgraph_call_count")
+            .unwrap()
+            .unwrap_or_default();
+        (serde_json::to_value(&response).unwrap(), subgraph_calls)
+    }
+
+    let expected = serde_json::json!({ "data": { "ts": [
+        { "id": "1", "z": 1, "u": { "id": "u1", "y": 100 } },
+        { "id": "2", "z": 2, "u": null },
+    ] } });
+    let cases = [
+        ("bulb", serde_json::json!({ "enabled": true }), 2),
+        (
+            "greedy, asap",
+            serde_json::json!({ "enabled": true, "strategy": "greedy", "merge": "asap" }),
+            2,
+        ),
+        (
+            "greedy, slack",
+            serde_json::json!({ "enabled": true, "strategy": "greedy", "merge": "slack" }),
+            1,
+        ),
+    ];
+    for (case, incremental_planner, c_calls) in cases {
+        let (response, calls) = run(&schema, incremental_planner).await;
+        assert_eq!(response, expected, "{case}");
+        assert_eq!(calls.get("c"), Some(&c_calls), "{case}");
+    }
+}
+
 /// A plan with an entity batch read back from the plan cache is the plan
 /// that was stored.
 #[test]

@@ -49,6 +49,7 @@ use crate::query_plan::fetch_dependency_graph::operation_for_entities_fetch;
 use crate::query_plan::fetch_dependency_graph::operation_for_query_fetch;
 use crate::query_plan::fetch_dependency_graph::wrap_input_selections;
 use crate::query_plan::fetch_dependency_graph_processor::to_valid_graphql_name;
+use crate::query_plan::query_planner::GreedyMerge;
 use crate::query_plan::query_planner::SubgraphOperationCompression;
 use crate::query_plan::requires_selection;
 use crate::query_plan::serializable_document::SerializableDocument;
@@ -73,6 +74,10 @@ pub(crate) struct PlanBuildContext<'a> {
     /// When true, generated subgraph operations skip document validation
     /// and selection-set validation (valid by construction).
     pub(crate) skip_validation: bool,
+    /// Set for the greedy strategy: plan in steps (a Sequence of Parallel
+    /// steps) rather than starting each fetch as soon as its own
+    /// dependencies are done. The value picks each fetch's step.
+    pub(crate) steps: Option<GreedyMerge>,
 }
 
 /// Per-node metadata for materializing one plan's slice of the graph (the
@@ -352,8 +357,14 @@ impl FetchGraph {
             }
         }
 
-        let members: HashSet<NodeIndex> = nodes.iter().copied().collect();
         let scope = PlanScope { depth, fetch_ids };
+        let mut cost: QueryPlanCost = 0.0;
+        if let Some(merge) = ctx.steps {
+            let plan = self.plan_by_step(ctx, nodes, merge, &scope, &mut cost)?;
+            return Ok((plan, cost));
+        }
+
+        let members: HashSet<NodeIndex> = nodes.iter().copied().collect();
 
         // Levels count only parents inside this subset; parents outside it
         // run in an enclosing or earlier defer block. `nodes` is in
@@ -374,7 +385,6 @@ impl FetchGraph {
             levels.insert(node, level);
         }
 
-        let mut cost: QueryPlanCost = 0.0;
         let plan = self.plan_by_level(ctx, nodes, &levels, &scope, &mut cost)?;
         Ok((plan, cost))
     }
@@ -499,6 +509,35 @@ impl FetchGraph {
         }
 
         Ok(blocks)
+    }
+
+    /// Plan `nodes` as a Sequence of steps, each a Parallel of the fetches
+    /// that run at that step. Fetches to one subgraph at one step are
+    /// siblings, so the batch pass can send entity fetches among them as one
+    /// request.
+    fn plan_by_step(
+        &self,
+        ctx: &mut PlanBuildContext<'_>,
+        nodes: &[NodeIndex],
+        merge: GreedyMerge,
+        scope: &PlanScope<'_>,
+        cost: &mut QueryPlanCost,
+    ) -> Result<Option<PlanNode>, FederationError> {
+        let node_steps = self.steps(nodes, merge);
+        let step_count = node_steps.iter().max().map_or(0, |last| last + 1);
+        let mut steps: Vec<Vec<PlanNode>> = (0..step_count).map(|_| Vec::new()).collect();
+        for (&node, &step) in nodes.iter().zip(&node_steps) {
+            if let Some(plan_node) = self.materialize(ctx, node, scope, cost)? {
+                push_into_parallel(&mut steps[step as usize], plan_node);
+            }
+        }
+        let mut sequence = Vec::new();
+        for step in steps {
+            if let Some(plan_node) = reduce_parallel(step) {
+                push_into_sequence(&mut sequence, plan_node);
+            }
+        }
+        Ok(reduce_sequence(sequence))
     }
 
     /// Plan `nodes` so each fetch starts at its level, the length of its
@@ -1345,6 +1384,7 @@ mod tests {
             operation_counter: 0,
             fetch_id_counter: 0,
             skip_validation: false,
+            steps: None,
         };
 
         let err = graph
@@ -1404,6 +1444,7 @@ mod tests {
             operation_counter: 0,
             fetch_id_counter: 0,
             skip_validation: false,
+            steps: None,
         };
         assert!(
             graph.to_query_plan_with_defer(&mut ctx, None).is_err(),
@@ -1474,6 +1515,7 @@ mod tests {
             operation_counter: 0,
             fetch_id_counter: 0,
             skip_validation: false,
+            steps: None,
         };
 
         let (plan, cost) = graph
@@ -1532,6 +1574,7 @@ mod tests {
             operation_counter: 0,
             fetch_id_counter: 0,
             skip_validation: false,
+            steps: None,
         }
     }
 

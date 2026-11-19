@@ -5610,6 +5610,21 @@ expression: "&schema"
         }
       ]
     },
+    "GreedyMerge": {
+      "description": "With the greedy strategy, which step each fetch runs at. A fetch can run\nat any step from just after the fetches it depends on to just before the\nfetches that depend on it.",
+      "oneOf": [
+        {
+          "const": "asap",
+          "description": "Every fetch runs at the first step it can.",
+          "type": "string"
+        },
+        {
+          "const": "slack",
+          "description": "Entity fetches to the same subgraph are moved within the steps they\ncan run at so that as many as possible run at the same step and are\nsent as one request. The plan has as many steps as with `asap`.",
+          "type": "string"
+        }
+      ]
+    },
     "GrpcExporter": {
       "additionalProperties": false,
       "properties": {
@@ -6030,6 +6045,11 @@ expression: "&schema"
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "merge": {
+          "$ref": "#/$defs/GreedyMerge",
+          "default": "slack",
+          "description": "With `strategy: greedy`, which step each fetch runs at. The plan runs\nin steps, and entity fetches to one subgraph at the same step are sent\nas one request."
         },
         "strategy": {
           "$ref": "#/$defs/IncrementalPlannerStrategy",
@@ -7711,6 +7731,7 @@ expression: "&schema"
             "beam_width": 16,
             "enabled": false,
             "fuel": 5000,
+            "merge": "slack",
             "strategy": "bulb",
             "timeout": null
           },
@@ -10951,6 +10972,7 @@ expression: "&schema"
               "beam_width": 16,
               "enabled": false,
               "fuel": 5000,
+              "merge": "slack",
               "strategy": "bulb",
               "timeout": null
             },
@@ -12433,6 +12455,7 @@ expression: "&schema"
             "beam_width": 16,
             "enabled": false,
             "fuel": 5000,
+            "merge": "slack",
             "strategy": "bulb",
             "timeout": null
           },

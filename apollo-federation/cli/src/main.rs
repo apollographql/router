@@ -90,6 +90,10 @@ struct QueryPlannerArgs {
     /// Plan with the incremental planner's greedy strategy (implies --incremental).
     #[arg(long, default_value_t = false)]
     greedy: bool,
+    /// With --greedy, run every fetch at the first step it can instead of
+    /// moving entity fetches to one subgraph onto the same step.
+    #[arg(long, default_value_t = false)]
+    asap: bool,
 }
 
 /// CLI arguments. See <https://docs.rs/clap/latest/clap/_derive/index.html>
@@ -213,6 +217,10 @@ impl QueryPlannerArgs {
         if self.greedy {
             config.incremental_planner.strategy =
                 apollo_federation::query_plan::query_planner::IncrementalPlannerStrategy::Greedy;
+        }
+        if self.asap {
+            config.incremental_planner.merge =
+                apollo_federation::query_plan::query_planner::GreedyMerge::Asap;
         }
         if let Some(fuel) = self.fuel {
             config.incremental_planner.fuel = fuel;

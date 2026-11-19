@@ -1,3 +1,4 @@
+use apollo_federation::query_plan::query_planner::GreedyMerge;
 use apollo_federation::query_plan::query_planner::IncrementalPlannerConfig;
 use apollo_federation::query_plan::query_planner::IncrementalPlannerStrategy;
 use apollo_federation::query_plan::query_planner::QueryPlannerConfig;
@@ -289,5 +290,215 @@ fn greedy_batches_parallel_entity_fetches_to_the_same_subgraph() {
     insta::assert_snapshot!(
         batch.operation_document.as_serialized(),
         @"query($representations_0: [_Any!]!, $representations_1: [_Any!]!) { _entities_0: _entities(representations: $representations_0) { ... on U { y } } _entities_1: _entities(representations: $representations_1) { ... on T { x } } }"
+    );
+}
+
+/// `a` returns `t`; `b` returns `t.u`; `c` resolves `T.z` and `U.y`. The
+/// fetch of `z` from `c` can run with `b`'s fetch or after it, beside the
+/// fetch of `u.y` from `c`.
+const SLACK_SUBGRAPH_A: &str = r#"
+  type Query {
+    t: T
+  }
+
+  type T @key(fields: "id") {
+    id: ID!
+  }
+"#;
+const SLACK_SUBGRAPH_B: &str = r#"
+  type T @key(fields: "id") {
+    id: ID!
+    u: U
+  }
+
+  type U @key(fields: "id") {
+    id: ID!
+  }
+"#;
+const SLACK_SUBGRAPH_C: &str = r#"
+  type T @key(fields: "id") {
+    id: ID!
+    z: Int
+  }
+
+  type U @key(fields: "id") {
+    id: ID!
+    y: Int
+  }
+"#;
+
+fn greedy_config_with(merge: GreedyMerge) -> QueryPlannerConfig {
+    let mut config = greedy_config();
+    config.incremental_planner.merge = merge;
+    config
+}
+
+#[test]
+fn greedy_slack_delays_a_fetch_to_batch_it() {
+    let planner = planner!(
+        config = greedy_config_with(GreedyMerge::Slack),
+        a: SLACK_SUBGRAPH_A,
+        b: SLACK_SUBGRAPH_B,
+        c: SLACK_SUBGRAPH_C,
+    );
+    assert_plan!(
+        &planner,
+        r#"
+          {
+            t {
+              z
+              u {
+                y
+              }
+            }
+          }
+        "#,
+        @r###"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "a") {
+          {
+            t {
+              __typename
+              id
+            }
+          }
+        },
+        Flatten(path: "t") {
+          Fetch(service: "b") {
+            {
+              ... on T {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on T {
+                u {
+                  __typename
+                  id
+                }
+              }
+            }
+          },
+        },
+        EntityBatch(service: "c") {
+          _entities_0(path: "t.u") {
+            {
+              ... on U {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on U {
+                y
+              }
+            }
+          },
+          _entities_1(path: "t") {
+            {
+              ... on T {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on T {
+                z
+              }
+            }
+          },
+        },
+      },
+    }
+    "###
+    );
+}
+
+#[test]
+fn greedy_asap_runs_every_fetch_at_its_first_step() {
+    let planner = planner!(
+        config = greedy_config_with(GreedyMerge::Asap),
+        a: SLACK_SUBGRAPH_A,
+        b: SLACK_SUBGRAPH_B,
+        c: SLACK_SUBGRAPH_C,
+    );
+    assert_plan!(
+        &planner,
+        r#"
+          {
+            t {
+              z
+              u {
+                y
+              }
+            }
+          }
+        "#,
+        @r###"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "a") {
+          {
+            t {
+              __typename
+              id
+            }
+          }
+        },
+        Parallel {
+          Flatten(path: "t") {
+            Fetch(service: "b") {
+              {
+                ... on T {
+                  __typename
+                  id
+                }
+              } =>
+              {
+                ... on T {
+                  u {
+                    __typename
+                    id
+                  }
+                }
+              }
+            },
+          },
+          Flatten(path: "t") {
+            Fetch(service: "c") {
+              {
+                ... on T {
+                  __typename
+                  id
+                }
+              } =>
+              {
+                ... on T {
+                  z
+                }
+              }
+            },
+          },
+        },
+        Flatten(path: "t.u") {
+          Fetch(service: "c") {
+            {
+              ... on U {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on U {
+                y
+              }
+            }
+          },
+        },
+      },
+    }
+    "###
     );
 }
