@@ -26,7 +26,10 @@
 //!   are made at each fetch instead.
 //!
 //! Every comparison is made modulo what the plan's fetches return (`returned`): below each field,
-//! nothing is owed at an object type no fetch writing that field at that position can return.
+//! nothing is owed at an object type no fetch writing that field at that position can return. The
+//! client operation is written against the API schema, so it is owed nothing at an object type the
+//! API schema lacks either, such as an `@inaccessible` implementation of an interface it selects
+//! (`apiReturnedTypes`).
 //!
 //! # What a fetch must already have found
 //!
@@ -1947,14 +1950,18 @@ fn collect_value_variables(value: &ast::Value, used: &mut IndexSet<Name>) {
 
 /// Check that a query plan is correct for a client operation.
 ///
-/// The schema and `operation_doc` must already be valid; neither is re-checked.
+/// The schemas and `operation_doc` must already be valid; none is re-checked. `api_schema` is the
+/// supergraph schema without its `@inaccessible` elements, the schema `operation_doc` is written
+/// against.
 pub fn check_plan(
+    api_schema: &ValidFederationSchema,
     supergraph_schema: &ValidFederationSchema,
     subgraphs_by_name: &IndexMap<Arc<str>, ValidFederationSchema>,
     operation_doc: &Valid<ExecutableDocument>,
     plan: &QueryPlan,
 ) -> Result<(), ComparisonError> {
     check_plan_with_options(
+        api_schema,
         supergraph_schema,
         subgraphs_by_name,
         operation_doc,
@@ -1965,6 +1972,7 @@ pub fn check_plan(
 
 /// [`check_plan`], with the optional checks in [`CheckerOptions`] turned on or off.
 pub fn check_plan_with_options(
+    api_schema: &ValidFederationSchema,
     supergraph_schema: &ValidFederationSchema,
     subgraphs_by_name: &IndexMap<Arc<str>, ValidFederationSchema>,
     operation_doc: &Valid<ExecutableDocument>,
@@ -2002,13 +2010,17 @@ pub fn check_plan_with_options(
     let walked = checker.walk_top_level(node)?;
 
     // Completeness: everything the plan fetches, read as one operation, must include the client
-    // operation, narrowed to what the plan's fetches return.
+    // operation, narrowed to what the plan's fetches return of the object types the API schema has.
     let plan_doc = checker.operation_with(walked.fetched);
     let operation_doc =
         checker.with_formatting_typenames(&checker.without_introspection(operation_doc));
     checker
         .comparator
-        .includes_with_constraint(&checker.returned.constraint(), &plan_doc, &operation_doc)
+        .includes_with_constraint(
+            &checker.returned.constraint().in_api_schema(api_schema),
+            &plan_doc,
+            &operation_doc,
+        )
         .map_err(|e| {
             ComparisonError::new(format!(
                 "query plan does not fetch everything the operation requests:\n{e}"

@@ -195,6 +195,7 @@ pub fn check_plan_with_options(
 ) -> Result<(), CorrectnessError> {
     let operation_doc = coerce_input_operation(api_schema, operation_doc)?;
     query_plan_check::check_plan_with_options(
+        api_schema,
         supergraph_schema,
         subgraphs_by_name,
         &operation_doc,

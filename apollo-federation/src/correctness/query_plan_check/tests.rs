@@ -742,6 +742,7 @@ mod deferred_reads;
 mod entries;
 mod formatting_typenames;
 mod growing_families;
+mod inaccessible_types;
 mod input_renamers;
 mod input_rewrites;
 mod output_renames;

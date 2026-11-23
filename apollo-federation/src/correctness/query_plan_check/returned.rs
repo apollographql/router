@@ -387,6 +387,7 @@ impl ReturnedTypes {
     pub(super) fn constraint(&self) -> ReturnedConstraint<'_> {
         ReturnedConstraint {
             returned: self,
+            api_schema: None,
             nodes: vec![0],
         }
     }
@@ -698,7 +699,20 @@ fn fetches_at(plan: &QueryPlan) -> Vec<(Vec<FetchDataPathElement>, &FetchNode)> 
 #[derive(Clone)]
 pub(super) struct ReturnedConstraint<'a> {
     returned: &'a ReturnedTypes,
+    /// If set, only the object types this API schema has are returned (`apiReturnedTypes`).
+    api_schema: Option<&'a ValidFederationSchema>,
     nodes: Vec<usize>,
+}
+
+impl<'a> ReturnedConstraint<'a> {
+    /// The constraint for an operation read in `api_schema`: it returns only object types that
+    /// schema has, so nothing is owed below an object of any other type (`apiReturnedTypes`).
+    pub(super) fn in_api_schema(self, api_schema: &'a ValidFederationSchema) -> Self {
+        ReturnedConstraint {
+            api_schema: Some(api_schema),
+            ..self
+        }
+    }
 }
 
 impl PathConstraint for ReturnedConstraint<'_> {
@@ -718,6 +732,7 @@ impl PathConstraint for ReturnedConstraint<'_> {
         };
         let below = ReturnedConstraint {
             returned: self.returned,
+            api_schema: self.api_schema,
             nodes: self.returned.written_below(
                 &self.nodes,
                 representative_field.response_name(),
@@ -733,6 +748,10 @@ impl PathConstraint for ReturnedConstraint<'_> {
                 self.returned
                     .children_at(&below.nodes, parent_type, &representative_field.name)
                     .into_iter()
+                    .filter(|child| {
+                        self.api_schema
+                            .is_none_or(|api| api.schema().get_object(child).is_some())
+                    })
                     .map(ObjectTypeDefinitionPosition::new),
             );
         }
