@@ -3264,6 +3264,138 @@ async fn shared_entities_field_gives_the_same_response_as_separate_fetches() {
     }
 }
 
+/// With `generate_query_fragments`, each fetch from `b` repeats a selection
+/// on `P` and gets a generated fragment named `a`. The greedy strategy still
+/// batches them, renaming the fragments of `w`'s ask (which differ from
+/// `u`'s and `v`'s) so the names do not clash: same response as the BULB
+/// strategy's separate fetches, in one request to `b`.
+#[tokio::test]
+async fn batch_with_generated_fragments_gives_the_same_response_as_separate_fetches() {
+    let schema = supergraph_schema(
+        r#"
+        enum join__Graph {
+            A @join__graph(name: "a", url: "http://localhost/a")
+            B @join__graph(name: "b", url: "http://localhost/b")
+        }
+
+        type Query @join__type(graph: A) @join__type(graph: B) {
+            ts: [T!]! @join__field(graph: A)
+        }
+
+        type T @join__type(graph: A) {
+            id: ID!
+            u: U
+            v: U
+            w: U
+        }
+
+        type U @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+            id: ID!
+            p: P @join__field(graph: B)
+            q: P @join__field(graph: B)
+        }
+
+        type P @join__type(graph: B) {
+            x: Int
+            y: Int
+            z: Int
+        }
+        "#,
+    );
+    let query = "{ ts { id u { id p { x y } q { x y } } v { id p { x y } q { x y } } w { id p { x z } q { x z } } } }";
+
+    async fn run(
+        schema: &str,
+        query: &str,
+        strategy: &str,
+    ) -> (serde_json::Value, HashMap<String, u64>, Vec<String>) {
+        let u = |id: &str| serde_json::json!({ "__typename": "U", "id": id });
+        let entity = |id: &str, n: i64| {
+            let p = serde_json::json!({ "x": n, "y": n + 1, "z": n + 2 });
+            serde_json::json!({ "__typename": "U", "id": id, "p": p, "q": p })
+        };
+        let config = serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "supergraph": {
+                "generate_query_fragments": true,
+                "query_planning": {
+                    "incremental_planner": { "enabled": true, "strategy": strategy },
+                },
+            },
+            "experimental_mock_subgraphs": {
+                "a": { "query": { "ts": [
+                    { "id": "1", "u": u("u1"), "v": u("u2"), "w": u("u3") },
+                ] } },
+                "b": { "entities": [entity("u1", 10), entity("u2", 20), entity("u3", 30)] },
+            },
+        });
+        let queries_to_b = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = queries_to_b.clone();
+        let service = TestHarness::builder()
+            .configuration_json(config)
+            .unwrap()
+            .schema(schema)
+            .subgraph_hook(move |name, service| {
+                let recorded = recorded.clone();
+                let is_b = name == "b";
+                service
+                    .map_request(move |request: subgraph::Request| {
+                        if is_b {
+                            let query = request.subgraph_request.body().query.clone();
+                            recorded.lock().unwrap().push(query.unwrap_or_default());
+                        }
+                        request
+                    })
+                    .boxed_clone()
+            })
+            .build_supergraph()
+            .await
+            .unwrap();
+        let request = supergraph::Request::fake_builder()
+            .context(Context::new())
+            .query(query)
+            .build()
+            .unwrap();
+        let mut stream = service.oneshot(request).await.unwrap();
+        let response = stream.next_response().await.unwrap();
+        let subgraph_calls = stream
+            .context
+            .get("apollo::experimental_mock_subgraphs::subgraph_call_count")
+            .unwrap()
+            .unwrap_or_default();
+        let queries_to_b = queries_to_b.lock().unwrap().clone();
+        (
+            serde_json::to_value(&response).unwrap(),
+            subgraph_calls,
+            queries_to_b,
+        )
+    }
+
+    let (separate, separate_calls, _) = run(&schema, query, "bulb").await;
+    let (batched, batched_calls, batched_queries) = run(&schema, query, "greedy").await;
+    let p = |x: i64, y: i64| serde_json::json!({ "x": x, "y": y });
+    let pz = |x: i64, z: i64| serde_json::json!({ "x": x, "z": z });
+    assert_eq!(
+        separate,
+        serde_json::json!({ "data": { "ts": [{
+            "id": "1",
+            "u": { "id": "u1", "p": p(10, 11), "q": p(10, 11) },
+            "v": { "id": "u2", "p": p(20, 21), "q": p(20, 21) },
+            "w": { "id": "u3", "p": pz(30, 32), "q": pz(30, 32) },
+        }] } })
+    );
+    assert_eq!(batched, separate);
+    assert_eq!(separate_calls.get("b"), Some(&3));
+    assert_eq!(batched_calls.get("b"), Some(&1));
+    let [batched_query] = batched_queries.as_slice() else {
+        panic!("expected one request to b, got {batched_queries:?}");
+    };
+    assert!(
+        batched_query.contains("fragment a ") && batched_query.contains("fragment a__b1 "),
+        "{batched_query}"
+    );
+}
+
 /// `v.y` is under an `@include` and `w.z` under a `@skip`, so the fetches of
 /// those fields from `b` are gated on those conditions. The greedy strategy
 /// batches them with `u`'s fetch anyway, and a part whose conditions do not

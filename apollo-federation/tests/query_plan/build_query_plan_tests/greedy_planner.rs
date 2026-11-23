@@ -541,6 +541,174 @@ fn greedy_batches_conditioned_entity_fetches() {
     insta::assert_snapshot!(batch.operation_document.as_serialized(), @"query($representations_0: [_Any!]!, $representations_1: [_Any!]!) { _entities_0: _entities(representations: $representations_0) { ... on U { z } } _entities_1: _entities(representations: $representations_1) { ... on U { y } } }");
 }
 
+#[test]
+fn greedy_batches_entity_fetches_with_generated_fragments() {
+    // Each fetch from `b` repeats a selection on `P`, so each gets a
+    // generated fragment, and every one of them is named `a`. `u` and `v`
+    // ask the same and share a field (and fragment); `w` asks something
+    // else, so its fragment is renamed to keep the names apart.
+    let planner = planner!(
+        config = QueryPlannerConfig {
+            generate_query_fragments: true,
+            ..greedy_config()
+        },
+        a: r#"
+          type Query {
+            t: T
+          }
+
+          type T {
+            u: U
+            v: U
+            w: U
+          }
+
+          type U @key(fields: "id") {
+            id: ID!
+          }
+        "#,
+        b: r#"
+          type U @key(fields: "id") {
+            id: ID!
+            p: P
+            q: P
+          }
+
+          type P {
+            x: Int
+            y: Int
+            z: Int
+          }
+        "#,
+    );
+    let plan = assert_plan!(
+        &planner,
+        r#"
+          {
+            t {
+              u {
+                p { x y }
+                q { x y }
+              }
+              v {
+                p { x y }
+                q { x y }
+              }
+              w {
+                p { x z }
+                q { x z }
+              }
+            }
+          }
+        "#,
+        @r###"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "a") {
+          {
+            t {
+              u {
+                ...a
+              }
+              v {
+                ...a
+              }
+              w {
+                ...a
+              }
+            }
+          }
+
+          fragment a on U {
+            __typename
+            id
+          }
+        },
+        EntityBatch(service: "b") {
+          _entities_0(path: "t.w") {
+            {
+              ... on U {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on U {
+                p {
+                  ...a
+                }
+                q {
+                  ...a
+                }
+              }
+            }
+
+            fragment a on P {
+              x
+              z
+            }
+          },
+          _entities_1(path: "t.v") {
+            {
+              ... on U {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on U {
+                p {
+                  ...a
+                }
+                q {
+                  ...a
+                }
+              }
+            }
+
+            fragment a on P {
+              x
+              y
+            }
+          },
+          _entities_1(path: "t.u") {
+            {
+              ... on U {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on U {
+                p {
+                  ...a
+                }
+                q {
+                  ...a
+                }
+              }
+            }
+
+            fragment a on P {
+              x
+              y
+            }
+          },
+        },
+      },
+    }
+    "###
+    );
+    let Some(apollo_federation::query_plan::TopLevelPlanNode::Sequence(sequence)) = &plan.node
+    else {
+        panic!("expected a sequence");
+    };
+    let apollo_federation::query_plan::PlanNode::EntityBatch(batch) = &sequence.nodes[1] else {
+        panic!("expected an entity batch");
+    };
+    insta::assert_snapshot!(batch.operation_document.as_serialized(), @"query($representations_0: [_Any!]!, $representations_1: [_Any!]!) { _entities_0: _entities(representations: $representations_0) { ... on U { p { ...a } q { ...a } } } _entities_1: _entities(representations: $representations_1) { ... on U { p { ...a__b1 } q { ...a__b1 } } } } fragment a on P { x z } fragment a__b1 on P { x y }");
+}
+
 /// `a` returns `t`; `b` returns `t.u`; `c` resolves `T.z` and `U.y`. The
 /// fetch of `z` from `c` can run with `b`'s fetch or after it, beside the
 /// fetch of `u.y` from `c`.

@@ -195,6 +195,8 @@ Each part of the batch is one of the fetches it replaces, and the router merges 
 
 A fetch that only runs under an `@skip` or `@include` condition can be part of a batch too. When its condition doesn't hold, the router sends no representations for that part, as it would have skipped the separate fetch.
 
+Fetches that use the fragments the router generates to compress subgraph requests (on by default, see [`generate_query_fragments`](/graphos/routing/configuration/yaml#automatic-fragment-generation)) are batched too. Fragment names are only unique within each fetch's operation, so when two parts use a fragment with the same name but a different selection, the router renames the fragments of one of them with a `__b<n>` suffix (for example, `a__b1`).
+
 The response cache does not cache entity batches: requests to a subgraph that are sent as a batch reach the subgraph on every request.
 
 ```yaml title="router.yaml"
