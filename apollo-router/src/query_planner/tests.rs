@@ -3131,6 +3131,104 @@ async fn entity_batch_gives_the_same_response_as_separate_fetches() {
     }
 }
 
+/// Runs `{ ts { id x u { id y } } }` against `entity_batch_schema` with the
+/// given strategy, and returns `is_aliased_entities_fetch` of every request
+/// sent to `b`, as the subgraph service saw it.
+async fn entity_batch_requests_to_b(strategy: &str) -> Vec<bool> {
+    let config = serde_json::json!({
+        "supergraph": {
+            "query_planning": {
+                "incremental_planner": { "enabled": true, "strategy": strategy },
+            },
+        },
+        "experimental_mock_subgraphs": {
+            "a": { "query": { "ts": [
+                { "__typename": "T", "id": "1", "u": { "__typename": "U", "id": "u1" } },
+            ] } },
+            "b": { "entities": [
+                { "__typename": "T", "id": "1", "x": 10 },
+                { "__typename": "U", "id": "u1", "y": 100 },
+            ] },
+        },
+    });
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let service = TestHarness::builder()
+        .configuration_json(config)
+        .unwrap()
+        .schema(&entity_batch_schema())
+        .subgraph_hook({
+            let recorded = recorded.clone();
+            move |name, service| {
+                if name != "b" {
+                    return service;
+                }
+                let recorded = recorded.clone();
+                service
+                    .map_request(move |request: subgraph::Request| {
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push(request.is_aliased_entities_fetch);
+                        request
+                    })
+                    .boxed_clone()
+            }
+        })
+        .build_supergraph()
+        .await
+        .unwrap();
+    let request = supergraph::Request::fake_builder()
+        .context(Context::new())
+        .query("{ ts { id x u { id y } } }")
+        .build()
+        .unwrap();
+    let mut stream = service.oneshot(request).await.unwrap();
+    let response = stream.next_response().await.unwrap();
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let recorded = recorded.lock().unwrap().clone();
+    recorded
+}
+
+/// A batch has aliased `_entities` fields, which the response cache cannot
+/// key: the request must reach the subgraph plugins marked as an aliased
+/// entities fetch, so the response cache passes it through.
+#[tokio::test]
+async fn entity_batch_request_bypasses_the_response_cache() {
+    assert_eq!(entity_batch_requests_to_b("bulb").await, [false, false]);
+    assert_eq!(entity_batch_requests_to_b("greedy").await, [true]);
+}
+
+/// The batch's request to `b` is made inside an `entity_batch` span naming
+/// the subgraph.
+#[tokio::test]
+async fn entity_batch_request_runs_in_an_entity_batch_span() {
+    {
+        let _guard = crate::test_harness::tracing_test::dispatcher_guard();
+        entity_batch_requests_to_b("greedy").await;
+    }
+    // The log buffer is shared with other tests in this process, so look
+    // for the batch's line rather than counting lines.
+    crate::test_harness::tracing_test::logs_assert(|lines| {
+        let fetches: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|line| line.contains("subgraph fetch to b:"))
+            .collect();
+        let in_span = fetches.iter().any(|line| {
+            line.contains("_entities_0")
+                && line.contains(r#":entity_batch{otel.kind="INTERNAL" apollo.subgraph.name="b" "#)
+        });
+        if in_span {
+            Ok(())
+        } else {
+            Err(format!(
+                "no fetch to b inside an entity_batch span: {fetches:#?}"
+            ))
+        }
+    })
+    .unwrap();
+}
+
 /// `ts.u` and `ts.v` are both `U` objects that want `y` from `b`. The greedy
 /// strategy asks `b` for them in one `_entities` field, with the
 /// representations of both places merged and deduplicated, and gives each
