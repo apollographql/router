@@ -2992,6 +2992,165 @@ async fn conditional_key_and_requires_inputs_next_to_unconditional_hop() {
     }
 }
 
+/// `o` has different types in `T2` and `T3`, and `x` has different types in `A` and `B`, so the
+/// Subgraph1 fetch aliases one occurrence of each and renames them back in its output rewrites.
+/// The legacy planner aliases `x` under `... on A` and the incremental planner under `... on B`
+/// (it selects the members in the other order). Either is right as long as the renames match the
+/// operation: the representations sent to Subgraph2 must carry every `x` with its own value. The
+/// mock would match a representation that lacks `x`, so they are recorded and compared.
+#[tokio::test]
+async fn conflicting_requires_under_an_aliased_field_reach_the_requires_subgraph() {
+    let schema = supergraph_schema(
+        r#"
+        enum join__Graph {
+            SUBGRAPH1 @join__graph(name: "Subgraph1", url: "http://localhost/s1")
+            SUBGRAPH2 @join__graph(name: "Subgraph2", url: "http://localhost/s2")
+        }
+
+        type Query @join__type(graph: SUBGRAPH1) @join__type(graph: SUBGRAPH2) {
+            is: [I!]! @join__field(graph: SUBGRAPH1)
+        }
+
+        interface I @join__type(graph: SUBGRAPH1) {
+            id: ID!
+            o: P
+            g: Int
+            h: Int
+        }
+
+        type T1 implements I @join__implements(graph: SUBGRAPH1, interface: "I") @join__type(graph: SUBGRAPH1) {
+            id: ID!
+            o: P
+            g: Int
+            h: Int
+        }
+
+        type T2 implements I @join__implements(graph: SUBGRAPH1, interface: "I") @join__type(graph: SUBGRAPH1, key: "id") @join__type(graph: SUBGRAPH2, key: "id") {
+            id: ID!
+            o: P! @join__field(graph: SUBGRAPH1) @join__field(graph: SUBGRAPH2, external: true)
+            g: Int @join__field(graph: SUBGRAPH1, external: true) @join__field(graph: SUBGRAPH2, requires: "o { u { ... on A { x } } }")
+            h: Int @join__field(graph: SUBGRAPH1, external: true) @join__field(graph: SUBGRAPH2, requires: "o { u { ... on B { x } } }")
+        }
+
+        type T3 implements I @join__implements(graph: SUBGRAPH1, interface: "I") @join__type(graph: SUBGRAPH1, key: "id") @join__type(graph: SUBGRAPH2, key: "id") {
+            id: ID!
+            o: P @join__field(graph: SUBGRAPH1) @join__field(graph: SUBGRAPH2, external: true)
+            g: Int @join__field(graph: SUBGRAPH1, external: true) @join__field(graph: SUBGRAPH2, requires: "o { u { ... on A { x } } }")
+            h: Int @join__field(graph: SUBGRAPH1, external: true) @join__field(graph: SUBGRAPH2, requires: "o { u { ... on B { x } } }")
+        }
+
+        type P @join__type(graph: SUBGRAPH1) @join__type(graph: SUBGRAPH2) {
+            u: [U!]! @join__field(graph: SUBGRAPH1) @join__field(graph: SUBGRAPH2, external: true)
+        }
+
+        union U @join__type(graph: SUBGRAPH1) @join__type(graph: SUBGRAPH2) @join__unionMember(graph: SUBGRAPH1, member: "A") @join__unionMember(graph: SUBGRAPH2, member: "A") @join__unionMember(graph: SUBGRAPH1, member: "B") @join__unionMember(graph: SUBGRAPH2, member: "B") = A | B
+
+        type A @join__type(graph: SUBGRAPH1) @join__type(graph: SUBGRAPH2) {
+            x: Int! @join__field(graph: SUBGRAPH1) @join__field(graph: SUBGRAPH2, external: true)
+        }
+
+        type B @join__type(graph: SUBGRAPH1) @join__type(graph: SUBGRAPH2) {
+            x: Int @join__field(graph: SUBGRAPH1) @join__field(graph: SUBGRAPH2, external: true)
+        }
+        "#,
+    );
+    let u = |a: i64, b: i64| {
+        serde_json::json!([
+            { "__typename": "A", "x": a },
+            { "__typename": "B", "x": b },
+        ])
+    };
+    let subgraph2_entities = serde_json::json!([
+        { "__typename": "T2", "id": "2", "o": { "u": u(21, 22) }, "g": 200, "h": 201 },
+        { "__typename": "T3", "id": "3", "o": { "u": u(31, 32) }, "g": 300, "h": 301 },
+    ]);
+
+    for planner in ["legacy", "bulb", "greedy"] {
+        let incremental_planner = match planner {
+            "legacy" => serde_json::json!({ "enabled": false }),
+            strategy => serde_json::json!({ "enabled": true, "strategy": strategy }),
+        };
+        let config = serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "supergraph": {
+                "query_planning": { "incremental_planner": incremental_planner },
+            },
+            "experimental_mock_subgraphs": {
+                "Subgraph1": {
+                    "query": {
+                        "is": [
+                            { "__typename": "T1", "id": "1", "o": null, "g": 1, "h": 2 },
+                            { "__typename": "T2", "id": "2", "o": { "u": u(21, 22) } },
+                            { "__typename": "T3", "id": "3", "o": { "u": u(31, 32) } },
+                        ],
+                    },
+                },
+                "Subgraph2": { "entities": subgraph2_entities },
+            },
+        });
+        let representations_to_subgraph2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = representations_to_subgraph2.clone();
+        let service = TestHarness::builder()
+            .configuration_json(config)
+            .unwrap()
+            .schema(&schema)
+            .subgraph_hook(move |name, service| {
+                let recorded = recorded.clone();
+                let is_subgraph2 = name == "Subgraph2";
+                service
+                    .map_request(move |request: subgraph::Request| {
+                        if is_subgraph2 {
+                            let representations = request
+                                .subgraph_request
+                                .body()
+                                .variables
+                                .get("representations")
+                                .and_then(|r| r.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            recorded.lock().unwrap().push(representations);
+                        }
+                        request
+                    })
+                    .boxed_clone()
+            })
+            .build_supergraph()
+            .await
+            .unwrap();
+        let request = supergraph::Request::fake_builder()
+            .context(Context::new())
+            .query("{ is { g h } }")
+            .build()
+            .unwrap();
+        let response = service
+            .oneshot(request)
+            .await
+            .unwrap()
+            .next_response()
+            .await
+            .unwrap();
+        let response = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            response,
+            serde_json::json!({ "data": { "is": [
+                { "g": 1, "h": 2 },
+                { "g": 200, "h": 201 },
+                { "g": 300, "h": 301 },
+            ] } }),
+            "{planner}"
+        );
+        let calls_to_subgraph2 = representations_to_subgraph2.lock().unwrap().clone();
+        let representations = serde_json::to_value(&calls_to_subgraph2).unwrap();
+        // The members are in the order of the Subgraph1 response, whichever way the requires
+        // selection lists them.
+        let expected = serde_json::json!([[
+            { "__typename": "T2", "id": "2", "o": { "u": [{ "x": 21 }, { "x": 22 }] } },
+            { "__typename": "T3", "id": "3", "o": { "u": [{ "x": 31 }, { "x": 32 }] } },
+        ]]);
+        assert_eq!(representations, expected, "{planner}");
+    }
+}
+
 /// Two entity fetches to `b`, at `ts` and `ts.u`, that can run at the same
 /// time: the greedy strategy batches them.
 fn entity_batch_schema() -> String {

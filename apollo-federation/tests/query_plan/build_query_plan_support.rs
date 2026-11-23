@@ -106,15 +106,25 @@ pub(crate) fn test_planner(
 /// legacy planner and will not match, so run it with `INSTA_FORCE_PASS=1`:
 /// what it checks is that every plan is generated and passes `check_plan`.
 fn planner_override(mut config: QueryPlannerConfig) -> QueryPlannerConfig {
-    use apollo_federation::query_plan::query_planner::IncrementalPlannerStrategy;
-    let strategy = match std::env::var("APOLLO_FEDERATION_TEST_PLANNER").as_deref() {
-        Ok("bulb") => IncrementalPlannerStrategy::Bulb,
-        Ok("greedy") => IncrementalPlannerStrategy::Greedy,
-        _ => return config,
+    let Some(strategy) = test_planner_strategy() else {
+        return config;
     };
     config.incremental_planner.enabled = true;
     config.incremental_planner.strategy = strategy;
     config
+}
+
+/// The incremental planner strategy `APOLLO_FEDERATION_TEST_PLANNER` selects,
+/// or `None` when `planner!` builds the planner its config asks for. For the
+/// few assertions outside a snapshot that depend on which planner runs.
+pub(crate) fn test_planner_strategy()
+-> Option<apollo_federation::query_plan::query_planner::IncrementalPlannerStrategy> {
+    use apollo_federation::query_plan::query_planner::IncrementalPlannerStrategy;
+    match std::env::var("APOLLO_FEDERATION_TEST_PLANNER").as_deref() {
+        Ok("bulb") => Some(IncrementalPlannerStrategy::Bulb),
+        Ok("greedy") => Some(IncrementalPlannerStrategy::Greedy),
+        _ => None,
+    }
 }
 
 /// A legacy planner paired with an incremental (BULB) planner over the same
