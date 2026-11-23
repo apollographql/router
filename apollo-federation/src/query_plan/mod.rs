@@ -118,10 +118,11 @@ pub struct FetchNode {
 }
 
 /// Several entity fetches to one subgraph sent as a single request. Each
-/// part is an `_entities` field of the request's operation under its own
-/// alias, with its representations in a variable of its own, and stands for
-/// the fetch in `part.fetch` flattened at `part.path`: executing the batch has
-/// the same effect as executing those fetches in parallel.
+/// part stands for the fetch in `part.fetch` flattened at `part.path`:
+/// executing the batch has the same effect as executing those fetches in
+/// parallel. Its `_entities` field is in the request's operation under the
+/// part's alias, with its representations in the part's variable. Parts that
+/// ask the same of the same kind of entity share an alias and a variable.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntityBatchNode {
     pub subgraph_name: Arc<str>,
@@ -154,9 +155,11 @@ impl EntityBatchNode {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntityBatchPart {
-    /// Response key of the part's `_entities` field.
+    /// Response key of the part's `_entities` field. Parts with the same
+    /// alias share the field.
     pub alias: Name,
-    /// The variable the part's representations are sent in.
+    /// The variable the part's representations are sent in. Parts with the
+    /// same alias have the same variable.
     pub representations_variable: Name,
     /// Where in the response the part's entities are.
     pub path: Vec<FetchDataPathElement>,

@@ -3131,6 +3131,139 @@ async fn entity_batch_gives_the_same_response_as_separate_fetches() {
     }
 }
 
+/// `ts.u` and `ts.v` are both `U` objects that want `y` from `b`. The greedy
+/// strategy asks `b` for them in one `_entities` field, with the
+/// representations of both places merged and deduplicated, and gives each
+/// place its own entities back: same data, same errors at the same paths as
+/// the two separate fetches of the BULB strategy.
+#[tokio::test]
+async fn shared_entities_field_gives_the_same_response_as_separate_fetches() {
+    let schema = supergraph_schema(
+        r#"
+        enum join__Graph {
+            A @join__graph(name: "a", url: "http://localhost/a")
+            B @join__graph(name: "b", url: "http://localhost/b")
+        }
+
+        type Query @join__type(graph: A) @join__type(graph: B) {
+            ts: [T!]! @join__field(graph: A)
+        }
+
+        type T @join__type(graph: A) {
+            id: ID!
+            u: U
+            v: U
+        }
+
+        type U @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+            id: ID!
+            y: Int @join__field(graph: B)
+        }
+        "#,
+    );
+    let query = "{ ts { id u { id y } v { id y } } }";
+
+    async fn run(
+        schema: &str,
+        query: &str,
+        strategy: &str,
+        a_query: serde_json::Value,
+        b_entities: serde_json::Value,
+    ) -> (serde_json::Value, HashMap<String, u64>) {
+        let config = serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "supergraph": {
+                "query_planning": {
+                    "incremental_planner": { "enabled": true, "strategy": strategy },
+                },
+            },
+            "experimental_mock_subgraphs": {
+                "a": { "query": a_query },
+                "b": { "entities": b_entities },
+            },
+        });
+        let service = TestHarness::builder()
+            .configuration_json(config)
+            .unwrap()
+            .schema(schema)
+            .build_supergraph()
+            .await
+            .unwrap();
+        let request = supergraph::Request::fake_builder()
+            .context(Context::new())
+            .query(query)
+            .build()
+            .unwrap();
+        let mut stream = service.oneshot(request).await.unwrap();
+        let response = stream.next_response().await.unwrap();
+        let subgraph_calls = stream
+            .context
+            .get("apollo::experimental_mock_subgraphs::subgraph_call_count")
+            .unwrap()
+            .unwrap_or_default();
+        (serde_json::to_value(&response).unwrap(), subgraph_calls)
+    }
+
+    let u = |id: &str| serde_json::json!({ "__typename": "U", "id": id });
+    let cases = [
+        (
+            // `u1` is at three places and `u2` at one: two representations.
+            "every entity found, one at several places",
+            serde_json::json!({ "ts": [
+                { "id": "1", "u": u("u1"), "v": u("u2") },
+                { "id": "2", "u": u("u1"), "v": u("u1") },
+            ] }),
+            serde_json::json!([
+                { "__typename": "U", "id": "u1", "y": 100 },
+                { "__typename": "U", "id": "u2", "y": 200 },
+            ]),
+            serde_json::json!({ "data": { "ts": [
+                { "id": "1", "u": { "id": "u1", "y": 100 }, "v": { "id": "u2", "y": 200 } },
+                { "id": "2", "u": { "id": "u1", "y": 100 }, "v": { "id": "u1", "y": 100 } },
+            ] } }),
+        ),
+        (
+            // `b` has no `u2`, which is only at `v`: the error is at `v`
+            // and `u` is unaffected.
+            "an entity missing at one place",
+            serde_json::json!({ "ts": [
+                { "id": "1", "u": u("u1"), "v": u("u2") },
+            ] }),
+            serde_json::json!([{ "__typename": "U", "id": "u1", "y": 100 }]),
+            serde_json::Value::Null,
+        ),
+        (
+            // `v` has no objects, so only `u` sends representations.
+            "one place with no entities",
+            serde_json::json!({ "ts": [
+                { "id": "1", "u": u("u1"), "v": null },
+            ] }),
+            serde_json::json!([{ "__typename": "U", "id": "u1", "y": 100 }]),
+            serde_json::json!({ "data": { "ts": [
+                { "id": "1", "u": { "id": "u1", "y": 100 }, "v": null },
+            ] } }),
+        ),
+    ];
+
+    for (case, a_query, b_entities, expected) in cases {
+        let (separate, separate_calls) =
+            run(&schema, query, "bulb", a_query.clone(), b_entities.clone()).await;
+        let (shared, shared_calls) = run(&schema, query, "greedy", a_query, b_entities).await;
+        if !expected.is_null() {
+            assert_eq!(separate, expected, "{case}");
+        }
+        assert_eq!(shared, separate, "{case}");
+        // Neither strategy sends a fetch that has no representations.
+        let places = if case == "one place with no entities" {
+            1
+        } else {
+            2
+        };
+        assert_eq!(separate_calls.get("b"), Some(&places), "{case}");
+        assert_eq!(shared_calls.get("b"), Some(&1), "{case}");
+    }
+}
+
 /// `b` returns `ts.u`; `c` resolves `T.z` and `U.y`. The fetch of `z` can run
 /// beside `b`'s fetch or after it, beside the fetch of `u.y`: only
 /// `merge: slack` moves it there and batches the two fetches to `c`.

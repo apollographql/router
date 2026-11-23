@@ -1,13 +1,17 @@
 //! Execution of [`EntityBatchNode`]s: several entity fetches to one subgraph
 //! sent as a single request.
 //!
-//! Each part collects its representations as its fetch would on its own, and
-//! sends them in its own variable. The request goes through the fetch service
-//! like any fetch, so it gets the same subgraph pipeline, plugins and
-//! telemetry. The response is then split by alias, and each part's share is
-//! merged into the response by the part's own fetch, exactly as if it had
-//! been the response to that fetch.
+//! Each part collects its representations as its fetch would on its own.
+//! Parts with the same alias share an `_entities` field, so their
+//! representations are merged into one deduplicated list, sent in the
+//! variable they share. The request goes through the fetch service like any
+//! fetch, so it gets the same subgraph pipeline, plugins and telemetry. The
+//! response is then split by alias and, for a shared alias, by part, and each
+//! part's share is merged into the response by the part's own fetch, exactly
+//! as if it had been the response to that fetch.
 
+use indexmap::IndexMap;
+use indexmap::IndexSet;
 use tower::ServiceExt;
 
 use super::EntityBatchNode;
@@ -35,6 +39,16 @@ const REPRESENTATIONS: &str = "representations";
 struct Sent {
     current_dir: Path,
     inverted_paths: Vec<Vec<Path>>,
+    /// For each of the part's representations, its index in the list its
+    /// alias sends.
+    shared_index: Vec<usize>,
+}
+
+/// What the parts that share an alias send.
+#[derive(Default)]
+struct SharedEntities {
+    variable: String,
+    representations: IndexSet<Value>,
 }
 
 impl EntityBatchNode {
@@ -62,8 +76,11 @@ impl EntityBatchNode {
                 .map(|(key, value)| (key.clone(), value.clone()))
         }));
 
+        let mut shared: IndexMap<&str, SharedEntities> = IndexMap::new();
         let mut sent: Vec<Option<Sent>> = Vec::with_capacity(self.parts.len());
         for part in &self.parts {
+            let entities = shared.entry(part.alias.as_str()).or_default();
+            entities.variable = part.representations_variable.clone();
             let part_dir = current_dir.join(part.path.remove_empty_key_root());
             let part_variables = Variables::new(
                 &part.fetch.requires,
@@ -76,26 +93,33 @@ impl EntityBatchNode {
                 &part.fetch.input_rewrites,
                 &part.fetch.context_rewrites,
             );
-            // A part with no entities still has its field in the operation,
-            // so its variable is sent, empty.
-            let (representations, part_sent) = match part_variables {
-                Some(mut part_variables) => (
-                    part_variables
-                        .variables
-                        .remove(REPRESENTATIONS)
-                        .unwrap_or_else(|| Value::Array(Vec::new())),
-                    Some(Sent {
-                        current_dir: part_dir,
-                        inverted_paths: part_variables.inverted_paths,
-                    }),
-                ),
-                None => (Value::Array(Vec::new()), None),
-            };
-            variables.insert(part.representations_variable.as_str(), representations);
-            sent.push(part_sent);
+            sent.push(part_variables.map(|mut part_variables| {
+                let representations = match part_variables.variables.remove(REPRESENTATIONS) {
+                    Some(Value::Array(representations)) => representations,
+                    _ => Vec::new(),
+                };
+                Sent {
+                    current_dir: part_dir,
+                    inverted_paths: part_variables.inverted_paths,
+                    shared_index: representations
+                        .into_iter()
+                        .map(|representation| {
+                            entities.representations.insert_full(representation).0
+                        })
+                        .collect(),
+                }
+            }));
         }
         if sent.iter().all(Option::is_none) {
             return (Value::Object(Object::default()), Vec::new());
+        }
+        // A field with no entities is still in the operation, so its
+        // variable is sent, empty.
+        for entities in shared.into_values() {
+            variables.insert(
+                entities.variable.as_str(),
+                Value::Array(entities.representations.into_iter().collect()),
+            );
         }
 
         let service_name = self.fetch.service_name.to_string();
@@ -131,25 +155,30 @@ impl EntityBatchNode {
             Value::Object(data) => data,
             _ => Object::default(),
         };
-        // Errors on a part's field are that part's, as errors on `_entities`.
-        // Any other error is an error of every part, as it would have been
-        // had each part been a request of its own.
-        let mut part_errors: Vec<Vec<Error>> = vec![Vec::new(); self.parts.len()];
+        // Errors on an alias's field are those of the parts that share it, as
+        // errors on `_entities`. Any other error is an error of every part,
+        // as it would have been had each part been a request of its own.
+        let mut field_errors: IndexMap<&str, Vec<Error>> = IndexMap::new();
         let mut shared_errors: Vec<Error> = Vec::new();
-        for mut error in raw_errors {
-            let part = match error.path.as_ref().and_then(|path| path.0.first()) {
-                Some(PathElement::Key(key, _)) => self.parts.iter().position(|p| &p.alias == key),
+        for error in raw_errors {
+            let alias = match error.path.as_ref().and_then(|path| path.0.first()) {
+                Some(PathElement::Key(key, _)) => self
+                    .parts
+                    .iter()
+                    .find(|p| &p.alias == key)
+                    .map(|p| p.alias.as_str()),
                 _ => None,
             };
-            match part {
-                Some(index) => {
-                    if let Some(path) = error.path.as_mut() {
-                        path.0[0] = PathElement::Key(ENTITIES.to_string(), None);
-                    }
-                    part_errors[index].push(error);
-                }
+            match alias {
+                Some(alias) => field_errors.entry(alias).or_default().push(error),
                 None => shared_errors.push(error),
             }
+        }
+        let mut entities_by_alias: IndexMap<&str, Option<Value>> = IndexMap::new();
+        for part in &self.parts {
+            entities_by_alias
+                .entry(part.alias.as_str())
+                .or_insert_with(|| data.remove(part.alias.as_str()));
         }
 
         let hoist_orphan_errors = parameters
@@ -159,12 +188,21 @@ impl EntityBatchNode {
             .enabled;
         let mut value = Value::default();
         let mut errors = Vec::new();
-        for ((part, sent), mut own_errors) in self.parts.iter().zip(sent).zip(part_errors) {
+        for (part, sent) in self.parts.iter().zip(sent) {
             let Some(sent) = sent else {
                 continue;
             };
+            let mut own_errors: Vec<Error> = field_errors
+                .get(part.alias.as_str())
+                .into_iter()
+                .flatten()
+                .flat_map(|error| part_errors_for(error, &sent.shared_index))
+                .collect();
             own_errors.extend(shared_errors.iter().cloned());
-            let entities = data.remove(part.alias.as_str());
+            let entities = entities_by_alias
+                .get(part.alias.as_str())
+                .and_then(Option::as_ref)
+                .map(|entities| part_entities(entities, &sent.shared_index));
             let response = graphql::Response::builder()
                 .and_data(entities.map(|entities| {
                     let mut data = Object::with_capacity(1);
@@ -193,5 +231,52 @@ impl EntityBatchNode {
             errors.extend(part_errors);
         }
         (value, errors)
+    }
+}
+
+/// The entities a part sent representations for: the ones at its
+/// `shared_index` in the alias's response.
+fn part_entities(entities: &Value, shared_index: &[usize]) -> Value {
+    match entities {
+        Value::Array(all) => Value::Array(
+            shared_index
+                .iter()
+                .map(|index| all.get(*index).cloned().unwrap_or(Value::Null))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// An error on an alias's field, as the errors of one part: its path is
+/// that of `_entities` and the part's own index of the representation. An
+/// error on a representation the part sent from several indexes is reported
+/// at each.
+fn part_errors_for(error: &Error, shared_index: &[usize]) -> Vec<Error> {
+    let entities_key = || PathElement::Key(ENTITIES.to_string(), None);
+    let Some(path) = error.path.as_ref() else {
+        return vec![error.clone()];
+    };
+    match path.0.get(1) {
+        Some(PathElement::Index(shared)) => shared_index
+            .iter()
+            .enumerate()
+            .filter(|(_, index)| *index == shared)
+            .map(|(own, _)| {
+                let mut error = error.clone();
+                if let Some(path) = error.path.as_mut() {
+                    path.0[0] = entities_key();
+                    path.0[1] = PathElement::Index(own);
+                }
+                error
+            })
+            .collect(),
+        _ => {
+            let mut error = error.clone();
+            if let Some(path) = error.path.as_mut() {
+                path.0[0] = entities_key();
+            }
+            vec![error]
+        }
     }
 }

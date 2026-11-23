@@ -1,11 +1,17 @@
 //! Merges entity fetches to the same subgraph that run in parallel into one
 //! request, an [`EntityBatchNode`].
 //!
-//! Each fetch keeps its own `_entities` field in the request, under an alias,
-//! with its representations in a variable of its own. The fetches are taken
-//! as they are: what they select, what they require and how their inputs and
-//! outputs are rewritten does not change, so a batch has the same effect as
+//! Each fetch keeps its own part in the batch, so the fetches are taken as
+//! they are: what they select, what they require and how their inputs and
+//! outputs are rewritten does not change, and a batch has the same effect as
 //! the fetches it replaces.
+//!
+//! The request has one `_entities` field per distinct ask, under an alias,
+//! with its representations in a variable of its own. Fetches that ask the
+//! same of the same kind of entity (the same selection, `requires` and
+//! rewrites) share that field, whether they are at the same place or at
+//! different ones, so an entity at several places is looked up once. Their
+//! parts have the same alias and variable.
 
 use std::sync::Arc;
 
@@ -153,7 +159,10 @@ fn build_batch<'a>(
     let mut operation: Option<executable::Operation> = None;
     let mut variable_usages: Vec<Name> = Vec::new();
 
-    for (index, node) in members.enumerate() {
+    // The distinct asks so far: one `_entities` field each.
+    let mut asks: Vec<(Node<executable::Field>, &FetchNode, Name, Name)> = Vec::new();
+
+    for node in members {
         let PlanNode::Flatten(flatten) = node else {
             unreachable!("only batchable nodes are batched");
         };
@@ -169,9 +178,33 @@ fn build_batch<'a>(
             .iter()
             .next()
             .ok_or_else(|| FederationError::internal("fetch without an operation"))?;
+        let [executable::Selection::Field(source_field)] =
+            source.selection_set.selections.as_slice()
+        else {
+            unreachable!("only batchable nodes are batched");
+        };
 
-        let alias = Name::new(&format!("{ENTITIES}_{index}"))?;
-        let representations_variable = Name::new(&format!("{REPRESENTATIONS}_{index}"))?;
+        let shared = asks.iter().find(|(field, other, _, _)| {
+            field == source_field
+                && other.requires == fetch.requires
+                && other.input_rewrites == fetch.input_rewrites
+                && other.output_rewrites == fetch.output_rewrites
+        });
+        let (alias, representations_variable) = match shared {
+            Some((_, _, alias, variable)) => (alias.clone(), variable.clone()),
+            None => {
+                let index = asks.len();
+                let alias = Name::new(&format!("{ENTITIES}_{index}"))?;
+                let variable = Name::new(&format!("{REPRESENTATIONS}_{index}"))?;
+                asks.push((
+                    source_field.clone(),
+                    fetch.as_ref(),
+                    alias.clone(),
+                    variable.clone(),
+                ));
+                (alias, variable)
+            }
+        };
 
         let operation = operation.get_or_insert_with(|| executable::Operation {
             description: None,
@@ -181,24 +214,24 @@ fn build_batch<'a>(
             directives: source.directives.clone(),
             selection_set: executable::SelectionSet::new(source.selection_set.ty.clone()),
         });
-        for definition in &source.variables {
-            if definition.name == REPRESENTATIONS {
-                let mut renamed = definition.as_ref().clone();
-                renamed.name = representations_variable.clone();
-                operation.variables.push(Node::new(renamed));
-            } else if !operation
-                .variables
-                .iter()
-                .any(|v| v.name == definition.name)
-            {
-                operation.variables.push(definition.clone());
+        if operation.selection_set.selections.iter().all(|s| {
+            s.as_field()
+                .is_none_or(|f| f.alias.as_ref() != Some(&alias))
+        }) {
+            for definition in &source.variables {
+                if definition.name == REPRESENTATIONS {
+                    let mut renamed = definition.as_ref().clone();
+                    renamed.name = representations_variable.clone();
+                    operation.variables.push(Node::new(renamed));
+                } else if !operation
+                    .variables
+                    .iter()
+                    .any(|v| v.name == definition.name)
+                {
+                    operation.variables.push(definition.clone());
+                }
             }
-        }
-        for selection in &source.selection_set.selections {
-            let executable::Selection::Field(field) = selection else {
-                unreachable!("only batchable nodes are batched");
-            };
-            let mut field = field.clone();
+            let mut field = source_field.clone();
             let field_mut = field.make_mut();
             field_mut.alias = Some(alias.clone());
             for argument in &mut field_mut.arguments {

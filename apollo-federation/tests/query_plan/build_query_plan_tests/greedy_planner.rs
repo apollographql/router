@@ -293,6 +293,130 @@ fn greedy_batches_parallel_entity_fetches_to_the_same_subgraph() {
     );
 }
 
+#[test]
+fn greedy_shares_one_entities_field_across_places() {
+    // `u` and `v` are both `U` objects in `a`'s response and both want `y`
+    // from `b`: one `_entities` field looks up the entities of both places.
+    // `w` wants `z` from `b`, which is a different ask, so it has a field of
+    // its own.
+    let planner = planner!(
+        config = greedy_config(),
+        a: r#"
+          type Query {
+            t: T
+          }
+
+          type T {
+            u: U
+            v: U
+            w: U
+          }
+
+          type U @key(fields: "id") {
+            id: ID!
+          }
+        "#,
+        b: r#"
+          type U @key(fields: "id") {
+            id: ID!
+            y: Int
+            z: Int
+          }
+        "#,
+    );
+    let plan = assert_plan!(
+        &planner,
+        r#"
+          {
+            t {
+              u {
+                y
+              }
+              v {
+                y
+              }
+              w {
+                z
+              }
+            }
+          }
+        "#,
+        @r###"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "a") {
+          {
+            t {
+              u {
+                __typename
+                id
+              }
+              v {
+                __typename
+                id
+              }
+              w {
+                __typename
+                id
+              }
+            }
+          }
+        },
+        EntityBatch(service: "b") {
+          _entities_0(path: "t.w") {
+            {
+              ... on U {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on U {
+                z
+              }
+            }
+          },
+          _entities_1(path: "t.v") {
+            {
+              ... on U {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on U {
+                y
+              }
+            }
+          },
+          _entities_1(path: "t.u") {
+            {
+              ... on U {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on U {
+                y
+              }
+            }
+          },
+        },
+      },
+    }
+    "###
+    );
+    let Some(apollo_federation::query_plan::TopLevelPlanNode::Sequence(sequence)) = &plan.node
+    else {
+        panic!("expected a sequence");
+    };
+    let apollo_federation::query_plan::PlanNode::EntityBatch(batch) = &sequence.nodes[1] else {
+        panic!("expected an entity batch");
+    };
+    insta::assert_snapshot!(batch.operation_document.as_serialized(), @"query($representations_0: [_Any!]!, $representations_1: [_Any!]!) { _entities_0: _entities(representations: $representations_0) { ... on U { z } } _entities_1: _entities(representations: $representations_1) { ... on U { y } } }");
+}
+
 /// `a` returns `t`; `b` returns `t.u`; `c` resolves `T.z` and `U.y`. The
 /// fetch of `z` from `c` can run with `b`'s fetch or after it, beside the
 /// fetch of `u.y` from `c`.
