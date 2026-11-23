@@ -76,6 +76,14 @@ impl From<&'_ next::EntityBatchNode> for plan::PlanNode {
                     representations_variable: part.representations_variable.to_string(),
                     path: crate::json_ext::Path(vec(&part.path)),
                     fetch,
+                    conditions: part
+                        .conditions
+                        .iter()
+                        .map(|condition| plan::EntityBatchCondition {
+                            variable: condition.variable.to_string(),
+                            value: condition.value,
+                        })
+                        .collect(),
                 }
             })
             .collect();

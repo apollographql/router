@@ -417,6 +417,130 @@ fn greedy_shares_one_entities_field_across_places() {
     insta::assert_snapshot!(batch.operation_document.as_serialized(), @"query($representations_0: [_Any!]!, $representations_1: [_Any!]!) { _entities_0: _entities(representations: $representations_0) { ... on U { z } } _entities_1: _entities(representations: $representations_1) { ... on U { y } } }");
 }
 
+#[test]
+fn greedy_batches_conditioned_entity_fetches() {
+    // `v` is under an `@include` and `w` under a `@skip`, so their fetches
+    // from `b` are gated on those conditions. They are batched with `u`'s
+    // fetch anyway, each part carrying its conditions, and `v` still shares
+    // `u`'s `_entities` field.
+    let planner = planner!(
+        config = greedy_config(),
+        a: r#"
+          type Query {
+            t: T
+          }
+
+          type T {
+            u: U
+            v: U
+            w: U
+          }
+
+          type U @key(fields: "id") {
+            id: ID!
+          }
+        "#,
+        b: r#"
+          type U @key(fields: "id") {
+            id: ID!
+            y: Int
+            z: Int
+          }
+        "#,
+    );
+    let plan = assert_plan!(
+        &planner,
+        r#"
+          query($withV: Boolean!, $skipW: Boolean!) {
+            t {
+              u {
+                y
+              }
+              v @include(if: $withV) {
+                y
+              }
+              w @skip(if: $skipW) {
+                z
+              }
+            }
+          }
+        "#,
+        @r###"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "a") {
+          {
+            t {
+              u {
+                __typename
+                id
+              }
+              v @include(if: $withV) {
+                __typename
+                id
+              }
+              w @skip(if: $skipW) {
+                __typename
+                id
+              }
+            }
+          }
+        },
+        EntityBatch(service: "b") {
+          _entities_0(path: "t.w", if: !$skipW) {
+            {
+              ... on U {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on U {
+                z
+              }
+            }
+          },
+          _entities_1(path: "t.v", if: $withV) {
+            {
+              ... on U {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on U {
+                y
+              }
+            }
+          },
+          _entities_1(path: "t.u") {
+            {
+              ... on U {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on U {
+                y
+              }
+            }
+          },
+        },
+      },
+    }
+    "###
+    );
+    let Some(apollo_federation::query_plan::TopLevelPlanNode::Sequence(sequence)) = &plan.node
+    else {
+        panic!("expected a sequence");
+    };
+    let apollo_federation::query_plan::PlanNode::EntityBatch(batch) = &sequence.nodes[1] else {
+        panic!("expected an entity batch");
+    };
+    insta::assert_snapshot!(batch.operation_document.as_serialized(), @"query($representations_0: [_Any!]!, $representations_1: [_Any!]!) { _entities_0: _entities(representations: $representations_0) { ... on U { z } } _entities_1: _entities(representations: $representations_1) { ... on U { y } } }");
+}
+
 /// `a` returns `t`; `b` returns `t.u`; `c` resolves `T.z` and `U.y`. The
 /// fetch of `z` from `c` can run with `b`'s fetch or after it, beside the
 /// fetch of `u.y` from `c`.

@@ -66,6 +66,7 @@ impl EntityBatchNode {
                 representations_variable: _,
                 path,
                 fetch,
+                conditions,
             } = part;
             state.write(format_args!("{alias}(path: \""))?;
             for (i, element) in path.iter().enumerate() {
@@ -77,6 +78,10 @@ impl EntityBatchNode {
             state.write("\"")?;
             if let Some(id) = fetch.id {
                 state.write(format_args!(", id: {id:?}"))?;
+            }
+            for condition in conditions {
+                let not = if condition.value { "" } else { "!" };
+                state.write(format_args!(", if: {not}${}", condition.variable))?;
             }
             state.write(") {")?;
             state.indent()?;

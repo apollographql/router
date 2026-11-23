@@ -12,6 +12,10 @@
 //! rewrites) share that field, whether they are at the same place or at
 //! different ones, so an entity at several places is looked up once. Their
 //! parts have the same alias and variable.
+//!
+//! A fetch gated on `@skip`/`@include` conditions is batched too: its part
+//! carries the conditions, and sends no representations when they do not
+//! hold.
 
 use std::sync::Arc;
 
@@ -22,8 +26,10 @@ use apollo_compiler::collections::IndexMap;
 use apollo_compiler::executable;
 use apollo_compiler::validation::Valid;
 
+use super::EntityBatchCondition;
 use super::EntityBatchNode;
 use super::EntityBatchPart;
+use super::FetchDataPathElement;
 use super::FetchNode;
 use super::ParallelNode;
 use super::PlanNode;
@@ -80,8 +86,31 @@ pub(crate) fn batch_entity_fetches(
     Ok(())
 }
 
-/// The fetch of a `Flatten(Fetch)` node that can be part of a batch.
-fn batchable(node: &PlanNode) -> Option<&FetchNode> {
+/// A `Flatten(Fetch)` node that can be part of a batch, possibly gated on
+/// `@skip`/`@include` conditions.
+struct Batchable<'a> {
+    conditions: Vec<EntityBatchCondition>,
+    path: &'a [FetchDataPathElement],
+    fetch: &'a FetchNode,
+}
+
+/// The batchable fetch of `node`: a `Flatten(Fetch)`, inside any number of
+/// `Condition` nodes with one clause each.
+fn batchable(node: &PlanNode) -> Option<Batchable<'_>> {
+    let mut conditions = Vec::new();
+    let mut node = node;
+    while let PlanNode::Condition(condition) = node {
+        let (clause, value) = match (&condition.if_clause, &condition.else_clause) {
+            (Some(clause), None) => (clause, true),
+            (None, Some(clause)) => (clause, false),
+            _ => return None,
+        };
+        conditions.push(EntityBatchCondition {
+            variable: condition.condition_variable.clone(),
+            value,
+        });
+        node = clause;
+    }
     let PlanNode::Flatten(flatten) = node else {
         return None;
     };
@@ -105,7 +134,11 @@ fn batchable(node: &PlanNode) -> Option<&FetchNode> {
             operation.selection_set.selections.as_slice(),
             [executable::Selection::Field(field)] if field.name == ENTITIES && field.alias.is_none()
         );
-    only_entities.then_some(fetch)
+    only_entities.then_some(Batchable {
+        conditions,
+        path: &flatten.path,
+        fetch,
+    })
 }
 
 fn batch_siblings(
@@ -114,9 +147,9 @@ fn batch_siblings(
 ) -> Result<(), FederationError> {
     let mut by_subgraph: IndexMap<Arc<str>, Vec<usize>> = Default::default();
     for (index, node) in nodes.iter().enumerate() {
-        if let Some(fetch) = batchable(node) {
+        if let Some(member) = batchable(node) {
             by_subgraph
-                .entry(fetch.subgraph_name.clone())
+                .entry(member.fetch.subgraph_name.clone())
                 .or_default()
                 .push(index);
         }
@@ -129,7 +162,11 @@ fn batch_siblings(
         let schema = subgraph_schemas.get(&subgraph).ok_or_else(|| {
             FederationError::internal(format!("no schema for subgraph {subgraph}"))
         })?;
-        let batch = build_batch(subgraph, members.iter().map(|i| &nodes[*i]), schema)?;
+        let batch = build_batch(
+            subgraph,
+            members.iter().filter_map(|index| batchable(&nodes[*index])),
+            schema,
+        )?;
         replaced.insert(members[0], Some(PlanNode::EntityBatch(Box::new(batch))));
         for member in &members[1..] {
             replaced.insert(*member, None);
@@ -151,7 +188,7 @@ fn batch_siblings(
 
 fn build_batch<'a>(
     subgraph: Arc<str>,
-    members: impl Iterator<Item = &'a PlanNode>,
+    members: impl Iterator<Item = Batchable<'a>>,
     schema: &ValidFederationSchema,
 ) -> Result<EntityBatchNode, FederationError> {
     let mut parts = Vec::new();
@@ -162,13 +199,12 @@ fn build_batch<'a>(
     // The distinct asks so far: one `_entities` field each.
     let mut asks: Vec<(Node<executable::Field>, &FetchNode, Name, Name)> = Vec::new();
 
-    for node in members {
-        let PlanNode::Flatten(flatten) = node else {
-            unreachable!("only batchable nodes are batched");
-        };
-        let PlanNode::Fetch(fetch) = flatten.node.as_ref() else {
-            unreachable!("only batchable nodes are batched");
-        };
+    for Batchable {
+        conditions,
+        path,
+        fetch,
+    } in members
+    {
         let parsed = fetch
             .operation_document
             .as_parsed()
@@ -198,7 +234,7 @@ fn build_batch<'a>(
                 let variable = Name::new(&format!("{REPRESENTATIONS}_{index}"))?;
                 asks.push((
                     source_field.clone(),
-                    fetch.as_ref(),
+                    fetch,
                     alias.clone(),
                     variable.clone(),
                 ));
@@ -256,8 +292,9 @@ fn build_batch<'a>(
         parts.push(EntityBatchPart {
             alias,
             representations_variable,
-            path: flatten.path.clone(),
-            fetch: fetch.clone(),
+            path: path.to_vec(),
+            fetch: Box::new(fetch.clone()),
+            conditions,
         });
     }
 

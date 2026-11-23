@@ -159,6 +159,18 @@ pub(crate) struct EntityBatchPart {
     /// The fetch the part stands for. Its `requires`, rewrites and `id`
     /// apply to the part; its operation is not sent.
     pub(crate) fetch: fetch::FetchNode,
+    /// The `@skip`/`@include` conditions the fetch runs under. A part whose
+    /// conditions do not all hold sends no representations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) conditions: Vec<EntityBatchCondition>,
+}
+
+/// A part runs only when the client variable `variable` is `value`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EntityBatchCondition {
+    pub(crate) variable: String,
+    pub(crate) value: bool,
 }
 
 impl PlanNode {

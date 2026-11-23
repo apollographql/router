@@ -8,7 +8,8 @@
 //! fetch, so it gets the same subgraph pipeline, plugins and telemetry. The
 //! response is then split by alias and, for a shared alias, by part, and each
 //! part's share is merged into the response by the part's own fetch, exactly
-//! as if it had been the response to that fetch.
+//! as if it had been the response to that fetch. A part whose `@skip` or
+//! `@include` conditions do not hold sends nothing and gets nothing.
 
 use indexmap::IndexMap;
 use indexmap::IndexSet;
@@ -81,6 +82,19 @@ impl EntityBatchNode {
         for part in &self.parts {
             let entities = shared.entry(part.alias.as_str()).or_default();
             entities.variable = part.representations_variable.clone();
+            // A part whose conditions do not hold is skipped, as its fetch
+            // would have been. Its field is still in the operation.
+            let runs = part.conditions.iter().all(|condition| {
+                let value = parameters
+                    .query
+                    .variable_value(condition.variable.as_str(), &body.variables)
+                    .unwrap_or(&Value::Bool(true));
+                value == &Value::Bool(condition.value)
+            });
+            if !runs {
+                sent.push(None);
+                continue;
+            }
             let part_dir = current_dir.join(part.path.remove_empty_key_root());
             let part_variables = Variables::new(
                 &part.fetch.requires,

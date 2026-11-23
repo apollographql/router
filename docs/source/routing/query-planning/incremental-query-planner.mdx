@@ -193,6 +193,8 @@ query (
 
 Each part of the batch is one of the fetches it replaces, and the router merges each part's entities and errors into the response as it would for the separate fetch. Parts that ask the same of the same kind of entity, with the same selection, `@key` and `@requires` fields, share one `_entities` field. For example, if `product.seller` and `product.reviews.author` are both `User` objects that want `name` from the same subgraph, the batch has one `_entities` field for both places. The router sends one list of representations with each distinct entity once, and puts the entities it gets back at every place they came from. A subgraph that receives a batch must accept several aliased `_entities` fields in one operation, which every Federation-compatible subgraph library does.
 
+A fetch that only runs under an `@skip` or `@include` condition can be part of a batch too. When its condition doesn't hold, the router sends no representations for that part, as it would have skipped the separate fetch.
+
 The response cache does not cache entity batches: requests to a subgraph that are sent as a batch reach the subgraph on every request.
 
 ```yaml title="router.yaml"

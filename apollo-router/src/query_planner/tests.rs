@@ -3264,6 +3264,124 @@ async fn shared_entities_field_gives_the_same_response_as_separate_fetches() {
     }
 }
 
+/// `v.y` is under an `@include` and `w.z` under a `@skip`, so the fetches of
+/// those fields from `b` are gated on those conditions. The greedy strategy
+/// batches them with `u`'s fetch anyway, and a part whose conditions do not
+/// hold sends no representations. `a` ignores the conditions and always
+/// returns the keys of `v` and `w`, and `b` has neither `u2` nor `w2`, so a
+/// part that sent them when its field is not included would add an error
+/// the BULB strategy does not have.
+#[tokio::test]
+async fn conditioned_batch_parts_give_the_same_response_as_separate_fetches() {
+    let schema = supergraph_schema(
+        r#"
+        enum join__Graph {
+            A @join__graph(name: "a", url: "http://localhost/a")
+            B @join__graph(name: "b", url: "http://localhost/b")
+        }
+
+        type Query @join__type(graph: A) @join__type(graph: B) {
+            ts: [T!]! @join__field(graph: A)
+        }
+
+        type T @join__type(graph: A) {
+            id: ID!
+            u: U
+            v: U
+            w: U
+        }
+
+        type U @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+            id: ID!
+            y: Int @join__field(graph: B)
+            z: Int @join__field(graph: B)
+        }
+        "#,
+    );
+    let query = "query($withV: Boolean!, $skipW: Boolean!) { ts { id u { id y } v { id y @include(if: $withV) } w { id z @skip(if: $skipW) } } }";
+
+    async fn run(
+        schema: &str,
+        query: &str,
+        strategy: &str,
+        with_v: bool,
+        skip_w: bool,
+    ) -> (serde_json::Value, HashMap<String, u64>) {
+        let u = |id: &str| json!({ "__typename": "U", "id": id });
+        let a_data = json!({ "ts": [
+            { "id": "1", "u": u("u1"), "v": u("u2"), "w": u("w2") },
+        ] });
+        let config = serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "supergraph": {
+                "query_planning": {
+                    "incremental_planner": { "enabled": true, "strategy": strategy },
+                },
+            },
+            "experimental_mock_subgraphs": {
+                "a": { "query": {} },
+                "b": { "entities": [{ "__typename": "U", "id": "u1", "y": 100 }] },
+            },
+        });
+        let service = TestHarness::builder()
+            .configuration_json(config)
+            .unwrap()
+            .schema(schema)
+            .subgraph_hook(move |name, service| {
+                if name != "a" {
+                    return service;
+                }
+                let a_data = a_data.clone();
+                service
+                    .map_response(move |mut response: subgraph::Response| {
+                        let body = response.response.body_mut();
+                        body.data = Some(a_data.clone());
+                        body.errors.clear();
+                        response
+                    })
+                    .boxed_clone()
+            })
+            .build_supergraph()
+            .await
+            .unwrap();
+        let request = supergraph::Request::fake_builder()
+            .context(Context::new())
+            .query(query)
+            .variables(
+                serde_json_bytes::json! {{ "withV": with_v, "skipW": skip_w }}
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .build()
+            .unwrap();
+        let mut stream = service.oneshot(request).await.unwrap();
+        let response = stream.next_response().await.unwrap();
+        let subgraph_calls = stream
+            .context
+            .get("apollo::experimental_mock_subgraphs::subgraph_call_count")
+            .unwrap()
+            .unwrap_or_default();
+        (serde_json::to_value(&response).unwrap(), subgraph_calls)
+    }
+
+    for (with_v, skip_w) in [(true, false), (false, false), (true, true), (false, true)] {
+        let case = format!("withV: {with_v}, skipW: {skip_w}");
+        let (separate, separate_calls) = run(&schema, query, "bulb", with_v, skip_w).await;
+        let (batched, batched_calls) = run(&schema, query, "greedy", with_v, skip_w).await;
+        assert_eq!(batched, separate, "{case}");
+        assert_eq!(separate["data"]["ts"][0]["u"]["y"], 100, "{case}");
+        // `b` is asked for `u2` and `w2`, and errors, only when their fields
+        // are included.
+        let errors = separate["errors"].as_array().map_or(0, Vec::len);
+        assert_eq!(errors, usize::from(with_v) + usize::from(!skip_w), "{case}");
+        // `u`, and `v` and `w` when they run, are one fetch each for BULB.
+        let places = 1 + u64::from(with_v) + u64::from(!skip_w);
+        assert_eq!(separate_calls.get("b"), Some(&places), "{case}");
+        assert_eq!(batched_calls.get("b"), Some(&1), "{case}");
+    }
+}
+
 /// `b` returns `ts.u`; `c` resolves `T.z` and `U.y`. The fetch of `z` can run
 /// beside `b`'s fetch or after it, beside the fetch of `u.y`: only
 /// `merge: slack` moves it there and batches the two fetches to `c`.

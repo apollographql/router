@@ -136,16 +136,28 @@ pub struct EntityBatchNode {
 
 impl EntityBatchNode {
     /// The plan the batch stands for: its parts' fetches, flattened at their
-    /// paths, run in parallel.
+    /// paths and gated on their conditions, run in parallel.
     pub fn unbatched(&self) -> PlanNode {
         PlanNode::Parallel(ParallelNode {
             nodes: self
                 .parts
                 .iter()
                 .map(|part| {
-                    PlanNode::Flatten(FlattenNode {
+                    let node = PlanNode::Flatten(FlattenNode {
                         path: part.path.clone(),
                         node: Box::new(PlanNode::Fetch(part.fetch.clone())),
+                    });
+                    part.conditions.iter().rev().fold(node, |node, condition| {
+                        let (if_clause, else_clause) = if condition.value {
+                            (Some(Box::new(node)), None)
+                        } else {
+                            (None, Some(Box::new(node)))
+                        };
+                        PlanNode::Condition(Box::new(ConditionNode {
+                            condition_variable: condition.variable.clone(),
+                            if_clause,
+                            else_clause,
+                        }))
                     })
                 })
                 .collect(),
@@ -166,6 +178,19 @@ pub struct EntityBatchPart {
     /// The fetch the part stands for, as it would be sent on its own. Its
     /// `requires`, rewrites and `id` apply to the part.
     pub fetch: Box<FetchNode>,
+    /// The `@skip`/`@include` conditions the fetch runs under, outermost
+    /// first. A part whose conditions do not all hold sends no
+    /// representations, as its fetch would not have been sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<EntityBatchCondition>,
+}
+
+/// A part runs only when the client variable `variable` is `value`: `true`
+/// for an `@include`, `false` for a `@skip`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntityBatchCondition {
+    pub variable: Name,
+    pub value: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
