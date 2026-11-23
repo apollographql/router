@@ -1116,9 +1116,14 @@ impl QueryGraph {
 
         ty.directives()
             .get_all(&key_directive_definition.name)
+            // A key with `resolvable: false` cannot be used to re-enter the
+            // subgraph through `_entities`.
             .filter_map(|key| {
-                key.specified_argument_by_name("fields")
-                    .and_then(|arg| arg.as_str())
+                let args = metadata
+                    .federation_spec_definition()
+                    .key_directive_arguments(key)
+                    .ok()?;
+                args.resolvable.then_some(args.fields)
             })
             .map(|value| parse_field_set(schema, ty.name().clone(), value, true))
             .find_ok(|selection| {

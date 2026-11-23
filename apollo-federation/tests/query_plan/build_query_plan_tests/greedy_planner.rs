@@ -918,3 +918,124 @@ fn greedy_asap_runs_every_fetch_at_its_first_step() {
     "###
     );
 }
+
+#[test]
+fn greedy_reenters_a_subgraph_through_a_resolvable_key() {
+    // `b` has several keys on `A`, but only `id compositeId { two three }` is
+    // resolvable. Fetching `nameInB` goes back to `b` after `a` provided
+    // `name`, and must send that key, not `compositeId { one two }`, which `b`
+    // cannot resolve entities from.
+    let planner = planner!(
+        config = greedy_config(),
+        a: r#"
+          type A @key(fields: "id")
+            @key(fields: "compositeId { one two }", resolvable: false)
+          {
+            id: ID!
+            compositeId: CompositeID!
+            name: String!
+          }
+
+          type CompositeID @shareable {
+            one: ID!
+            two: ID!
+            three: ID!
+          }
+        "#,
+        b: r#"
+          type Query {
+            b: B
+          }
+
+          type B @key(fields: "id") {
+            id: ID!
+            a: [A!]!
+          }
+
+          type A
+            @key(fields: "compositeId { one two }", resolvable: false)
+            @key(fields: "id compositeId { two three }")
+            @key(fields: "id", resolvable: false)
+          {
+            id: ID!
+            compositeId: CompositeID!
+            name: String! @external
+            nameInB: String! @requires(fields: "name")
+          }
+
+          type CompositeID @shareable {
+            one: ID!
+            two: ID!
+            three: ID!
+          }
+        "#,
+    );
+    assert_plan!(
+        &planner,
+        r#"
+          {
+            b {
+              a {
+                name
+                nameInB
+              }
+            }
+          }
+        "#,
+        @r###"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "b") {
+          {
+            b {
+              a {
+                __typename
+                id
+                compositeId {
+                  two
+                  three
+                }
+              }
+            }
+          }
+        },
+        Flatten(path: "b.a.@") {
+          Fetch(service: "a") {
+            {
+              ... on A {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on A {
+                name
+              }
+            }
+          },
+        },
+        Flatten(path: "b.a.@") {
+          Fetch(service: "b") {
+            {
+              ... on A {
+                __typename
+                id
+                compositeId {
+                  two
+                  three
+                }
+                name
+              }
+            } =>
+            {
+              ... on A {
+                nameInB
+              }
+            }
+          },
+        },
+      },
+    }
+    "###
+    );
+}
