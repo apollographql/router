@@ -1039,3 +1039,106 @@ fn greedy_reenters_a_subgraph_through_a_resolvable_key() {
     "###
     );
 }
+
+#[test]
+fn greedy_does_not_refetch_a_parent_for_a_union_member_the_subgraph_lacks() {
+    // `a` and `b` both resolve `Container.wrapper`, whose union lacks
+    // `OnlyB` in `a`. `rootA` is in `a` and `a` can resolve `wrapper`, so
+    // `... on OnlyB` matches nothing in `a`'s data: `wrapper` is not
+    // fetched again from `b`, which would overwrite `a`'s actions.
+    //
+    // The plan does not include `OnlyB.b`, which `check_plan` does not
+    // accept, hence `validate_correctness = false`.
+    let planner = planner!(
+        config = greedy_config(),
+        a: r#"
+          type Query {
+            rootA: Container
+          }
+
+          type Container @key(fields: "id") {
+            id: ID!
+            wrapper: Wrapper @shareable
+          }
+
+          type Wrapper @shareable {
+            actions: [Action!]!
+          }
+
+          union Action = Common | OnlyA
+
+          type Common @shareable {
+            label: String
+          }
+
+          type OnlyA {
+            a: String
+          }
+        "#,
+        b: r#"
+          type Container @key(fields: "id") {
+            id: ID!
+            wrapper: Wrapper @shareable
+          }
+
+          type Wrapper @shareable {
+            actions: [Action!]!
+          }
+
+          union Action = Common | OnlyB
+
+          type Common @shareable {
+            label: String
+          }
+
+          type OnlyB {
+            b: String
+          }
+        "#,
+    );
+    assert_plan!(
+        validate_correctness = false,
+        &planner,
+        r#"
+          {
+            rootA {
+              wrapper {
+                actions {
+                  __typename
+                  ... on Common {
+                    label
+                  }
+                  ... on OnlyA {
+                    a
+                  }
+                  ... on OnlyB {
+                    b
+                  }
+                }
+              }
+            }
+          }
+        "#,
+        @r###"
+    QueryPlan {
+      Fetch(service: "a") {
+        {
+          rootA {
+            wrapper {
+              actions {
+                __typename
+                ... on Common {
+                  label
+                }
+                ... on OnlyA {
+                  a
+                }
+              }
+            }
+          }
+        }
+      },
+    }
+    "###
+    );
+}
