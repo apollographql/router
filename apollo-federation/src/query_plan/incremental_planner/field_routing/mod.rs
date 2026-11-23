@@ -44,6 +44,7 @@ use super::bulb_search::AdvanceResult;
 use super::bulb_search::BulbSearchSpace;
 use super::shared_path::SharedPath;
 use crate::error::FederationError;
+use crate::error::SingleFederationError;
 use crate::operation::Field;
 use crate::operation::InlineFragment;
 use crate::operation::Selection;
@@ -341,7 +342,14 @@ impl FieldRoutingSearchSpace {
     /// failing its commit is often avoidable only by routing an ancestor
     /// condition differently, and no BULB decision frame exists between
     /// forced commits to recover through.
-    fn fast_forward(&self, state: &mut PlanState) -> Result<(), FederationError> {
+    ///
+    /// `check_for_cancellation` runs before every step: a forced chain can
+    /// be long, and no decision is made until it ends.
+    fn fast_forward(
+        &self,
+        state: &mut PlanState,
+        check_for_cancellation: &dyn Fn() -> Result<(), SingleFederationError>,
+    ) -> Result<(), FederationError> {
         let mut trail = ForcedTrail::default();
         // Lift-scan cursor: stack entries above it were already inspected
         // this call and found unliftable, and an entry's routing options are
@@ -351,6 +359,7 @@ impl FieldRoutingSearchSpace {
         // rewind the stack.
         let mut lift_scan_floor = usize::MAX;
         while let Some(top) = state.pending.last() {
+            check_for_cancellation()?;
             if !trail.doomed.is_empty() && trail.doomed.contains(&pending_site(top)) {
                 self.recover_doomed(state, &mut trail);
                 lift_scan_floor = usize::MAX;
@@ -621,6 +630,35 @@ fn pending_site(pending: &PendingSelection) -> PendingSite {
     }
 }
 
+impl FieldRoutingSearchSpace {
+    /// [`BulbSearchSpace::advance`], running `check_for_cancellation` before
+    /// every forced commit. Fails only when planning is cancelled.
+    pub(super) fn advance_checked(
+        &self,
+        candidate: &mut PlanState,
+        check_for_cancellation: &dyn Fn() -> Result<(), SingleFederationError>,
+    ) -> Result<AdvanceResult<Arc<PendingSelection>>, SingleFederationError> {
+        match self.fast_forward(candidate, check_for_cancellation) {
+            Ok(()) => {}
+            Err(FederationError::SingleFederationError(
+                SingleFederationError::PlanningCancelled,
+            )) => return Err(SingleFederationError::PlanningCancelled),
+            Err(e) => {
+                debug!(error = %e, "fast_forward error, completing candidate early");
+                // Count every unplanned selection as dropped so cost() keeps
+                // this failed candidate below any genuinely complete plan.
+                candidate.dropped_fields += candidate.pending.len().max(1);
+                while candidate.pop_pending().is_some() {}
+                return Ok(AdvanceResult::Complete);
+            }
+        }
+        Ok(match candidate.pending.last().cloned() {
+            Some(decision) => AdvanceResult::Decision(decision),
+            None => AdvanceResult::Complete,
+        })
+    }
+}
+
 impl BulbSearchSpace for FieldRoutingSearchSpace {
     type Candidate = PlanState;
     /// `Arc` so advance() hands out the stack top in O(1).
@@ -631,18 +669,9 @@ impl BulbSearchSpace for FieldRoutingSearchSpace {
     /// Advance past all single-option fields (fast-forward) in place.
     /// Returns the first multi-option decision point, or Complete.
     fn advance(&self, candidate: &mut PlanState) -> AdvanceResult<Arc<PendingSelection>> {
-        if let Err(e) = self.fast_forward(candidate) {
-            debug!(error = %e, "fast_forward error, completing candidate early");
-            // Count every unplanned selection as dropped so cost() keeps
-            // this failed candidate below any genuinely complete plan.
-            candidate.dropped_fields += candidate.pending.len().max(1);
-            while candidate.pop_pending().is_some() {}
-            return AdvanceResult::Complete;
-        }
-        match candidate.pending.last().cloned() {
-            Some(decision) => AdvanceResult::Decision(decision),
-            None => AdvanceResult::Complete,
-        }
+        // BULB checks for cancellation between expansions, not within one.
+        self.advance_checked(candidate, &|| Ok(()))
+            .unwrap_or(AdvanceResult::Complete)
     }
 
     /// Enumerate routing options for a decision.

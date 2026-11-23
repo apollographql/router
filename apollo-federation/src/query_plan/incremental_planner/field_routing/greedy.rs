@@ -41,9 +41,9 @@ const UNREACHABLE: usize = usize::MAX / 4;
 /// step more than the slowest of the key and `@requires` fields that fetch
 /// needs, taking the cheapest subgraph and key that can supply it.
 ///
-/// This only depends on the query graph, so it is computed once per node and
-/// shared by every operation the planner plans. It ranks options, it never
-/// rules any out.
+/// This depends on the query graph and the operation's override conditions
+/// (see `field_edges`), so it is computed once per node and operation and
+/// cached in `PlannerCaches`. It ranks options, it never rules any out.
 #[derive(Debug, Default)]
 pub(crate) struct RouteCosts {
     cost: HashMap<Name, usize>,
@@ -258,7 +258,7 @@ impl FieldRoutingSearchSpace {
     ) -> Result<bool, FederationError> {
         loop {
             check_for_cancellation()?;
-            let decision = match self.advance(state) {
+            let decision = match self.advance_checked(state, check_for_cancellation)? {
                 AdvanceResult::Complete => return Ok(self.is_complete(state)),
                 AdvanceResult::Decision(decision) => decision,
             };

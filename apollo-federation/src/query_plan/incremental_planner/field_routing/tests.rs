@@ -1374,7 +1374,9 @@ fn cyclic_commit_failure_does_not_doom_context_free_sibling() {
     state.pending = vec![Arc::new(ok_pending), Arc::new(cyclic_pending)];
     let groups_before = state.graph.node_count();
 
-    space.fast_forward(&mut state).expect("fast forward runs");
+    space
+        .fast_forward(&mut state, &|| Ok(()))
+        .expect("fast forward runs");
 
     assert_eq!(state.dropped_fields, 1, "only the cycling pending drops");
     assert!(state.pending.is_empty());
@@ -1383,6 +1385,50 @@ fn cyclic_commit_failure_does_not_doom_context_free_sibling() {
         groups_before + 1,
         "the sibling's key hop adds a b group",
     );
+}
+
+/// A forced chain makes no decisions, so the greedy driver's check between
+/// decisions never runs inside it: `fast_forward` checks before every
+/// commit, and stops at the first check that reports cancellation.
+#[test]
+fn fast_forward_checks_for_cancellation_between_forced_commits() {
+    let space = search_space();
+    let forced_chain = |state: &mut PlanState, b| {
+        state.pending = (0..4)
+            .map(|_| Arc::new(t_pending(&space, "y", b, None)))
+            .collect();
+    };
+
+    let (mut state, _, b) = cyclic_fixture();
+    forced_chain(&mut state, b);
+    let checks = std::cell::Cell::new(0);
+    space
+        .fast_forward(&mut state, &|| {
+            checks.set(checks.get() + 1);
+            Ok(())
+        })
+        .expect("fast forward runs");
+    assert!(state.pending.is_empty());
+    assert_eq!(checks.get(), 4, "one check per forced commit");
+
+    let (mut state, _, b) = cyclic_fixture();
+    forced_chain(&mut state, b);
+    let checks = std::cell::Cell::new(0);
+    let result = space.fast_forward(&mut state, &|| {
+        checks.set(checks.get() + 1);
+        if checks.get() == 3 {
+            Err(SingleFederationError::PlanningCancelled)
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(
+        result,
+        Err(FederationError::SingleFederationError(
+            SingleFederationError::PlanningCancelled
+        ))
+    ));
+    assert_eq!(state.pending.len(), 2, "stops before the third commit");
 }
 
 /// A second pending identical to one whose options were all exhausted
@@ -1397,7 +1443,9 @@ fn exhausted_site_fails_fast_for_identical_sibling() {
         Arc::new(t_pending(&space, "z", b, Some(a))),
     ];
 
-    space.fast_forward(&mut state).expect("fast forward runs");
+    space
+        .fast_forward(&mut state, &|| Ok(()))
+        .expect("fast forward runs");
 
     assert_eq!(state.dropped_fields, 2);
     assert_eq!(
@@ -1435,7 +1483,9 @@ fn exhausted_alternatives_redrive_counts_one_drop() {
     );
 
     state.pending = vec![Arc::new(pending)];
-    space.fast_forward(&mut state).expect("fast forward runs");
+    space
+        .fast_forward(&mut state, &|| Ok(()))
+        .expect("fast forward runs");
 
     assert!(
         state.forced_backtracks > 0,
