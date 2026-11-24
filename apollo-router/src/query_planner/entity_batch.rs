@@ -97,15 +97,15 @@ impl EntityBatchNode {
             }
             let part_dir = current_dir.join(part.path.remove_empty_key_root());
             let part_variables = Variables::new(
-                &part.fetch.requires,
+                part.fetch.kind.requires(),
                 &[],
                 parent_value,
                 &part_dir,
                 parameters.supergraph_request,
                 parameters.query,
                 parameters.schema.as_ref(),
-                &part.fetch.input_rewrites,
-                &part.fetch.context_rewrites,
+                part.fetch.kind.input_rewrites(),
+                part.fetch.kind.context_rewrites(),
             );
             sent.push(part_variables.map(|mut part_variables| {
                 let representations = match part_variables.variables.remove(REPRESENTATIONS) {

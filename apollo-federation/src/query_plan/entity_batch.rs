@@ -55,8 +55,7 @@ pub(crate) fn batch_entity_fetches(
     subgraph_schemas: &IndexMap<Arc<str>, ValidFederationSchema>,
 ) -> Result<(), FederationError> {
     match node {
-        PlanNode::Fetch(_) | PlanNode::EntityBatch(_) => {}
-        PlanNode::Flatten(flatten) => batch_entity_fetches(&mut flatten.node, subgraph_schemas)?,
+        PlanNode::Fetch(_) | PlanNode::Flatten(_) | PlanNode::EntityBatch(_) => {}
         PlanNode::Sequence(sequence) => {
             for child in &mut sequence.nodes {
                 batch_entity_fetches(child, subgraph_schemas)?;
@@ -122,14 +121,14 @@ fn batchable(node: &PlanNode) -> Option<Batchable<'_>> {
     let PlanNode::Flatten(flatten) = node else {
         return None;
     };
-    let PlanNode::Fetch(fetch) = flatten.node.as_ref() else {
-        return None;
-    };
+    // Only a fetch at one path stands on its own as a part.
+    let (path, fetch) = flatten.single()?;
     // `@fromContext` fetches already alias their `_entities` field, and
     // connectors are not GraphQL requests.
     let eligible = fetch.protocol.is_graphql()
-        && !fetch.requires.is_empty()
-        && fetch.context_rewrites.is_empty()
+        && fetch.kind.entity_selection().is_some_and(|selection| {
+            !selection.requires.is_empty() && selection.context_rewrites.is_empty()
+        })
         && fetch.operation_kind == executable::OperationType::Query;
     if !eligible {
         return None;
@@ -143,7 +142,7 @@ fn batchable(node: &PlanNode) -> Option<Batchable<'_>> {
         );
     only_entities.then_some(Batchable {
         conditions,
-        path: &flatten.path,
+        path,
         fetch,
     })
 }
@@ -238,8 +237,7 @@ fn build_batch<'a>(
         let shared = asks.iter().find(|(field, fragments, other, _, _)| {
             field == source_field
                 && *fragments == &parsed.fragments
-                && other.requires == fetch.requires
-                && other.input_rewrites == fetch.input_rewrites
+                && other.kind == fetch.kind
                 && other.output_rewrites == fetch.output_rewrites
         });
         let (alias, representations_variable) = match shared {

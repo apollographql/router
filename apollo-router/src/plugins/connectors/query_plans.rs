@@ -85,7 +85,11 @@ pub(crate) fn replace_connector_service_names(
                 }
             }
             PlanNode::Flatten(flatten) => {
-                recurse(&mut flatten.node, replacements);
+                for member in &mut flatten.members {
+                    if let Some(service_name) = replacements.get(&member.fetch.service_name) {
+                        member.fetch.service_name = service_name.clone().into();
+                    }
+                }
             }
             PlanNode::EntityBatch(batch) => {
                 for node in std::iter::once(&mut batch.fetch)
