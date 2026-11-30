@@ -945,6 +945,8 @@ pub enum SingleFederationError {
     #[error("{message}")]
     KeyResolvableInSourceSchema { message: String },
     #[error("{message}")]
+    SupergraphSpecLinkedInSubgraph { message: String },
+    #[error("{message}")]
     ContextInSourceSchemaUnsupported { message: String },
     #[error("{message}")]
     InternalInvalidUsage { message: String },
@@ -1237,6 +1239,9 @@ impl SingleFederationError {
             }
             SingleFederationError::KeyResolvableInSourceSchema { .. } => {
                 ErrorCode::KeyResolvableInSourceSchema
+            }
+            SingleFederationError::SupergraphSpecLinkedInSubgraph { .. } => {
+                ErrorCode::SupergraphSpecLinkedInSubgraph
             }
             SingleFederationError::ContextInSourceSchemaUnsupported { .. } => {
                 ErrorCode::ContextInSourceSchemaUnsupported
@@ -2765,6 +2770,17 @@ static KEY_RESOLVABLE_IN_SOURCE_SCHEMA: LazyLock<ErrorCodeDefinition> = LazyLock
     )
 });
 
+static SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
+    ErrorCodeDefinition::new(
+        "SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH".to_owned(),
+        "A subgraph links a spec other than the federation, link and connect specs.".to_owned(),
+        Some(ErrorCodeMetadata {
+            added_in: "3.0.0",
+            replaces: &[],
+        }),
+    )
+});
+
 static CONTEXT_IN_SOURCE_SCHEMA_UNSUPPORTED: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
     ErrorCodeDefinition::new(
         "CONTEXT_IN_SOURCE_SCHEMA_UNSUPPORTED".to_owned(),
@@ -3110,6 +3126,7 @@ pub enum ErrorCode {
     InternalOverrideCollision,
     RequiresInSourceSchema,
     KeyResolvableInSourceSchema,
+    SupergraphSpecLinkedInSubgraph,
     ContextInSourceSchemaUnsupported,
     InternalInvalidUsage,
     InternalInputTypeReferencedPublicly,
@@ -3266,6 +3283,7 @@ impl ErrorCode {
             ErrorCode::InternalOverrideCollision => &INTERNAL_OVERRIDE_COLLISION,
             ErrorCode::RequiresInSourceSchema => &REQUIRES_IN_SOURCE_SCHEMA,
             ErrorCode::KeyResolvableInSourceSchema => &KEY_RESOLVABLE_IN_SOURCE_SCHEMA,
+            ErrorCode::SupergraphSpecLinkedInSubgraph => &SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH,
             ErrorCode::ContextInSourceSchemaUnsupported => &CONTEXT_IN_SOURCE_SCHEMA_UNSUPPORTED,
             ErrorCode::InternalInvalidUsage => &INTERNAL_INVALID_USAGE,
             ErrorCode::InternalInputTypeReferencedPublicly => {
