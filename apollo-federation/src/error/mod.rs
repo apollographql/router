@@ -2773,7 +2773,8 @@ static KEY_RESOLVABLE_IN_SOURCE_SCHEMA: LazyLock<ErrorCodeDefinition> = LazyLock
 static SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
     ErrorCodeDefinition::new(
         "SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH".to_owned(),
-        "A subgraph links a spec other than the federation, link and connect specs.".to_owned(),
+        "A subgraph links an Apollo spec other than the federation, link and connect specs."
+            .to_owned(),
         Some(ErrorCodeMetadata {
             added_in: "3.0.0",
             replaces: &[],
