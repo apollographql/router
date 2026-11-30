@@ -424,7 +424,7 @@ pub(crate) static SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH: LazyLock<HintCodeDefinitio
         HintCodeDefinition::new(
             "SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH",
             HintLevel::Warn,
-            "A subgraph links a spec other than the federation, link and connect specs",
+            "A subgraph links an Apollo spec other than the federation, link and connect specs",
         )
     });
 
