@@ -381,7 +381,9 @@ async fn it_rejects_when_auth_prefix_has_correct_format_but_invalid_jwt() {
     let response = parse_next_graphql_response(&mut service_response).await;
 
     let expected_error = graphql::Error::builder()
-        .message(format!("'{HEADER_TOKEN_TRUNCATED}' is not a valid JWT header: Base64 error: Invalid last symbol 114, offset 5."))
+        .message(format!(
+            "'{HEADER_TOKEN_TRUNCATED}' is not a valid JWT header: Invalid Base64"
+        ))
         .extension_code("AUTH_ERROR")
         .build();
 
@@ -413,7 +415,7 @@ async fn it_rejects_when_auth_prefix_has_correct_format_and_invalid_jwt() {
     let response = parse_next_graphql_response(&mut service_response).await;
 
     let expected_error = graphql::Error::builder()
-        .message("Cannot decode JWT: Base64 error: Invalid last symbol 66, offset 42.")
+        .message("Cannot decode JWT: Invalid Base64")
         .extension_code("AUTH_ERROR")
         .build();
 
@@ -643,10 +645,7 @@ async fn it_inserts_failure_jwt_status_into_context() {
     match error {
         Some(err) => {
             assert_eq!(err.code, "CANNOT_DECODE_JWT");
-            assert_eq!(
-                err.message,
-                "Cannot decode JWT: Base64 error: Invalid last symbol 66, offset 42."
-            );
+            assert_eq!(err.message, "Cannot decode JWT: Invalid Base64");
         }
         None => panic!("expected an error"),
     }
@@ -654,7 +653,7 @@ async fn it_inserts_failure_jwt_status_into_context() {
     let response = parse_next_graphql_response(&mut service_response).await;
 
     let expected_error = graphql::Error::builder()
-        .message("Cannot decode JWT: Base64 error: Invalid last symbol 66, offset 42.")
+        .message("Cannot decode JWT: Invalid Base64")
         .extension_code("AUTH_ERROR")
         .build();
 
@@ -703,10 +702,7 @@ async fn it_moves_on_after_jwt_errors_when_configured() {
     match error {
         Some(err) => {
             assert_eq!(err.code, "CANNOT_DECODE_JWT");
-            assert_eq!(
-                err.message,
-                "Cannot decode JWT: Base64 error: Invalid last symbol 66, offset 42."
-            );
+            assert_eq!(err.message, "Cannot decode JWT: Invalid Base64");
         }
         None => panic!("expected an error"),
     }
@@ -2754,10 +2750,7 @@ mod redacted_errors {
             Some(err) => {
                 assert_eq!(err.code, "CANNOT_DECODE_JWT");
                 assert_eq!(err.reason.as_deref(), Some("BASE64_ERROR"));
-                assert_eq!(
-                    err.message,
-                    "Cannot decode JWT: Base64 error: Invalid last symbol 66, offset 42."
-                );
+                assert_eq!(err.message, "Cannot decode JWT: Invalid Base64");
             }
             None => panic!("expected an error"),
         }
@@ -2776,7 +2769,7 @@ mod redacted_errors {
             send_with_authorization(Some("error"), UNDECODABLE_JWT).await;
 
         let expected_error = graphql::Error::builder()
-            .message("Cannot decode JWT: Base64 error: Invalid last symbol 66, offset 42.")
+            .message("Cannot decode JWT: Invalid Base64")
             .extension_code("AUTH_ERROR")
             .build();
 
