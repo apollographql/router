@@ -69,6 +69,10 @@ use crate::services::router;
 use crate::services::router::body::RouterBody;
 use crate::services::supergraph;
 
+/// A structurally valid JWT whose signature segment is not valid base64, so it fails decoding
+/// with a base64 error.
+const INVALID_BASE64_JWT: &str = "Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsImtpZCI6ImtleTEifQ.eyJleHAiOjEwMDAwMDAwMDAwLCJhbm90aGVyIGNsYWltIjoidGhpcyBpcyBhbm90aGVyIGNsYWltIn0.4GrmfxuUST96cs0YUC0DfLAG218m7vn8fO_ENfXnu5B";
+
 #[test]
 fn has_authenticated_jwt_reflects_context_state() {
     let context = Context::new();
@@ -401,12 +405,9 @@ async fn it_rejects_when_auth_prefix_has_correct_format_and_invalid_jwt() {
         build_a_test_harness(None, None, false, false, Some("error")).await;
 
     let request_with_appropriate_name = supergraph::Request::canned_builder()
-            .header(
-                http::header::AUTHORIZATION,
-                "Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsImtpZCI6ImtleTEifQ.eyJleHAiOjEwMDAwMDAwMDAwLCJhbm90aGVyIGNsYWltIjoidGhpcyBpcyBhbm90aGVyIGNsYWltIn0.4GrmfxuUST96cs0YUC0DfLAG218m7vn8fO_ENfXnu5B",
-            )
-            .build()
-            .unwrap();
+        .header(http::header::AUTHORIZATION, INVALID_BASE64_JWT)
+        .build()
+        .unwrap();
 
     let mut service_response = test_harness
         .oneshot(request_with_appropriate_name.try_into().unwrap())
@@ -623,10 +624,7 @@ async fn it_inserts_failure_jwt_status_into_context() {
         build_a_test_harness(None, None, false, false, Some("error")).await;
 
     let request_with_appropriate_name = supergraph::Request::canned_builder()
-        .header(
-            http::header::AUTHORIZATION,
-            "Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsImtpZCI6ImtleTEifQ.eyJleHAiOjEwMDAwMDAwMDAwLCJhbm90aGVyIGNsYWltIjoidGhpcyBpcyBhbm90aGVyIGNsYWltIn0.4GrmfxuUST96cs0YUC0DfLAG218m7vn8fO_ENfXnu5B",
-        )
+        .header(http::header::AUTHORIZATION, INVALID_BASE64_JWT)
         .build()
         .unwrap();
 
@@ -680,10 +678,7 @@ async fn it_moves_on_after_jwt_errors_when_configured() {
     let driver = spawn_mock_driver(handle);
 
     let request_with_appropriate_name = supergraph::Request::canned_builder()
-        .header(
-            http::header::AUTHORIZATION,
-            "Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsImtpZCI6ImtleTEifQ.eyJleHAiOjEwMDAwMDAwMDAwLCJhbm90aGVyIGNsYWltIjoidGhpcyBpcyBhbm90aGVyIGNsYWltIn0.4GrmfxuUST96cs0YUC0DfLAG218m7vn8fO_ENfXnu5B",
-        )
+        .header(http::header::AUTHORIZATION, INVALID_BASE64_JWT)
         .build()
         .unwrap();
 
@@ -2543,6 +2538,7 @@ mod redacted_errors {
     use rand::rngs::SysRng;
     use tower::ServiceExt;
 
+    use super::INVALID_BASE64_JWT;
     use super::JWT_CONTEXT_KEY;
     use super::JWTConf;
     use super::JwtStatus;
@@ -2561,11 +2557,6 @@ mod redacted_errors {
 
     /// The message every JWT failure collapses to when redaction is on.
     const REDACTED: &str = "Authentication failed";
-
-    /// A structurally valid JWT whose signature segment is not valid base64, so it fails in
-    /// `jsonwebtoken::decode` with `Base64 error: Invalid last symbol 66, offset 42.`. Same token
-    /// as `it_rejects_when_auth_prefix_has_correct_format_and_invalid_jwt`.
-    const UNDECODABLE_JWT: &str = "Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsImtpZCI6ImtleTEifQ.eyJleHAiOjEwMDAwMDAwMDAwLCJhbm90aGVyIGNsYWltIjoidGhpcyBpcyBhbm90aGVyIGNsYWltIn0.4GrmfxuUST96cs0YUC0DfLAG218m7vn8fO_ENfXnu5B";
 
     /// A JWT whose header declares the unsigned `none` algorithm. Deserializing that header fails
     /// with a serde message enumerating every algorithm the router supports — the third
@@ -2659,7 +2650,7 @@ mod redacted_errors {
     #[tokio::test]
     async fn it_redacts_jwt_decoding_errors() {
         let (service_response, response) =
-            send_with_authorization(Some("redacted_error"), UNDECODABLE_JWT).await;
+            send_with_authorization(Some("redacted_error"), INVALID_BASE64_JWT).await;
 
         assert_redacted(&response, &["Base64", "offset", "Cannot decode JWT"]);
         assert_eq!(StatusCode::UNAUTHORIZED, service_response.response.status());
@@ -2728,7 +2719,7 @@ mod redacted_errors {
             build_a_test_harness(None, None, false, false, Some("redacted_error")).await;
 
         let request = supergraph::Request::canned_builder()
-            .header(http::header::AUTHORIZATION, UNDECODABLE_JWT)
+            .header(http::header::AUTHORIZATION, INVALID_BASE64_JWT)
             .build()
             .unwrap();
 
@@ -2766,7 +2757,7 @@ mod redacted_errors {
     async fn it_does_not_redact_when_on_error_is_error() {
         // Explicitly setting `on_error: error` must keep the detailed messages.
         let (service_response, response) =
-            send_with_authorization(Some("error"), UNDECODABLE_JWT).await;
+            send_with_authorization(Some("error"), INVALID_BASE64_JWT).await;
 
         let expected_error = graphql::Error::builder()
             .message("Cannot decode JWT: Invalid Base64")
@@ -2780,7 +2771,7 @@ mod redacted_errors {
     #[tokio::test]
     async fn it_redacts_by_default() {
         // Redaction is the default: omitting `on_error` must redact the message.
-        let (service_response, response) = send_with_authorization(None, UNDECODABLE_JWT).await;
+        let (service_response, response) = send_with_authorization(None, INVALID_BASE64_JWT).await;
 
         assert_redacted(&response, &["Base64", "offset", "Cannot decode JWT"]);
         assert_eq!(StatusCode::UNAUTHORIZED, service_response.response.status());
