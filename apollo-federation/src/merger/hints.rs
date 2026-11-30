@@ -42,6 +42,7 @@ pub enum HintCode {
     ImplicitlyUpgradedFederationVersion,
     ContextualArgumentNotContextualInAllSubgraphs,
     InterfaceKeyMissingImplementationType,
+    SupergraphSpecLinkedInSubgraph,
 }
 
 impl HintCode {
@@ -109,6 +110,7 @@ impl HintCode {
             HintCode::InterfaceKeyMissingImplementationType => {
                 &INTERFACE_KEY_MISSING_IMPLEMENTATION_TYPE
             }
+            HintCode::SupergraphSpecLinkedInSubgraph => &SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH,
         }
     }
 
@@ -414,6 +416,15 @@ pub(crate) static INTERFACE_KEY_MISSING_IMPLEMENTATION_TYPE: LazyLock<HintCodeDe
             "INTERFACE_KEY_MISSING_IMPLEMENTATION_TYPE",
             HintLevel::Warn,
             "Interface key missing implementation type",
+        )
+    });
+
+pub(crate) static SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH: LazyLock<HintCodeDefinition> =
+    LazyLock::new(|| {
+        HintCodeDefinition::new(
+            "SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH",
+            HintLevel::Warn,
+            "A subgraph links a spec other than the federation, link and connect specs",
         )
     });
 
