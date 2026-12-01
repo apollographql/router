@@ -486,10 +486,7 @@ impl TrafficShaping {
 
     /// Returns a layer that rejects a request to `target` when the rate limit beneath it is not
     /// ready, instead of waiting.
-    pub(crate) fn load_shed_layer(
-        &self,
-        target: HttpClientTarget<'_>,
-    ) -> OptionLayer<LoadShedLayer> {
+    pub(crate) fn load_shed_layer(&self, target: &HttpClientTarget) -> OptionLayer<LoadShedLayer> {
         let shaped = match target {
             HttpClientTarget::Subgraph(name) => self.subgraph_shaping(name).is_some(),
             HttpClientTarget::ConnectorSource(source) => {
@@ -505,7 +502,7 @@ impl TrafficShaping {
     /// from the layer has an independent counter.
     pub(crate) fn rate_limit_layer(
         &self,
-        target: HttpClientTarget<'_>,
+        target: &HttpClientTarget,
     ) -> OptionLayer<RateLimitLayer> {
         let (rate_limits, key, conf) = match target {
             HttpClientTarget::Subgraph(name) => (
