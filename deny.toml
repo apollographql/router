@@ -24,6 +24,7 @@ git-fetch-with-cli = true
 ignore = [
     "RUSTSEC-2023-0071",
     "RUSTSEC-2026-0387", # Waiting for jsonwebtoken to be updated so crypto-bigint can be updated: https://github.com/Keats/jsonwebtoken/pull/536
+    "RUSTSEC-2026-0620", # Not fixing this in the 2.x release line; we're not affected as it requires the nightly compiler
 
     # The following crates are unmaintained
     "RUSTSEC-2024-0320", # TODO replace the `yaml-rust` crate with a maintained equivalent
