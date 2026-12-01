@@ -47,6 +47,8 @@ use crate::link::link_spec_definition::LINK_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::link_spec_definition::LINK_DIRECTIVE_URL_ARGUMENT_NAME;
 use crate::link::spec::Identity;
 use crate::link::spec_definition::SpecDefinition;
+use crate::link::spec_registry::APOLLO_SPEC_DOMAIN;
+use crate::merger::hints::HintCode;
 use crate::query_graph::build_query_graph::FEDERATED_GRAPH_ROOT_SOURCE;
 use crate::schema::FederationSchema;
 use crate::schema::blueprint::FederationBlueprint;
@@ -591,7 +593,8 @@ impl Subgraph<Expanded> {
         tracing::debug!("Subgraph<Expanded>: validate `{}`", self.name);
         // Connectors first: it is defined against the expanded-but-unvalidated schema, and its
         // diagnostics are more actionable than the GraphQL ones for a subgraph author.
-        let hints = ConnectorsBlueprint::on_validation(&self)?;
+        let mut hints = ConnectorsBlueprint::on_validation(&self)?;
+        hints.extend(supergraph_spec_link_hints(&self.name, &self.state.schema));
         let schema = validate_subgraph_schema(self.state.schema)
             .map_err(|err| SubgraphError::new_without_locations(self.name.clone(), err))?;
 
@@ -606,6 +609,48 @@ impl Subgraph<Expanded> {
             },
         })
     }
+}
+
+/// Subgraphs are only meant to link the federation and link specs, plus connect for connectors.
+/// Other Apollo specs are supergraph specs, and their directives should be imported through the
+/// federation spec. Linking them directly still composes but skips some of the handling the
+/// federation imports get, so we warn here. Federation 3 rejects these links.
+fn supergraph_spec_link_hints(
+    subgraph_name: &str,
+    schema: &FederationSchema,
+) -> Vec<CompositionHint> {
+    let Some(links) = schema.metadata() else {
+        return Vec::new();
+    };
+    let allowed = [
+        Identity::link_identity(),
+        Identity::federation_identity(),
+        Identity::connect_identity(),
+    ];
+    links
+        .all_links()
+        .filter(|link| {
+            link.url.identity.domain == APOLLO_SPEC_DOMAIN && !allowed.contains(&link.url.identity)
+        })
+        .map(|link| CompositionHint {
+            definition: HintCode::SupergraphSpecLinkedInSubgraph.definition(),
+            message: format!(
+                "Subgraph \"{subgraph_name}\" links the \"{}\" spec. Subgraphs should only link \
+                 the federation, link and connect specs, and import supported directives \
+                 through the federation spec. Linking this spec will be an error in federation 3.",
+                link.url
+            ),
+            locations: link
+                .line_column_range
+                .clone()
+                .into_iter()
+                .map(|range| SubgraphLocation {
+                    subgraph: subgraph_name.to_owned(),
+                    range,
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 /// Shared by Subgraph<Initial> and Subgraph<Upgraded>
@@ -664,7 +709,8 @@ impl Subgraph<Upgraded> {
         // See the note in `Subgraph::<Expanded>::validate`. A connectors subgraph is necessarily
         // fed2 and so does not normally reach this state, but running here keeps the two paths into
         // `Validated` equivalent.
-        let hints = ConnectorsBlueprint::on_validation(&self)?;
+        let mut hints = ConnectorsBlueprint::on_validation(&self)?;
+        hints.extend(supergraph_spec_link_hints(&self.name, &self.state.schema));
         let schema = validate_subgraph_schema(self.state.schema)
             .map_err(|err| SubgraphError::new_without_locations(self.name.clone(), err))?;
         let Some(metadata) = schema.subgraph_metadata().cloned() else {
