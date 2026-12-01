@@ -149,7 +149,8 @@ pub(crate) enum HttpClientTarget {
 }
 
 impl HttpClientTarget {
-    /// The subgraph name plugins' `http_client_service` hooks receive; for a connector source, the subgraph that owns it.
+    /// The name of the subgraph this target belongs to: the subgraph itself, or the subgraph
+    /// that owns the connector source.
     fn subgraph_name(&self) -> &str {
         match self {
             Self::Subgraph(name) => name,
