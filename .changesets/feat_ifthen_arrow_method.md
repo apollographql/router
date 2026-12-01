@@ -22,9 +22,9 @@ before ...condition->ifThen({ optional: "value" }) after
 ```
 
 When `condition` is `false`, the result is just `before` and `after`, with no
-error. Previously an inline spread that produced no value always reported
-`Inlined path produced no value`; that error is now raised only when the path
-itself errored.
+error. This relies on a change to how every spread handles a path that
+produces no value, described in a separate entry ("Connector spreads of a path
+with no value no longer report an error").
 
 Conditions must be boolean, consistent with `->and`, `->or`, `->not`, `->filter`
 and `->find`. There is no truthiness: `true` is the only value that takes the
