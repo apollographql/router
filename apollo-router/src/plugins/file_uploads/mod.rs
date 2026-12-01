@@ -137,7 +137,7 @@ impl PluginPrivate for FileUploadsPlugin {
             return service;
         }
         ServiceBuilder::new()
-            .checkpoint_async(|req: execution::Request| async move {
+            .checkpoint(|req: execution::Request| {
                 let context = req.context.clone();
                 Ok(match execution_layer(req) {
                     Ok(req) => ControlFlow::Continue(req),
