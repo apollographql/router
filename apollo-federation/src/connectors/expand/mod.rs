@@ -259,7 +259,7 @@ fn split_subgraph(
                 #[cfg(debug_assertions)]
                 let schema = subgraph.schema.validate()?;
                 #[cfg(not(debug_assertions))]
-                let schema = Valid::assume_valid(subgraph.schema);
+                let schema = apollo_compiler::validation::Valid::assume_valid(subgraph.schema);
 
                 Ok((
                     connector,
@@ -291,7 +291,7 @@ fn split_subgraph(
                 #[cfg(debug_assertions)]
                 let schema = subgraph.schema.validate()?;
                 #[cfg(not(debug_assertions))]
-                let schema = Valid::assume_valid(subgraph.schema);
+                let schema = apollo_compiler::validation::Valid::assume_valid(subgraph.schema);
 
                 Ok((
                     connector,
