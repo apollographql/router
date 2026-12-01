@@ -492,7 +492,6 @@ impl transform::Visitor for AuthenticatedVisitor<'_> {
 mod tests {
     use apollo_compiler::Schema;
     use apollo_compiler::ast;
-    use apollo_federation::schema::ValidFederationSchema;
     use multimap::MultiMap;
     use serde_json_bytes::json;
     use tower::ServiceExt;
@@ -578,19 +577,20 @@ mod tests {
 
     #[track_caller]
     fn filter(schema: &str, query: &str) -> (ast::Document, Vec<Path>) {
+        filter_with_directive(schema, query, "authenticated")
+    }
+
+    #[track_caller]
+    fn filter_with_directive(
+        schema: &str,
+        query: &str,
+        directive_name: &str,
+    ) -> (ast::Document, Vec<Path>) {
         let schema = Schema::parse_and_validate(schema, "schema.graphql").unwrap();
         let doc = ast::Document::parse(query, "query.graphql").unwrap();
 
         let map = schema.implementers_map();
-        let directives = ValidFederationSchema::new(schema.clone())
-            .unwrap()
-            .access_control_directive_names();
-        let mut visitor = AuthenticatedVisitor::new(
-            &schema,
-            &map,
-            false,
-            directives.authenticated.as_deref().unwrap(),
-        );
+        let mut visitor = AuthenticatedVisitor::new(&schema, &map, false, directive_name);
 
         (
             transform::document(&mut visitor, &doc).unwrap(),
@@ -1234,97 +1234,13 @@ mod tests {
         }
         "#;
 
-        let (doc, paths) = filter(RENAMED_SCHEMA, QUERY);
+        let (doc, paths) = filter_with_directive(RENAMED_SCHEMA, QUERY, "auth");
 
         insta::assert_snapshot!(TestResult {
             query: QUERY,
             result: doc,
             paths
         });
-    }
-
-    static ALTERNATIVE_DIRECTIVE_SCHEMA: &str = r#"
-    schema
-      @link(url: "https://specs.apollo.dev/link/v1.0")
-      @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION)
-      @link(url: "https://specs.apollo.dev/OtherAuthenticated/v0.1", import: ["@authenticated"])
-    {
-      query: Query
-      mutation: Mutation
-    }
-    directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-    directive @authenticated on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
-    directive @defer on INLINE_FRAGMENT | FRAGMENT_SPREAD
-    scalar link__Import
-      enum link__Purpose {
-    """
-    `SECURITY` features provide metadata necessary to securely resolve fields.
-    """
-    SECURITY
-
-    """
-    `EXECUTION` features provide metadata necessary for operation execution.
-    """
-    EXECUTION
-  }
-
-    type Query {
-      topProducts: Product
-      customer: User
-      me: User @authenticated
-      itf: I!
-    }
-
-    type Mutation @authenticated {
-        ping: User
-        other: String
-    }
-
-    interface I {
-        id: ID
-    }
-
-    type Product {
-      type: String
-      price(setPrice: Int): Int
-      reviews: [Review] @authenticated
-      internal: Internal
-      publicReviews: [Review]
-      nonNullId: ID! @authenticated
-    }
-
-    scalar Internal @authenticated @specifiedBy(url: "http///example.com/test")
-
-    type Review {
-        body: String
-        author: User
-    }
-
-    type User
-        implements I
-        @authenticated {
-      id: ID
-      name: String
-    }
-    "#;
-
-    // a directive named `@authenticated` imported from a different spec should not be considered
-    #[test]
-    #[should_panic]
-    fn alternative_directive() {
-        static QUERY: &str = r#"
-        query {
-            topProducts {
-                type
-            }
-
-            me {
-                name
-            }
-        }
-        "#;
-
-        let _ = filter(ALTERNATIVE_DIRECTIVE_SCHEMA, QUERY);
     }
 
     #[test]

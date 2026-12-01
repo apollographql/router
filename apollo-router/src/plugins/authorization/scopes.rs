@@ -580,7 +580,6 @@ mod tests {
 
     use apollo_compiler::Schema;
     use apollo_compiler::ast::Document;
-    use apollo_federation::schema::ValidFederationSchema;
 
     use crate::json_ext::Path;
     use crate::plugins::authorization::scopes::ScopeExtractionVisitor;
@@ -651,18 +650,14 @@ mod tests {
     "#;
 
     fn extract(schema: &str, query: &str) -> BTreeSet<String> {
+        extract_with_directive(schema, query, "requiresScopes")
+    }
+
+    fn extract_with_directive(schema: &str, query: &str, directive_name: &str) -> BTreeSet<String> {
         let schema = Schema::parse_and_validate(schema, "schema.graphql").unwrap();
         let doc = Document::parse(query, "query.graphql").unwrap();
         let exec = doc.to_executable_validate(&schema).unwrap();
-        let directives = ValidFederationSchema::new(schema.clone())
-            .unwrap()
-            .access_control_directive_names();
-        let mut visitor = ScopeExtractionVisitor::new(
-            &schema,
-            &exec,
-            false,
-            directives.requires_scopes.as_deref().unwrap(),
-        );
+        let mut visitor = ScopeExtractionVisitor::new(&schema, &exec, false, directive_name);
         traverse::document(&mut visitor, &exec, None).unwrap();
 
         visitor.extracted_scopes.into_iter().collect()
@@ -690,21 +685,22 @@ mod tests {
 
     #[track_caller]
     fn filter(schema: &str, query: &str, scopes: HashSet<String>) -> (Document, Vec<Path>) {
+        filter_with_directive(schema, query, scopes, "requiresScopes")
+    }
+
+    #[track_caller]
+    fn filter_with_directive(
+        schema: &str,
+        query: &str,
+        scopes: HashSet<String>,
+        directive_name: &str,
+    ) -> (Document, Vec<Path>) {
         let schema = Schema::parse_and_validate(schema, "schema.graphql").unwrap();
         let doc = Document::parse(query, "query.graphql").unwrap();
         doc.to_executable_validate(&schema).unwrap();
 
         let map = schema.implementers_map();
-        let directives = ValidFederationSchema::new(schema.clone())
-            .unwrap()
-            .access_control_directive_names();
-        let mut visitor = ScopeFilteringVisitor::new(
-            &schema,
-            &map,
-            scopes,
-            false,
-            directives.requires_scopes.as_deref().unwrap(),
-        );
+        let mut visitor = ScopeFilteringVisitor::new(&schema, &map, scopes, false, directive_name);
         (
             transform::document(&mut visitor, &doc).unwrap(),
             visitor.unauthorized_paths,
@@ -1520,9 +1516,9 @@ mod tests {
         }
         "#;
 
-        let extracted_scopes = extract(RENAMED_SCHEMA, QUERY);
+        let extracted_scopes = extract_with_directive(RENAMED_SCHEMA, QUERY, "scopes");
 
-        let (doc, paths) = filter(RENAMED_SCHEMA, QUERY, HashSet::new());
+        let (doc, paths) = filter_with_directive(RENAMED_SCHEMA, QUERY, HashSet::new(), "scopes");
 
         insta::assert_snapshot!(TestResult {
             query: QUERY,

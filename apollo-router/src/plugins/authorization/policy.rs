@@ -586,7 +586,6 @@ mod tests {
     use apollo_compiler::Schema;
     use apollo_compiler::ast;
     use apollo_compiler::ast::Document;
-    use apollo_federation::schema::ValidFederationSchema;
 
     use crate::json_ext::Path;
     use crate::plugins::authorization::policy::PolicyExtractionVisitor;
@@ -656,17 +655,13 @@ mod tests {
     "#;
 
     fn extract(schema: &str, query: &str) -> BTreeSet<String> {
+        extract_with_directive(schema, query, "policy")
+    }
+
+    fn extract_with_directive(schema: &str, query: &str, directive_name: &str) -> BTreeSet<String> {
         let schema = Schema::parse_and_validate(schema, "schema.graphql").unwrap();
         let doc = ExecutableDocument::parse(&schema, query, "query.graphql").unwrap();
-        let directives = ValidFederationSchema::new(schema.clone())
-            .unwrap()
-            .access_control_directive_names();
-        let mut visitor = PolicyExtractionVisitor::new(
-            &schema,
-            &doc,
-            false,
-            directives.policy.as_deref().unwrap(),
-        );
+        let mut visitor = PolicyExtractionVisitor::new(&schema, &doc, false, directive_name);
         traverse::document(&mut visitor, &doc, None).unwrap();
 
         visitor.extracted_policies.into_iter().collect()
@@ -693,20 +688,22 @@ mod tests {
 
     #[track_caller]
     fn filter(schema: &str, query: &str, policies: HashSet<String>) -> (ast::Document, Vec<Path>) {
+        filter_with_directive(schema, query, policies, "policy")
+    }
+
+    #[track_caller]
+    fn filter_with_directive(
+        schema: &str,
+        query: &str,
+        policies: HashSet<String>,
+        directive_name: &str,
+    ) -> (ast::Document, Vec<Path>) {
         let schema = Schema::parse_and_validate(schema, "schema.graphql").unwrap();
         let doc = ast::Document::parse(query, "query.graphql").unwrap();
         doc.to_executable_validate(&schema).unwrap();
         let map = schema.implementers_map();
-        let directives = ValidFederationSchema::new(schema.clone())
-            .unwrap()
-            .access_control_directive_names();
-        let mut visitor = PolicyFilteringVisitor::new(
-            &schema,
-            &map,
-            policies,
-            false,
-            directives.policy.as_deref().unwrap(),
-        );
+        let mut visitor =
+            PolicyFilteringVisitor::new(&schema, &map, policies, false, directive_name);
         (
             transform::document(&mut visitor, &doc).unwrap(),
             visitor.unauthorized_paths,
@@ -1654,8 +1651,8 @@ mod tests {
           }
           "#;
 
-        let extracted_policies = extract(RENAMED_SCHEMA, QUERY);
-        let (doc, paths) = filter(RENAMED_SCHEMA, QUERY, HashSet::new());
+        let extracted_policies = extract_with_directive(RENAMED_SCHEMA, QUERY, "policies");
+        let (doc, paths) = filter_with_directive(RENAMED_SCHEMA, QUERY, HashSet::new(), "policies");
 
         insta::assert_snapshot!(TestResult {
             query: QUERY,

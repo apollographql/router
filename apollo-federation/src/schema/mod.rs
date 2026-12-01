@@ -1717,6 +1717,16 @@ mod tests {
     }
 
     #[test]
+    fn access_control_directive_names_ignore_same_named_directives_from_other_specs() {
+        let schema = supergraph_with_links(
+            r#"@link(url: "https://specs.apollo.dev/OtherAuthenticated/v0.1", import: ["@authenticated"])"#,
+            "directive @authenticated on FIELD_DEFINITION",
+        );
+
+        assert_eq!(schema.access_control_directive_names().authenticated, None);
+    }
+
+    #[test]
     fn join_field_directive_name_follows_the_join_link() {
         assert_eq!(
             supergraph_with_links("", "").join_field_directive_name(),
