@@ -1074,8 +1074,8 @@ mod tests {
             .collect()
     }
 
-    /// Sends a request over a new h2c connection. Also returns the client connection task, which
-    /// ends once the router has closed the connection.
+    /// Sends a request over a new h2c connection. Also returns the client connection task; the
+    /// request sender is dropped on return, so the task can end without the router closing it.
     async fn try_send_h2c(
         addr: &ListenAddr,
         path: &str,
