@@ -1,7 +1,6 @@
 //! Test harness and mocks for the Apollo Router.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::default::Default;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -14,7 +13,6 @@ use tower::ServiceExt;
 use tower_http::trace::MakeSpan;
 use tracing_futures::Instrument;
 
-use crate::AllowedFeature;
 use crate::axum_factory::utils::PropagatingMakeSpan;
 use crate::configuration::Configuration;
 use crate::configuration::ConfigurationError;
@@ -40,7 +38,6 @@ use crate::services::router;
 use crate::services::subgraph;
 use crate::services::supergraph;
 use crate::spec::Schema;
-use crate::uplink::license_enforcement::LicenseLimits;
 use crate::uplink::license_enforcement::LicenseState;
 
 /// Mocks for services the Apollo Router must integrate with.
@@ -104,7 +101,6 @@ pub struct TestHarness<'a> {
     configuration: Option<Arc<Configuration>>,
     extra_plugins: Vec<(String, Box<dyn DynPlugin>)>,
     subgraph_network_requests: bool,
-    license: Option<Arc<LicenseState>>,
 }
 
 // Not using buildstructor because `extra_plugin` has non-trivial signature and behavior
@@ -116,7 +112,6 @@ impl<'a> TestHarness<'a> {
             configuration: None,
             extra_plugins: Vec::new(),
             subgraph_network_requests: false,
-            license: None,
         }
     }
 
@@ -175,25 +170,6 @@ impl<'a> TestHarness<'a> {
     pub fn configuration_yaml(self, configuration: &'a str) -> Result<Self, ConfigurationError> {
         let configuration: Configuration = Configuration::from_str(configuration)?;
         Ok(self.configuration(Arc::new(configuration)))
-    }
-
-    /// Specifies the (static) license.
-    ///
-    /// Panics if called more than once.
-    ///
-    /// If this isn't called, the default license is used.
-    pub fn license_from_allowed_features(mut self, allowed_features: Vec<AllowedFeature>) -> Self {
-        assert!(self.license.is_none(), "license was specified twice");
-        self.license = Some(Arc::new(LicenseState::Licensed {
-            limits: {
-                Some(
-                    LicenseLimits::builder()
-                        .allowed_features(HashSet::from_iter(allowed_features))
-                        .build(),
-                )
-            },
-        }));
-        self
     }
 
     /// Adds an extra, already instantiated plugin.
@@ -354,28 +330,21 @@ impl<'a> TestHarness<'a> {
         let canned_schema = include_str!("../testing_schema.graphql");
         let schema = self.schema.unwrap_or(canned_schema);
         let schema = Arc::new(Schema::parse(schema, &config)?);
-        // Default to using an unrestricted license
-        let license = self.license.unwrap_or(Arc::new(LicenseState::Licensed {
-            limits: Default::default(),
-        }));
-
-        let (plugins, supergraph_pipeline) = build_supergraph_for_test_harness(
-            config.clone(),
-            schema.clone(),
-            self.extra_plugins,
-            license,
-        )
-        .await?;
+        let (plugins, supergraph_pipeline) =
+            build_supergraph_for_test_harness(config.clone(), schema.clone(), self.extra_plugins)
+                .await?;
 
         Ok((config, schema, plugins, supergraph_pipeline))
     }
 
     /// Builds the supergraph service
     pub async fn build_supergraph(self) -> Result<supergraph::BoxCloneService, BoxError> {
-        let (config, schema, _plugins, supergraph_service) = self.build_common().await?;
+        let (config, schema, plugins, supergraph_service) = self.build_common().await?;
+        let query_parsing_service = build_query_parsing_service(schema, config, &plugins);
 
         Ok(tower::service_fn(move |request: supergraph::Request| {
             let router = supergraph_service.clone();
+            let query_parsing_service = query_parsing_service.clone();
 
             // The supergraph service expects a ParsedDocument in the context. In the real world,
             // that is always populated by the router service. For the testing harness, however,
@@ -384,25 +353,30 @@ impl<'a> TestHarness<'a> {
             // over and over in different tests, we simulate that part of the router service here.
             let body = request.supergraph_request.body();
             // If we don't have a query we definitely won't have a parsed document.
-            if let Some(query_str) = body.query.as_deref() {
-                let operation_name = body.operation_name.as_deref();
-                if !request.context.extensions().with_lock(|lock| {
-                    lock.contains_key::<crate::services::query_parsing::ParsedDocument>()
-                }) {
-                    let doc = crate::spec::Query::parse_document(
-                        query_str,
-                        operation_name,
-                        &schema,
-                        &config,
-                    )
-                    .expect("parse error in test");
+            let parse_request = body
+                .query
+                .clone()
+                .filter(|_| {
+                    !request.context.extensions().with_lock(|lock| {
+                        lock.contains_key::<crate::services::query_parsing::ParsedDocument>()
+                    })
+                })
+                .map(|query| {
+                    crate::services::query_parsing::Request::new(query, body.operation_name.clone())
+                });
+
+            async move {
+                if let Some(parse_request) = parse_request {
+                    let doc = query_parsing_service
+                        .oneshot(parse_request)
+                        .await
+                        .expect("parse error in test");
                     request.context.extensions().with_lock(|lock| {
                         lock.insert::<crate::services::query_parsing::ParsedDocument>(doc)
                     });
                 }
+                router.oneshot(request).await
             }
-
-            async move { router.oneshot(request).await }
         })
         .boxed_clone())
     }
@@ -410,7 +384,8 @@ impl<'a> TestHarness<'a> {
     /// Builds the router service
     pub async fn build_router(self) -> Result<router::BoxCloneService, BoxError> {
         let (config, schema, plugins, supergraph_service) = self.build_common().await?;
-        let query_parsing_service = build_query_parsing_service(schema.clone(), config.clone());
+        let query_parsing_service =
+            build_query_parsing_service(schema.clone(), config.clone(), &plugins);
 
         let apq_expander = build_apq_expander(&config, connect_apq_redis(&config).await?);
         let router_service = build_router_service(
@@ -443,7 +418,8 @@ impl<'a> TestHarness<'a> {
         use crate::axum_factory::utils::connection_router_service;
 
         let (config, schema, plugins, supergraph_service) = self.build_common().await?;
-        let query_parsing_service = build_query_parsing_service(schema.clone(), config.clone());
+        let query_parsing_service =
+            build_query_parsing_service(schema.clone(), config.clone(), &plugins);
 
         let apq_expander = build_apq_expander(&config, connect_apq_redis(&config).await?);
 

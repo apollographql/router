@@ -52,7 +52,6 @@ async fn basic_batch() {
                 .headers_mut()
                 .append("Apollo-Expose-Query-Plan", "true".parse().unwrap());
         },
-        None,
     )
     .await;
 
@@ -96,12 +95,13 @@ async fn basic_batch() {
                   "operationKind": "query",
                   "id": null,
                   "outputRewrites": null,
-                  "schemaAwareHash": "5de5ce5bb82e33112f9eea609cd09a6133bb4f14b6444c492ebc21834a787c1a",
+                  "schemaAwareHash": "73756baf1bba2f88f737e552e955c338f0175f5fe3a1a9ca955a2209693626bc",
                   "authorization": {
                     "is_authenticated": false,
                     "scopes": [],
                     "policies": []
-                  }
+                  },
+                  "nodeId": 0
                 },
                 {
                   "kind": "Flatten",
@@ -142,17 +142,20 @@ async fn basic_batch() {
                         "operationKind": "query",
                         "id": null,
                         "outputRewrites": null,
-                        "schemaAwareHash": "70e973c47c31b3a36af0a586c9f5b196b7cf57938e166f3773569adef19b7b10",
+                        "schemaAwareHash": "7ed9de2466c9b40962c34afe2eaa61b1b4c9f78373fce1f377a0b0f5849c1e60",
                         "authorization": {
                           "is_authenticated": false,
                           "scopes": [],
                           "policies": []
-                        }
+                        },
+                        "nodeId": 1
                       }
                     }
-                  ]
+                  ],
+                  "nodeId": 2
                 }
-              ]
+              ],
+              "nodeId": 3
             }
           },
           "text": "QueryPlan {\n  Sequence {\n    Fetch(service: \"connectors.json http: GET /users\") {\n      {\n        users {\n          __typename\n          id\n        }\n      }\n    },\n    Flatten(path: \"users.@\") {\n      Fetch(service: \"[BATCH] connectors.json http: POST /users-batch\") {\n        {\n          ... on User {\n            __typename\n            id\n          }\n        } =>\n        {\n          ... on User {\n            name\n            username\n          }\n        }\n      },\n    },\n  },\n}"
@@ -222,7 +225,6 @@ async fn connect_on_type() {
         Default::default(),
         None,
         |_| {},
-        None,
     )
     .await;
 

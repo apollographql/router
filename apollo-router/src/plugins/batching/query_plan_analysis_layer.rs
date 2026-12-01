@@ -1,24 +1,24 @@
 use std::sync::Arc;
 
+use futures::TryFutureExt as _;
 use futures::future::BoxFuture;
 use http::StatusCode;
 use tower::BoxError;
 
-use crate::batching::BatchQuery;
 use crate::graphql;
 use crate::json_ext::Object;
+use crate::plugins::batching::state::BatchQuery;
 use crate::query_planner::PlanNode;
 use crate::query_planner::QueryPlan;
 use crate::services::execution;
 use crate::spec::Query;
 use crate::spec::QueryHash;
 
-/// Analyze the query plan for a batch query.
+/// Layer type for [`BatchingPlugin::query_plan_analysis_layer`].
 ///
 /// This informs the [`BatchQuery`] about the query plan fetch node hashes.
 ///
-/// It also reject the request if it contains any subscription or defer nodes, which is not
-/// supported in batch requests.
+/// [`BatchingPlugin::query_plan_analysis_layer`]: super::BatchingPlugin::query_plan_analysis_layer
 #[derive(Clone)]
 pub(crate) struct BatchQueryPlanAnalysisLayer {
     _private: (),
@@ -61,52 +61,59 @@ where
     }
 
     fn call(&mut self, req: execution::Request) -> Self::Future {
+        let plan = &req.query_plan;
+        let variables = &req.supergraph_request.body().variables;
+        let is_deferred = plan.is_deferred(variables);
+        let is_subscription = plan.is_subscription();
+
+        let Some(batching) = req.context.extensions().with_lock(|lock| {
+            lock.get::<Arc<crate::plugins::batching::config::BatchingConfig>>()
+                .cloned()
+        }) else {
+            return Box::pin(self.inner.call(req).map_err(Into::into));
+        };
+
+        if is_deferred || is_subscription {
+            let code = if is_deferred {
+                "BATCHING_DEFER_UNSUPPORTED"
+            } else {
+                "BATCHING_SUBSCRIPTION_UNSUPPORTED"
+            };
+            let mut response = execution::Response::new_from_graphql_response(
+                graphql::Response::builder()
+                    .error(
+                        crate::error::Error::builder()
+                            .message(
+                                "Deferred responses and subscriptions aren't supported in batches",
+                            )
+                            .extension_code(code)
+                            .build(),
+                    )
+                    .build(),
+                req.context,
+            );
+            *response.response.status_mut() = StatusCode::NOT_ACCEPTABLE;
+            return Box::pin(std::future::ready(Ok(response)));
+        }
+
+        let batch_query_opt = req
+            .context
+            .extensions()
+            .with_lock(|lock| lock.get::<BatchQuery>().cloned());
+        let Some(batch_query) = batch_query_opt else {
+            return Box::pin(self.inner.call(req).map_err(Into::into));
+        };
+        let query_hashes = match query_hashes(plan, &batching, variables) {
+            Ok(query_hashes) => query_hashes,
+            Err(err) => return Box::pin(std::future::ready(Err(err.into()))),
+        };
+
         let inner = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, inner);
 
         Box::pin(async move {
-            let plan = &req.query_plan;
-            let variables = &req.supergraph_request.body().variables;
-            let is_deferred = plan.is_deferred(variables);
-            let is_subscription = plan.is_subscription();
-
-            let Some(batching) = req
-                .context
-                .extensions()
-                .with_lock(|lock| lock.get::<crate::configuration::Batching>().cloned())
-            else {
-                return inner.call(req).await.map_err(Into::into);
-            };
-
-            if batching.enabled && (is_deferred || is_subscription) {
-                let code = if is_deferred {
-                    "BATCHING_DEFER_UNSUPPORTED"
-                } else {
-                    "BATCHING_SUBSCRIPTION_UNSUPPORTED"
-                };
-                let mut response = execution::Response::new_from_graphql_response(
-                        graphql::Response::builder()
-                        .error(crate::error::Error::builder()
-                            .message("Deferred responses and subscriptions aren't supported in batches")
-                            .extension_code(code)
-                            .build())
-                            .build(),
-                        req.context,
-                    );
-                *response.response.status_mut() = StatusCode::NOT_ACCEPTABLE;
-                return Ok(response);
-            }
-
-            // Now perform query batch analysis
-            let batch_query_opt = req
-                .context
-                .extensions()
-                .with_lock(|lock| lock.get::<BatchQuery>().cloned());
-            if let Some(batch_query) = batch_query_opt {
-                let query_hashes = query_hashes(plan, &batching, variables)?;
-                batch_query.set_query_hashes(query_hashes).await?;
-                tracing::debug!("batch registered: {}", batch_query);
-            }
+            batch_query.set_query_hashes(query_hashes).await?;
+            tracing::debug!("batch registered: {}", batch_query);
 
             inner.call(req).await.map_err(Into::into)
         })
@@ -120,7 +127,7 @@ struct BatchingUnsupportedError;
 
 fn query_hashes(
     plan: &QueryPlan,
-    batching_config: &crate::configuration::Batching,
+    batching_config: &crate::plugins::batching::config::BatchingConfig,
     variables: &Object,
 ) -> Result<Vec<Arc<QueryHash>>, BatchingUnsupportedError> {
     match &plan.root {
@@ -129,9 +136,12 @@ fn query_hashes(
     }
 }
 
-/// Iteratively populate a Vec of QueryHashes representing Fetches in this plan.
+/// Iteratively populate a Vec of QueryHashes representing the root Fetches this plan starts
+/// with.
 ///
-/// Do not include any operations which contain "requires" elements.
+/// Do not include any operations which contain "requires" elements. Do not include fetches that
+/// wait on another fetch, after the first step of a sequence or under a flatten: each request of
+/// the batch is held until all of these are sent, so such a fetch would wait on itself.
 ///
 /// # Errors
 /// This function is specifically designed to be used within the context of simple batching. It
@@ -144,7 +154,7 @@ fn query_hashes(
 /// details and don't use _ so that future node types must be handled here.
 fn plan_node_query_hashes(
     root_node: &PlanNode,
-    batching_config: &crate::configuration::Batching,
+    batching_config: &crate::plugins::batching::config::BatchingConfig,
     variables: &Object,
     query: &Query,
 ) -> Result<Vec<Arc<QueryHash>>, BatchingUnsupportedError> {
@@ -160,7 +170,10 @@ fn plan_node_query_hashes(
         new_targets = vec![];
         for target in targets {
             match target {
-                PlanNode::Sequence { nodes } | PlanNode::Parallel { nodes } => {
+                PlanNode::Sequence { nodes, .. } => {
+                    new_targets.extend(nodes.first());
+                }
+                PlanNode::Parallel { nodes, .. } => {
                     new_targets.extend(nodes);
                 }
                 PlanNode::Fetch(node) => {
@@ -170,16 +183,8 @@ fn plan_node_query_hashes(
                         query_hashes.push(node.schema_aware_hash.clone());
                     }
                 }
-                PlanNode::Flatten(node) => {
-                    for member in &node.members {
-                        let fetch = &member.fetch;
-                        if !fetch.kind.is_entities()
-                            && batching_config.batch_include(&fetch.service_name)
-                        {
-                            query_hashes.push(fetch.schema_aware_hash.clone());
-                        }
-                    }
-                }
+                // A flatten's fetches merge into data an earlier fetch returns.
+                PlanNode::Flatten(_) => {}
                 PlanNode::Defer { .. } | PlanNode::Subscription { .. } => {
                     return Err(BatchingUnsupportedError);
                 }
@@ -187,6 +192,7 @@ fn plan_node_query_hashes(
                     if_clause,
                     else_clause,
                     condition,
+                    ..
                 } => {
                     if query
                         .variable_value(condition.as_str(), variables)
@@ -215,13 +221,15 @@ mod tests {
     use tower::ServiceBuilder;
     use tower::ServiceExt as _;
 
-    use super::BatchQueryPlanAnalysisLayer;
     use crate::Configuration;
     use crate::Context;
-    use crate::batching::Batch;
-    use crate::batching::BatchQuery;
     use crate::compute_job::ComputeJobType;
     use crate::graphql;
+    use crate::plugins::batching::BatchingPlugin;
+    use crate::plugins::batching::config::BatchingConfig;
+    use crate::plugins::batching::state::Batch;
+    use crate::plugins::batching::state::BatchQuery;
+    use crate::plugins::test::PluginTestHarness;
     use crate::query_planner::QueryPlan;
     use crate::query_planner::QueryPlannerService;
     use crate::services::QueryPlannerRequest;
@@ -257,29 +265,34 @@ mod tests {
     async fn reject_defer_query_plans() {
         let (mock, handle) = tower_test::mock::pair::<execution::Request, execution::Response>();
 
+        let config = indoc::indoc! {"
+            batching:
+              enabled: true
+              mode: batch_http_link
+              subgraph:
+                all:
+                  enabled: true
+        "};
+        let harness = PluginTestHarness::<BatchingPlugin>::builder()
+            .config(config)
+            .build()
+            .await
+            .unwrap();
         let mut service = ServiceBuilder::new()
-            .layer(BatchQueryPlanAnalysisLayer::new())
+            .layer(harness.query_plan_analysis_layer())
             .service(mock);
 
-        // Setup is 70% of the work!
+        // We have to slightly awkwardly reparse the config here to mimick the context inserted by
+        // the split batch request layer. Hopefully we'll improve that later!
 
-        let configuration = Arc::new(
-            Configuration::from_str(
-                r#"
-            batching:
-                enabled: true
-                mode: batch_http_link
-                subgraph:
-                    all:
-                        enabled: true
-        "#,
-            )
-            .unwrap(),
-        );
+        let configuration = Arc::new(Configuration::from_str(config).unwrap());
+        let batching_config = configuration
+            .typed_plugin_config::<BatchingConfig>("apollo.batching")
+            .expect("should have batching config");
 
         let schema = Arc::new(
             Schema::parse(
-                include_str!("../../tests/fixtures/batching/schema.graphql"),
+                include_str!("../../../tests/fixtures/batching/schema.graphql"),
                 &configuration,
             )
             .unwrap(),
@@ -301,7 +314,7 @@ mod tests {
 
         let context = Context::new();
         context.extensions().with_lock(|lock| {
-            lock.insert(configuration.batching.clone());
+            lock.insert(Arc::new(batching_config.clone()));
             lock.insert(batch_query);
         });
 
@@ -326,6 +339,88 @@ mod tests {
         assert!(response.contains_error_code("BATCHING_DEFER_UNSUPPORTED"));
 
         crate::plugin::test::assert_no_mock_calls(handle).await;
+    }
+
+    #[tokio::test]
+    async fn passthru_when_batching_disabled() {
+        let (mock, mut handle) =
+            tower_test::mock::pair::<execution::Request, execution::Response>();
+        let driver = tokio::task::spawn(async move {
+            let (request, responder) = handle.next_request().await.unwrap();
+
+            // Succeed the request
+            responder.send_response(
+                execution::Response::builder()
+                    .data(serde_json_bytes::json!({
+                        "entryA": { "index": 20 },
+                    }))
+                    .context(request.context)
+                    .build()
+                    .unwrap(),
+            );
+        });
+
+        let config = indoc::indoc! {"
+            batching:
+              enabled: false
+        "};
+        let harness = PluginTestHarness::<BatchingPlugin>::builder()
+            .config(config)
+            .build()
+            .await
+            .unwrap();
+        let mut service = ServiceBuilder::new()
+            .layer(harness.query_plan_analysis_layer())
+            .service(mock);
+
+        // We have to slightly awkwardly reparse the config here to mimick the context inserted by
+        // the split batch request layer. Hopefully we'll improve that later!
+
+        let configuration = Arc::new(Configuration::from_str(config).unwrap());
+
+        let schema = Arc::new(
+            Schema::parse(
+                include_str!("../../../tests/fixtures/batching/schema.graphql"),
+                &configuration,
+            )
+            .unwrap(),
+        );
+
+        let query = r#"
+          {
+            entryA(count: 1) { index }
+            ... @defer {
+              entryB(count: 1) { index }
+            }
+          }
+        "#;
+
+        let query_plan = plan_query(query, schema, configuration.clone()).await;
+
+        // With batching disabled, the batching layers don't add anything to the context
+        let context = Context::new();
+
+        let request = execution::Request::builder()
+            .supergraph_request(http::Request::new(
+                graphql::Request::fake_builder().query(query).build(),
+            ))
+            .context(context)
+            .query_plan(query_plan)
+            .build();
+
+        let response = service
+            .ready()
+            .await
+            .unwrap()
+            .call(request)
+            .await
+            .unwrap()
+            .next_response()
+            .await
+            .unwrap();
+        assert!(!response.contains_error_code("BATCHING_DEFER_UNSUPPORTED"));
+
+        crate::plugin::test::await_mock_driver(driver).await;
     }
 
     #[tokio::test]
@@ -359,29 +454,34 @@ mod tests {
             );
         });
 
+        let config = indoc::indoc! {"
+            batching:
+              enabled: true
+              mode: batch_http_link
+              subgraph:
+                all:
+                  enabled: true
+        "};
+        let harness = PluginTestHarness::<BatchingPlugin>::builder()
+            .config(config)
+            .build()
+            .await
+            .unwrap();
         let mut service = ServiceBuilder::new()
-            .layer(BatchQueryPlanAnalysisLayer::new())
+            .layer(harness.query_plan_analysis_layer())
             .service(mock);
 
-        // Setup is 70% of the work!
+        // We have to slightly awkwardly reparse the config here to mimick the context inserted by
+        // the split batch request layer. Hopefully we'll improve that later!
 
-        let configuration = Arc::new(
-            Configuration::from_str(
-                r#"
-            batching:
-                enabled: true
-                mode: batch_http_link
-                subgraph:
-                    all:
-                        enabled: true
-        "#,
-            )
-            .unwrap(),
-        );
+        let configuration = Arc::new(Configuration::from_str(config).unwrap());
+        let batching_config = configuration
+            .typed_plugin_config::<BatchingConfig>("apollo.batching")
+            .expect("should have batching config");
 
         let schema = Arc::new(
             Schema::parse(
-                include_str!("../../tests/fixtures/batching/schema.graphql"),
+                include_str!("../../../tests/fixtures/batching/schema.graphql"),
                 &configuration,
             )
             .unwrap(),
@@ -401,7 +501,7 @@ mod tests {
 
         let context = Context::new();
         context.extensions().with_lock(|lock| {
-            lock.insert(configuration.batching.clone());
+            lock.insert(Arc::new(batching_config.clone()));
             lock.insert(batch_query);
         });
 

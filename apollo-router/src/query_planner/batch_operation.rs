@@ -103,7 +103,7 @@ impl BatchOperations {
 /// Prepares the operation of each flatten under `node` whose members go out together.
 fn collect(node: &PlanNode, operations: &mut HashMap<FlattenKey, Arc<BatchOperation>>) {
     match node {
-        PlanNode::Sequence { nodes } | PlanNode::Parallel { nodes } => {
+        PlanNode::Sequence { nodes, .. } | PlanNode::Parallel { nodes, .. } => {
             nodes.iter().for_each(|node| collect(node, operations));
         }
         PlanNode::Fetch(_) => {}
@@ -114,7 +114,9 @@ fn collect(node: &PlanNode, operations: &mut HashMap<FlattenKey, Arc<BatchOperat
                 operations.insert(FlattenKey::of(flatten), Arc::new(operation));
             }
         }
-        PlanNode::Defer { primary, deferred } => {
+        PlanNode::Defer {
+            primary, deferred, ..
+        } => {
             let deferred = deferred
                 .iter()
                 .filter_map(|deferred| deferred.node.as_deref());
@@ -539,6 +541,7 @@ mod tests {
                 output_rewrites: None,
                 schema_aware_hash: Default::default(),
                 authorization: Default::default(),
+                node_id: Default::default(),
             },
         }
     }

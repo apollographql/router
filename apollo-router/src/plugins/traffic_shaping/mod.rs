@@ -44,6 +44,7 @@ use crate::layers::DEFAULT_BUFFER_SIZE;
 use crate::layers::OptionLayer;
 use crate::layers::ServiceBuilderExt;
 use crate::layers::unconstrained_buffer::UnconstrainedBufferLayer;
+use crate::pipeline::HttpClientTarget;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginPrivate;
 use crate::services::RouterResponse;
@@ -453,15 +454,6 @@ impl TrafficShaping {
     }
 }
 
-/// What a layer shared by subgraphs and connector sources applies to.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ShapingTarget<'a> {
-    /// A subgraph, by name.
-    Subgraph(&'a str),
-    /// A connector source, keyed by `<subgraph name>.<source name>`.
-    ConnectorSource(&'a str),
-}
-
 /// The layers traffic shaping applies to each subgraph and connector source.
 ///
 /// A target with no traffic shaping configuration, neither its own block nor `all`, gets an
@@ -494,10 +486,10 @@ impl TrafficShaping {
 
     /// Returns a layer that rejects a request to `target` when the rate limit beneath it is not
     /// ready, instead of waiting.
-    pub(crate) fn load_shed_layer(&self, target: ShapingTarget<'_>) -> OptionLayer<LoadShedLayer> {
+    pub(crate) fn load_shed_layer(&self, target: &HttpClientTarget) -> OptionLayer<LoadShedLayer> {
         let shaped = match target {
-            ShapingTarget::Subgraph(name) => self.subgraph_shaping(name).is_some(),
-            ShapingTarget::ConnectorSource(source) => {
+            HttpClientTarget::Subgraph(name) => self.subgraph_shaping(name).is_some(),
+            HttpClientTarget::ConnectorSource(source) => {
                 self.connector_source_shaping(source).is_some()
             }
         };
@@ -510,16 +502,16 @@ impl TrafficShaping {
     /// from the layer has an independent counter.
     pub(crate) fn rate_limit_layer(
         &self,
-        target: ShapingTarget<'_>,
+        target: &HttpClientTarget,
     ) -> OptionLayer<RateLimitLayer> {
         let (rate_limits, key, conf) = match target {
-            ShapingTarget::Subgraph(name) => (
+            HttpClientTarget::Subgraph(name) => (
                 &self.rate_limit_subgraphs,
                 name,
                 self.subgraph_shaping(name)
                     .and_then(|shaping| shaping.global_rate_limit),
             ),
-            ShapingTarget::ConnectorSource(source) => (
+            HttpClientTarget::ConnectorSource(source) => (
                 &self.rate_limit_sources,
                 source,
                 self.connector_source_shaping(source)
@@ -745,7 +737,7 @@ fn rate_limit_error() -> graphql::Error {
         .build()
 }
 
-register_private_plugin!("apollo", "traffic_shaping", TrafficShaping);
+register_private_plugin!("apollo", "traffic_shaping", TrafficShaping, mandatory);
 
 #[cfg(test)]
 mod test {
@@ -770,6 +762,7 @@ mod test {
     use crate::pipeline::connect_apq_redis;
     use crate::pipeline::connect_query_plan_redis;
     use crate::pipeline::create_plugins;
+    use crate::pipeline::tests::stage_stack::query_parsing_plugins;
     use crate::plugin::DynPlugin;
     use crate::plugin::test::MockSubgraph;
     use crate::query_planner::QueryPlannerService;
@@ -868,8 +861,11 @@ mod test {
         let qp_arc = QueryPlannerService::create_planner(&schema, &config).unwrap();
         let subgraph_schemas = crate::query_planner::build_subgraph_schemas(&qp_arc);
 
-        let query_parser_service =
-            crate::pipeline::build_query_parsing_service(schema.clone(), config.clone());
+        let query_parser_service = crate::pipeline::build_query_parsing_service(
+            schema.clone(),
+            config.clone(),
+            &query_parsing_plugins().await,
+        );
 
         let plugins = Arc::new(
             create_plugins(
@@ -890,7 +886,6 @@ mod test {
                         })),
                     ),
                 ]),
-                Default::default(),
                 None,
             )
             .await
@@ -911,19 +906,15 @@ mod test {
             query_plan_cache,
         );
 
-        let subgraph_services = crate::pipeline::build_subgraph_services(
-            ["accounts", "reviews", "products"]
-                .into_iter()
-                .map(|name| {
-                    (
-                        name.to_string(),
-                        crate::services::http::test_http_client_service(name),
-                    )
-                })
-                .collect(),
-            &plugins,
-            &config,
-        );
+        let mut http_services = indexmap::IndexMap::new();
+        for name in ["accounts", "reviews", "products"] {
+            http_services.insert(
+                name.to_string(),
+                crate::pipeline::tests::stage_stack::test_http_client_service(name).await,
+            );
+        }
+        let subgraph_services =
+            crate::pipeline::build_subgraph_services(http_services, &plugins, &config);
         let supergraph_service = build_supergraph_pipeline(
             query_planner_service,
             schema.clone(),

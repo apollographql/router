@@ -1,0 +1,22 @@
+---
+source: apollo-router/src/uplink/license_enforcement.rs
+expression: report.violation_message(connected_to_graphos)
+---
+Not connected to GraphOS. The features below need a GraphOS license, which the router fetches when APOLLO_KEY and APOLLO_GRAPH_REF are set.
+
+Your configuration uses these licensed features. Remove the settings listed, or use a license that includes the features:
+
+  Authorization
+    authorization.directives.enabled
+
+  Coprocessors
+    coprocessor
+
+  Request limits
+    limits.router.max_depth
+    limits.router.max_height
+
+  Subscriptions
+    subscription.enabled
+
+See https://go.apollo.dev/o/elp for more information.
