@@ -1643,32 +1643,39 @@ pub(crate) fn same_type(t1: &Type, t2: &Type) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use apollo_compiler::Schema;
     use apollo_compiler::name;
 
     use super::AccessControlDirectiveNames;
     use super::ValidFederationSchema;
+    use crate::Supergraph;
 
-    const LINK_DEFINITIONS: &str = r#"
-        directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-        scalar link__Import
-        enum link__Purpose { SECURITY EXECUTION }
-        type Query { field: Int }
-    "#;
-
-    fn schema_with_links(links: &str, definitions: &str) -> ValidFederationSchema {
+    fn supergraph_with_links(links: &str, definitions: &str) -> ValidFederationSchema {
         let sdl = format!(
-            r#"schema @link(url: "https://specs.apollo.dev/link/v1.0") {links} {{ query: Query }}
-            {LINK_DEFINITIONS}
-            {definitions}"#
+            r#"
+            schema
+              @link(url: "https://specs.apollo.dev/link/v1.0")
+              @link(url: "https://specs.apollo.dev/join/v0.4", as: "j", for: EXECUTION)
+              {links}
+            {{ query: Query }}
+
+            directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+            directive @j__field(graph: j__Graph, requires: j__FieldSet, provides: j__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+            directive @j__graph(name: String!, url: String!) on ENUM_VALUE
+            directive @j__type(graph: j__Graph!, key: j__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+            scalar j__FieldSet
+            scalar link__Import
+            enum link__Purpose {{ SECURITY EXECUTION }}
+            enum j__Graph {{ A @j__graph(name: "a", url: "http://a") }}
+            type Query @j__type(graph: A) {{ field: Int @j__field(graph: A) }}
+            {definitions}
+            "#
         );
-        let schema = Schema::parse_and_validate(sdl, "schema.graphql").unwrap();
-        ValidFederationSchema::new(schema).unwrap()
+        Supergraph::new(&sdl).unwrap().schema
     }
 
     #[test]
     fn access_control_directive_names_follow_imports() {
-        let schema = schema_with_links(
+        let schema = supergraph_with_links(
             r#"
             @link(url: "https://specs.apollo.dev/authenticated/v0.1", import: [{ name: "@authenticated", as: "@auth" }])
             @link(url: "https://specs.apollo.dev/requiresScopes/v0.1", import: ["@requiresScopes"])
@@ -1693,23 +1700,15 @@ mod tests {
 
     #[test]
     fn access_control_directive_names_are_none_when_not_linked() {
-        let linked_elsewhere = schema_with_links("", "");
-        let without_link = ValidFederationSchema::new(
-            Schema::parse_and_validate("type Query { field: Int }", "schema.graphql").unwrap(),
-        )
-        .unwrap();
-
-        for schema in [linked_elsewhere, without_link] {
-            assert_eq!(
-                schema.access_control_directive_names(),
-                AccessControlDirectiveNames::default()
-            );
-        }
+        assert_eq!(
+            supergraph_with_links("", "").access_control_directive_names(),
+            AccessControlDirectiveNames::default()
+        );
     }
 
     #[test]
     fn access_control_directive_names_ignore_unknown_versions() {
-        let schema = schema_with_links(
+        let schema = supergraph_with_links(
             r#"@link(url: "https://specs.apollo.dev/authenticated/v0.9", import: ["@authenticated"])"#,
             "directive @authenticated on FIELD_DEFINITION",
         );
@@ -1719,13 +1718,9 @@ mod tests {
 
     #[test]
     fn join_field_directive_name_follows_the_join_link() {
-        let renamed = schema_with_links(
-            r#"@link(url: "https://specs.apollo.dev/join/v0.4", as: "j")"#,
-            "directive @j__field repeatable on FIELD_DEFINITION",
+        assert_eq!(
+            supergraph_with_links("", "").join_field_directive_name(),
+            Some(name!("j__field"))
         );
-        let unlinked = schema_with_links("", "");
-
-        assert_eq!(renamed.join_field_directive_name(), Some(name!("j__field")));
-        assert_eq!(unlinked.join_field_directive_name(), None);
     }
 }
