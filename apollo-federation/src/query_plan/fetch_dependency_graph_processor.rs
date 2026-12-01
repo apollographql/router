@@ -18,6 +18,7 @@ use crate::query_plan::ConditionNode;
 use crate::query_plan::DeferNode;
 use crate::query_plan::DeferredDeferBlock;
 use crate::query_plan::DeferredDependency;
+use crate::query_plan::NodeId;
 use crate::query_plan::ParallelNode;
 use crate::query_plan::PlanNode;
 use crate::query_plan::PrimaryDeferBlock;
@@ -321,7 +322,7 @@ impl FetchDependencyGraphProcessor<Option<PlanNode>, DeferredDeferBlock>
                         condition_variable: name.clone(),
                         if_clause,
                         else_clause,
-                        node_id: self.fetch_id_generator.next_node_id(),
+                        node_id: NodeId(self.fetch_id_generator.next_id()),
                     });
                 }
                 Some(value)
@@ -409,7 +410,7 @@ impl FetchDependencyGraphProcessor<Option<PlanNode>, DeferredDeferBlock>
                 node: main.map(Box::new),
             },
             deferred,
-            node_id: self.fetch_id_generator.next_node_id(),
+            node_id: NodeId(self.fetch_id_generator.next_id()),
         })))
     }
 }
@@ -474,7 +475,7 @@ fn flat_wrap_nodes(
             (_, node) => nodes.push(node),
         }
     }
-    let node_id = fetch_id_generator.next_node_id();
+    let node_id = NodeId(fetch_id_generator.next_id());
     Some(match kind {
         NodeKind::Parallel => PlanNode::Parallel(ParallelNode { nodes, node_id }),
         NodeKind::Sequence => PlanNode::Sequence(SequenceNode { nodes, node_id }),

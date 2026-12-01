@@ -38,6 +38,7 @@ use crate::query_plan::DeferredDeferBlock;
 use crate::query_plan::DeferredDependency;
 use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::FetchDataRewrite;
+use crate::query_plan::NodeId;
 use crate::query_plan::PlanNode;
 use crate::query_plan::PrimaryDeferBlock;
 use crate::query_plan::QueryPlanCost;
@@ -164,7 +165,7 @@ fn reduce_sequence(mut nodes: Vec<PlanNode>, ids: &FetchIdGenerator) -> Option<P
         1 => nodes.pop(),
         _ => Some(PlanNode::Sequence(crate::query_plan::SequenceNode {
             nodes,
-            node_id: ids.next_node_id(),
+            node_id: NodeId(ids.next_id()),
         })),
     }
 }
@@ -176,7 +177,7 @@ fn reduce_parallel(mut nodes: Vec<PlanNode>, ids: &FetchIdGenerator) -> Option<P
         1 => nodes.pop(),
         _ => Some(PlanNode::Parallel(crate::query_plan::ParallelNode {
             nodes,
-            node_id: ids.next_node_id(),
+            node_id: NodeId(ids.next_id()),
         })),
     }
 }
@@ -324,7 +325,7 @@ impl FetchGraph {
                 node: primary_plan.map(Box::new),
             },
             deferred: deferred_blocks,
-            node_id: ctx.fetch_id_generator.next_node_id(),
+            node_id: NodeId(ctx.fetch_id_generator.next_id()),
         });
 
         Ok((Some(defer_node), total_cost))
@@ -475,7 +476,7 @@ impl FetchGraph {
                         node: inner_plan.map(Box::new),
                     },
                     deferred: inner_deferred,
-                    node_id: ctx.fetch_id_generator.next_node_id(),
+                    node_id: NodeId(ctx.fetch_id_generator.next_id()),
                 });
                 Some(Box::new(nested_defer))
             } else if nodes.is_empty() {
@@ -866,7 +867,7 @@ impl FetchGraph {
             operation_name: op_name,
             operation_kind: node_root_kind.into(),
             output_rewrites,
-            node_id: ctx.fetch_id_generator.next_node_id(),
+            node_id: NodeId(ctx.fetch_id_generator.next_id()),
         };
 
         // 8. Wrap entity/root-hop fetches in FlattenNode.
@@ -875,7 +876,7 @@ impl FetchGraph {
                 PlanNode::Flatten(crate::query_plan::FlattenNode::at_path(
                     merge_at.clone(),
                     fetch,
-                    ctx.fetch_id_generator.next_node_id(),
+                    NodeId(ctx.fetch_id_generator.next_id()),
                 ))
             }
             FetchGroupKind::Root { .. } => PlanNode::Fetch(Box::new(fetch)),
@@ -892,7 +893,7 @@ impl FetchGraph {
                     condition_variable: name.clone(),
                     if_clause,
                     else_clause,
-                    node_id: ctx.fetch_id_generator.next_node_id(),
+                    node_id: NodeId(ctx.fetch_id_generator.next_id()),
                 }));
             }
         }

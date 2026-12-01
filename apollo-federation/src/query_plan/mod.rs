@@ -116,7 +116,7 @@ pub struct FetchNode {
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
 #[serde(transparent)]
-pub struct NodeId(pub u32);
+pub struct NodeId(pub u64);
 
 /// Whether a fetch selects root fields or `_entities`, and what it sends from data already in
 /// the response to do so.

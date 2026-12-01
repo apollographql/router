@@ -67,6 +67,7 @@ use crate::query_graph::path_tree::PathTreeChild;
 use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::FetchDataRewrite;
 use crate::query_plan::FetchDataValueSetter;
+use crate::query_plan::NodeId;
 use crate::query_plan::QueryPlanCost;
 use crate::query_plan::conditions::Conditions;
 use crate::query_plan::conditions::remove_conditions_from_selection_set;
@@ -234,12 +235,6 @@ impl FetchIdGenerator {
     /// Generate a new ID for a fetch dependency node.
     pub(crate) fn next_id(&self) -> u64 {
         self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Generate the id of a node in the query plan. A plan runs out of memory long before it
-    /// has `u32::MAX` nodes, so the id is not checked for overflow.
-    pub(crate) fn next_node_id(&self) -> super::NodeId {
-        super::NodeId(self.next_id() as u32)
     }
 }
 
@@ -3069,14 +3064,14 @@ impl FetchDependencyGraphNode {
             operation_name,
             operation_kind: self.root_kind.into(),
             output_rewrites,
-            node_id: fetch_id_generator.next_node_id(),
+            node_id: NodeId(fetch_id_generator.next_id()),
         };
 
         Ok(Some(if let Some(path) = self.merge_at.clone() {
             super::PlanNode::Flatten(super::FlattenNode::at_path(
                 path,
                 fetch,
-                fetch_id_generator.next_node_id(),
+                NodeId(fetch_id_generator.next_id()),
             ))
         } else {
             super::PlanNode::Fetch(Box::new(fetch))

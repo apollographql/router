@@ -64,7 +64,7 @@ fn rearrange_plan_node<'a>(
     node: &PlanNode,
     acc_variables: &mut IndexMap<&'a str, &'a (Option<usize>, Option<usize>)>,
     variable_ranges: &'a HashMap<&str, (Option<usize>, Option<usize>)>,
-    next_id: &mut u32,
+    next_id: &mut u64,
 ) -> UploadResult<PlanNode> {
     Ok(match node {
         PlanNode::Condition {

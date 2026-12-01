@@ -35,6 +35,7 @@ use crate::query_graph::QueryGraphNodeType;
 use crate::query_graph::build_federated_query_graph;
 use crate::query_graph::condition_resolver::ConditionResolverCache;
 use crate::query_graph::path_tree::OpPathTree;
+use crate::query_plan::NodeId;
 use crate::query_plan::PlanNode;
 use crate::query_plan::QueryPlan;
 use crate::query_plan::SequenceNode;
@@ -680,7 +681,7 @@ impl QueryPlanner {
                 TopLevelPlanNode::Subscription(crate::query_plan::SubscriptionNode {
                     primary: root_node,
                     rest: None,
-                    node_id: parameters.fetch_id_generator.next_node_id(),
+                    node_id: NodeId(parameters.fetch_id_generator.next_id()),
                 }),
             ),
             Some(PlanNode::Sequence(root_node)) if is_subscription => {
@@ -693,13 +694,13 @@ impl QueryPlanner {
                 };
                 let rest = PlanNode::Sequence(SequenceNode {
                     nodes: rest.to_vec(),
-                    node_id: parameters.fetch_id_generator.next_node_id(),
+                    node_id: NodeId(parameters.fetch_id_generator.next_id()),
                 });
                 Some(TopLevelPlanNode::Subscription(
                     crate::query_plan::SubscriptionNode {
                         primary,
                         rest: Some(Box::new(rest)),
-                        node_id: parameters.fetch_id_generator.next_node_id(),
+                        node_id: NodeId(parameters.fetch_id_generator.next_id()),
                     },
                 ))
             }
@@ -1053,7 +1054,7 @@ fn compute_plan_internal(
             1 => Some(nodes.remove(0)),
             _ => Some(PlanNode::Sequence(SequenceNode {
                 nodes,
-                node_id: parameters.fetch_id_generator.next_node_id(),
+                node_id: NodeId(parameters.fetch_id_generator.next_id()),
             })),
         };
         (plan, vec![], None, f64::NAN)
@@ -1183,7 +1184,7 @@ fn generate_condition_nodes<'a>(
                 condition_variable: cond.clone(),
                 if_clause: if_node.map(Box::new),
                 else_clause: else_node.map(Box::new),
-                node_id: ids.next_node_id(),
+                node_id: NodeId(ids.next_id()),
             };
             Ok((
                 Some(PlanNode::Condition(Box::new(node))),
