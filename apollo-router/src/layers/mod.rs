@@ -48,16 +48,7 @@ pub(crate) const DEFAULT_BUFFER_SIZE: usize = 50_000;
 /// (e.g.: checkpoints) to a [`Service`].
 #[allow(clippy::type_complexity)]
 pub trait ServiceBuilderExt<L>: Sized {
-    /// Decide if processing should continue or not, and if not allow returning of a response.
-    ///
-    /// This is useful for validation functionality where you want to abort processing but return a
-    /// valid response.
-    ///
-    /// # Arguments
-    ///
-    /// * `checkpoint_fn`: Ths callback to decides if processing should continue or not.
-    ///
-    /// returns: ServiceBuilder<Stack<CheckpointLayer<S, Request>, L>>
+    /// Runs `checkpoint_fn` on each request and either passes the request on or answers it.
     ///
     /// # Examples
     ///
@@ -72,9 +63,9 @@ pub trait ServiceBuilderExt<L>: Sized {
     /// # fn test(service: supergraph::BoxCloneService) {
     /// let _ = ServiceBuilder::new()
     ///     .checkpoint(|req: supergraph::Request|{
-    ///         if req.supergraph_request.method() == Method::GET {
+    ///         if req.supergraph_request.method() != Method::POST {
     ///             Ok(ControlFlow::Break(supergraph::Response::builder()
-    ///                 .data("Only get requests allowed")
+    ///                 .data("Only POST requests are allowed")
     ///                 .context(req.context)
     ///                 .build()?))
     ///         } else {
