@@ -321,20 +321,26 @@ where
     }
 
     fn call(&mut self, request: SubgraphRequest) -> Self::Future {
-        let service = self.service.clone();
-        let mut inner = std::mem::replace(&mut self.service, service);
-        let wait_map = self.wait_map.clone();
         let subgraph_name = self.subgraph_name.clone();
+
+        if request.operation_kind != OperationKind::Query {
+            let response = self.service.call(request);
+            return Box::pin(async move {
+                // Created inside the future so that a future which is never polled records nothing.
+                let mut recorder = OutcomeRecorder::new(subgraph_name);
+                recorder.outcome = Some(Outcome::BypassedOperation);
+                response.await
+            });
+        }
+
+        let service = self.service.clone();
+        let inner = std::mem::replace(&mut self.service, service);
+        let wait_map = self.wait_map.clone();
 
         Box::pin(async move {
             // Created inside the future so that a future which is never polled records nothing.
             let mut recorder = OutcomeRecorder::new(subgraph_name);
-            if request.operation_kind == OperationKind::Query {
-                Self::dedup(inner, wait_map, request, &mut recorder).await
-            } else {
-                recorder.outcome = Some(Outcome::BypassedOperation);
-                inner.call(request).await
-            }
+            Self::dedup(inner, wait_map, request, &mut recorder).await
         })
     }
 }
