@@ -42,7 +42,6 @@ use crate::plugins::subscription::subgraph::SubscriptionSubgraphLayer;
 use crate::plugins::telemetry::Telemetry;
 use crate::plugins::telemetry::config::ApolloMetricsReferenceMode;
 use crate::plugins::telemetry::config::Conf as TelemetryConfig;
-use crate::plugins::traffic_shaping::ShapingTarget;
 use crate::plugins::traffic_shaping::TrafficShaping;
 use crate::query_planner::CachingQueryPlanner;
 use crate::query_planner::QueryPlanCache;
@@ -258,10 +257,10 @@ pub(crate) fn build_subgraph_service(
             t.subgraph_error_response_layer(name)
         })
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-            t.load_shed_layer(ShapingTarget::Subgraph(name))
+            t.load_shed_layer(HttpClientTarget::Subgraph(name))
         })
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-            t.rate_limit_layer(ShapingTarget::Subgraph(name))
+            t.rate_limit_layer(HttpClientTarget::Subgraph(name))
         })
         .layer(box_layer())
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
@@ -339,10 +338,10 @@ pub(crate) fn build_connector_request_services(
                     t.connector_source_error_response_layer(&source)
                 })
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-                    t.load_shed_layer(ShapingTarget::ConnectorSource(&source))
+                    t.load_shed_layer(HttpClientTarget::ConnectorSource(&source))
                 })
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-                    t.rate_limit_layer(ShapingTarget::ConnectorSource(&source))
+                    t.rate_limit_layer(HttpClientTarget::ConnectorSource(&source))
                 })
                 // The operation's `max_requests` is admission too: a request over it is never sent,
                 // so no plugin hook sees it.
