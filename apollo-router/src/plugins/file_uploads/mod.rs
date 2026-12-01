@@ -16,6 +16,7 @@ use mediatype::names::MULTIPART;
 use tower::BoxError;
 use tower::ServiceBuilder;
 use tower::ServiceExt;
+use tower::steer::Steer;
 
 use self::config::FileUploadsConfig;
 use self::config::MultipartRequestLimits;
@@ -71,7 +72,7 @@ impl PluginPrivate for FileUploadsPlugin {
         }
         let limits = self.limits;
         let operation_body_timeout = limits.operation_body_timeout;
-        ServiceBuilder::new()
+        let multipart = ServiceBuilder::new()
             .checkpoint_async(move |req: router::Request| {
                 async move {
                     let context = req.context.clone();
@@ -101,8 +102,11 @@ impl PluginPrivate for FileUploadsPlugin {
                 }
                 .boxed()
             })
-            .service(service)
-            .boxed_clone()
+            .service(service.clone())
+            .boxed_clone();
+        multipart_only(service, multipart, |req: &router::Request| {
+            get_multipart_mime(req).is_some()
+        })
     }
 
     fn supergraph_service(
@@ -112,7 +116,7 @@ impl PluginPrivate for FileUploadsPlugin {
         if !self.enabled {
             return service;
         }
-        ServiceBuilder::new()
+        let multipart = ServiceBuilder::new()
             .checkpoint_async(move |req: supergraph::Request| {
                 async move {
                     let context = req.context.clone();
@@ -128,8 +132,13 @@ impl PluginPrivate for FileUploadsPlugin {
                 }
                 .boxed()
             })
-            .service(service)
-            .boxed_clone()
+            .service(service.clone())
+            .boxed_clone();
+        multipart_only(service, multipart, |req: &supergraph::Request| {
+            req.context
+                .extensions()
+                .with_lock(|lock| lock.contains_key::<MultipartRequest>())
+        })
     }
 
     fn execution_service(&self, service: execution::BoxCloneService) -> execution::BoxCloneService {
@@ -162,12 +171,7 @@ impl PluginPrivate for FileUploadsPlugin {
             return service;
         }
         ServiceBuilder::new()
-            .checkpoint_async(|req: subgraph::Request| {
-                subgraph_layer(req)
-                    .boxed()
-                    .map(|req| Ok(ControlFlow::Continue(req)))
-                    .boxed()
-            })
+            .checkpoint(|req: subgraph::Request| Ok(ControlFlow::Continue(subgraph_layer(req))))
             // The client's upload failing says nothing about the subgraph, whatever the subgraph
             // or the failed fetch answered, so the circuit breaker above must not count it.
             .map_future_with_request_data(
@@ -205,6 +209,25 @@ impl PluginPrivate for FileUploadsPlugin {
             .service(service)
             .boxed_clone()
     }
+}
+
+/// Sends requests that `is_multipart` accepts through `multipart`, and every other request
+/// straight to `service`. Only file upload requests wait on the multipart body, so only they pay
+/// for the async checkpoint's per-request clone of the service.
+fn multipart_only<Request, S>(
+    service: S,
+    multipart: S,
+    is_multipart: fn(&Request) -> bool,
+) -> tower::util::BoxCloneService<Request, S::Response, BoxError>
+where
+    S: tower::Service<Request, Error = BoxError> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+    Request: Send + 'static,
+{
+    Steer::new([service, multipart], move |req: &Request, _: &[S]| {
+        usize::from(is_multipart(req))
+    })
+    .boxed_clone()
 }
 
 fn get_multipart_mime(req: &router::Request) -> Option<MediaType<'_>> {
@@ -426,7 +449,7 @@ fn execution_layer(req: execution::Request) -> Result<execution::Request> {
     Ok(req)
 }
 
-async fn subgraph_layer(mut req: subgraph::Request) -> subgraph::Request {
+fn subgraph_layer(mut req: subgraph::Request) -> subgraph::Request {
     let supergraph_result = req
         .context
         .extensions()
