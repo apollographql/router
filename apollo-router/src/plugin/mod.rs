@@ -197,11 +197,10 @@ where
         }
     }
 
-    /// Create a new PluginInit builder
     #[builder(entry = "builder", exit = "build", visibility = "pub")]
     /// Build a new PluginInit for the supplied configuration and SDL.
     ///
-    /// You can reuse a notify instance, or Build your own.
+    /// You can reuse a notify instance, or build your own.
     ///
     /// # Panics
     ///
