@@ -1069,8 +1069,8 @@ mod tests {
             .collect()
     }
 
-    /// Sends a request over a new h2c connection. Also returns the client connection task, which
-    /// ends once the router has closed the connection.
+    /// Sends a request over a new h2c connection. Also returns the client connection task; the
+    /// request sender is dropped on return, so the task can end without the router closing it.
     async fn try_send_h2c(
         addr: &ListenAddr,
         path: &str,
@@ -1205,10 +1205,12 @@ mod tests {
 
     // HTTP/2 frame types and flags (RFC 9113, section 6).
     const HEADERS_FRAME: u8 = 0x1;
+    const PING_FRAME: u8 = 0x6;
     const GOAWAY_FRAME: u8 = 0x7;
     const CONTINUATION_FRAME: u8 = 0x9;
     const END_STREAM: u8 = 0x1;
     const END_HEADERS: u8 = 0x4;
+    const PING_ACK: u8 = 0x1;
 
     /// Writes raw HTTP/2 frames after the client preface, then reads until the router closes the
     /// connection. Returns the error code of the GOAWAY the router sent, if any.
@@ -1517,18 +1519,33 @@ mod tests {
     #[tokio::test]
     async fn it_does_not_count_http2_connections_closed_by_graceful_shutdown() {
         async {
+            use tokio::io::AsyncWriteExt;
+
             let server = init_with_custom_endpoint().await;
             let addr = server.graphql_listen_address().clone().unwrap();
-
-            // One served request, so the shutdown branch waits for the connection to close.
-            let (response, conn) = try_send_h2c(&addr, "/custom", []).await;
-            assert_eq!(response.unwrap().status(), StatusCode::OK);
+            // The client keeps this connection open, so only the router can close it.
+            let mut stream = raw_h2c_with_served_request(&addr).await;
 
             server.shutdown().await.unwrap();
-            // The router sends GOAWAY NO_ERROR and closes the connection, which ends the client's
-            // connection task.
-            conn.await.unwrap().unwrap();
+            // Graceful shutdown sends GOAWAY NO_ERROR and a PING, then a final GOAWAY NO_ERROR
+            // once the client acknowledges the PING.
+            let mut go_aways = Vec::new();
+            while let Some((kind, _, payload)) = read_h2_frame(&mut stream).await {
+                match kind {
+                    GOAWAY_FRAME => go_aways.push(go_away_reason(&payload)),
+                    PING_FRAME => {
+                        let ack = h2_frame(PING_FRAME, PING_ACK, 0, &payload);
+                        stream.write_all(&ack).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
 
+            assert_eq!(
+                go_aways,
+                [h2::Reason::NO_ERROR, h2::Reason::NO_ERROR],
+                "the router closes the connection gracefully"
+            );
             assert!(
                 crate::metrics::collect_metrics()
                     .find(CONNECTION_ERRORS)
