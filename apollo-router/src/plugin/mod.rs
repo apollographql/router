@@ -353,8 +353,7 @@ impl<T> PluginInit<T> {
     }
 }
 
-/// Parses `supergraph_sdl` the way the router does, for a `PluginInit` built outside it.
-/// Empty SDL gives a minimal supergraph, for tests that need no schema.
+/// Parses `supergraph_sdl`, or returns a minimal supergraph when it's empty.
 fn parse_supergraph(supergraph_sdl: &str) -> Result<Supergraph, BoxError> {
     static MINIMAL: Lazy<Supergraph> = Lazy::new(|| {
         Supergraph::new_with_router_specs(include_str!("../testdata/minimal_supergraph.graphql"))
