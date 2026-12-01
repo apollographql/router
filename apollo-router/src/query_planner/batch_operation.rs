@@ -30,7 +30,7 @@ use super::PlanNode;
 use super::fetch::FetchNode;
 use super::plan::FlattenMember;
 use super::plan::FlattenNode;
-use crate::spec::QueryHash;
+use super::plan::NodeId;
 
 /// A name in a fetch's own operation, and the name it has in the shared operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,26 +61,10 @@ pub(crate) struct MemberPiece {
     fragments: Vec<Node<executable::Fragment>>,
 }
 
-/// The operations of a plan's flattens whose members go out together, by what the members are.
+/// The operations of a plan's flattens whose members go out together, by flatten node id.
 #[allow(dead_code, reason = "sent once flatten members execute")]
 #[derive(Debug, Default)]
-pub(crate) struct BatchOperations(HashMap<FlattenKey, Arc<BatchOperation>>);
-
-/// What a flatten's shared operation is made from: each member's operation, by its hash, and
-/// whether it is an entity fetch, in order. Where a member merges does not change it, so its paths
-/// are left out. The hash is computed once per plan, so a lookup doesn't copy operation text.
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct FlattenKey(Vec<(Arc<QueryHash>, bool)>);
-
-impl FlattenKey {
-    fn of(flatten: &FlattenNode) -> Self {
-        let members = flatten.members.iter().map(|member| {
-            let fetch = &member.fetch;
-            (fetch.schema_aware_hash.clone(), fetch.kind.is_entities())
-        });
-        Self(members.collect())
-    }
-}
+pub(crate) struct BatchOperations(HashMap<NodeId, Arc<BatchOperation>>);
 
 impl BatchOperations {
     /// Prepares the operation of each flatten under `root`.
@@ -93,15 +77,15 @@ impl BatchOperations {
     }
 
     /// The operation `flatten`'s members share, where `flatten` is a node of the plan these were
-    /// prepared from or one with the same members.
+    /// prepared from.
     #[allow(dead_code, reason = "sent once flatten members execute")]
     pub(crate) fn get(&self, flatten: &FlattenNode) -> Option<&Arc<BatchOperation>> {
-        self.0.get(&FlattenKey::of(flatten))
+        self.0.get(&flatten.node_id)
     }
 }
 
 /// Prepares the operation of each flatten under `node` whose members go out together.
-fn collect(node: &PlanNode, operations: &mut HashMap<FlattenKey, Arc<BatchOperation>>) {
+fn collect(node: &PlanNode, operations: &mut HashMap<NodeId, Arc<BatchOperation>>) {
     match node {
         PlanNode::Sequence { nodes, .. } | PlanNode::Parallel { nodes, .. } => {
             nodes.iter().for_each(|node| collect(node, operations));
@@ -111,7 +95,7 @@ fn collect(node: &PlanNode, operations: &mut HashMap<FlattenKey, Arc<BatchOperat
             if flatten.members.len() > 1
                 && let Some(operation) = BatchOperation::new(&flatten.members)
             {
-                operations.insert(FlattenKey::of(flatten), Arc::new(operation));
+                operations.insert(flatten.node_id, Arc::new(operation));
             }
         }
         PlanNode::Defer {
@@ -711,6 +695,41 @@ mod tests {
             BatchOperation::new(&[reads_context(), reads_context()]),
             None
         );
+    }
+
+    #[test]
+    fn each_flatten_finds_its_own_operation() {
+        let op = "query($representations: [_Any!]!, $contextualArgument_1_0: Int) {
+              _entities(representations: $representations) { ... on Item { pages(first: $contextualArgument_1_0) } }
+            }";
+        let entity_member = |reads_context: bool| {
+            let mut member = member(op);
+            member.fetch.kind = FetchKind::Entities(EntitySelection {
+                requires: Vec::new(),
+                input_rewrites: None,
+                context_rewrites: reads_context.then(Vec::new),
+            });
+            member
+        };
+        // Two flattens with the same operations, of which only the one that doesn't read
+        // context is sent together.
+        let flatten = |node_id, reads_context| FlattenNode {
+            members: vec![entity_member(reads_context), entity_member(reads_context)],
+            node_id: NodeId(node_id),
+        };
+        let sent_together = flatten(1, false);
+        let reads_context = flatten(2, true);
+        let root = PlanNode::Sequence {
+            nodes: vec![
+                PlanNode::Flatten(sent_together.clone()),
+                PlanNode::Flatten(reads_context.clone()),
+            ],
+            node_id: NodeId(0),
+        };
+
+        let operations = BatchOperations::prepare(Some(&root));
+        assert!(operations.get(&sent_together).is_some());
+        assert!(operations.get(&reads_context).is_none());
     }
 
     #[test]
