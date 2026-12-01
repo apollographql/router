@@ -170,7 +170,8 @@ pub fn mint_license_jwt(
     let secret_bytes = URL_SAFE_NO_PAD
         .decode(TEST_LICENSE_JWKS_SECRET_BASE64URL)
         .expect("test JWKS secret is valid base64url");
-    let key = jsonwebtoken::EncodingKey::from_secret(&secret_bytes);
+    let key =
+        jsonwebtoken::EncodingKey::from_secret(&secret_bytes).expect("secret bytes non-empty");
     let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
     let mut claims = serde_json::json!({
         "exp": 10000000000_u64,
@@ -201,7 +202,8 @@ pub fn mint_version_incompatible_license_jwt() -> String {
     let secret_bytes = URL_SAFE_NO_PAD
         .decode(TEST_LICENSE_JWKS_SECRET_BASE64URL)
         .expect("test JWKS secret is valid base64url");
-    let key = jsonwebtoken::EncodingKey::from_secret(&secret_bytes);
+    let key =
+        jsonwebtoken::EncodingKey::from_secret(&secret_bytes).expect("secret bytes non-empty");
     let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
     let claims = serde_json::json!({
         "exp": 10000000000_u64,

@@ -1,4 +1,3 @@
-use displaydoc::Display;
 use jsonwebtoken::Algorithm;
 use jsonwebtoken::errors::Error as JWTError;
 use jsonwebtoken::errors::ErrorKind;
@@ -8,46 +7,60 @@ use serde::Serialize;
 use thiserror::Error;
 use tower::BoxError;
 
-#[derive(Debug, Display, Error)]
+#[derive(Debug, Error)]
 pub(crate) enum AuthenticationError {
-    /// Configured header is not convertible to a string
+    #[error("Configured header is not convertible to a string")]
     CannotConvertToString,
 
-    /// Value of '{0}' JWT header should be prefixed with '{1}'
+    #[error("Value of '{0}' JWT header should be prefixed with '{1}'")]
     InvalidJWTPrefix(String, String),
 
-    /// Value of '{0}' JWT header has only '{1}' prefix but no JWT token
+    #[error("Value of '{0}' JWT header has only '{1}' prefix but no JWT token")]
     MissingJWTToken(String, String),
 
-    /// '{0}' is not a valid JWT header: {1}
+    #[error("'{}' is not a valid JWT header: {}", .0, JWTErrorText(.1))]
     InvalidHeader(String, JWTError),
 
-    /// Cannot create decoding key: {0}
+    #[error("Cannot create decoding key: {}", JWTErrorText(.0))]
     CannotCreateDecodingKey(JWTError),
 
-    /// JWK does not contain an algorithm
+    #[error("JWK does not contain an algorithm")]
     JWKHasNoAlgorithm,
 
-    /// Cannot decode JWT: {0}
+    #[error("Cannot decode JWT: {}", JWTErrorText(.0))]
     CannotDecodeJWT(JWTError),
 
-    /// Cannot insert claims into context: {0}
+    #[error("Cannot insert claims into context: {0}")]
     CannotInsertClaimsIntoContext(BoxError),
 
-    /// Cannot find kid: '{0:?}' in JWKS list
+    #[error("Cannot find kid: '{0:?}' in JWKS list")]
     CannotFindKID(String),
 
-    /// Cannot find a suitable key for: alg: '{0:?}', kid: '{1:?}' in JWKS list
+    #[error("Cannot find a suitable key for: alg: '{0:?}', kid: '{1:?}' in JWKS list")]
     CannotFindSuitableKey(Algorithm, Option<String>),
 
-    /// Invalid issuer: the token's `iss` was '{token}', but signed with a key from JWKS configured to only accept from '{expected}'
+    #[error(
+        "Invalid issuer: the token's `iss` was '{token}', but signed with a key from JWKS configured to only accept from '{expected}'"
+    )]
     InvalidIssuer { expected: String, token: String },
 
-    /// Invalid audience: the token's `aud` was '{actual}', but '{expected}' was expected
+    #[error("Invalid audience: the token's `aud` was '{actual}', but '{expected}' was expected")]
     InvalidAudience { actual: String, expected: String },
 
-    /// Unsupported key algorithm: {0}
+    #[error("Unsupported key algorithm: {0}")]
     UnsupportedKeyAlgorithm(KeyAlgorithm),
+}
+
+/// Display helper for [JWTError] that omits unnecessary information.
+struct JWTErrorText<'a>(&'a JWTError);
+impl std::fmt::Display for JWTErrorText<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.kind() {
+            // Omit exact offset, mostly to simplify test assertions
+            ErrorKind::Base64(_) => f.write_str("Invalid Base64"),
+            _ => self.0.fmt(f),
+        }
+    }
 }
 
 fn jwt_error_to_reason(jwt_err: &JWTError) -> &'static str {
