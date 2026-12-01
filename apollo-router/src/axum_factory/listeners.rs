@@ -1237,8 +1237,7 @@ mod tests {
         frame
     }
 
-    /// A header block that never ends: one HEADERS frame without END_HEADERS, then 100 empty
-    /// CONTINUATION frames.
+    /// A header block that never ends.
     fn continuation_flood(stream_id: u32) -> Vec<u8> {
         let mut frames = h2_frame(HEADERS_FRAME, END_STREAM, stream_id, &[]);
         for _ in 0..100 {
@@ -1260,7 +1259,6 @@ mod tests {
         Some((header[3], stream_id, payload))
     }
 
-    /// Returns the error code in a GOAWAY frame's payload.
     fn go_away_reason(payload: &[u8]) -> h2::Reason {
         h2::Reason::from(u32::from_be_bytes(payload[4..8].try_into().unwrap()))
     }
