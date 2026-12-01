@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use apollo_compiler::collections::HashSet;
 use apollo_compiler::validation::Valid;
 pub(crate) use apollo_federation::query_plan::NodeId;
+use apollo_federation::schema::AccessControlDirectiveNames;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -530,38 +531,41 @@ impl PlanNode {
     pub(crate) fn extract_authorization_metadata(
         &mut self,
         schema: &Valid<apollo_compiler::Schema>,
+        directives: &AccessControlDirectiveNames,
         key: &CacheKeyMetadata,
     ) {
         match self {
             PlanNode::Fetch(fetch_node) => {
-                fetch_node.extract_authorization_metadata(schema, key);
+                fetch_node.extract_authorization_metadata(schema, directives, key);
             }
 
             PlanNode::Sequence { nodes, .. } => {
                 for node in nodes {
-                    node.extract_authorization_metadata(schema, key);
+                    node.extract_authorization_metadata(schema, directives, key);
                 }
             }
             PlanNode::Parallel { nodes, .. } => {
                 for node in nodes {
-                    node.extract_authorization_metadata(schema, key);
+                    node.extract_authorization_metadata(schema, directives, key);
                 }
             }
             PlanNode::Flatten(flatten) => {
                 for member in &mut flatten.members {
-                    member.fetch.extract_authorization_metadata(schema, key);
+                    member
+                        .fetch
+                        .extract_authorization_metadata(schema, directives, key);
                 }
             }
             PlanNode::Defer {
                 primary, deferred, ..
             } => {
                 if let Some(node) = primary.node.as_mut() {
-                    node.extract_authorization_metadata(schema, key);
+                    node.extract_authorization_metadata(schema, directives, key);
                 }
                 for deferred_node in deferred {
                     if let Some(node) = deferred_node.node.take() {
                         let mut new_node = (*node).clone();
-                        new_node.extract_authorization_metadata(schema, key);
+                        new_node.extract_authorization_metadata(schema, directives, key);
                         deferred_node.node = Some(Arc::new(new_node));
                     }
                 }
@@ -570,7 +574,7 @@ impl PlanNode {
                 primary: _, rest, ..
             } => {
                 if let Some(node) = rest.as_mut() {
-                    node.extract_authorization_metadata(schema, key);
+                    node.extract_authorization_metadata(schema, directives, key);
                 }
             }
             PlanNode::Condition {
@@ -580,10 +584,10 @@ impl PlanNode {
                 ..
             } => {
                 if let Some(node) = if_clause.as_mut() {
-                    node.extract_authorization_metadata(schema, key);
+                    node.extract_authorization_metadata(schema, directives, key);
                 }
                 if let Some(node) = else_clause.as_mut() {
-                    node.extract_authorization_metadata(schema, key);
+                    node.extract_authorization_metadata(schema, directives, key);
                 }
             }
         }

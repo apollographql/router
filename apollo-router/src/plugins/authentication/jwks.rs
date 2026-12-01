@@ -249,12 +249,16 @@ pub(crate) fn parse_jwks(data: &str) -> Option<JwkSet> {
         keys.retain(|key| {
             let error = match serde_json::from_value::<Jwk>(key.clone()) {
                 Err(err) => Some(err.to_string()),
-                // jsonwebtoken deserializes keys that fit no known shape as `Other`, but
-                // those can never be turned into a decoding key.
-                Ok(jwk) if matches!(jwk.algorithm, AlgorithmParameters::Other(_)) => {
-                    Some("unrecognized or malformed key parameters".to_string())
-                }
-                Ok(_) => None,
+                //
+                Ok(jwk) => match DecodingKey::from_jwk(&jwk).err() {
+                    Some(err)
+                        if err.kind() == &jsonwebtoken::errors::ErrorKind::UnsupportedAlgorithm =>
+                    {
+                        Some("unrecognized or malformed key parameters".to_string())
+                    }
+                    Some(err) => Some(err.to_string()),
+                    None => None,
+                },
             };
 
             if let Some(err) = &error {
