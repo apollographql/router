@@ -1,0 +1,41 @@
+extend schema
+  @link(
+    url: "https://specs.apollo.dev/connect/v0.4"
+    import: ["@connect", "@source"]
+  )
+
+# Requestless `@connect` directives whose selections reference request-phase
+# data only inside the untaken branch of an `->ifThen` on a literal condition.
+# The branch is never evaluated at runtime, but computing its shape must still
+# record the variable consumption, so every field below should trigger
+# `RequestlessSelectionUsesRequestData`, as for a short-circuited `->and` or
+# `->or` (see `requestless_short_circuit_and_or.graphql`):
+#
+# - `Query.then_skipped` — `$status` in the then branch of a `false` condition.
+# - `Query.else_skipped` — `$response.headers.trace` in the else branch of a
+#                          `true` condition.
+# - `Query.skipped_error` — the untaken branch records `$status` consumption
+#                           and also carries a type error, which must stay
+#                           silent because the branch is never evaluated.
+type Query {
+  then_skipped: Boolean
+    @connect(
+      selection: """
+        $(false)->ifThen($status->eq(200), false)
+      """
+    )
+
+  else_skipped: String
+    @connect(
+      selection: """
+        $(true)->ifThen("x", $response.headers.trace)
+      """
+    )
+
+  skipped_error: Boolean
+    @connect(
+      selection: """
+        $(false)->ifThen([$status, $(1)->gt("x")]->first, true)
+      """
+    )
+}
