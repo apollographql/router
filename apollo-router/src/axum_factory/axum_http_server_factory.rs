@@ -33,7 +33,6 @@ use tower_http::trace::TraceLayer;
 use tracing::Instrument;
 use tracing::instrument::WithSubscriber;
 
-use super::ENDPOINT_CALLBACK;
 use super::ListenAddrAndRouter;
 use super::listeners::ListenersAndRouters;
 use super::listeners::endpoint_router;
@@ -324,7 +323,7 @@ fn main_endpoint(
         .gzip(true)
         .deflate(true);
 
-    let mut main_route = main_router(configuration).layer(
+    let main_route = main_router(configuration).layer(
         ServiceBuilder::new()
             // Telemetry layers MUST be first. This means that they will be hit first during execution of the pipeline
             // Adding layers before telemetry will cause us to lose metrics and spans.
@@ -340,10 +339,6 @@ fn main_endpoint(
             .layer(LicenseLayer::new(license))
             .layer(decompression),
     );
-
-    if let Some(main_endpoint_layer) = ENDPOINT_CALLBACK.get() {
-        main_route = main_endpoint_layer(main_route);
-    }
 
     let route = endpoints_on_main_listener
         .into_iter()
