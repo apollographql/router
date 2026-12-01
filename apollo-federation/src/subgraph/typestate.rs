@@ -551,34 +551,10 @@ impl Subgraph<Expanded> {
         }
     }
 
-<<<<<<< HEAD
     /// Jumps from Expanded to Validated for Fed2 input schemas, assuming no upgrade/normalization
     /// is necessary.
     pub fn assume_validated(self) -> Subgraph<Validated> {
         Subgraph {
-=======
-    /// Validates the expanded schema: first the connectors (`@source`/`@connect`) directives, then
-    /// GraphQL and Federation rules.
-    ///
-    /// Connectors validation runs on the expanded-but-not-yet-validated schema: expansion has put
-    /// the connect and federation definitions in place, and GraphQL validation has not happened yet,
-    /// so a subgraph that is both connector-invalid and GraphQL-invalid still reports its connector
-    /// diagnostics. See `ConnectorsBlueprint::on_validation`.
-    ///
-    /// This is the only place GraphQL validation happens for a subgraph that needs no fed1 upgrade
-    /// and no root type normalization; [`Subgraph::<Upgraded>::validate`] is its counterpart for
-    /// those that do.
-    pub fn validate(self) -> Result<Subgraph<Validated>, CompositionFailure> {
-        tracing::debug!("Subgraph<Expanded>: validate `{}`", self.name);
-        // Connectors first: it is defined against the expanded-but-unvalidated schema, and its
-        // diagnostics are more actionable than the GraphQL ones for a subgraph author.
-        let mut hints = ConnectorsBlueprint::on_validation(&self)?;
-        hints.extend(supergraph_spec_link_hints(&self.name, &self.state.schema));
-        let schema = validate_subgraph_schema(self.state.schema)
-            .map_err(|err| SubgraphError::new_without_locations(self.name.clone(), err))?;
-
-        Ok(Subgraph {
->>>>>>> b47c9b3 (feat(composition): warn when subgraphs link supergraph specs (#10937))
             name: self.name,
             url: self.url,
             state: Validated {
@@ -684,21 +660,13 @@ fn normalize_root_types_in_subgraph_schema(
 }
 
 impl Subgraph<Upgraded> {
-<<<<<<< HEAD
-    pub fn validate(self) -> Result<Subgraph<Validated>, SubgraphError> {
+    pub fn validate(mut self) -> Result<Subgraph<Validated>, SubgraphError> {
         tracing::debug!(
             "Subgraph<Upgraded>: validate_subgraph_schema for `{}`",
             self.name
         );
-=======
-    pub fn validate(self) -> Result<Subgraph<Validated>, CompositionFailure> {
-        tracing::debug!("Subgraph<Upgraded>: validate `{}`", self.name);
-        // See the note in `Subgraph::<Expanded>::validate`. A connectors subgraph is necessarily
-        // fed2 and so does not normally reach this state, but running here keeps the two paths into
-        // `Validated` equivalent.
-        let mut hints = ConnectorsBlueprint::on_validation(&self)?;
-        hints.extend(supergraph_spec_link_hints(&self.name, &self.state.schema));
->>>>>>> b47c9b3 (feat(composition): warn when subgraphs link supergraph specs (#10937))
+        let spec_link_hints = supergraph_spec_link_hints(&self.name, &self.state.schema);
+        self.state.hints.extend(spec_link_hints);
         let schema = validate_subgraph_schema(self.state.schema)
             .map_err(|err| SubgraphError::new_without_locations(self.name.clone(), err))?;
         let Some(metadata) = schema.subgraph_metadata().cloned() else {
