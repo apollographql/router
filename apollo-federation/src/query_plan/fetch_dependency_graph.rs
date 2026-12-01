@@ -67,6 +67,7 @@ use crate::query_graph::path_tree::PathTreeChild;
 use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::FetchDataRewrite;
 use crate::query_plan::FetchDataValueSetter;
+use crate::query_plan::NodeId;
 use crate::query_plan::QueryPlanCost;
 use crate::query_plan::conditions::Conditions;
 use crate::query_plan::conditions::remove_conditions_from_selection_set;
@@ -2891,6 +2892,7 @@ impl FetchDependencyGraphNode {
         self.cached_cost.unwrap()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn to_plan_node(
         &self,
         query_graph: &QueryGraph,
@@ -2899,6 +2901,7 @@ impl FetchDependencyGraphNode {
         operation_directives: &DirectiveList,
         operation_compression: &mut SubgraphOperationCompression,
         operation_name: Option<Name>,
+        fetch_id_generator: &FetchIdGenerator,
     ) -> Result<Option<super::PlanNode>, FederationError> {
         if self.selection_set.selection_set.selections.is_empty() {
             return Ok(None);
@@ -3061,10 +3064,15 @@ impl FetchDependencyGraphNode {
             operation_name,
             operation_kind: self.root_kind.into(),
             output_rewrites,
+            node_id: NodeId(fetch_id_generator.next_id()),
         };
 
         Ok(Some(if let Some(path) = self.merge_at.clone() {
-            super::PlanNode::Flatten(super::FlattenNode::at_path(path, fetch))
+            super::PlanNode::Flatten(super::FlattenNode::at_path(
+                path,
+                fetch,
+                NodeId(fetch_id_generator.next_id()),
+            ))
         } else {
             super::PlanNode::Fetch(Box::new(fetch))
         }))
