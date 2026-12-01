@@ -1347,12 +1347,17 @@ mod tests {
     #[case::if_then_false_else_error(r#"$(false)->ifThen(1, $(1)->gt("x"))"#, false)]
     #[case::if_then_non_bool_condition(r#"$("x")->ifThen(1, 2)"#, false)]
     // A union condition is checked member by member, as for ->and, ->or and
-    // ->not, and the "x" member is reported however the branch shapes combine.
-    // With boolean branches the results simplify to `Bool`, which used to drop
-    // the error carried by the "x" member's `false`.
+    // ->not, and the "x" member is reported however the branch shapes combine,
+    // including boolean branches whose results would simplify to `Bool`.
     #[case::if_then_union_condition(r#"$->match([2, true], [@, "x"])->ifThen("a", "b")"#, false)]
     #[case::if_then_union_condition_bool_branches(
         r#"$->match([2, true], [@, "x"])->ifThen(true, false)"#,
+        false
+    )]
+    // The same holds where the non-boolean ->ifThen is a ->match value
+    // alongside a boolean one.
+    #[case::if_then_non_bool_in_match_value(
+        r#"$->match([1, $("x")->ifThen(true, false)], [@, true])"#,
         false
     )]
     fn shapes_agree_with_runtime(#[case] selection: &str, #[case] valid: bool) {

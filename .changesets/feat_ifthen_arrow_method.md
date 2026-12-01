@@ -26,13 +26,11 @@ error. This relies on a change to how every spread handles a path that
 produces no value, described in a separate entry ("Connector spreads of a path
 with no value no longer report an error").
 
-Conditions must be boolean, consistent with `->and`, `->or`, `->not`, `->filter`
-and `->find`. There is no truthiness: `true` is the only value that takes the
-then branch, so `1` and `"false"` both take the else branch. Anything that is
-neither `true` nor `false` reports `Method ->ifThen can only be applied to
-boolean values.` Unlike the other boolean methods the error is non-fatal:
-because `->ifThen` has a fallback, it still produces a value rather than
-collapsing the selection.
+Conditions must be boolean. There is no truthiness: a condition that is neither
+`true` nor `false`, including `1` and `"false"`, takes neither branch. Like
+`->and`, `->or` and `->not`, the call then produces no value and reports
+`Method ->ifThen can only be applied to boolean values.` As a result,
+`x->ifThen(a, b)` and `x->not->ifThen(b, a)` behave the same for every `x`.
 
 For two-way dispatch this replaces `->match`'s `[candidate, value]` pairs and
 `[@, _]` catch-all with the branches written directly:

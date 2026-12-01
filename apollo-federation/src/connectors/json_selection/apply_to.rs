@@ -1122,19 +1122,11 @@ impl ApplyToInternal for WithRange<PathList> {
 
         match input_shape.case() {
             ShapeCase::One(shapes) => {
-                let members: Vec<Shape> = shapes
-                    .iter()
-                    .map(|shape| {
+                let distributed = Shape::one(
+                    shapes.iter().map(|shape| {
                         self.compute_output_shape(context, shape.clone(), dollar_shape.clone())
-                    })
-                    .collect();
-                // `Shape::one` simplifies the union, and drops the errors of
-                // members it subsumes: `One<true, false (err)>` becomes `Bool`.
-                // An error in any member is a possible runtime error, so carry
-                // them all over to the union.
-                let distributed = with_arg_errors(
-                    &members,
-                    Shape::one(members.iter().cloned(), input_shape.locations().cloned()),
+                    }),
+                    input_shape.locations().cloned(),
                 );
                 return pending_errors
                     .into_iter()

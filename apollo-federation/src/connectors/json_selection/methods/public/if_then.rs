@@ -68,45 +68,32 @@ fn if_then_method(
         );
     }
 
-    // There is no notion of truthiness in this mapping language: ->and/->or/->not
-    // and ->filter/->find all require a strict boolean. ->ifThen keeps that
-    // invariant — `true` is the only value that reaches the then branch, and
-    // anything that is neither `true` nor `false` is reported. The error is
-    // non-fatal, unlike those methods, because ->ifThen has a defined fallback
-    // (the else branch, or nothing) and so can complain and still produce a
-    // value rather than collapsing the whole selection.
-    let mut errors = Vec::new();
-    if data.as_bool().is_none() {
-        errors.push(ApplyToError::new(
-            format!(
-                "Method ->{} can only be applied to boolean values.",
-                method_name.as_ref()
-            ),
-            input_path.to_vec(),
-            method_name.range(),
-            spec,
-        ));
-    }
-
-    // Check if condition is true
-    let (value_opt, branch_errors) = if data == &JSON::Bool(true) {
-        // Evaluate and return then_expr (first argument)
-        if let Some(then_arg) = args.first() {
+    // There is no notion of truthiness in this mapping language. Like ->and,
+    // ->or and ->not, ->ifThen produces no value and reports an error for
+    // anything that is neither `true` nor `false`, without evaluating either
+    // branch. That keeps `x->ifThen(a, b)` equivalent to `x->not->ifThen(b, a)`
+    // for every `x`.
+    match data {
+        JSON::Bool(true) => args.first().map_or((None, vec![]), |then_arg| {
             then_arg.apply_to_path(data, vars, input_path, spec)
-        } else {
-            unreachable!("args validation ensures at least 1 argument")
-        }
-    } else {
-        // Return else_expr if provided (second argument), otherwise None
-        if let Some(else_arg) = args.get(1) {
+        }),
+        // An omitted else branch produces no value.
+        JSON::Bool(false) => args.get(1).map_or((None, vec![]), |else_arg| {
             else_arg.apply_to_path(data, vars, input_path, spec)
-        } else {
-            (None, vec![])
-        }
-    };
-    errors.extend(branch_errors);
-
-    (value_opt, errors)
+        }),
+        _ => (
+            None,
+            vec![ApplyToError::new(
+                format!(
+                    "Method ->{} can only be applied to boolean values.",
+                    method_name.as_ref()
+                ),
+                input_path.to_vec(),
+                method_name.range(),
+                spec,
+            )],
+        ),
+    }
 }
 
 #[allow(dead_code)] // method type-checking disabled until we add name resolution
@@ -146,14 +133,14 @@ pub(crate) fn if_then_shape(
         }
     };
 
-    // Which branches can be taken. `true` is the only value that reaches the
-    // then branch, so a condition that cannot be a boolean always takes the
-    // else branch. As with ->and and ->or, a condition that could be a boolean
-    // at runtime is accepted, like an unresolved `$args.flag`. (A union
-    // condition never gets here: the method is applied to each member.)
+    // Which branches can be taken. A condition that cannot be a boolean takes
+    // neither: like the runtime, the call reports an error and produces no
+    // value. As with ->and and ->or, a condition that could be a boolean at
+    // runtime is accepted, like an unresolved `$args.flag`. (A union condition
+    // never gets here: the method is applied to each member.)
     let could_be_bool = could_satisfy(&Shape::bool([]), &input_shape);
     let (then_taken, else_taken) = match input_shape.case() {
-        _ if !could_be_bool => (false, true),
+        _ if !could_be_bool => (false, false),
         ShapeCase::Bool(Some(true)) => (true, false),
         ShapeCase::Bool(Some(false)) => (false, true),
         _ => (true, true),
@@ -178,19 +165,16 @@ pub(crate) fn if_then_shape(
 
     let location = method_name.shape_location(context.source_id());
     match (then_taken, else_taken) {
-        // Mirror the runtime's non-fatal complaint about a condition that is
-        // not a boolean: the else branch is still the result.
-        (false, true) if !could_be_bool => Shape::error_with_partial(
+        (false, false) => Shape::error(
             format!(
                 "Method ->{} can only be applied to boolean values. Got {input_shape}.",
                 method_name.as_ref()
             ),
-            else_shape,
             location,
         ),
         (true, false) => then_shape,
         (false, true) => else_shape,
-        _ => Shape::one([then_shape, else_shape], location),
+        (true, true) => Shape::one([then_shape, else_shape], location),
     }
 }
 
@@ -297,9 +281,9 @@ mod tests {
     }
 
     #[rstest::rstest]
-    // No truthiness: `true` is the only value that reaches the then branch, so
-    // every one of these takes the else branch. Notably `"false"` and `1` are
-    // not special — a language with truthiness would disagree about both.
+    // No truthiness: neither branch is taken for any of these, including
+    // `"false"` and `1`, which a language with truthiness would treat as false
+    // and true. Like ->and, ->or and ->not, the call produces no value.
     #[case::null(json!(null))]
     #[case::zero(json!(0))]
     #[case::one(json!(1))]
@@ -310,7 +294,7 @@ mod tests {
     #[case::false_string(json!("false"))]
     #[case::empty_array(json!([]))]
     #[case::empty_object(json!({}))]
-    fn if_then_should_take_else_branch_and_report_non_booleans(
+    fn if_then_should_produce_no_value_and_report_non_booleans(
         #[case] value: serde_json_bytes::Value,
     ) {
         let result = selection!(
@@ -320,16 +304,39 @@ mod tests {
         )
         .apply_to(&json!({ "value": value }));
 
-        // The selection still produces a value — the error is non-fatal...
-        assert_eq!(result.0, Some(json!({ "result": "no" })));
-
-        // ...but anything that is neither `true` nor `false` is reported.
-        assert_eq!(result.1.len(), 1);
-        assert!(
-            result.1[0]
-                .message()
-                .contains("Method ->ifThen can only be applied to boolean values.")
+        assert_eq!(result.0, Some(json!({})));
+        assert_eq!(
+            result.1.iter().map(|e| e.message()).collect::<Vec<_>>(),
+            vec!["Method ->ifThen can only be applied to boolean values."],
         );
+    }
+
+    #[rstest::rstest]
+    #[case::bool_true(json!(true))]
+    #[case::bool_false(json!(false))]
+    #[case::null(json!(null))]
+    #[case::one(json!(1))]
+    #[case::zero(json!(0))]
+    #[case::true_string(json!("true"))]
+    #[case::false_string(json!("false"))]
+    #[case::empty_array(json!([]))]
+    #[case::empty_object(json!({}))]
+    fn if_then_matches_not_with_swapped_branches(#[case] value: serde_json_bytes::Value) {
+        // `x->ifThen(a, b)` and `x->not->ifThen(b, a)` agree on every input:
+        // the same value, and an error exactly when the other reports one.
+        for spec in [ConnectSpec::V0_4, ConnectSpec::V0_5] {
+            let data = json!({ "value": value });
+            let (direct, direct_errors) =
+                selection!("$.value->ifThen('a', 'b')", spec).apply_to(&data);
+            let (negated, negated_errors) =
+                selection!("$.value->not->ifThen('b', 'a')", spec).apply_to(&data);
+            assert_eq!(direct, negated, "{spec:?} {value}");
+            assert_eq!(
+                direct_errors.is_empty(),
+                negated_errors.is_empty(),
+                "{spec:?} {value}: {direct_errors:?} vs {negated_errors:?}"
+            );
+        }
     }
 
     #[test]
@@ -428,10 +435,10 @@ mod tests {
 
     #[test]
     fn if_then_non_boolean_spread_reports_both_cause_and_consequence() {
-        // A non-boolean condition takes the else branch, which is absent here,
-        // so the spread contributes nothing and adds its usual note after the
-        // root cause — the same pairing apply_to.rs asserts for any errored
-        // inline path. Neither error is fatal: the selection still resolves.
+        // A non-boolean condition produces no value, so the spread contributes
+        // nothing and adds its usual note after the root cause, the same
+        // pairing apply_to.rs asserts for any errored inline path. The rest of
+        // the selection still resolves.
         let result = selection!(
             "before ...value->ifThen({ optional: 'value' }) after",
             ConnectSpec::V0_5
@@ -610,16 +617,12 @@ mod shape_tests {
     // Quotes in the message are escaped when the error is printed.
     #[case::true_string(Shape::string_value("true", []), r#"\"true\""#)]
     #[case::null(Shape::null([]), "null")]
-    fn if_then_shape_takes_else_branch_with_error_on_non_boolean(
-        #[case] input: Shape,
-        #[case] input_name: &str,
-    ) {
-        // Like the runtime, the error is non-fatal: the result is the else
-        // branch, never the then branch, carrying the error.
+    fn if_then_shape_errors_on_non_boolean(#[case] input: Shape, #[case] input_name: &str) {
+        // Like the runtime, neither branch is taken and the call has no value.
         assert_eq!(
             get_shape(vec![string("yes"), string("no")], input).pretty_print(),
             format!(
-                r#""no" (err "Method ->ifThen can only be applied to boolean values. Got {input_name}.")"#
+                r#"Unknown (err "Method ->ifThen can only be applied to boolean values. Got {input_name}.")"#
             ),
         );
     }
