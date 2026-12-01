@@ -565,7 +565,6 @@ impl PluginPrivate for DemandControl {
                             variables: req.supergraph_request.body().variables.clone(),
                         });
 
-                    // On the request path we need to check for estimates, checkpoint is used to do this, short-circuiting the request if it's too expensive.
                     Ok(match strategy.on_execution_request(&req) {
                         Ok(_) => ControlFlow::Continue(req),
                         Err(err) => {
@@ -668,7 +667,6 @@ impl PluginPrivate for DemandControl {
                 .checkpoint(move |req: subgraph::Request| {
                     let strategy = req.context.get_demand_control_context().map(|c| c.strategy).expect("must have strategy");
 
-                    // On the request path we need to check for estimates, checkpoint is used to do this, short-circuiting the request if it's too expensive.
                     Ok(match strategy.on_subgraph_request(&req) {
                         Ok(_) => ControlFlow::Continue(req),
                         Err(err) => ControlFlow::Break(
