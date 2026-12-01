@@ -18,6 +18,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## 📚 Documentation
 -->
 
+<<<<<<< HEAD
 # [2.16.x](unreleased) - Unreleased
 
 ## 🚀 Features
@@ -35,6 +36,27 @@ emitted for each:
   deprecated is removed, as this is disallowed by the 2025 spec.
 
 By [@tninesling](https://github.com/tninesling) in <https://github.com/apollographql/router/pull/10029>
+=======
+# [2.x](unreleased) - Unreleased
+
+## 🚀 Features
+
+### Warn when subgraphs link supergraph specs ([PR #10937](https://github.com/apollographql/router/pull/10937))
+
+Subgraphs should only link the federation, link and connect specs, and import
+supported directives such as `@requiresScopes` or `@cost` through the federation
+spec. Linking a supergraph spec directly (e.g.
+`@link(url: "https://specs.apollo.dev/requiresScopes/v0.1", import: ["@requiresScopes"])`)
+still composes, but those links skip handling that federation imports get, such as
+access control propagation and federation version gating, so the directives are
+only partially applied to the supergraph.
+
+Composition now raises a `SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH` warning for every
+`specs.apollo.dev` link in a subgraph other than the federation, link and connect
+specs. Federation 3 will reject these links.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10937>
+>>>>>>> b47c9b3 (feat(composition): warn when subgraphs link supergraph specs (#10937))
 
 ## 🐛 Fixes
 
