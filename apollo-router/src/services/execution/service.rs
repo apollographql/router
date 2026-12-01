@@ -291,11 +291,13 @@ impl ExecutionService {
         let variables_set = query.defer_variables_set(variables);
 
         let deferred_responses = tracing::debug_span!("format_response").in_scope(|| {
-            AuthorizationPlugin::report_authorization_errors(
-                configuration,
-                &query.unauthorized,
-                &mut response,
-            );
+            if !query.unauthorized.paths.is_empty() {
+                AuthorizationPlugin::report_authorization_errors(
+                    configuration,
+                    &query.unauthorized,
+                    &mut response,
+                );
+            }
 
             // A response with a path is a deferred response, which is formatted as a response
             // for each object its `@defer` applies to.

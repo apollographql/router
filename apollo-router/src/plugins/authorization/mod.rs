@@ -249,9 +249,6 @@ impl AuthorizationPlugin {
         unauthorized: &UnauthorizedPaths,
         response: &mut graphql::Response,
     ) {
-        if unauthorized.paths.is_empty() {
-            return;
-        }
         if errors.log {
             tracing::Span::current().in_scope(|| {
                 let unauthorized_paths = unauthorized
