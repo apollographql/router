@@ -368,7 +368,7 @@ impl PluginPrivate for Headers {
             .sources
             .iter()
             .map(|(source_name, connector_config)| {
-                let mut ops = operations.clone();
+                let mut ops = all_connector_operations.clone();
                 if let Some(request) = &connector_config.request {
                     ops.append(&mut request.operations.clone());
                 }
@@ -2159,6 +2159,84 @@ mod test {
 
             true
         }
+    }
+
+    async fn connector_source_headers(config: &'static str, source: &str) -> HashSet<String> {
+        let harness = PluginTestHarness::<Headers>::builder()
+            .config(config)
+            .build()
+            .await
+            .expect("test harness");
+
+        let (mock, mut handle) = tower_test::mock::pair::<
+            connector::request_service::Request,
+            connector::request_service::Response,
+        >();
+        let mut service = ServiceBuilder::new()
+            .layer(harness.connector_headers_layer(source))
+            .service(mock);
+
+        let call = tokio::spawn(
+            service
+                .ready()
+                .await
+                .unwrap()
+                .call(example_connector_request()),
+        );
+        let (request, responder) = handle.next_request().await.unwrap();
+        let TransportRequest::Http(ref http_request) = request.transport_request else {
+            panic!("expected Http transport request");
+        };
+        let names = http_request
+            .inner
+            .headers()
+            .keys()
+            .map(|name| name.as_str().to_string())
+            .filter(|name| name.starts_with("x-"))
+            .collect();
+        responder.send_response(example_connector_response(request).unwrap());
+        call.await.unwrap().unwrap();
+        names
+    }
+
+    const CONNECTOR_SCOPE_CONFIG: &str = r#"
+headers:
+  all:
+    request:
+      operations:
+        - insert:
+            name: x-subgraph-all
+            value: "1"
+  connector:
+    all:
+      request:
+        operations:
+          - insert:
+              name: x-connector-all
+              value: "1"
+    sources:
+      subgraph_name.configured:
+        request:
+          operations:
+            - insert:
+                name: x-source
+                value: "1"
+"#;
+
+    #[tokio::test]
+    async fn test_connector_source_without_config_uses_connector_all() {
+        let headers = connector_source_headers(CONNECTOR_SCOPE_CONFIG, "subgraph_name.other").await;
+        assert_eq!(headers, HashSet::from(["x-connector-all".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn test_connector_source_with_config_uses_connector_all() {
+        let headers =
+            connector_source_headers(CONNECTOR_SCOPE_CONFIG, "subgraph_name.configured").await;
+        assert_eq!(
+            headers,
+            HashSet::from(["x-connector-all".to_string(), "x-source".to_string()])
+        );
     }
 
     async fn assert_headers(
