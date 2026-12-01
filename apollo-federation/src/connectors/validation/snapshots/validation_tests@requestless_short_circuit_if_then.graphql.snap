@@ -1,0 +1,30 @@
+---
+source: apollo-federation/src/connectors/validation/mod.rs
+expression: errors
+input_file: apollo-federation/src/connectors/validation/test_data/requestless_short_circuit_if_then.graphql
+---
+[
+    Message {
+        code: RequestlessSelectionUsesRequestData,
+        message: "`@connect(selection:)` on `Query.then_skipped`: selection consumes `$status` (the response status) but the directive has no transport (no `http:`)\nDetails: $status",
+        locations: [
+            24:26..24:33,
+        ],
+    },
+    Message {
+        code: RequestlessSelectionUsesRequestData,
+        message: "`@connect(selection:)` on `Query.else_skipped`: selection consumes `$response` (the response headers) but the directive has no transport (no `http:`)\nDetails: $response { headers { trace } }",
+        locations: [
+            31:30..31:39,
+            31:40..31:47,
+            31:48..31:53,
+        ],
+    },
+    Message {
+        code: RequestlessSelectionUsesRequestData,
+        message: "`@connect(selection:)` on `Query.skipped_error`: selection consumes `$status` (the response status) but the directive has no transport (no `http:`)\nDetails: $status",
+        locations: [
+            38:27..38:34,
+        ],
+    },
+]

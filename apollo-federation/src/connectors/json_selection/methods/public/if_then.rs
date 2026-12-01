@@ -1,5 +1,6 @@
 use serde_json_bytes::Value as JSON;
 use shape::Shape;
+use shape::ShapeCase;
 
 use crate::connectors::json_selection::ApplyToError;
 use crate::connectors::json_selection::ApplyToInternal;
@@ -7,9 +8,11 @@ use crate::connectors::json_selection::MethodArgs;
 use crate::connectors::json_selection::ShapeContext;
 use crate::connectors::json_selection::VarsWithPathsMap;
 use crate::connectors::json_selection::immutable::InputPath;
+use crate::connectors::json_selection::lit_expr::LitExpr;
 use crate::connectors::json_selection::location::Ranged;
 use crate::connectors::json_selection::location::WithRange;
 use crate::connectors::json_selection::location::merge_ranges;
+use crate::connectors::json_selection::methods::common::could_satisfy;
 use crate::connectors::spec::ConnectSpec;
 use crate::impl_arrow_method;
 
@@ -124,56 +127,71 @@ pub(crate) fn if_then_shape(
         );
     };
 
-    if args.is_empty() || args.len() > 2 {
-        return Shape::error(
-            format!(
-                "Method ->{} requires 1-2 arguments, got {}",
-                method_name.as_ref(),
-                args.len(),
-            ),
-            merge_ranges(
-                method_name.range(),
-                method_args.and_then(|args| args.range()),
-            )
-            .map(|range| context.source_id().location(range)),
-        );
-    }
-
-    // Compute shape for then branch
-    let then_shape = if let Some(then_arg) = args.first() {
-        then_arg.compute_output_shape(context, input_shape.clone(), dollar_shape.clone())
-    } else {
-        unreachable!("args validation ensures at least 1 argument")
+    let (then_arg, else_arg) = match args.as_slice() {
+        [then_arg] => (then_arg, None),
+        [then_arg, else_arg] => (then_arg, Some(else_arg)),
+        _ => {
+            return Shape::error(
+                format!(
+                    "Method ->{} requires 1-2 arguments, got {}",
+                    method_name.as_ref(),
+                    args.len(),
+                ),
+                merge_ranges(
+                    method_name.range(),
+                    method_args.and_then(|args| args.range()),
+                )
+                .map(|range| context.source_id().location(range)),
+            );
+        }
     };
 
-    // Compute shape for else branch (or None if omitted)
-    let else_shape = if let Some(else_arg) = args.get(1) {
-        else_arg.compute_output_shape(context, input_shape.clone(), dollar_shape)
-    } else {
-        Shape::none()
+    // Which branches can be taken. `true` is the only value that reaches the
+    // then branch, so a condition that cannot be a boolean always takes the
+    // else branch. As with ->and and ->or, a condition that could be a boolean
+    // at runtime is accepted, like an unresolved `$args.flag`. (A union
+    // condition never gets here: the method is applied to each member.)
+    let could_be_bool = could_satisfy(&Shape::bool([]), &input_shape);
+    let (then_taken, else_taken) = match input_shape.case() {
+        _ if !could_be_bool => (false, true),
+        ShapeCase::Bool(Some(true)) => (true, false),
+        ShapeCase::Bool(Some(false)) => (false, true),
+        _ => (true, true),
     };
 
-    // Mirror the runtime's non-fatal complaint about non-boolean conditions.
-    // Anything bool-like, or unknown/named (not yet resolved), is accepted. For
-    // anything else the partial is the else branch alone rather than the union:
-    // since `true` is the only value that reaches the then branch, a shape known
-    // not to be boolean can never take it, so narrowing here is sound.
-    if !(Shape::bool([]).accepts(&input_shape) || input_shape.accepts(&Shape::unknown([]))) {
-        return Shape::error_with_partial(
+    // A branch the runtime never evaluates is still computed, for its side
+    // effect of recording variable consumption (used by requestless-connector
+    // validation), but with a context that does not record its shape as an
+    // argument shape, so its errors are not carried into the result (see
+    // `ShapeContext::compute_method_shape`).
+    let skipped_context = context.without_method_call();
+    let branch_shape = |arg: &WithRange<LitExpr>, taken: bool| {
+        arg.compute_output_shape(
+            if taken { context } else { &skipped_context },
+            input_shape.clone(),
+            dollar_shape.clone(),
+        )
+    };
+    let then_shape = branch_shape(then_arg, then_taken);
+    // An omitted else branch produces no value.
+    let else_shape = else_arg.map_or_else(Shape::none, |arg| branch_shape(arg, else_taken));
+
+    let location = method_name.shape_location(context.source_id());
+    match (then_taken, else_taken) {
+        // Mirror the runtime's non-fatal complaint about a condition that is
+        // not a boolean: the else branch is still the result.
+        (false, true) if !could_be_bool => Shape::error_with_partial(
             format!(
                 "Method ->{} can only be applied to boolean values. Got {input_shape}.",
                 method_name.as_ref()
             ),
             else_shape,
-            method_name.shape_location(context.source_id()),
-        );
+            location,
+        ),
+        (true, false) => then_shape,
+        (false, true) => else_shape,
+        _ => Shape::one([then_shape, else_shape], location),
     }
-
-    // Return union of both branches
-    Shape::one(
-        vec![then_shape, else_shape],
-        method_name.shape_location(context.source_id()),
-    )
 }
 
 #[cfg(test)]
@@ -504,6 +522,133 @@ mod tests {
                 })),
                 vec![],
             ),
+        );
+    }
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use shape::location::Location;
+    use shape::location::SourceId;
+
+    use super::*;
+
+    fn get_location() -> Location {
+        Location {
+            source_id: SourceId::new("test".to_string()),
+            span: 0..6,
+        }
+    }
+
+    fn get_shape(args: Vec<LitExpr>, input: Shape) -> Shape {
+        let location = get_location();
+        if_then_shape(
+            &ShapeContext::new(location.source_id),
+            &WithRange::new("ifThen".to_string(), Some(location.span)),
+            Some(&MethodArgs {
+                args: args.into_iter().map(|arg| arg.into_with_range()).collect(),
+                range: None,
+            }),
+            input,
+            Shape::none(),
+        )
+    }
+
+    fn string(value: &str) -> LitExpr {
+        LitExpr::String(value.to_string())
+    }
+
+    #[test]
+    fn if_then_shape_takes_then_branch_on_true() {
+        assert_eq!(
+            get_shape(
+                vec![string("yes"), string("no")],
+                Shape::bool_value(true, [])
+            )
+            .pretty_print(),
+            r#""yes""#,
+        );
+    }
+
+    #[test]
+    fn if_then_shape_takes_else_branch_on_false() {
+        assert_eq!(
+            get_shape(
+                vec![string("yes"), string("no")],
+                Shape::bool_value(false, [])
+            )
+            .pretty_print(),
+            r#""no""#,
+        );
+    }
+
+    #[test]
+    fn if_then_shape_is_none_on_false_without_else() {
+        assert_eq!(
+            get_shape(vec![string("yes")], Shape::bool_value(false, [])),
+            Shape::none(),
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::bool(Shape::bool([]))]
+    #[case::unknown(Shape::unknown([]))]
+    fn if_then_shape_is_union_of_branches_when_condition_is_not_known(#[case] input: Shape) {
+        assert_eq!(
+            get_shape(vec![string("yes"), string("no")], input.clone()).pretty_print(),
+            r#"One<"yes", "no">"#,
+        );
+        assert_eq!(
+            get_shape(vec![string("yes")], input).pretty_print(),
+            r#"One<"yes", None>"#,
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::string(Shape::string([]), "String")]
+    #[case::int(Shape::int([]), "Int")]
+    // Quotes in the message are escaped when the error is printed.
+    #[case::true_string(Shape::string_value("true", []), r#"\"true\""#)]
+    #[case::null(Shape::null([]), "null")]
+    fn if_then_shape_takes_else_branch_with_error_on_non_boolean(
+        #[case] input: Shape,
+        #[case] input_name: &str,
+    ) {
+        // Like the runtime, the error is non-fatal: the result is the else
+        // branch, never the then branch, carrying the error.
+        assert_eq!(
+            get_shape(vec![string("yes"), string("no")], input).pretty_print(),
+            format!(
+                r#""no" (err "Method ->ifThen can only be applied to boolean values. Got {input_name}.")"#
+            ),
+        );
+    }
+
+    #[test]
+    fn if_then_shape_errors_on_no_args() {
+        let location = get_location();
+        assert_eq!(
+            if_then_shape(
+                &ShapeContext::new(location.source_id),
+                &WithRange::new("ifThen".to_string(), Some(location.span)),
+                None,
+                Shape::bool([]),
+                Shape::none(),
+            )
+            .pretty_print(),
+            r#"Unknown (err "Method ->ifThen requires 1-2 arguments: then_expr[, else_expr]")"#,
+        );
+        assert_eq!(
+            get_shape(vec![], Shape::bool([])).pretty_print(),
+            r#"Unknown (err "Method ->ifThen requires 1-2 arguments, got 0")"#,
+        );
+    }
+
+    #[test]
+    fn if_then_shape_errors_on_too_many_args() {
+        assert_eq!(
+            get_shape(vec![string("a"), string("b"), string("c")], Shape::bool([])).pretty_print(),
+            r#"Unknown (err "Method ->ifThen requires 1-2 arguments, got 3")"#,
         );
     }
 }
