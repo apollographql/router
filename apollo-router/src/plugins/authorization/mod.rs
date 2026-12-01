@@ -675,7 +675,7 @@ impl PluginPrivate for AuthorizationPlugin {
 
         ServiceBuilder::new()
             // Ahead of the counter below, so a refused operation stays uncounted.
-            .checkpoint_async(move |request: execution::Request| async move {
+            .checkpoint(move |request: execution::Request| {
                 if reject_unauthorized && !request.query_plan.query.unauthorized.paths.is_empty() {
                     let unauthorized = request.query_plan.query.unauthorized.clone();
                     unauthorized.log_unauthorized_paths();
