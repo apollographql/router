@@ -24,7 +24,9 @@ use crate::metrics::FutureMetricsExt as _;
 use crate::pipeline::HttpClientTarget;
 use crate::pipeline::build_connector_request_services;
 use crate::pipeline::build_http_client_service;
+use crate::pipeline::build_http_services;
 use crate::pipeline::build_subgraph_services;
+use crate::pipeline::parse_http_client_inputs;
 use crate::pipeline::tests::stage_stack;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginPrivate;
@@ -37,6 +39,7 @@ use crate::services::http;
 use crate::services::http::HttpRequest;
 use crate::services::http::HttpResponse;
 use crate::services::router;
+use crate::spec::Schema;
 
 const SUBGRAPH_NAME: &str = "test-subgraph";
 const SOURCE_KEY: &str = "test-subgraph.api";
@@ -155,10 +158,12 @@ async fn test_connector_source_over_limit() {
 
 const LIMITED: &str = "products";
 const UNLIMITED: &str = "reviews";
-/// A subgraph whose connector sources call out over HTTP.
-const CONNECTORS: &str = "connectors";
-const LIMITED_SOURCE: &str = "connectors.limited";
-const UNLIMITED_SOURCE: &str = "connectors.unlimited";
+/// The connector subgraph of [`CONNECT_SUPERGRAPH`], whose two sources call out over HTTP.
+const CONNECTORS: &str = "posts";
+const LIMITED_SOURCE: &str = "posts.jsonPlaceholder";
+const UNLIMITED_SOURCE: &str = "posts.routerHealth";
+const CONNECT_SUPERGRAPH: &str =
+    include_str!("../../../../tests/fixtures/supergraph_connect.graphql");
 
 /// Every response body: valid GraphQL, and longer than [`LIMITED`]'s limit.
 const BODY: &str = r#"{"data":{"name":"longer than ten bytes"}}"#;
@@ -178,9 +183,14 @@ impl PluginPrivate for StubConnections {
     fn http_client_service(
         &self,
         subgraph_name: &str,
-        _: http::BoxCloneService,
+        service: http::BoxCloneService,
     ) -> http::BoxCloneService {
-        self.mocks[subgraph_name].clone().boxed_clone()
+        // Supergraphs with connectors also give each connector's expanded subgraph a client, which
+        // these tests never call.
+        match self.mocks.get(subgraph_name) {
+            Some(mock) => mock.clone().boxed_clone(),
+            None => service,
+        }
     }
 }
 
@@ -354,50 +364,58 @@ async fn a_connector_client_is_not_held_to_a_subgraph_limit() {
     assert_eq!(body.to_bytes(), BODY);
 }
 
-/// Request services for both sources, and the mock connection of [`CONNECTORS`], which
-/// serves both.
-async fn sources() -> (
-    ConnectorRequestServices,
-    tower_test::mock::Handle<HttpRequest, HttpResponse>,
-) {
-    let limits = serde_json::json!({ "connector": { "sources": {
-        LIMITED_SOURCE: { "http_max_response_size": "10B" }
-    } } });
-    let (mock, connection) = tower_test::mock::pair();
-    let mut plugins =
-        stage_stack::required_stage_plugin_registry(&[("apollo.limits", limits)]).await;
-    let mocks = HashMap::from([(CONNECTORS.to_string(), mock)]);
-    plugins.insert("stub".to_string(), Box::new(StubConnections { mocks }));
-    let plugins = Arc::new(plugins);
-
-    let http_services = [LIMITED_SOURCE, UNLIMITED_SOURCE]
-        .into_iter()
-        .map(|source| {
-            let client = http_client(
-                HttpClientTarget::ConnectorSource(source.into()),
-                CONNECTORS,
-                &plugins,
-            );
-            (source.to_string(), client)
-        })
-        .collect();
-    (
-        build_connector_request_services(http_services, &plugins),
-        connection,
-    )
+/// The request services of [`CONNECT_SUPERGRAPH`]'s connector sources, built as the pipeline
+/// builds them.
+struct Sources {
+    schema: Schema,
+    services: ConnectorRequestServices,
 }
 
-async fn fetch_source(
-    services: &ConnectorRequestServices,
-    source: &str,
-    context: &Context,
-) -> Option<String> {
-    let mut request = request_service::Request::test_new();
-    request.context = context.clone();
-    let response = services.get(source.to_string()).oneshot(request).await;
-    match response.expect("the source is answered").mapped_response {
-        MappedResponse::Error { error, .. } => Some(error.message),
-        _ => None,
+impl Sources {
+    /// The sources, with [`LIMITED_SOURCE`] limited to 10 bytes, and the mock connection of
+    /// [`CONNECTORS`], which serves both.
+    async fn new() -> (Self, tower_test::mock::Handle<HttpRequest, HttpResponse>) {
+        let limits = serde_json::json!({ "connector": { "sources": {
+            LIMITED_SOURCE: { "http_max_response_size": "10B" }
+        } } });
+        let (mock, connection) = tower_test::mock::pair();
+        let mut plugins =
+            stage_stack::required_stage_plugin_registry(&[("apollo.limits", limits)]).await;
+        let mocks = HashMap::from([(CONNECTORS.to_string(), mock)]);
+        plugins.insert("stub".to_string(), Box::new(StubConnections { mocks }));
+        let plugins = Arc::new(plugins);
+
+        let configuration = Configuration::default();
+        let schema = Schema::parse(CONNECT_SUPERGRAPH, &configuration).unwrap();
+        let client_inputs = parse_http_client_inputs(&plugins, &schema, &configuration).unwrap();
+        let (_, http_services) = build_http_services(client_inputs, &plugins);
+        let services = build_connector_request_services(http_services, &plugins);
+        (Self { schema, services }, connection)
+    }
+
+    /// Sends a request from a connector on `source` to the service the pipeline picks for that
+    /// connector, and returns the connector error it maps to, if any.
+    async fn fetch(&self, source: &str, context: &Context) -> Option<String> {
+        let connector = self
+            .schema
+            .connectors
+            .as_ref()
+            .and_then(|connectors| {
+                connectors
+                    .by_service_name
+                    .values()
+                    .find(|connector| connector.source_config_key() == source)
+            })
+            .expect("the source has a connector");
+        let mut request = request_service::Request::test_new();
+        request.context = context.clone();
+        request.connector = Arc::new(connector.clone());
+        let service = self.services.get(connector.source_config_key());
+        let response = service.oneshot(request).await;
+        match response.expect("the source is answered").mapped_response {
+            MappedResponse::Error { error, .. } => Some(error.message),
+            _ => None,
+        }
     }
 }
 
@@ -405,17 +423,17 @@ const SOURCE_OVER_LIMIT: &str = "connector response body exceeded limit of 10 by
 
 #[tokio::test]
 async fn an_unlimited_source_is_not_held_to_a_limit_fetched_before_it() {
-    let (services, mut connection) = sources().await;
+    let (sources, mut connection) = Sources::new().await;
     let context = Context::new();
 
     let (error, ()) = tokio::join!(
-        fetch_source(&services, LIMITED_SOURCE, &context),
+        sources.fetch(LIMITED_SOURCE, &context),
         answer(&mut connection)
     );
     assert_eq!(error.as_deref(), Some(SOURCE_OVER_LIMIT));
 
     let (error, ()) = tokio::join!(
-        fetch_source(&services, UNLIMITED_SOURCE, &context),
+        sources.fetch(UNLIMITED_SOURCE, &context),
         answer(&mut connection)
     );
     assert_eq!(error, None);
@@ -423,12 +441,12 @@ async fn an_unlimited_source_is_not_held_to_a_limit_fetched_before_it() {
 
 #[tokio::test]
 async fn parallel_source_fetches_are_each_held_to_their_own_limit() {
-    let (services, mut connection) = sources().await;
+    let (sources, mut connection) = Sources::new().await;
     let context = Context::new();
 
     let (limited, unlimited, ()) = tokio::join!(
-        fetch_source(&services, LIMITED_SOURCE, &context),
-        fetch_source(&services, UNLIMITED_SOURCE, &context),
+        sources.fetch(LIMITED_SOURCE, &context),
+        sources.fetch(UNLIMITED_SOURCE, &context),
         async {
             answer(&mut connection).await;
             answer(&mut connection).await;
