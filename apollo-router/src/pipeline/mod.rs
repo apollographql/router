@@ -80,6 +80,7 @@ pub(crate) use self::acquire::create_query_planner;
 use self::acquire::maybe_bootstrap_telemetry;
 pub(crate) use self::acquire::parse_http_client_inputs;
 pub(crate) use self::plugins::create_plugins;
+pub(crate) use self::stages::HttpClientTarget;
 pub(crate) use self::stages::build_apq_expander;
 #[cfg(test)]
 pub(crate) use self::stages::build_connector_request_services;
@@ -196,7 +197,8 @@ fn assemble(
         query_plan_cache.clone(),
     );
     let apq_expander = build_apq_expander(&configuration, apq_redis);
-    let query_parsing_service = build_query_parsing_service(schema.clone(), configuration.clone());
+    let query_parsing_service =
+        build_query_parsing_service(schema.clone(), configuration.clone(), &plugins);
 
     let supergraph_service = tracing::info_span!("supergraph_creation").in_scope(|| {
         let (subgraph_http_services, connector_http_services) =
@@ -386,7 +388,8 @@ pub(crate) async fn from_supergraph_mock_with_configuration(
         .build_common()
         .await
         .unwrap();
-    let query_parsing_service = build_query_parsing_service(schema.clone(), configuration.clone());
+    let query_parsing_service =
+        build_query_parsing_service(schema.clone(), configuration.clone(), &plugins);
 
     let apq_expander = build_apq_expander(
         &configuration,

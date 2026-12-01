@@ -14,6 +14,7 @@ use apollo_federation::error::SingleFederationError;
 use apollo_federation::query_plan::query_planner::QueryPlanOptions;
 use apollo_federation::query_plan::query_planner::QueryPlanner;
 use apollo_federation::query_plan::query_planner::QueryPlannerDebugConfig;
+use apollo_federation::schema::AccessControlDirectiveNames;
 use futures::future::BoxFuture;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::MeterProvider as _;
@@ -139,6 +140,7 @@ pub(crate) struct QueryPlannerService {
     subgraph_schemas: Arc<HashedSubgraphSchemas>,
     configuration: Arc<Configuration>,
     enable_authorization_directives: bool,
+    authorization_directives: AccessControlDirectiveNames,
     authorization_config: Arc<authorization::Conf>,
     _federation_instrument: ObservableGauge<u64>,
     signature_normalization_algorithm: ApolloSignatureNormalizationAlgorithm,
@@ -282,6 +284,9 @@ impl QueryPlannerService {
     ) -> Self {
         let enable_authorization_directives =
             AuthorizationPlugin::enable_directives(&configuration, &schema);
+        let authorization_directives = schema
+            .federation_supergraph()
+            .access_control_directive_names();
         let federation_instrument = federation_version_instrument(schema.federation_version());
         let signature_normalization_algorithm =
             TelemetryConfig::signature_normalization_algorithm(&configuration);
@@ -292,6 +297,7 @@ impl QueryPlannerService {
             schema,
             subgraph_schemas,
             enable_authorization_directives,
+            authorization_directives,
             authorization_config: Arc::new(AuthorizationPlugin::configuration(&configuration)),
             configuration,
             _federation_instrument: federation_instrument,
@@ -301,14 +307,13 @@ impl QueryPlannerService {
 
     async fn parse_selections(
         &self,
-        query: String,
         operation_name: Option<&str>,
         doc: &ParsedDocument,
     ) -> Result<Query, QueryPlannerError> {
         let executable = &doc.executable;
 
-        let (fragments, operation, defer_stats, schema_aware_hash) =
-            Query::extract_query_information(&self.schema, &query, executable, operation_name)?;
+        let (fragments, operation, defer_stats) =
+            Query::extract_query_information(&self.schema, executable, operation_name)?;
 
         let subselections = crate::spec::query::subselections::collect_subselections(
             &self.configuration,
@@ -317,7 +322,6 @@ impl QueryPlannerService {
             &defer_stats,
         )?;
         Ok(Query {
-            string: query,
             fragments,
             operation,
             filtered_query: None,
@@ -328,7 +332,6 @@ impl QueryPlannerService {
             subselections,
             defer_stats,
             is_original: true,
-            schema_aware_hash,
         })
     }
 
@@ -354,7 +357,11 @@ impl QueryPlannerService {
                     // XXX(@goto-bus-stop): Maybe we can use the `QueryPlanner::subgraph_schemas`
                     // type here directly to avoid having this additional subgraph_schemas field
                     root_node.init_parsed_operations_and_hash_subqueries(&self.subgraph_schemas)?;
-                    root_node.extract_authorization_metadata(self.schema.supergraph_schema(), &key);
+                    root_node.extract_authorization_metadata(
+                        self.schema.supergraph_schema(),
+                        &self.authorization_directives,
+                        &key,
+                    );
                     Ok(())
                 },
             )
@@ -531,16 +538,17 @@ impl QueryPlannerService {
         compute_job_type: ComputeJobType,
     ) -> Result<QueryPlannerContent, MaybeBackPressureError<QueryPlannerError>> {
         let mut selections = self
-            .parse_selections(
-                key.original_query.clone(),
-                key.operation_name.as_deref(),
-                &doc,
-            )
+            .parse_selections(key.operation_name.as_deref(), &doc)
             .await?;
 
         // TODO(@goto-bus-stop): this is not a query planning concern
         let filter_res = if self.enable_authorization_directives {
-            AuthorizationPlugin::filter_query(&self.authorization_config, &key, &self.schema)?
+            AuthorizationPlugin::filter_query(
+                &self.authorization_config,
+                &key,
+                &self.schema,
+                &self.authorization_directives,
+            )?
         } else {
             FilterResult::Unchanged
         };
@@ -596,11 +604,7 @@ impl QueryPlannerService {
 
         if key.filtered_query != key.original_query {
             let mut filtered = self
-                .parse_selections(
-                    key.filtered_query.clone(),
-                    key.operation_name.as_deref(),
-                    &doc,
-                )
+                .parse_selections(key.operation_name.as_deref(), &doc)
                 .await?;
             filtered.is_original = false;
             selections.filtered_query = Some(Arc::new(filtered));
@@ -1037,7 +1041,9 @@ mod tests {
             subselections: &HashMap<SubSelectionKey, SubSelectionValue>,
         ) {
             match node {
-                PlanNode::Defer { primary, deferred } => {
+                PlanNode::Defer {
+                    primary, deferred, ..
+                } => {
                     if let Some(subselection) = primary.subselection.clone() {
                         assert!(
                             subselections
@@ -1071,7 +1077,7 @@ mod tests {
                         }
                     }
                 }
-                PlanNode::Sequence { nodes } | PlanNode::Parallel { nodes } => {
+                PlanNode::Sequence { nodes, .. } | PlanNode::Parallel { nodes, .. } => {
                     for node in nodes {
                         check_query_plan_coverage(node, parent_label, subselections)
                     }
@@ -1081,6 +1087,7 @@ mod tests {
                     condition: _,
                     if_clause,
                     else_clause,
+                    ..
                 } => {
                     if let Some(node) = if_clause {
                         check_query_plan_coverage(node, parent_label, subselections)

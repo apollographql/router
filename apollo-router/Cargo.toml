@@ -8,7 +8,7 @@ description = "A configurable, high-performance routing runtime for Apollo Feder
 license = "Elastic-2.0"
 
 # renovate-automation: rustc version
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 edition = "2024"
 build = "build/main.rs"
 default-run = "router"
@@ -145,7 +145,7 @@ indexmap = { version = "2.2.6", features = ["serde"] }
 itertools = "0.15.0"
 jsonpath_lib = "0.3.0"
 jsonpath-rust = "0.3.5"
-jsonwebtoken = { version = "11.0.0", features = ["rust_crypto"] }
+jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 libc = "0.2.155"
 linkme = "0.3.30"
 lru = "0.19.0"
@@ -323,7 +323,7 @@ fred = { version = "10.1.0", features = [
 ] }
 futures-test = "0.3.30"
 insta.workspace = true
-jsonschema = { version = "0.63.0", default-features = false }
+jsonschema = { version = "0.64.0", default-features = false }
 maplit = "1.0.2"
 brotli = "9.0.0"
 memchr = { version = "2.7.4", default-features = false }
