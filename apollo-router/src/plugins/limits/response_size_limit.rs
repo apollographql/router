@@ -24,6 +24,10 @@ pub(crate) struct ResponseSizeLimitError {
 }
 
 impl ResponseSizeLimitError {
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+
     /// Finds this error anywhere in `error`'s source chain.
     pub(crate) fn find<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a Self> {
         std::iter::successors(Some(error), |error| error.source())
