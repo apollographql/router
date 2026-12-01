@@ -286,7 +286,6 @@ impl QueryPlannerService {
             AuthorizationPlugin::enable_directives(&configuration, &schema);
         let authorization_directives = schema
             .federation_supergraph()
-            .schema
             .access_control_directive_names();
         let federation_instrument = federation_version_instrument(schema.federation_version());
         let signature_normalization_algorithm =

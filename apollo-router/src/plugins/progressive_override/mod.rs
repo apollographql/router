@@ -119,8 +119,8 @@ impl Plugin for ProgressiveOverridePlugin {
     type Config = Config;
 
     async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+        let join_field_directive_name = init.supergraph.join_field_directive_name();
         let schema = init.supergraph.schema;
-        let join_field_directive_name = schema.join_field_directive_name();
         let labels_from_schema =
             collect_labels_from_schema(schema.schema(), join_field_directive_name.as_ref());
         let enabled = !labels_from_schema.0.is_empty() || !labels_from_schema.1.is_empty();

@@ -216,7 +216,6 @@ impl AuthorizationPlugin {
             && any_linked(
                 &schema
                     .federation_supergraph()
-                    .schema
                     .access_control_directive_names(),
             )
     }
@@ -613,9 +612,7 @@ impl PluginPrivate for AuthorizationPlugin {
             });
         }
         // The directives are enforced only when enabled and the supergraph links one of them.
-        if config.directives.enabled
-            && any_linked(&supergraph.schema.access_control_directive_names())
-        {
+        if config.directives.enabled && any_linked(&supergraph.access_control_directive_names()) {
             settings.push(LicensedSetting {
                 feature: AllowedFeature::Authorization,
                 path: "authorization.directives.enabled",
@@ -629,7 +626,7 @@ impl PluginPrivate for AuthorizationPlugin {
             require_authentication: init.config.require_authentication,
             reject_unauthorized: init.config.directives.reject_unauthorized,
             directives_enabled: init.config.directives.enabled,
-            directives: init.supergraph.schema.access_control_directive_names(),
+            directives: init.supergraph.access_control_directive_names(),
             supergraph_schema: init.supergraph.schema,
         })
     }

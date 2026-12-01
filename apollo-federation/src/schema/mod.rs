@@ -1231,8 +1231,7 @@ impl FederationSchema {
         Ok(features)
     }
 
-    /// Returns the names this schema uses for `@authenticated`, `@requiresScopes` and `@policy`.
-    pub fn access_control_directive_names(&self) -> AccessControlDirectiveNames {
+    pub(crate) fn access_control_directive_names(&self) -> AccessControlDirectiveNames {
         let Some(links) = self.metadata() else {
             return AccessControlDirectiveNames::default();
         };
@@ -1258,9 +1257,7 @@ impl FederationSchema {
         }
     }
 
-    /// Returns the name this supergraph uses for `@join__field`, or `None` when it doesn't link
-    /// the join spec at a version apollo-federation knows.
-    pub fn join_field_directive_name(&self) -> Option<Name> {
+    pub(crate) fn join_field_directive_name(&self) -> Option<Name> {
         let links = self.metadata()?;
         self.linked_directive_name(
             links,
@@ -1646,10 +1643,9 @@ mod tests {
     use apollo_compiler::name;
 
     use super::AccessControlDirectiveNames;
-    use super::ValidFederationSchema;
     use crate::Supergraph;
 
-    fn supergraph_with_links(links: &str, definitions: &str) -> ValidFederationSchema {
+    fn supergraph_with_links(links: &str, definitions: &str) -> Supergraph {
         let sdl = format!(
             r#"
             schema
@@ -1670,7 +1666,7 @@ mod tests {
             {definitions}
             "#
         );
-        Supergraph::new(&sdl).unwrap().schema
+        Supergraph::new(&sdl).unwrap()
     }
 
     #[test]

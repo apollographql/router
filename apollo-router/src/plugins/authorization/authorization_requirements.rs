@@ -164,7 +164,6 @@ mod tests {
             schema.federation_supergraph().schema.clone(),
             schema
                 .federation_supergraph()
-                .schema
                 .access_control_directive_names(),
         )
         .layer(mock)
