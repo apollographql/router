@@ -2172,9 +2172,10 @@ mod test {
             connector::request_service::Request,
             connector::request_service::Response,
         >();
-        let mut service = ServiceBuilder::new()
-            .layer(harness.connector_headers_layer(source))
-            .service(mock);
+        let mut service = harness.connector_request_service(
+            connector::request_service::BoxService::new(mock),
+            source.to_string(),
+        );
 
         let call = tokio::spawn(
             service
