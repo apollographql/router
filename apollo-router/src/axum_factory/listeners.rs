@@ -1491,6 +1491,29 @@ mod tests {
             .0
     }
 
+    /// Opens a raw h2c connection and has the router serve `GET /custom` on stream 1, so a
+    /// graceful shutdown waits for the connection to close.
+    async fn raw_h2c_with_served_request(addr: &ListenAddr) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt;
+
+        let (ip, port) = addr.ip_and_port().unwrap();
+        let mut stream = tokio::net::TcpStream::connect((ip, port)).await.unwrap();
+        stream.write_all(H2_PREFACE_AND_SETTINGS).await.unwrap();
+
+        // GET /custom on stream 1, HPACK-encoded with the static table: :method GET,
+        // :scheme http, then :path as a literal.
+        let mut block = vec![0x82, 0x86, 0x04, 7];
+        block.extend(b"/custom");
+        let request = h2_frame(HEADERS_FRAME, END_HEADERS | END_STREAM, 1, &block);
+        stream.write_all(&request).await.unwrap();
+        while let Some((kind, stream_id, _)) = read_h2_frame(&mut stream).await {
+            if kind == HEADERS_FRAME && stream_id == 1 {
+                break;
+            }
+        }
+        stream
+    }
+
     #[tokio::test]
     async fn it_does_not_count_http2_connections_closed_by_graceful_shutdown() {
         async {
@@ -1524,20 +1547,7 @@ mod tests {
             let server = init_with_custom_endpoint().await;
             let addr = server.graphql_listen_address().clone().unwrap();
             let (ip, port) = addr.ip_and_port().unwrap();
-            let mut stream = tokio::net::TcpStream::connect((ip, port)).await.unwrap();
-            stream.write_all(H2_PREFACE_AND_SETTINGS).await.unwrap();
-
-            // GET /custom on stream 1, HPACK-encoded with the static table: :method GET,
-            // :scheme http, then :path as a literal.
-            let mut block = vec![0x82, 0x86, 0x04, 7];
-            block.extend(b"/custom");
-            let request = h2_frame(HEADERS_FRAME, END_HEADERS | END_STREAM, 1, &block);
-            stream.write_all(&request).await.unwrap();
-            while let Some((kind, stream_id, _)) = read_h2_frame(&mut stream).await {
-                if kind == HEADERS_FRAME && stream_id == 1 {
-                    break;
-                }
-            }
+            let mut stream = raw_h2c_with_served_request(&addr).await;
 
             // Graceful shutdown starts with a GOAWAY NO_ERROR. This client never answers the
             // PING that follows, so the router keeps reading frames from it.
