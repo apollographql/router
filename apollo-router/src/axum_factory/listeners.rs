@@ -643,12 +643,11 @@ fn record_connection_error(
     } else if let Some(error_type) = http2_go_away_sent(err).and_then(http2_error_type) {
         use opentelemetry::KeyValue;
 
-        let mut attributes = vec![
-            KeyValue::new("error.type", error_type),
-            KeyValue::new("network.protocol.name", "http"),
-            KeyValue::new("network.protocol.version", "2"),
-        ];
-        attributes.extend(listener_attributes(address));
+        let mut attributes = Vec::with_capacity(5);
+        attributes.push(KeyValue::new("error.type", error_type));
+        attributes.push(KeyValue::new("network.protocol.name", "http"));
+        attributes.push(KeyValue::new("network.protocol.version", "2"));
+        listener_attributes(address, &mut attributes);
         u64_counter_with_unit!(
             "apollo.router.server.connection.errors",
             "Number of client connections the router closed with a protocol error code.",
