@@ -112,6 +112,10 @@ where
     }
 
     fn call(&mut self, req: SubgraphRequest) -> Self::Future {
+        if !opens_subscription(&req) {
+            return Box::pin(self.inner.call(req));
+        }
+
         let inner = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, inner);
 
@@ -738,15 +742,18 @@ async fn setup_callback(
     Ok(ControlFlow::Continue(()))
 }
 
+/// Whether the request opens a subscription: a subscription operation with a stream to send its events to.
+fn opens_subscription(request: &SubgraphRequest) -> bool {
+    request.operation_kind == OperationKind::Subscription && request.subscription_stream.is_some()
+}
+
 async fn subgraph_request(
     notify: Notify<String, graphql::Response>,
     mut request: SubgraphRequest,
     subscription_config: Option<Arc<SubscriptionConfig>>,
     service_name: &str,
 ) -> Result<ControlFlow<SubgraphResponse, SubgraphRequest>, BoxError> {
-    if request.operation_kind == OperationKind::Subscription
-        && request.subscription_stream.is_some()
-    {
+    if opens_subscription(&request) {
         let subscription_config =
             subscription_config.ok_or_else(|| FetchError::SubrequestHttpError {
                 service: service_name.to_string(),
