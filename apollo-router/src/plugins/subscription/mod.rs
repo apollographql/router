@@ -314,7 +314,7 @@ impl PluginPrivate for Subscription {
         let enabled = self.config.enabled
             && (self.config.mode.callback.is_some() || self.config.mode.passthrough.is_some());
         ServiceBuilder::new()
-            .checkpoint_async(move |req: SubgraphRequest| async move {
+            .checkpoint(move |req: SubgraphRequest| {
                 if req.operation_kind == OperationKind::Subscription && !enabled {
                     Ok(ControlFlow::Break(
                         SubgraphResponse::builder()

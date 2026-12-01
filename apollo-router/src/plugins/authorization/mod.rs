@@ -637,7 +637,7 @@ impl PluginPrivate for AuthorizationPlugin {
     ) -> supergraph::BoxCloneService {
         if self.require_authentication {
             ServiceBuilder::new()
-                .checkpoint_async(move |request: supergraph::Request| async move {
+                .checkpoint(move |request: supergraph::Request| {
                     // Whether to reject unauthenticated requests is an authorization policy,
                     // same as `@authenticated`/`@requiresScopes`/`@policy` — authentication only
                     // verifies tokens, it doesn't decide this.
