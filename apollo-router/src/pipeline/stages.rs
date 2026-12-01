@@ -42,7 +42,6 @@ use crate::plugins::subscription::subgraph::SubscriptionSubgraphLayer;
 use crate::plugins::telemetry::Telemetry;
 use crate::plugins::telemetry::config::ApolloMetricsReferenceMode;
 use crate::plugins::telemetry::config::Conf as TelemetryConfig;
-use crate::plugins::traffic_shaping::ShapingTarget;
 use crate::plugins::traffic_shaping::TrafficShaping;
 use crate::query_planner::CachingQueryPlanner;
 use crate::query_planner::QueryPlanCache;
@@ -140,16 +139,33 @@ pub(crate) fn build_query_planner_service(
     .boxed_clone()
 }
 
-/// Builds the HTTP client service stack for one target around the [`HttpClientService`]
-/// built from `inputs`.
-///
-/// `name` is the subgraph name — for a connector source's client, the name of the
-/// subgraph that owns the source — and is what the plugin hook receives.
+/// What an HTTP client calls, and so whose settings it uses.
+#[derive(Clone, Debug)]
+pub(crate) enum HttpClientTarget {
+    /// A subgraph, by name.
+    Subgraph(Arc<str>),
+    /// A connector source, keyed by `<subgraph name>.<source name>`.
+    ConnectorSource(Arc<str>),
+}
+
+impl HttpClientTarget {
+    /// The name of the subgraph this target belongs to: the subgraph itself, or the subgraph
+    /// that owns the connector source.
+    fn subgraph_name(&self) -> &str {
+        match self {
+            Self::Subgraph(name) => name,
+            Self::ConnectorSource(source) => source.split('.').next().unwrap_or(source),
+        }
+    }
+}
+
+/// Builds the HTTP client service stack for `target` around the [`HttpClientService`] built from `inputs`.
 pub(crate) fn build_http_client_service(
-    name: &str,
+    target: HttpClientTarget,
     inputs: HttpClientInputs,
     plugins: Arc<Plugins>,
 ) -> http::BoxCloneService {
+    let name = target.subgraph_name();
     ServiceBuilder::new()
         .apply_required_plugin_layer(&plugins, |b: &BatchingPlugin| {
             b.join_batch_requests_layer(name)
@@ -183,17 +199,22 @@ pub(crate) fn build_http_services(
     let subgraph_services = subgraph_inputs
         .into_iter()
         .map(|(name, inputs)| {
-            let service = build_http_client_service(&name, inputs, plugins.clone());
+            let service = build_http_client_service(
+                HttpClientTarget::Subgraph(name.as_str().into()),
+                inputs,
+                plugins.clone(),
+            );
             (name, service)
         })
         .collect();
     let connector_services = connector_inputs
         .into_iter()
         .map(|(source, inputs)| {
-            // source_config_key() format is "{subgraph_name}.{source_or_synthetic}"; the
-            // http_client_service plugin hook receives the subgraph name, not the source key.
-            let subgraph_name = source.split('.').next().unwrap_or(&source);
-            let service = build_http_client_service(subgraph_name, inputs, plugins.clone());
+            let service = build_http_client_service(
+                HttpClientTarget::ConnectorSource(source.as_str().into()),
+                inputs,
+                plugins.clone(),
+            );
             (source, service)
         })
         .collect();
@@ -209,6 +230,7 @@ pub(crate) fn build_subgraph_service(
 ) -> BufferedSubgraphService {
     let subscription_config = subscription_plugin_config(plugins).map(Arc::new);
     let apq_enabled = configuration.apq.subgraph.get(name).enabled;
+    let target = HttpClientTarget::Subgraph(name.into());
 
     // The stack is boxed at three points, so no layer wraps a type that names the whole stack
     // beneath it; [`box_layer`] explains why that matters. The trade-off is one boxed future
@@ -236,12 +258,8 @@ pub(crate) fn build_subgraph_service(
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_error_response_layer(name)
         })
-        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-            t.load_shed_layer(ShapingTarget::Subgraph(name))
-        })
-        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-            t.rate_limit_layer(ShapingTarget::Subgraph(name))
-        })
+        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| t.load_shed_layer(&target))
+        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| t.rate_limit_layer(&target))
         .layer(box_layer())
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_deduplication_layer(name)
@@ -301,6 +319,7 @@ pub(crate) fn build_connector_request_services(
 ) -> ConnectorRequestServices {
     let mut map = HashMap::with_capacity(connector_http_services.len());
     for (source, http_client) in connector_http_services.into_iter() {
+        let target = HttpClientTarget::ConnectorSource(source.as_str().into());
         // One buffer per connector source provides per-source backpressure and lets
         // every clone from [`ConnectorRequestServices::get`] share this stack. It mirrors
         // the per-subgraph buffer in [`build_subgraph_service`], whose comment explains the
@@ -318,10 +337,10 @@ pub(crate) fn build_connector_request_services(
                     t.connector_source_error_response_layer(&source)
                 })
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-                    t.load_shed_layer(ShapingTarget::ConnectorSource(&source))
+                    t.load_shed_layer(&target)
                 })
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-                    t.rate_limit_layer(ShapingTarget::ConnectorSource(&source))
+                    t.rate_limit_layer(&target)
                 })
                 // The operation's `max_requests` is admission too: a request over it is never sent,
                 // so no plugin hook sees it.
