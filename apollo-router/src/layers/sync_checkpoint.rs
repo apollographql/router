@@ -1,13 +1,9 @@
-//! Synchronous Checkpoint.
+//! Synchronous checkpoint.
 //!
-//! Provides a general mechanism for controlling the flow of a request. Useful in any situation
-//! where the caller wishes to provide control flow for a request.
-//!
-//! If the evaluated closure succeeds then the request is passed onto the next service in the
-//! chain of responsibilities. If it fails, then the control flow is broken and a response is passed
-//! back to the invoking service.
-//!
-//! See [`Layer`] and [`Service`] for more details.
+//! Runs a closure on each request before it reaches the next service: `ControlFlow::Continue`
+//! passes the request on, `ControlFlow::Break` answers it with the given response, and an error is
+//! returned as is. Unlike [`async_checkpoint`](super::async_checkpoint), it calls the next service
+//! in place, without cloning it.
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -48,7 +44,7 @@ where
     S::Response: Send + 'static,
     <S as Service<Request>>::Error: Into<BoxError> + Send + 'static,
 {
-    /// Create a `CheckpointLayer` from a function that takes a Service Request and returns a `ControlFlow`
+    /// Builds a layer that runs `checkpoint_fn` on each request before the service it wraps.
     pub fn new(
         checkpoint_fn: impl Fn(
             Request,
@@ -132,7 +128,7 @@ where
     <S as Service<Request>>::Response: Send + 'static,
     <S as Service<Request>>::Future: Send + 'static,
 {
-    /// Create a `CheckpointLayer` from a function that takes a Service Request and returns a `ControlFlow`
+    /// Wraps `inner` in a synchronous checkpoint that runs `checkpoint_fn` on each request.
     pub fn new(
         checkpoint_fn: impl Fn(
             Request,
