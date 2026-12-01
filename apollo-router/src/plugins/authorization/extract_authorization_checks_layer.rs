@@ -144,7 +144,9 @@ mod tests {
             .set(operation_requirements(
                 &doc,
                 schema.supergraph_schema(),
-                &schema.authorization_directives,
+                &schema
+                    .federation_supergraph()
+                    .access_control_directive_names(),
             ))
             .unwrap();
         doc
