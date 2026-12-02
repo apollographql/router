@@ -2388,9 +2388,9 @@ mod hint_level_filter {
         "#,
     };
 
-    fn hint_codes(min_hint_level: HintLevel) -> Vec<String> {
+    fn hint_codes(hint_level: HintLevel) -> Vec<String> {
         let options = CompositionOptions {
-            min_hint_level,
+            hint_level,
             ..Default::default()
         };
         let supergraph = compose_as_fed2_subgraphs_with_options(&[SUBGRAPH1, SUBGRAPH2], options)
@@ -2406,10 +2406,7 @@ mod hint_level_filter {
 
     #[test]
     fn defaults_to_debug() {
-        assert_eq!(
-            CompositionOptions::default().min_hint_level,
-            HintLevel::Debug
-        );
+        assert_eq!(CompositionOptions::default().hint_level, HintLevel::Debug);
     }
 
     #[test]

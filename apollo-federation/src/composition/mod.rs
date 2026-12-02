@@ -58,7 +58,7 @@ pub struct CompositionOptions {
     pub max_validation_subgraph_paths: Option<usize>,
     /// Hints below this level are dropped from the composition result. Defaults to
     /// [`HintLevel::Debug`], which keeps every hint.
-    pub min_hint_level: HintLevel,
+    pub hint_level: HintLevel,
 }
 
 /// Mirrors the JS `compose` function.
@@ -80,7 +80,7 @@ pub fn compose(
     // early returns would otherwise drop whatever had been gathered so far.
     let mut early_hints: Vec<CompositionHint> = vec![];
 
-    let min_hint_level = options.min_hint_level;
+    let hint_level = options.hint_level;
     let mut result = compose_subgraphs(subgraphs, options, &mut early_hints);
     let hints = match &mut result {
         Ok(supergraph) => supergraph.hints_mut(),
@@ -89,7 +89,7 @@ pub fn compose(
     prepend_hints(hints, early_hints);
     // Filtering once here, rather than where each hint is raised, covers every stage that can
     // produce hints with a single check.
-    hints.retain(|hint| *hint.level() >= min_hint_level);
+    hints.retain(|hint| *hint.level() >= hint_level);
     result
 }
 
