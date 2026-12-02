@@ -2186,6 +2186,29 @@ mod key_resolvability {
     }
 
     #[test]
+    fn every_alternative_of_a_nested_one_of_recalls_a_key() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query {
+              product(key: ProductKey! @is(field: "{ id, alt: { sku } | { upc } }")): Product @lookup
+            }
+            input ProductKey { id: ID! alt: AltKey! }
+            input AltKey @oneOf { sku: String upc: String }
+            type Product @key(fields: "id upc") { id: ID! sku: String upc: String }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "id upc")"#,
+                r#"@join__type(graph: A, key: "id sku")"#,
+            ]
+        );
+    }
+
+    #[test]
     fn nested_key_is_inferred_from_a_lookup() {
         let supergraph = compose_sources(&[(
             "a",

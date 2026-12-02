@@ -167,34 +167,37 @@ impl Collector<'_> {
         possible_types(self.schema, type_condition).contains(self.concrete)
     }
 
-    /// At the root, type conditions select among alternatives, so only the first applicable one
-    /// is read. Below a path the runtime type is unknown statically, so every alternative is read.
-    /// `None` when no root alternative applies.
-    fn value(&self, value: &SelectedValue, at_root: bool) -> Option<String> {
+    /// At the root, each alternative is a distinct way to recall the entity, and type conditions
+    /// leave out the ones that do not apply to the concrete type. Below a path the runtime type is
+    /// unknown statically, so every alternative is read.
+    fn value(&self, value: &SelectedValue, at_root: bool) -> Vec<String> {
         if at_root {
             return value
                 .alternatives
                 .iter()
-                .find_map(|entry| self.entry(entry, true));
+                .flat_map(|entry| self.entry(entry, true))
+                .collect();
         }
         let fields: Vec<String> = value
             .alternatives
             .iter()
-            .filter_map(|entry| self.entry(entry, false))
+            .flat_map(|entry| self.entry(entry, false))
             .collect();
-        Some(fields.join(" "))
+        vec![fields.join(" ")]
     }
 
-    fn entry(&self, entry: &SelectedValueEntry, at_root: bool) -> Option<String> {
+    fn entry(&self, entry: &SelectedValueEntry, at_root: bool) -> Vec<String> {
         match entry {
-            SelectedValueEntry::Path(path) => self.path(path, at_root, None),
-            SelectedValueEntry::PathObject(path, object) => {
-                let object = self.object(object, false)?;
-                self.path(path, at_root, Some(object))
-            }
-            SelectedValueEntry::PathList(path, list) => {
-                self.path(path, at_root, Some(self.list(list)))
-            }
+            SelectedValueEntry::Path(path) => self.path(path, at_root, None).into_iter().collect(),
+            SelectedValueEntry::PathObject(path, object) => self
+                .object(object, false)
+                .into_iter()
+                .filter_map(|object| self.path(path, at_root, Some(object)))
+                .collect(),
+            SelectedValueEntry::PathList(path, list) => self
+                .path(path, at_root, Some(self.list(list)))
+                .into_iter()
+                .collect(),
             SelectedValueEntry::Object(object) => self.object(object, at_root),
         }
     }
@@ -220,21 +223,36 @@ impl Collector<'_> {
         }
     }
 
-    fn object(&self, object: &SelectedObjectValue, at_root: bool) -> Option<String> {
-        let fields = object
+    /// The combinations of the ways each field of `object` can be read.
+    fn object(&self, object: &SelectedObjectValue, at_root: bool) -> Vec<String> {
+        object
             .fields
             .iter()
-            .map(|selected| match selected {
-                SelectedObjectField::Labeled(_, value) => self.value(value, at_root),
-                SelectedObjectField::Shorthand(name, arguments) => Some(field(name, arguments)),
+            .fold(vec![String::new()], |combinations, selected| {
+                let options = match selected {
+                    SelectedObjectField::Labeled(_, value) => self.value(value, at_root),
+                    SelectedObjectField::Shorthand(name, arguments) => {
+                        vec![field(name, arguments)]
+                    }
+                };
+                combinations
+                    .iter()
+                    .flat_map(|fields| {
+                        options
+                            .iter()
+                            .map(move |option| format!("{fields} {option}").trim().to_string())
+                    })
+                    .collect()
             })
-            .collect::<Option<Vec<String>>>()?;
-        Some(fields.join(" "))
     }
 
     fn list(&self, list: &SelectedListValue) -> String {
         match list {
-            SelectedListValue::Value(value) => self.value(value, false).unwrap_or_default(),
+            SelectedListValue::Value(value) => self
+                .value(value, false)
+                .into_iter()
+                .next()
+                .unwrap_or_default(),
             SelectedListValue::List(inner) => self.list(inner),
         }
     }
@@ -265,19 +283,16 @@ fn inline_fragment(type_condition: &Name, selection: Option<&str>) -> String {
 }
 
 /// The output fields `value` reads when the root object has the concrete type `concrete`, as
-/// field-set text, one per applicable top-level alternative. Empty when no alternative applies.
+/// field-set text, one per way of reading it. Empty when no alternative applies.
 ///
-/// Each top-level alternative of an argument is a distinct way to recall the entity (for a
-/// `@oneOf` input, a distinct _stable key_), hence one field set each.
+/// Every alternative of a `@oneOf` input, at the top level or nested in an object, is a distinct
+/// way to recall the entity (a distinct _stable key_), hence one field set each. Alternatives in
+/// different fields combine.
 pub(crate) fn selections_for_type(
     value: &SelectedValue,
     schema: &Schema,
     concrete: &Name,
 ) -> Vec<String> {
     let collector = Collector { schema, concrete };
-    value
-        .alternatives
-        .iter()
-        .filter_map(|entry| collector.entry(entry, true))
-        .collect()
+    collector.value(value, true)
 }
