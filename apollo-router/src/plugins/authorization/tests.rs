@@ -564,8 +564,8 @@ enum link__Purpose {
     EXECUTION
   }
 
-scalar federation__Scope
-directive @requiresScopes(scopes: [[federation__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+scalar requiresScopes__Scope
+directive @requiresScopes(scopes: [[requiresScopes__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
 
 scalar join__FieldSet
 enum join__Graph {
@@ -767,6 +767,201 @@ async fn scopes_directive() {
         .unwrap();
 
     insta::assert_json_snapshot!(response);
+}
+
+/// Runs a query for an organization's creator (a `User`, with its `name` and `phone`) against the
+/// given variant of `SCOPES_SCHEMA`, for a request with the given scopes, through schema loading
+/// and the authorization plugin.
+async fn scopes_schema_response(schema: &str, scope: Option<&str>) -> serde_json::Value {
+    let subgraphs = MockedSubgraphs([
+        ("user", MockSubgraph::builder().build()),
+        ("orga", MockSubgraph::builder().with_json(
+            serde_json::json!{{"query":"{orga(id:1){id}}"}},
+            serde_json::json!{{"data": {"orga": { "id": 1 }}}}
+        ).with_json(
+            serde_json::json!{{"query":"{orga(id:1){id creatorUser{id name}}}"}},
+            serde_json::json!{{"data": {"orga": { "id": 1, "creatorUser": { "id": 0, "name":"Ada" } }}}}
+        ).with_json(
+            serde_json::json!{{"query":"{orga(id:1){id creatorUser{id name phone}}}"}},
+            serde_json::json!{{"data": {"orga": { "id": 1, "creatorUser": { "id": 0, "name":"Ada", "phone": "1234" } }}}}
+        ).build()),
+    ].into_iter().collect());
+
+    let service = TestHarness::builder()
+        .configuration_json(serde_json::json!({
+        "include_subgraph_errors": {
+            "all": true
+        },
+        "authorization": {
+            "directives": {
+                "enabled": true
+            }
+        }}))
+        .unwrap()
+        .schema(schema)
+        .extra_plugin(subgraphs)
+        .build_router()
+        .await
+        .unwrap();
+
+    let req = graphql::Request {
+        query: Some("query { orga(id: 1) { id creatorUser { id name phone } } }".to_string()),
+        ..Default::default()
+    };
+    let context = Context::new();
+    if let Some(scope) = scope {
+        context
+            .insert(APOLLO_AUTHENTICATION_JWT_CLAIMS, json! {{ "scope": scope }})
+            .unwrap();
+    }
+    let request = router::Request {
+        context,
+        router_request: http::Request::builder()
+            .method("POST")
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json")
+            .body(body::from_bytes(serde_json::to_vec(&req).unwrap()))
+            .unwrap(),
+    };
+
+    let response = service
+        .oneshot(request)
+        .await
+        .unwrap()
+        .into_graphql_response_stream()
+        .await
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
+    serde_json::to_value(&response).unwrap()
+}
+
+fn unauthorized_error(path: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "message": "Unauthorized field or type",
+        "path": path,
+        "extensions": { "code": "UNAUTHORIZED_FIELD_OR_TYPE" }
+    })
+}
+
+/// GraphQL list input coercion lets a non-list value be written for a list type, so a supergraph
+/// may carry `@requiresScopes` requirements that aren't nested the way `[[Scope!]!]!` is. This runs
+/// the same requests against a supergraph written both ways, through schema loading and the
+/// authorization plugin, to check those requirements are enforced rather than ignored.
+#[tokio::test]
+async fn scopes_directive_with_non_list_values() {
+    // `scopes: ["user:read", "admin"]` is `[["user:read"], ["admin"]]` once coerced, and
+    // `scopes: "pii"` is `[["pii"]]`.
+    let non_list_schema = SCOPES_SCHEMA
+        .replace(
+            r#"@requiresScopes(scopes: [["user:read"], ["admin"]])"#,
+            r#"@requiresScopes(scopes: ["user:read", "admin"])"#,
+        )
+        .replace(
+            r#"@requiresScopes(scopes: [["pii"]])"#,
+            r#"@requiresScopes(scopes: "pii")"#,
+        );
+    assert!(non_list_schema.contains(r#"@requiresScopes(scopes: ["user:read", "admin"])"#));
+    assert!(non_list_schema.contains(r#"@requiresScopes(scopes: "pii")"#));
+
+    let unauthorized = unauthorized_error;
+    let cases = [
+        // Neither of the type's alternatives is met, so the whole `User` is filtered out.
+        (
+            None,
+            serde_json::json!({
+                "data": { "orga": { "id": 1, "creatorUser": null } },
+                "errors": [unauthorized(&["orga", "creatorUser"])]
+            }),
+        ),
+        (
+            Some("pii"),
+            serde_json::json!({
+                "data": { "orga": { "id": 1, "creatorUser": null } },
+                "errors": [unauthorized(&["orga", "creatorUser"])]
+            }),
+        ),
+        // Either of the type's alternatives is enough, but the field's requirement still applies.
+        (
+            Some("user:read"),
+            serde_json::json!({
+                "data": { "orga": { "id": 1, "creatorUser": { "id": 0, "name": "Ada", "phone": null } } },
+                "errors": [unauthorized(&["orga", "creatorUser", "phone"])]
+            }),
+        ),
+        (
+            Some("admin"),
+            serde_json::json!({
+                "data": { "orga": { "id": 1, "creatorUser": { "id": 0, "name": "Ada", "phone": null } } },
+                "errors": [unauthorized(&["orga", "creatorUser", "phone"])]
+            }),
+        ),
+        (
+            Some("user:read pii"),
+            serde_json::json!({
+                "data": { "orga": { "id": 1, "creatorUser": { "id": 0, "name": "Ada", "phone": "1234" } } }
+            }),
+        ),
+    ];
+
+    for (scope, expected) in cases {
+        assert_eq!(
+            scopes_schema_response(&non_list_schema, scope).await,
+            expected,
+            "non-list values with scope {scope:?}"
+        );
+        assert_eq!(
+            scopes_schema_response(SCOPES_SCHEMA, scope).await,
+            expected,
+            "list values with scope {scope:?}"
+        );
+    }
+}
+
+/// A scope that isn't a string can't be matched against what a request has. `Scope` is a custom
+/// scalar, so a supergraph can carry such values, and the requirement they're in must not be taken
+/// for one that's weaker than what was written.
+#[tokio::test]
+async fn scopes_directive_with_non_string_values() {
+    let user = serde_json::json!({ "id": 0, "name": "Ada", "phone": "1234" });
+    let user_without_phone = serde_json::json!({ "id": 0, "name": "Ada", "phone": null });
+    let phone_denied = unauthorized_error(&["orga", "creatorUser", "phone"]);
+
+    // (the requirement on `User.phone`, the request's scopes, whether `phone` is returned)
+    let cases = [
+        // Nothing meets a requirement whose only alternative has a non-string in it.
+        ("[[pii]]", "user:read pii", false),
+        ("[[1]]", "user:read 1", false),
+        (r#"[[["pii"]]]"#, "user:read pii", false),
+        (r#"[["pii", 1]]"#, "user:read pii", false),
+        // Another alternative is still the only way to meet the requirement.
+        (r#"[["pii"], 1]"#, "user:read", false),
+        (r#"[["pii"], 1]"#, "user:read pii", true),
+        (r#"[["pii"], admin]"#, "user:read admin", false),
+    ];
+
+    for (scopes, request_scopes, phone_returned) in cases {
+        let schema = SCOPES_SCHEMA.replace(
+            r#"@requiresScopes(scopes: [["pii"]])"#,
+            &format!("@requiresScopes(scopes: {scopes})"),
+        );
+        assert!(schema.contains(&format!("@requiresScopes(scopes: {scopes})")));
+
+        let expected = if phone_returned {
+            serde_json::json!({ "data": { "orga": { "id": 1, "creatorUser": user } } })
+        } else {
+            serde_json::json!({
+                "data": { "orga": { "id": 1, "creatorUser": user_without_phone } },
+                "errors": [phone_denied]
+            })
+        };
+        assert_eq!(
+            scopes_schema_response(&schema, Some(request_scopes)).await,
+            expected,
+            "scopes {scopes} with request scopes {request_scopes:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1050,9 +1245,10 @@ enum link__Purpose {
 }
 
 directive @authenticated on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
-scalar federation__Scope
-directive @requiresScopes(scopes: [[federation__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
-directive @policy(policies: [[String!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+scalar requiresScopes__Scope
+directive @requiresScopes(scopes: [[requiresScopes__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+directive @policy(policies: [[policy__Policy!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+scalar policy__Policy
 
 scalar join__FieldSet
 enum join__Graph {
@@ -1373,5 +1569,85 @@ mod union_member_named_fragment {
             "body: {body}"
         );
         assert_eq!(body.pointer("/data/search/0/ssn"), None, "body: {body}");
+    }
+}
+
+mod requirement_arguments {
+    use std::collections::HashSet;
+
+    use apollo_compiler::ast;
+
+    use crate::plugins::authorization::is_requirement_met;
+
+    /// The directive application on type `T` in the given schema document, which doesn't have to
+    /// be a valid schema.
+    fn directive_on_type(sdl: &str) -> ast::Directive {
+        let document = ast::Document::parse(sdl, "schema.graphql").unwrap();
+        document
+            .definitions
+            .iter()
+            .find_map(|definition| match definition {
+                ast::Definition::ObjectTypeDefinition(ty) => ty.directives.first(),
+                _ => None,
+            })
+            .unwrap()
+            .as_ref()
+            .clone()
+    }
+
+    /// The argument is required, so it can't be missing in a valid schema. If it is anyway, the
+    /// requirement is one that no request meets, unlike an empty one.
+    #[test]
+    fn requirement_without_its_argument_is_never_met() {
+        let granted: HashSet<String> = ["a".to_string()].into();
+        for sdl in [
+            "type T @requiresScopes { id: ID }",
+            r#"type T @requiresScopes(other: [["a"]]) { id: ID }"#,
+        ] {
+            let directive = directive_on_type(sdl);
+            assert!(!is_requirement_met(&directive, "scopes", &granted), "{sdl}");
+            assert!(
+                !is_requirement_met(&directive, "scopes", &HashSet::new()),
+                "{sdl}"
+            );
+        }
+
+        let empty = directive_on_type("type T @requiresScopes(scopes: []) { id: ID }");
+        assert!(is_requirement_met(&empty, "scopes", &HashSet::new()));
+    }
+
+    /// The arguments are non-null at every level, so a null can't be in a valid schema. If one is
+    /// there anyway, it's read like any other value that isn't a string: the inner list it's in
+    /// (or that it's coerced into) is never met, and the other inner lists still apply.
+    #[test]
+    fn null_values_are_never_met() {
+        let granted: HashSet<String> = ["a".to_string()].into();
+        // Each value, and whether having `a` meets it.
+        let cases = [
+            ("null", false),
+            ("[null]", false),
+            ("[[null]]", false),
+            (r#"[["a", null]]"#, false),
+            (r#"[["a"], null]"#, true),
+            (r#"[null, ["a"]]"#, true),
+        ];
+        for (value, met_with_a) in cases {
+            for (directive_name, argument_name) in
+                [("requiresScopes", "scopes"), ("policy", "policies")]
+            {
+                let directive = directive_on_type(&format!(
+                    "type T @{directive_name}({argument_name}: {value}) {{ id: ID }}"
+                ));
+                assert_eq!(
+                    is_requirement_met(&directive, argument_name, &granted),
+                    met_with_a,
+                    "@{directive_name}({argument_name}: {value}) with a"
+                );
+                assert!(
+                    !is_requirement_met(&directive, argument_name, &HashSet::new()),
+                    "@{directive_name}({argument_name}: {value}) with nothing"
+                );
+            }
+        }
     }
 }

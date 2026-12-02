@@ -3163,3 +3163,807 @@ mod propagate_auth {
         assert_eq!(arg.as_ref(), &expected);
     }
 }
+
+/// GraphQL list input coercion (https://spec.graphql.org/September2025/#sec-List.Input-Coercion)
+/// lets a non-list value be given for a list type, so e.g. `"a"` and `["a"]` are valid values for
+/// `[[Scope!]!]!`. Composition must write the coerced (fully wrapped) value to the supergraph, as
+/// otherwise the requirement's nesting doesn't match what readers of the supergraph expect.
+mod list_coercion {
+    use apollo_compiler::Schema;
+    use apollo_compiler::ast::Directive;
+    use apollo_compiler::schema::ExtendedType;
+    use apollo_federation::subgraph::typestate::Subgraph;
+    use apollo_federation::supergraph::CompositionHint;
+
+    use crate::composition::ServiceDefinition;
+    use crate::composition::assert_composition_errors;
+    use crate::composition::compose;
+    use crate::composition::compose_as_fed2_subgraphs;
+
+    /// Returns the messages of the hints raised for values that relied on coercion, sorted.
+    fn coercion_hints(hints: &[CompositionHint]) -> Vec<String> {
+        let mut messages: Vec<String> = hints
+            .iter()
+            .filter(|hint| hint.code() == "IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT")
+            .map(|hint| hint.message().to_string())
+            .collect();
+        messages.sort();
+        messages
+    }
+
+    /// The message of the hint raised when the given value is coerced.
+    fn coercion_hint(
+        subgraph: &str,
+        directive: &str,
+        argument: &str,
+        coordinate: &str,
+        written: &str,
+        coerced: &str,
+    ) -> String {
+        format!(
+            "[{subgraph}] Argument \"{argument}\" of @{directive} on \"{coordinate}\" is {written}, \
+             which is not a list of lists, so GraphQL list input coercion makes it {coerced}. In a \
+             list of lists, every item of an inner list is required and any one inner list is \
+             sufficient, which may not be what the value as written suggests. Write the value as a \
+             list of lists instead of relying on coercion."
+        )
+    }
+
+    #[track_caller]
+    fn assert_coercion_hints(hints: &[CompositionHint], mut expected: Vec<String>) {
+        expected.sort();
+        assert_eq!(coercion_hints(hints), expected);
+    }
+
+    /// Returns the printed value of the access control argument on the given field.
+    #[track_caller]
+    fn field_requirements(schema: &Schema, type_name: &str, field_name: &str) -> String {
+        let field = schema
+            .type_field(type_name, field_name)
+            .unwrap_or_else(|_| panic!("field {type_name}.{field_name} exists"));
+        requirements(
+            field.directives.iter().map(|d| d.as_ref()),
+            &format!("{type_name}.{field_name}"),
+        )
+    }
+
+    /// Returns the printed value of the access control argument on the given type.
+    #[track_caller]
+    fn type_requirements(schema: &Schema, type_name: &str) -> String {
+        let ty: &ExtendedType = schema
+            .types
+            .get(type_name)
+            .unwrap_or_else(|| panic!("type {type_name} exists"));
+        requirements(ty.directives().iter().map(|d| d.as_ref()), type_name)
+    }
+
+    #[track_caller]
+    fn requirements<'a>(directives: impl Iterator<Item = &'a Directive>, target: &str) -> String {
+        let mut found = directives.filter(|d| d.name == "requiresScopes" || d.name == "policy");
+        let directive = found
+            .next()
+            .unwrap_or_else(|| panic!("an access control directive is applied on {target}"));
+        assert!(
+            found.next().is_none(),
+            "expected a single access control directive on {target}"
+        );
+        let argument = match directive.name.as_str() {
+            "requiresScopes" => "scopes",
+            _ => "policies",
+        };
+        directive
+            .specified_argument_by_name(argument)
+            .unwrap_or_else(|| panic!("@{} on {target} has a {argument} argument", directive.name))
+            .serialize()
+            .no_indent()
+            .to_string()
+    }
+
+    #[test]
+    fn coerces_values_from_a_single_subgraph() {
+        // With a single application, the merger copies the application as-is into the
+        // supergraph, so this checks the copied value was coerced.
+        let subgraph = ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+              type Query {
+                scopesBare: Int @requiresScopes(scopes: "a")
+                scopesFlat: Int @requiresScopes(scopes: ["a", "b"])
+                scopesMixed: Int @requiresScopes(scopes: [["a", "b"], "c"])
+                scopesNested: Int @requiresScopes(scopes: [["a", "b"], ["c"]])
+                policiesBare: Int @policy(policies: "a")
+                policiesFlat: Int @policy(policies: ["a", "b"])
+                policiesMixed: Int @policy(policies: [["a", "b"], "c"])
+                policiesNested: Int @policy(policies: [["a", "b"], ["c"]])
+                scoped: Scoped
+                policed: Policed
+                scopedScalar: ScopedScalar
+                policedEnum: PolicedEnum
+              }
+
+              type Scoped @requiresScopes(scopes: "type") {
+                field: Int
+              }
+
+              type Policed @policy(policies: "type") {
+                field: Int
+              }
+
+              scalar ScopedScalar @requiresScopes(scopes: "scalar")
+
+              enum PolicedEnum @policy(policies: ["enum1", "enum2"]) {
+                A
+              }
+            "#,
+        };
+
+        let supergraph =
+            compose_as_fed2_subgraphs(&[subgraph]).expect("Expected composition to succeed");
+        let schema = supergraph.schema().schema();
+
+        for prefix in ["scopes", "policies"] {
+            let requirements =
+                |suffix: &str| field_requirements(schema, "Query", &format!("{prefix}{suffix}"));
+            assert_eq!(requirements("Bare"), r#"[["a"]]"#);
+            // A list of non-lists is a disjunction of single-element conjunctions.
+            assert_eq!(requirements("Flat"), r#"[["a"], ["b"]]"#);
+            assert_eq!(requirements("Mixed"), r#"[["a", "b"], ["c"]]"#);
+            assert_eq!(requirements("Nested"), r#"[["a", "b"], ["c"]]"#);
+        }
+        assert_eq!(type_requirements(schema, "Scoped"), r#"[["type"]]"#);
+        assert_eq!(type_requirements(schema, "Policed"), r#"[["type"]]"#);
+        assert_eq!(type_requirements(schema, "ScopedScalar"), r#"[["scalar"]]"#);
+        assert_eq!(
+            type_requirements(schema, "PolicedEnum"),
+            r#"[["enum1"], ["enum2"]]"#
+        );
+
+        // Each value that wasn't written as a list of lists is hinted, and only those.
+        let mut expected = vec![
+            coercion_hint(
+                "Subgraph1",
+                "requiresScopes",
+                "scopes",
+                "ScopedScalar",
+                r#""scalar""#,
+                r#"[["scalar"]]"#,
+            ),
+            coercion_hint(
+                "Subgraph1",
+                "policy",
+                "policies",
+                "PolicedEnum",
+                r#"["enum1", "enum2"]"#,
+                r#"[["enum1"], ["enum2"]]"#,
+            ),
+        ];
+        for (directive, prefix, ty) in [
+            ("requiresScopes", "scopes", "Scoped"),
+            ("policy", "policies", "Policed"),
+        ] {
+            let hint = |coordinate: &str, written: &str, coerced: &str| {
+                coercion_hint("Subgraph1", directive, prefix, coordinate, written, coerced)
+            };
+            expected.extend([
+                hint(&format!("Query.{prefix}Bare"), r#""a""#, r#"[["a"]]"#),
+                hint(
+                    &format!("Query.{prefix}Flat"),
+                    r#"["a", "b"]"#,
+                    r#"[["a"], ["b"]]"#,
+                ),
+                hint(
+                    &format!("Query.{prefix}Mixed"),
+                    r#"[["a", "b"], "c"]"#,
+                    r#"[["a", "b"], ["c"]]"#,
+                ),
+                hint(ty, r#""type""#, r#"[["type"]]"#),
+            ]);
+        }
+        assert_coercion_hints(supergraph.hints(), expected);
+
+        // The hints point at the application in the subgraph.
+        for hint in supergraph
+            .hints()
+            .iter()
+            .filter(|hint| hint.code() == "IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT")
+        {
+            assert_eq!(hint.locations.len(), 1, "{hint:?}");
+            assert_eq!(hint.locations[0].subgraph, "Subgraph1");
+            assert!(hint.locations[0].range.start.line > 0, "{hint:?}");
+        }
+    }
+
+    #[test]
+    fn coerces_values_on_interface_object_fields() {
+        // The requirement on an `@interfaceObject` field is propagated to the interface's field
+        // and to its implementations, so this checks what's propagated was coerced.
+        let subgraph1 = ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+              type Query {
+                i: I
+              }
+
+              interface I @key(fields: "id") {
+                id: ID!
+              }
+
+              type T implements I @key(fields: "id") {
+                id: ID!
+              }
+            "#,
+        };
+        let subgraph2 = ServiceDefinition {
+            name: "Subgraph2",
+            type_defs: r#"
+              type I @interfaceObject @key(fields: "id") {
+                id: ID!
+                bare: Int @requiresScopes(scopes: "x")
+                flat: Int @policy(policies: ["y", "z"])
+              }
+            "#,
+        };
+
+        let supergraph = compose_as_fed2_subgraphs(&[subgraph1, subgraph2])
+            .expect("Expected composition to succeed");
+        let schema = supergraph.schema().schema();
+
+        for type_name in ["I", "T"] {
+            assert_eq!(field_requirements(schema, type_name, "bare"), r#"[["x"]]"#);
+            assert_eq!(
+                field_requirements(schema, type_name, "flat"),
+                r#"[["y"], ["z"]]"#
+            );
+        }
+        assert_coercion_hints(
+            supergraph.hints(),
+            vec![
+                coercion_hint(
+                    "Subgraph2",
+                    "requiresScopes",
+                    "scopes",
+                    "I.bare",
+                    r#""x""#,
+                    r#"[["x"]]"#,
+                ),
+                coercion_hint(
+                    "Subgraph2",
+                    "policy",
+                    "policies",
+                    "I.flat",
+                    r#"["y", "z"]"#,
+                    r#"[["y"], ["z"]]"#,
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn does_not_hint_for_lists_of_lists() {
+        let subgraph = ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+              type Query {
+                scopes: Int @requiresScopes(scopes: [["a", "b"], ["c"]])
+                scopesEmpty: Int @requiresScopes(scopes: [])
+                scopesEmptyInner: Int @requiresScopes(scopes: [[]])
+                policies: Int @policy(policies: [["a", "b"], ["c"]])
+                scoped: Scoped
+              }
+
+              type Scoped @requiresScopes(scopes: [["type"]]) {
+                field: Int
+              }
+            "#,
+        };
+
+        let supergraph =
+            compose_as_fed2_subgraphs(&[subgraph]).expect("Expected composition to succeed");
+        assert_coercion_hints(supergraph.hints(), vec![]);
+    }
+
+    #[test]
+    fn coerces_and_hints_for_renamed_directives() {
+        let subgraph = Subgraph::parse(
+            "Subgraph1",
+            "http://subgraph1/graphql",
+            r#"
+            extend schema
+              @link(
+                url: "https://specs.apollo.dev/federation/v2.6"
+                import: [
+                  { name: "@requiresScopes", as: "@scoped" }
+                  { name: "@policy", as: "@policed" }
+                ]
+              )
+
+            type Query {
+              scopes: Int @scoped(scopes: "a")
+              policies: Int @policed(policies: ["a", "b"])
+            }
+            "#,
+        )
+        .expect("valid subgraph");
+
+        let supergraph = compose(vec![subgraph]).expect("Expected composition to succeed");
+        let schema = supergraph.schema().schema();
+
+        let argument = |field: &str, directive: &str, argument: &str| {
+            schema
+                .type_field("Query", field)
+                .unwrap()
+                .directives
+                .get(directive)
+                .unwrap_or_else(|| panic!("@{directive} is applied on Query.{field}"))
+                .specified_argument_by_name(argument)
+                .unwrap()
+                .serialize()
+                .no_indent()
+                .to_string()
+        };
+        assert_eq!(argument("scopes", "scoped", "scopes"), r#"[["a"]]"#);
+        assert_eq!(
+            argument("policies", "policed", "policies"),
+            r#"[["a"], ["b"]]"#
+        );
+
+        assert_coercion_hints(
+            supergraph.hints(),
+            vec![
+                coercion_hint(
+                    "Subgraph1",
+                    "scoped",
+                    "scopes",
+                    "Query.scopes",
+                    r#""a""#,
+                    r#"[["a"]]"#,
+                ),
+                coercion_hint(
+                    "Subgraph1",
+                    "policed",
+                    "policies",
+                    "Query.policies",
+                    r#"["a", "b"]"#,
+                    r#"[["a"], ["b"]]"#,
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn coerces_values_before_merging_across_subgraphs() {
+        // With differing applications, the merger combines the values as DNFs, so this checks
+        // that no subgraph's requirement was lost because of its nesting.
+        let subgraph1 = ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+              type Query {
+                t: T
+              }
+
+              type T @key(fields: "id") {
+                id: ID
+                scopesBareAndNested: Int @shareable @requiresScopes(scopes: "a")
+                scopesFlatAndBare: Int @shareable @requiresScopes(scopes: ["a", "b"])
+                scopesSameRequirement: Int @shareable @requiresScopes(scopes: "a")
+                policiesBareAndNested: Int @shareable @policy(policies: "a")
+                policiesFlatAndBare: Int @shareable @policy(policies: ["a", "b"])
+                policiesSameRequirement: Int @shareable @policy(policies: "a")
+              }
+            "#,
+        };
+
+        let subgraph2 = ServiceDefinition {
+            name: "Subgraph2",
+            type_defs: r#"
+              type T @key(fields: "id") {
+                id: ID
+                scopesBareAndNested: Int @shareable @requiresScopes(scopes: [["b"]])
+                scopesFlatAndBare: Int @shareable @requiresScopes(scopes: "c")
+                scopesSameRequirement: Int @shareable @requiresScopes(scopes: [["a"]])
+                policiesBareAndNested: Int @shareable @policy(policies: [["b"]])
+                policiesFlatAndBare: Int @shareable @policy(policies: "c")
+                policiesSameRequirement: Int @shareable @policy(policies: [["a"]])
+              }
+            "#,
+        };
+
+        let supergraph = compose_as_fed2_subgraphs(&[subgraph1, subgraph2])
+            .expect("Expected composition to succeed");
+        let schema = supergraph.schema().schema();
+
+        for prefix in ["scopes", "policies"] {
+            let requirements =
+                |suffix: &str| field_requirements(schema, "T", &format!("{prefix}{suffix}"));
+            assert_eq!(requirements("BareAndNested"), r#"[["a", "b"]]"#);
+            assert_eq!(requirements("FlatAndBare"), r#"[["a", "c"], ["b", "c"]]"#);
+            assert_eq!(requirements("SameRequirement"), r#"[["a"]]"#);
+        }
+
+        // Hints name the subgraph whose value was coerced.
+        let mut expected = Vec::new();
+        for (directive, prefix) in [("requiresScopes", "scopes"), ("policy", "policies")] {
+            let hint = |subgraph: &str, suffix: &str, written: &str, coerced: &str| {
+                let coordinate = format!("T.{prefix}{suffix}");
+                coercion_hint(subgraph, directive, prefix, &coordinate, written, coerced)
+            };
+            expected.extend([
+                hint("Subgraph1", "BareAndNested", r#""a""#, r#"[["a"]]"#),
+                hint(
+                    "Subgraph1",
+                    "FlatAndBare",
+                    r#"["a", "b"]"#,
+                    r#"[["a"], ["b"]]"#,
+                ),
+                hint("Subgraph2", "FlatAndBare", r#""c""#, r#"[["c"]]"#),
+                hint("Subgraph1", "SameRequirement", r#""a""#, r#"[["a"]]"#),
+            ]);
+        }
+        assert_coercion_hints(supergraph.hints(), expected);
+    }
+
+    #[test]
+    fn transitive_requirements_are_checked_against_coerced_values() {
+        let subgraph2 = ServiceDefinition {
+            name: "Subgraph2",
+            type_defs: r#"
+              type T @key(fields: "id") {
+                id: ID
+                extra: String @requiresScopes(scopes: "a")
+              }
+            "#,
+        };
+
+        // The requirement on the transitive field is not ignored for being a non-list value.
+        let missing = ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+              type Query {
+                t: T
+              }
+
+              type T @key(fields: "id") {
+                id: ID
+                extra: String @external
+                requiresExtra: String @requires(fields: "extra")
+              }
+            "#,
+        };
+        let result = compose_as_fed2_subgraphs(&[
+            missing,
+            ServiceDefinition {
+                name: subgraph2.name,
+                type_defs: subgraph2.type_defs,
+            },
+        ]);
+        assert_composition_errors(
+            &result,
+            &[(
+                "MISSING_TRANSITIVE_AUTH_REQUIREMENTS",
+                r#"[Subgraph1] Field "T.requiresExtra" does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive field "T.extra" data from @requires selection set."#,
+            )],
+        );
+
+        // And it is satisfied by the same requirement, whichever way that one is nested.
+        for scopes in [r#""a""#, r#"["a"]"#, r#"[["a"]]"#] {
+            let type_defs = format!(
+                r#"
+              type Query {{
+                t: T
+              }}
+
+              type T @key(fields: "id") {{
+                id: ID
+                extra: String @external
+                requiresExtra: String @requires(fields: "extra") @requiresScopes(scopes: {scopes})
+              }}
+            "#
+            );
+            let satisfied = ServiceDefinition {
+                name: "Subgraph1",
+                type_defs: &type_defs,
+            };
+            compose_as_fed2_subgraphs(&[
+                satisfied,
+                ServiceDefinition {
+                    name: subgraph2.name,
+                    type_defs: subgraph2.type_defs,
+                },
+            ])
+            .unwrap_or_else(|_| panic!("Expected composition to succeed for scopes {scopes}"));
+        }
+    }
+
+    #[test]
+    fn transitive_context_requirements_are_checked_against_coerced_values() {
+        // Same as for `@requires`, but for a field read through `@fromContext`.
+        for policies in [r#""a""#, r#"["a"]"#, r#"[["a"]]"#] {
+            let type_defs = format!(
+                r#"
+              type Query {{
+                t: T!
+              }}
+
+              type T @key(fields: "id") @context(name: "context") {{
+                id: ID!
+                u: U!
+                prop: String! @policy(policies: {policies})
+              }}
+
+              type U @key(fields: "id") {{
+                id: ID!
+                field(a: String @fromContext(field: "$context {{ prop }}")): Int!
+              }}
+            "#
+            );
+            let subgraph1 = ServiceDefinition {
+                name: "Subgraph1",
+                type_defs: &type_defs,
+            };
+            let subgraph2 = ServiceDefinition {
+                name: "Subgraph2",
+                type_defs: r#"
+                  type Query {
+                    a: Int!
+                  }
+
+                  type U @key(fields: "id") {
+                    id: ID!
+                  }
+                "#,
+            };
+
+            let result = compose_as_fed2_subgraphs(&[subgraph1, subgraph2]);
+            assert_composition_errors(
+                &result,
+                &[(
+                    "MISSING_TRANSITIVE_AUTH_REQUIREMENTS",
+                    r#"[Subgraph1] Field "U.field" does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive field "T.prop" data from @fromContext selection set."#,
+                )],
+            );
+        }
+    }
+}
+
+/// `Scope` and `Policy` are custom scalars, so GraphQL validation accepts any value for them, but
+/// only strings can be matched against what a request has.
+mod non_string_values {
+    use crate::composition::ServiceDefinition;
+    use crate::composition::assert_composition_errors;
+    use crate::composition::compose_as_fed2_subgraphs;
+
+    #[test]
+    fn rejects_non_string_scopes_and_policies() {
+        let subgraph = ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+              type Query {
+                scopesEnum: Int @requiresScopes(scopes: [[admin]])
+                scopesMixed: Int @requiresScopes(scopes: [["a", 1, admin], ["b"], [true]])
+                scopesObject: Int @requiresScopes(scopes: [[{a: "b"}]])
+                scopesFloat: Int @requiresScopes(scopes: [[1.5]])
+                policiesEnum: Int @policy(policies: [[admin]])
+                policiesMixed: Int @policy(policies: [["a", 1, admin], ["b"], [true]])
+                scoped: Scoped
+                policed: Policed
+              }
+
+              type Scoped @requiresScopes(scopes: [[admin]]) {
+                field: Int
+              }
+
+              type Policed @policy(policies: [[1]]) {
+                field: Int
+              }
+            "#,
+        };
+
+        let result = compose_as_fed2_subgraphs(&[subgraph]);
+        assert_composition_errors(
+            &result,
+            &[
+                (
+                    "NON_STRING_AUTH_REQUIREMENT",
+                    r#"[Subgraph1] Invalid value for argument "scopes" of @requiresScopes on "Scoped": found admin, but every scope or policy must be a quoted string, such as "admin""#,
+                ),
+                (
+                    "NON_STRING_AUTH_REQUIREMENT",
+                    r#"[Subgraph1] Invalid value for argument "scopes" of @requiresScopes on "Query.scopesEnum": found admin, but every scope or policy must be a quoted string, such as "admin""#,
+                ),
+                (
+                    "NON_STRING_AUTH_REQUIREMENT",
+                    r#"[Subgraph1] Invalid value for argument "scopes" of @requiresScopes on "Query.scopesMixed": found 1, admin, true, but every scope or policy must be a quoted string, such as "1", "admin", "true""#,
+                ),
+                (
+                    "NON_STRING_AUTH_REQUIREMENT",
+                    r#"[Subgraph1] Invalid value for argument "scopes" of @requiresScopes on "Query.scopesObject": found {a: "b"}, but every scope or policy must be a quoted string"#,
+                ),
+                (
+                    "NON_STRING_AUTH_REQUIREMENT",
+                    r#"[Subgraph1] Invalid value for argument "scopes" of @requiresScopes on "Query.scopesFloat": found 1.5, but every scope or policy must be a quoted string, such as "1.5""#,
+                ),
+                (
+                    "NON_STRING_AUTH_REQUIREMENT",
+                    r#"[Subgraph1] Invalid value for argument "policies" of @policy on "Policed": found 1, but every scope or policy must be a quoted string, such as "1""#,
+                ),
+                (
+                    "NON_STRING_AUTH_REQUIREMENT",
+                    r#"[Subgraph1] Invalid value for argument "policies" of @policy on "Query.policiesEnum": found admin, but every scope or policy must be a quoted string, such as "admin""#,
+                ),
+                (
+                    "NON_STRING_AUTH_REQUIREMENT",
+                    r#"[Subgraph1] Invalid value for argument "policies" of @policy on "Query.policiesMixed": found 1, admin, true, but every scope or policy must be a quoted string, such as "1", "admin", "true""#,
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn rejects_non_string_values_that_are_not_lists_of_lists() {
+        // The value is coerced into a list of lists first, and is still not a string after that.
+        let subgraph = ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+              type Query {
+                bare: Int @requiresScopes(scopes: admin)
+                flat: Int @policy(policies: ["a", 1])
+              }
+            "#,
+        };
+
+        let result = compose_as_fed2_subgraphs(&[subgraph]);
+        assert_composition_errors(
+            &result,
+            &[
+                (
+                    "NON_STRING_AUTH_REQUIREMENT",
+                    r#"[Subgraph1] Invalid value for argument "scopes" of @requiresScopes on "Query.bare": found admin, but every scope or policy must be a quoted string, such as "admin""#,
+                ),
+                (
+                    "NON_STRING_AUTH_REQUIREMENT",
+                    r#"[Subgraph1] Invalid value for argument "policies" of @policy on "Query.flat": found 1, but every scope or policy must be a quoted string, such as "1""#,
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn leaves_invalid_schemas_for_graphql_validation_to_report() {
+        // Coercion runs before GraphQL validation, so it sees schemas that validation is about to
+        // reject. It has to leave those for validation to report, rather than failing on them.
+        // Each case is a schema, and something the one error it's rejected with says.
+        let cases = [
+            (
+                r#"type Query { a: Int @requiresScopes }"#,
+                "the required argument `@requiresScopes(scopes:)` is not provided",
+            ),
+            (
+                r#"type Query { a: Int @requiresScopes(scopes: "a", scopes: ["b"]) }"#,
+                "the argument `scopes` is provided multiple times",
+            ),
+            (
+                r#"type Query { a: Int @requiresScopes(scopes: "a") @requiresScopes(scopes: "b") }"#,
+                "non-repeatable directive requiresScopes can only be used once per location",
+            ),
+            (
+                r#"type Query { a: Int @requiresScopes(scopes: "a", other: 1) }"#,
+                "the argument `other` is not supported by `@requiresScopes`",
+            ),
+            (
+                r#"type Query { a: Int @requiresScopes(scopes: ["a", null]) }"#,
+                "expected value of type [federation__Scope!]!, found null",
+            ),
+            (
+                r#"type Query { a: Int @policy(policies: [["a", null], "b"]) }"#,
+                "expected value of type federation__Policy!, found null",
+            ),
+            (
+                r#"union U @requiresScopes(scopes: "a") = Query  type Query { a: Int }"#,
+                "requiresScopes directive is not supported for UNION location",
+            ),
+            (
+                r#"input I { x: Int @policy(policies: "a") }  type Query { a(i: I): Int }"#,
+                "policy directive is not supported for INPUT_FIELD_DEFINITION location",
+            ),
+            (
+                r#"type Query { a(x: Int @requiresScopes(scopes: "a")): Int }"#,
+                "requiresScopes directive is not supported for ARGUMENT_DEFINITION location",
+            ),
+            (
+                r#"enum E { A @requiresScopes(scopes: "a") }  type Query { a: E }"#,
+                "requiresScopes directive is not supported for ENUM_VALUE location",
+            ),
+            (
+                r#"extend schema @requiresScopes(scopes: "a")  type Query { a: Int }"#,
+                "requiresScopes directive is not supported for SCHEMA location",
+            ),
+            (
+                r#"type Query { a: Nope @requiresScopes(scopes: "a") }"#,
+                "cannot find type `Nope` in this document",
+            ),
+            (
+                r#"type Query { a: Int @requiresScopes(scopes: "a") a: Int @requiresScopes(scopes: "b") }"#,
+                "duplicate definitions for the `a` field of object type `Query`",
+            ),
+        ];
+        for (type_defs, expected) in cases {
+            let subgraph = ServiceDefinition {
+                name: "Subgraph1",
+                type_defs,
+            };
+            let result = compose_as_fed2_subgraphs(&[subgraph]);
+            let errors = result.expect_err(type_defs).errors;
+            assert_eq!(errors.len(), 1, "{type_defs}: {errors:?}");
+            assert_eq!(
+                errors[0].code().definition().code(),
+                "INVALID_GRAPHQL",
+                "{type_defs}: {}",
+                errors[0]
+            );
+            assert!(
+                errors[0].to_string().contains(expected),
+                "{type_defs}: {}",
+                errors[0]
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_values_nested_deeper_than_lists_of_lists() {
+        // A further level of lists isn't a string, whatever is inside it. Nothing coerces a value
+        // with too many levels into one with fewer.
+        let subgraph = ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+              type Query {
+                scopesDeep: Int @requiresScopes(scopes: [[["admin"]]])
+                scopesDeeper: Int @requiresScopes(scopes: [[[["admin"]]]])
+                scopesBesideString: Int @requiresScopes(scopes: [["a", ["b"]], ["c"]])
+                scopesEmptyDeep: Int @requiresScopes(scopes: [[[]]])
+                policiesDeep: Int @policy(policies: [[["admin"]]])
+                policiesBesideString: Int @policy(policies: [["a", ["b"]], ["c"]])
+                scoped: Scoped
+              }
+
+              type Scoped @requiresScopes(scopes: [[["admin"]]]) {
+                field: Int
+              }
+            "#,
+        };
+
+        let result = compose_as_fed2_subgraphs(&[subgraph]);
+        assert_composition_errors(
+            &result,
+            &[
+                (
+                    "NON_STRING_AUTH_REQUIREMENT",
+                    r#"[Subgraph1] Invalid value for argument "scopes" of @requiresScopes on "Scoped": found ["admin"], but every scope or policy must be a quoted string"#,
+                ),
+                (
+                    "NON_STRING_AUTH_REQUIREMENT",
+                    r#"[Subgraph1] Invalid value for argument "scopes" of @requiresScopes on "Query.scopesDeep": found ["admin"], but every scope or policy must be a quoted string"#,
+                ),
+                (
+                    "NON_STRING_AUTH_REQUIREMENT",
+                    r#"[Subgraph1] Invalid value for argument "scopes" of @requiresScopes on "Query.scopesDeeper": found [["admin"]], but every scope or policy must be a quoted string"#,
+                ),
+                (
+                    "NON_STRING_AUTH_REQUIREMENT",
+                    r#"[Subgraph1] Invalid value for argument "scopes" of @requiresScopes on "Query.scopesBesideString": found ["b"], but every scope or policy must be a quoted string"#,
+                ),
+                (
+                    "NON_STRING_AUTH_REQUIREMENT",
+                    r#"[Subgraph1] Invalid value for argument "scopes" of @requiresScopes on "Query.scopesEmptyDeep": found [], but every scope or policy must be a quoted string"#,
+                ),
+                (
+                    "NON_STRING_AUTH_REQUIREMENT",
+                    r#"[Subgraph1] Invalid value for argument "policies" of @policy on "Query.policiesDeep": found ["admin"], but every scope or policy must be a quoted string"#,
+                ),
+                (
+                    "NON_STRING_AUTH_REQUIREMENT",
+                    r#"[Subgraph1] Invalid value for argument "policies" of @policy on "Query.policiesBesideString": found ["b"], but every scope or policy must be a quoted string"#,
+                ),
+            ],
+        );
+    }
+}

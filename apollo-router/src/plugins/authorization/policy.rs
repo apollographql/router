@@ -21,6 +21,8 @@ use tower::BoxError;
 
 use crate::json_ext::Path;
 use crate::json_ext::PathElement;
+use crate::plugins::authorization::is_requirement_met;
+use crate::plugins::authorization::requirement_names;
 use crate::spec::Schema;
 use crate::spec::TYPENAME;
 use crate::spec::query::transform;
@@ -112,15 +114,8 @@ fn policy_argument(
     opt_directive: Option<&impl AsRef<ast::Directive>>,
 ) -> impl Iterator<Item = String> + '_ {
     opt_directive
-        .and_then(|directive| directive.as_ref().specified_argument_by_name("policies"))
-        // outer array
-        .and_then(|value| value.as_list())
         .into_iter()
-        .flatten()
-        // inner array
-        .filter_map(|value| value.as_list())
-        .flatten()
-        .filter_map(|v| v.as_str().map(str::to_owned))
+        .flat_map(|directive| requirement_names(directive.as_ref(), "policies"))
 }
 
 impl traverse::Visitor for PolicyExtractionVisitor<'_> {
@@ -201,25 +196,6 @@ pub(crate) struct PolicyFilteringVisitor<'a> {
     policy_directive_name: String,
 }
 
-fn policies_sets_argument(
-    directive: &ast::Directive,
-) -> impl Iterator<Item = HashSet<String>> + '_ {
-    directive
-        .specified_argument_by_name("policies")
-        // outer array
-        .and_then(|value| value.as_list())
-        .into_iter()
-        .flatten()
-        // inner array
-        .filter_map(|value| {
-            value.as_list().map(|list| {
-                list.iter()
-                    .filter_map(|value| value.as_str().map(str::to_owned))
-                    .collect()
-            })
-        })
-}
-
 impl<'a> PolicyFilteringVisitor<'a> {
     pub(crate) fn new(
         schema: &'a schema::Schema,
@@ -247,20 +223,10 @@ impl<'a> PolicyFilteringVisitor<'a> {
     }
 
     fn is_field_authorized(&self, field: &schema::FieldDefinition) -> bool {
-        if let Some(directive) = field.directives.get(&self.policy_directive_name) {
-            let mut field_policies_sets = policies_sets_argument(directive);
-
-            // The outer array acts like a logical OR: if any of the inner arrays of policies matches, the field
-            // is authorized.
-            // On an empty set, all returns true, so we must check that case separately
-            let mut empty = true;
-            if field_policies_sets.all(|policies_set| {
-                empty = false;
-                !self.request_policies.is_superset(&policies_set)
-            }) && !empty
-            {
-                return false;
-            }
+        if let Some(directive) = field.directives.get(&self.policy_directive_name)
+            && !is_requirement_met(directive, "policies", &self.request_policies)
+        {
+            return false;
         }
 
         if let Some(ty) = self.schema.types.get(field.ty.inner_named_type()) {
@@ -271,23 +237,11 @@ impl<'a> PolicyFilteringVisitor<'a> {
     }
 
     fn is_type_authorized(&self, ty: &schema::ExtendedType) -> bool {
-        match ty.directives().get(&self.policy_directive_name) {
-            None => true,
-            Some(directive) => {
-                let mut type_policies_sets = policies_sets_argument(directive);
-
-                // The outer array acts like a logical OR: if any of the inner arrays of policies matches, the field
-                // is authorized.
-                // On an empty set, any returns false, so we must check that case separately
-                let mut empty = true;
-                let res = type_policies_sets.any(|policies_set| {
-                    empty = false;
-                    self.request_policies.is_superset(&policies_set)
-                });
-
-                empty || res
-            }
-        }
+        ty.directives()
+            .get(&self.policy_directive_name)
+            .is_none_or(|directive| {
+                is_requirement_met(directive, "policies", &self.request_policies)
+            })
     }
 
     fn implementors<'s>(&'s self, type_name: &str) -> impl Iterator<Item = &'s Name> + use<'s> {
@@ -377,27 +331,13 @@ impl transform::Visitor for PolicyFilteringVisitor<'_> {
         root_type: &str,
         node: &ast::OperationDefinition,
     ) -> Result<Option<ast::OperationDefinition>, BoxError> {
-        let is_authorized = if let Some(ty) = self.schema.get_object(root_type) {
-            match ty.directives.get(&self.policy_directive_name) {
-                None => true,
-                Some(directive) => {
-                    let mut type_policies_sets = policies_sets_argument(directive);
-
-                    // The outer array acts like a logical OR: if any of the inner arrays of policies matches, the field
-                    // is authorized.
-                    // On an empty set, any returns false, so we must check that case separately
-                    let mut empty = true;
-                    let res = type_policies_sets.any(|policies_set| {
-                        empty = false;
-                        self.request_policies.is_superset(&policies_set)
-                    });
-
-                    empty || res
-                }
-            }
-        } else {
-            false
-        };
+        let is_authorized = self.schema.get_object(root_type).is_some_and(|ty| {
+            ty.directives
+                .get(&self.policy_directive_name)
+                .is_none_or(|directive| {
+                    is_requirement_met(directive, "policies", &self.request_policies)
+                })
+        });
 
         if is_authorized {
             transform::operation(self, root_type, node)
@@ -628,7 +568,8 @@ mod tests {
       mutation: Mutation
     }
     directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-    directive @policy(policies: [[String!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+    directive @policy(policies: [[policy__Policy!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+    scalar policy__Policy
     scalar link__Import
       enum link__Purpose {
     """
@@ -1138,7 +1079,8 @@ mod tests {
       query: Query
     }
     directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-    directive @policy(policies: [[String!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+    directive @policy(policies: [[policy__Policy!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+    scalar policy__Policy
     directive @defer on INLINE_FRAGMENT | FRAGMENT_SPREAD
     scalar link__Import
       enum link__Purpose {
@@ -1238,7 +1180,8 @@ mod tests {
       query: Query
     }
     directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-    directive @policy(policies: [[String!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+    directive @policy(policies: [[policy__Policy!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+    scalar policy__Policy
     directive @defer on INLINE_FRAGMENT | FRAGMENT_SPREAD
     scalar link__Import
       enum link__Purpose {
@@ -1284,7 +1227,8 @@ mod tests {
           query: Query
         }
         directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-        directive @policy(policies: [[String!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+        directive @policy(policies: [[policy__Policy!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+        scalar policy__Policy
         scalar link__Import
         enum link__Purpose {
           """
@@ -1356,7 +1300,8 @@ mod tests {
           query: Query
         }
         directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-        directive @policy(policies: [[String!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+        directive @policy(policies: [[policy__Policy!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+        scalar policy__Policy
         scalar link__Import
         enum link__Purpose {
           """
@@ -1477,7 +1422,8 @@ mod tests {
           query: Query
         }
         directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-        directive @policy(policies: [[String!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+        directive @policy(policies: [[policy__Policy!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+        scalar policy__Policy
         directive @defer on INLINE_FRAGMENT | FRAGMENT_SPREAD
         scalar link__Import
           enum link__Purpose {
@@ -1629,7 +1575,8 @@ mod tests {
         query: Query
       }
       directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-      directive @policy(policies: [String]) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+      directive @policy(policies: [[policy__Policy!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+      scalar policy__Policy
       directive @defer on INLINE_FRAGMENT | FRAGMENT_SPREAD
       scalar link__Import
         enum link__Purpose {
@@ -1664,10 +1611,10 @@ mod tests {
             author: String!
             title: String!
             content: String!
-            stats: Stats @policy(policies: ["a"])
+            stats: Stats @policy(policies: [["a"]])
           }
           
-          type PrivateBlog implements Post @policy(policies: ["b"]) {
+          type PrivateBlog implements Post @policy(policies: [["b"]]) {
             id: ID!
             author: String!
             title: String!
@@ -1721,7 +1668,8 @@ mod tests {
         query: Query
       }
       directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-      directive @policy(policies: [[String!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+      directive @policy(policies: [[policy__Policy!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+      scalar policy__Policy
       directive @defer on INLINE_FRAGMENT | FRAGMENT_SPREAD
       scalar link__Import
       enum link__Purpose {
@@ -1774,6 +1722,240 @@ mod tests {
             successful_policies: Vec::new(),
             result: doc,
             paths
+        });
+    }
+
+    /// A schema where a field and a type have the given value as their requirement. The argument's
+    /// item type is a custom scalar, as it is in supergraph schemas, so that GraphQL validation
+    /// accepts any value for it.
+    fn schema_with_requirement(policies: &str) -> String {
+        format!(
+            r#"
+            schema
+              @link(url: "https://specs.apollo.dev/link/v1.0")
+              @link(url: "https://specs.apollo.dev/policy/v0.1", for: SECURITY)
+            {{
+              query: Query
+            }}
+            directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+            directive @policy(policies: [[policy__Policy!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+            scalar policy__Policy
+            scalar link__Import
+            enum link__Purpose {{
+              SECURITY
+              EXECUTION
+            }}
+            type Query {{
+              open: String
+              onField: String @policy(policies: {policies})
+              onType: T
+            }}
+            type T @policy(policies: {policies}) {{
+              id: ID
+            }}
+            "#
+        )
+    }
+
+    static REQUIREMENT_QUERY: &str = "{ open onField onType { id } }";
+
+    struct RequirementCase {
+        /// The argument value as written in the schema.
+        written: &'static str,
+        /// What is extracted from that value as being of interest for a request.
+        extracted: &'static [&'static str],
+        /// What a request has, and whether that meets the requirement.
+        requests: &'static [(&'static [&'static str], bool)],
+    }
+
+    /// Checks extraction and filtering against a schema with the case's value, returning the
+    /// filtered query and unauthorized paths for each of the case's requests.
+    #[track_caller]
+    fn check_requirement(case: &RequirementCase) -> Vec<(String, Vec<String>)> {
+        let schema = schema_with_requirement(case.written);
+
+        let expected_extracted: BTreeSet<String> =
+            case.extracted.iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            extract(&schema, REQUIREMENT_QUERY),
+            expected_extracted,
+            "extracting from {}",
+            case.written
+        );
+
+        let mut results = Vec::new();
+        for (request, authorized) in case.requests {
+            let request: HashSet<String> = request.iter().map(|s| s.to_string()).collect();
+            let (doc, paths) = filter(&schema, REQUIREMENT_QUERY, request.clone());
+            let doc = doc.serialize().no_indent().to_string();
+            let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+
+            let (expected_doc, expected_paths): (&str, &[&str]) = if *authorized {
+                ("{ open onField onType { id } }", &[])
+            } else {
+                ("{ open }", &["/onField", "/onType"])
+            };
+            assert_eq!(
+                doc, expected_doc,
+                "filtered query for {} with {request:?}",
+                case.written
+            );
+            assert_eq!(
+                paths, expected_paths,
+                "unauthorized paths for {} with {request:?}",
+                case.written
+            );
+            results.push((doc, paths));
+        }
+        results
+    }
+
+    /// GraphQL list input coercion lets a non-list value be written for a list type. Such a value
+    /// must be enforced as the list of lists it stands for, rather than being ignored.
+    #[test]
+    fn non_list_values_are_coerced() {
+        // Each value as written, and what list input coercion turns it into.
+        let cases = [
+            (
+                r#"[["a"]]"#,
+                RequirementCase {
+                    written: r#""a""#,
+                    extracted: &["a"],
+                    requests: &[(&[], false), (&["b"], false), (&["a"], true)],
+                },
+            ),
+            (
+                r#"[["a"]]"#,
+                RequirementCase {
+                    written: r#"["a"]"#,
+                    extracted: &["a"],
+                    requests: &[(&[], false), (&["b"], false), (&["a"], true)],
+                },
+            ),
+            // A list of non-lists is an OR of single requirements.
+            (
+                r#"[["a"], ["b"]]"#,
+                RequirementCase {
+                    written: r#"["a", "b"]"#,
+                    extracted: &["a", "b"],
+                    requests: &[
+                        (&[], false),
+                        (&["c"], false),
+                        (&["a"], true),
+                        (&["b"], true),
+                    ],
+                },
+            ),
+            (
+                r#"[["a", "b"], ["c"]]"#,
+                RequirementCase {
+                    written: r#"[["a", "b"], "c"]"#,
+                    extracted: &["a", "b", "c"],
+                    requests: &[
+                        (&[], false),
+                        (&["a"], false),
+                        (&["a", "b"], true),
+                        (&["c"], true),
+                    ],
+                },
+            ),
+        ];
+
+        for (coerced, case) in cases {
+            // The coerced spelling of the same value behaves identically.
+            let coerced_case = RequirementCase {
+                written: coerced,
+                extracted: case.extracted,
+                requests: case.requests,
+            };
+            assert_eq!(check_requirement(&case), check_requirement(&coerced_case));
+        }
+    }
+
+    /// Only a string can be matched against what a request has. An alternative with anything else
+    /// in it can't be met by any request, and must not be read as a weaker requirement (like one
+    /// with the other item left out, or one that every request meets).
+    #[test]
+    fn alternatives_with_non_strings_are_never_met() {
+        // Nothing meets these, including having what the strings in them name.
+        for written in [
+            "1",
+            "admin",
+            "[1]",
+            "[admin]",
+            "[[1]]",
+            "[[admin]]",
+            "[[1.5]]",
+            "[[true]]",
+            r#"[[{k: "v"}]]"#,
+            // A further level of lists isn't a string either.
+            r#"[[["admin"]]]"#,
+            r#"[[[["admin"]]]]"#,
+        ] {
+            check_requirement(&RequirementCase {
+                written,
+                extracted: &[],
+                requests: &[(&[], false), (&["admin"], false), (&["1"], false)],
+            });
+        }
+
+        // The strings beside a non-string don't become the requirement.
+        for written in [
+            r#"[["a", 1]]"#,
+            r#"[["a", admin]]"#,
+            r#"[["a", ["b"]]]"#,
+            r#"[["a", [["b"]]]]"#,
+        ] {
+            check_requirement(&RequirementCase {
+                written,
+                extracted: &[],
+                requests: &[
+                    (&[], false),
+                    (&["a"], false),
+                    (&["a", "b"], false),
+                    (&["a", "admin"], false),
+                ],
+            });
+        }
+
+        // Other alternatives still apply, and are the only way to meet the requirement.
+        for written in [
+            r#"[["admin"], 1]"#,
+            r#"[["admin"], admin]"#,
+            r#"[["admin"], {k: "v"}]"#,
+            r#"[["admin"], [1]]"#,
+            r#"[["admin"], [["other"]]]"#,
+            r#"[1, ["admin"]]"#,
+            r#"["admin", 1]"#,
+        ] {
+            check_requirement(&RequirementCase {
+                written,
+                extracted: &["admin"],
+                requests: &[
+                    (&[], false),
+                    (&["other"], false),
+                    (&["1"], false),
+                    (&["admin"], true),
+                ],
+            });
+        }
+    }
+
+    /// A requirement with no alternatives, or with an alternative that asks for nothing, is met by
+    /// every request.
+    #[test]
+    fn empty_requirements_are_met_by_every_request() {
+        for written in ["[]", "[[]]"] {
+            check_requirement(&RequirementCase {
+                written,
+                extracted: &[],
+                requests: &[(&[], true), (&["admin"], true)],
+            });
+        }
+        check_requirement(&RequirementCase {
+            written: r#"[["admin"], []]"#,
+            extracted: &["admin"],
+            requests: &[(&[], true), (&["admin"], true)],
         });
     }
 }
