@@ -6,9 +6,9 @@ use serde_json_bytes::json;
 use super::acquire::maybe_bootstrap_telemetry;
 use super::*;
 use crate::configuration::Configuration;
-use crate::plugins::traffic_shaping::APOLLO_TRAFFIC_SHAPING;
-use crate::services::Plugins;
+use crate::pipeline::tests::stage_stack::required_stage_plugins;
 use crate::services::SupergraphRequest;
+use crate::services::layers::apq::ApqStep;
 use crate::spec::Schema;
 
 mod plugin_instantiation;
@@ -38,20 +38,6 @@ fn sorted_keys<V>(map: &IndexMap<String, V>) -> Vec<&str> {
     let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
     keys.sort_unstable();
     keys
-}
-
-/// A plugin map holding a real traffic-shaping plugin, which
-/// [`parse_http_client_inputs`] looks up by name for per-subgraph client config.
-async fn plugins_with_traffic_shaping() -> Plugins {
-    let traffic_shaping = crate::plugin::plugins()
-        .find(|factory| factory.name == APOLLO_TRAFFIC_SHAPING)
-        .expect("traffic shaping plugin is registered")
-        .create_instance_without_schema(&serde_json::json!({}))
-        .await
-        .expect("traffic shaping plugin builds from an empty config");
-    let mut plugins = Plugins::default();
-    plugins.insert(APOLLO_TRAFFIC_SHAPING.to_string(), traffic_shaping);
-    plugins
 }
 
 /// A request carrying a persisted-query hash and no query string. An enabled APQ
@@ -86,7 +72,7 @@ fn create_query_planner_extracts_a_schema_per_subgraph() {
 async fn parse_http_client_inputs_covers_every_subgraph() {
     let configuration = test_configuration();
     let schema = test_schema(&configuration);
-    let plugins = plugins_with_traffic_shaping().await;
+    let plugins = required_stage_plugins().await;
 
     let client_inputs = parse_http_client_inputs(&plugins, &schema, &configuration).unwrap();
 
@@ -98,11 +84,10 @@ async fn parse_http_client_inputs_covers_every_subgraph() {
 async fn build_http_services_builds_a_client_per_subgraph() {
     let configuration = test_configuration();
     let schema = test_schema(&configuration);
-    let plugins = plugins_with_traffic_shaping().await;
+    let plugins = required_stage_plugins().await;
     let client_inputs = parse_http_client_inputs(&plugins, &schema, &configuration).unwrap();
 
-    let (subgraph_services, connector_services) =
-        build_http_services(client_inputs, &Arc::new(plugins));
+    let (subgraph_services, connector_services) = build_http_services(client_inputs, &plugins);
 
     assert_eq!(sorted_keys(&subgraph_services), FIXTURE_SUBGRAPHS);
     assert!(connector_services.is_empty());
@@ -157,8 +142,11 @@ async fn apq_expander_enabled_reports_an_unknown_hash_as_not_found() {
     assert!(configuration.apq.enabled);
 
     let expander = build_apq_expander(&configuration, None);
-    let mut response = expander
-        .supergraph_request(hash_only_apq_request())
+    let ApqStep::Lookup(lookup) = expander.supergraph_request(hash_only_apq_request()) else {
+        panic!("a hash-only request reads the cache");
+    };
+    let mut response = lookup
+        .resolve()
         .await
         .expect_err("a cache miss short-circuits the request");
 
@@ -172,10 +160,10 @@ async fn apq_expander_disabled_rejects_persisted_query_requests() {
     configuration.apq.enabled = false;
 
     let expander = build_apq_expander(&configuration, None);
-    let mut response = expander
-        .supergraph_request(hash_only_apq_request())
-        .await
-        .expect_err("persisted queries are rejected when APQ is disabled");
+    let ApqStep::Ready(Err(mut response)) = expander.supergraph_request(hash_only_apq_request())
+    else {
+        panic!("persisted queries are rejected when APQ is disabled");
+    };
 
     let graphql = response.next_response().await.expect("one response");
     assert_eq!(graphql.errors[0].message, "PersistedQueryNotSupported");

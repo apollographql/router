@@ -14,9 +14,13 @@ use crate::MockedSubgraphs;
 use crate::TestHarness;
 use crate::apollo_studio_interop::UsageReporting;
 use crate::graphql;
+use crate::metrics::FutureMetricsExt;
+use crate::plugin::PluginPrivate;
 use crate::plugin::test::MockSubgraph;
 use crate::plugins::authentication::APOLLO_AUTHENTICATION_JWT_CLAIMS;
+use crate::plugins::authorization::AuthorizationPlugin;
 use crate::plugins::authorization::CacheKeyMetadata;
+use crate::plugins::authorization::Conf;
 use crate::services::router;
 use crate::services::router::body;
 use crate::services::subgraph;
@@ -266,6 +270,93 @@ type Organization
    nonNullId: ID!
    suborga: [Organization]
 }"#;
+
+/// The settings the authorization plugin reports as licensed, for `config` and `supergraph`.
+fn licensed_paths(config: serde_json::Value, supergraph: &str) -> Vec<&'static str> {
+    let config: Conf = serde_json::from_value(config).expect("valid authorization config");
+    let supergraph =
+        apollo_federation::Supergraph::new_with_router_specs(supergraph).expect("valid supergraph");
+    AuthorizationPlugin::licensed_features(&config, &supergraph)
+        .into_iter()
+        .map(|setting| setting.path)
+        .collect()
+}
+
+#[test]
+fn directives_are_licensed_only_when_the_supergraph_links_one() {
+    assert_eq!(
+        licensed_paths(serde_json::json!({}), AUTHENTICATED_SCHEMA),
+        ["authorization.directives.enabled"]
+    );
+    assert!(licensed_paths(serde_json::json!({}), SCHEMA).is_empty());
+    assert!(
+        licensed_paths(
+            serde_json::json!({ "directives": { "enabled": false } }),
+            AUTHENTICATED_SCHEMA
+        )
+        .is_empty()
+    );
+}
+
+// The plugin is mandatory, so a router with no `authorization:` section still filters and counts
+// operations that use the directives.
+#[tokio::test]
+async fn authenticated_directive_without_authorization_section() {
+    async {
+        let subgraphs = MockedSubgraphs([
+            ("orga", MockSubgraph::builder().with_json(
+                serde_json::json!{{"query":"{orga(id:1){creatorUser{id name}}}"}},
+                serde_json::json!{{"data": {"orga": { "creatorUser": { "id": 0, "name": "Ada" } }}}}
+            ).build())
+        ].into_iter().collect());
+
+        let service = TestHarness::builder()
+            .schema(AUTHENTICATED_SCHEMA)
+            .extra_plugin(subgraphs)
+            .build_router()
+            .await
+            .unwrap();
+
+        let req = graphql::Request {
+            query: Some("query { orga(id: 1) { id creatorUser { id name phone } } }".to_string()),
+            ..Default::default()
+        };
+        let request = router::Request {
+            context: Context::new(),
+            router_request: http::Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .header(ACCEPT, "application/json")
+                .body(body::from_bytes(serde_json::to_vec(&req).unwrap()))
+                .unwrap(),
+        };
+
+        let response = service
+            .oneshot(request)
+            .await
+            .unwrap()
+            .into_graphql_response_stream()
+            .await
+            .next()
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            response.data,
+            Some(json! {{ "orga": { "id": null, "creatorUser": { "id": 0, "name": "Ada", "phone": null } } }})
+        );
+        assert_counter!(
+            "apollo.router.operations.authorization",
+            1,
+            authorization.filtered = true,
+            authorization.needs_authenticated = true,
+            authorization.needs_requires_scopes = false
+        );
+    }
+    .with_metrics()
+    .await;
+}
 
 #[tokio::test]
 async fn authenticated_directive() {
