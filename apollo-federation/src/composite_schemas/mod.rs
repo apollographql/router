@@ -10,6 +10,7 @@ pub(crate) mod detection;
 pub(crate) mod internal;
 pub(crate) mod lookups;
 pub(crate) mod normalize;
+pub(crate) mod stable_keys;
 #[cfg(test)]
 mod tests;
 pub(crate) mod validation;
