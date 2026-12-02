@@ -26,6 +26,7 @@ use crate::schema::field_selection_map::validate::has_arguments;
 use crate::schema::field_selection_map::validate::possible_types;
 use crate::schema::field_selection_map::value::Unmappable;
 use crate::schema::field_selection_map::value::check_mappable;
+use crate::schema::field_selection_map::value::referenced_fields;
 use crate::supergraph::CompositionHint;
 use crate::supergraph::FEDERATION_ENTITIES_FIELD_NAME;
 use crate::supergraph::FEDERATION_ENTITY_TYPE_NAME;
@@ -605,7 +606,41 @@ impl SourceSchemaValidator<'_> {
                     ),
                 });
             }
+            // A map that supplies arguments is already reported as such.
+            if !has_arguments(map) {
+                self.validate_key_fields_have_no_arguments(&coordinate, map, &concrete_types);
+            }
         }
+    }
+
+    /// `IS_FIELDS_HAS_ARGUMENTS`: a lookup argument is a stable key, so the fields it maps to must
+    /// not declare arguments, not even optional ones. That holds for an implicit mapping (the
+    /// field named like the argument) as well.
+    fn validate_key_fields_have_no_arguments(
+        &mut self,
+        coordinate: &ArgumentCoordinate<'_>,
+        map: &SelectedValue,
+        concrete_types: &IndexSet<Name>,
+    ) {
+        let fields: IndexSet<(Name, Name)> = concrete_types
+            .iter()
+            .flat_map(|concrete| referenced_fields(map, self.schema, concrete))
+            .filter_map(|(field, declares_arguments)| declares_arguments.then_some(field))
+            .collect();
+        if fields.is_empty() {
+            return;
+        }
+        let fields: Vec<String> = fields
+            .iter()
+            .map(|(type_name, field)| format!("\"{type_name}.{field}\""))
+            .collect();
+        self.error(SingleFederationError::IsFieldsHasArguments {
+            message: format!(
+                "The argument \"{coordinate}\" of the @lookup field maps to {}, which declares \
+                 arguments; a field that is part of a stable key must not declare any arguments.",
+                fields.join(", ")
+            ),
+        });
     }
 
     /// `REQUIRE_INCONSISTENT_ON_IMPLEMENTATION`: an argument carries `@require` on an interface

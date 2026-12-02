@@ -7,12 +7,14 @@ use apollo_compiler::Name;
 use apollo_compiler::Node;
 use apollo_compiler::Schema;
 use apollo_compiler::ast::FieldDefinition;
+use apollo_compiler::collections::IndexSet;
 use apollo_compiler::schema::ExtendedType;
 
 use super::validation::lookup_reachable_types;
 use crate::schema::field_selection_map;
 use crate::schema::field_selection_map::SelectedValue;
 use crate::schema::field_selection_map::validate::possible_types;
+use crate::schema::field_selection_map::value::referenced_fields;
 use crate::schema::field_selection_map::value::selections_for_type;
 
 /// A `@lookup` field.
@@ -67,6 +69,20 @@ impl Lookup {
             );
         }
         keys
+    }
+}
+
+impl Lookup {
+    /// The fields, as `(type, field)` pairs, that make up the stable keys this lookup recalls its
+    /// possible types by.
+    pub(crate) fn key_fields(&self, schema: &Schema) -> IndexSet<(Name, Name)> {
+        let mut fields = IndexSet::default();
+        for concrete in possible_types(schema, &self.return_type) {
+            for map in &self.argument_maps {
+                fields.extend(referenced_fields(map, schema, &concrete).into_keys());
+            }
+        }
+        fields
     }
 }
 
