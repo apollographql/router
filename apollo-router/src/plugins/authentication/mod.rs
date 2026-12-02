@@ -283,8 +283,8 @@ impl PluginPrivate for AuthenticationPlugin {
 
         ServiceBuilder::new()
             .instrument(authentication_service_span())
-            // Not `checkpoint`: a buffer sits above this layer, and a synchronous check would run
-            // every request's signature verification on that buffer's single worker task.
+            // Not `checkpoint`: verification is CPU work, and `call` can run on a buffer's single
+            // worker task, so it runs in each request's own future instead.
             .checkpoint_async(move |request: router::Request| {
                 let configuration = configuration.clone();
                 let jwks_manager = jwks_manager.clone();
