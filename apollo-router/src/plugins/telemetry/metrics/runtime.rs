@@ -1,13 +1,15 @@
-//! Blocking-safe Tokio runtime for OpenTelemetry SDK background tasks.
+//! Tokio runtime for OpenTelemetry SDK background tasks.
 //!
-//! Both `PeriodicReader` (metrics) and `BatchSpanProcessor` (tracing) drive their background
-//! tasks via `futures_executor::block_on` — a real synchronous block, not just an await.
-//! Running that on a shared async worker thread can starve other work on the same thread;
-//! under high concurrency it can even deadlock (every thread occupied by a blocked caller,
-//! none left to run the background task they are waiting on).
+//! The SDK's `force_flush` and `shutdown` on `PeriodicReader` (metrics) and `BatchSpanProcessor`
+//! (tracing) wait for the background task with `futures_executor::block_on`, a real synchronous
+//! block. If every worker thread is blocked in one of those calls, none is left to run the
+//! background task they wait on, and the runtime deadlocks.
 //!
-//! [`BlockingSafeTokioRuntime`] spawns onto `tokio::task::spawn_blocking`'s dedicated thread
-//! pool instead, where blocking is expected and safe.
+//! [`BlockingSafeTokioRuntime`] runs the metrics readers' background tasks on
+//! `tokio::task::spawn_blocking`'s thread pool, so a flush on a worker thread cannot starve them.
+//! The span processors' background tasks run on the worker threads with `tokio::spawn`: they wake
+//! for every finished span, and the router calls `force_flush` and `shutdown` on tracer providers
+//! only from blocking contexts.
 use std::fmt::Debug;
 use std::future::Future;
 use std::time::Duration;
@@ -17,17 +19,18 @@ use opentelemetry_sdk::runtime::RuntimeChannel;
 use opentelemetry_sdk::runtime::TrySend;
 use opentelemetry_sdk::runtime::TrySendError;
 
-/// Blocking-safe Tokio runtime for OpenTelemetry SDK background tasks.
+/// Tokio runtime for OpenTelemetry SDK background tasks.
 ///
-/// Both `PeriodicReader` (metrics) and `BatchSpanProcessor` (tracing) drive their background
-/// tasks via `futures_executor::block_on` — a real synchronous block, not just an await.
-/// This runtime spawns those tasks onto `tokio::task::spawn_blocking`'s dedicated thread pool,
-/// where blocking is expected and safe.
+/// In the SDK only `force_flush` and `shutdown` block; the background tasks themselves only await.
 ///
-/// Use [`new_for_tracing`][Self::new_for_tracing] for `BatchSpanProcessor` (emits
-/// `apollo.router.telemetry.batch_processor.errors` metrics when spans are dropped) and
-/// [`new_for_metrics`][Self::new_for_metrics] for `PeriodicReader` (no channel name needed,
-/// as `PeriodicReader` does not use the `RuntimeChannel` interface).
+/// Use [`new_for_tracing`][Self::new_for_tracing] for `BatchSpanProcessor`. Its background task
+/// runs on the worker threads, and the processor's channel emits
+/// `apollo.router.telemetry.batch_processor.errors` metrics when spans are dropped. Callers must
+/// flush or shut down such a processor from a blocking context, never from a worker thread.
+///
+/// Use [`new_for_metrics`][Self::new_for_metrics] for `PeriodicReader`. Its background task runs
+/// on `spawn_blocking`'s thread pool, so `force_flush` is safe from a worker thread. No channel
+/// name is needed, as `PeriodicReader` does not use the `RuntimeChannel` interface.
 #[derive(Debug, Clone)]
 pub(crate) struct BlockingSafeTokioRuntime {
     /// Exporter name used in error metrics; `None` for the metrics-reader variant.
@@ -57,10 +60,16 @@ impl Runtime for BlockingSafeTokioRuntime {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let handle = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
-            handle.block_on(future);
-        });
+        if self.name.is_some() {
+            // The span processor's loop wakes for every finished span. On a blocking-pool thread
+            // under `block_on`, each wake costs a futex wake and two context switches.
+            tokio::spawn(future);
+        } else {
+            let handle = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || {
+                handle.block_on(future);
+            });
+        }
     }
 
     fn delay(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static {
@@ -360,11 +369,21 @@ mod tests {
 
     // ── BatchSpanProcessor tests (RuntimeChannel) ────────────────────────────
 
+    /// Where a tracing test calls `BatchSpanProcessor::force_flush` from.
+    #[derive(Clone, Copy)]
+    enum FlushFrom {
+        /// An async worker thread, via `tokio::spawn`.
+        Worker,
+        /// A blocking-pool thread, via `spawn_blocking`, as the router does.
+        Blocking,
+    }
+
     /// Shared helper: spawns `concurrent_processors` `BatchSpanProcessor`s all calling
-    /// `force_flush` concurrently on a runtime capped to `worker_threads` threads, then
-    /// checks whether they all complete within `bound`.
+    /// `force_flush` concurrently from `flush_from` on a runtime capped to `worker_threads`
+    /// threads, then checks whether they all complete within `bound`.
     fn tracing_force_flush_completes_within<R>(
         runtime: R,
+        flush_from: FlushFrom,
         worker_threads: usize,
         concurrent_processors: usize,
         startup_delay: Duration,
@@ -388,10 +407,14 @@ mod tests {
                     let exporter = InMemorySpanExporterBuilder::new().build();
                     let processor = BatchSpanProcessor::builder(exporter, runtime.clone()).build();
                     let reached = reached.clone();
-                    flushes.push(tokio::spawn(async move {
+                    let flush = move || {
                         let _ = reached.send(());
                         processor.force_flush()
-                    }));
+                    };
+                    flushes.push(match flush_from {
+                        FlushFrom::Worker => tokio::spawn(async move { flush() }),
+                        FlushFrom::Blocking => tokio::task::spawn_blocking(flush),
+                    });
                 }
                 for flush in flushes {
                     let _ = flush.await;
@@ -405,6 +428,7 @@ mod tests {
         assert!(
             !tracing_force_flush_completes_within(
                 Tokio,
+                FlushFrom::Worker,
                 1,
                 1,
                 Duration::ZERO,
@@ -422,13 +446,14 @@ mod tests {
         assert!(
             tracing_force_flush_completes_within(
                 BlockingSafeTokioRuntime::new_for_tracing("test"),
+                FlushFrom::Blocking,
                 1,
                 1,
                 Duration::ZERO,
                 FLUSH_COMPLETION_BOUND
             ),
             "BlockingSafeTokioRuntime should not deadlock BatchSpanProcessor::force_flush \
-             on a single-worker-thread runtime"
+             called from a blocking thread on a single-worker-thread runtime"
         );
     }
 
@@ -437,6 +462,7 @@ mod tests {
         assert!(
             !tracing_force_flush_completes_within(
                 Tokio,
+                FlushFrom::Worker,
                 4,
                 8,
                 Duration::ZERO,
@@ -454,13 +480,15 @@ mod tests {
         assert!(
             tracing_force_flush_completes_within(
                 BlockingSafeTokioRuntime::new_for_tracing("test"),
+                FlushFrom::Blocking,
                 4,
                 8,
                 Duration::ZERO,
                 FLUSH_COMPLETION_BOUND
             ),
             "BlockingSafeTokioRuntime should not deadlock BatchSpanProcessor::force_flush \
-             even when 8 processors concurrently flush on a 4-worker-thread runtime"
+             even when 8 processors concurrently flush from blocking threads on a \
+             4-worker-thread runtime"
         );
     }
 
@@ -472,6 +500,7 @@ mod tests {
         assert!(
             tracing_force_flush_completes_within(
                 BlockingSafeTokioRuntime::new_for_tracing("test"),
+                FlushFrom::Blocking,
                 4,
                 8,
                 DEADLOCK_PROBE_BOUND + Duration::from_millis(100),
