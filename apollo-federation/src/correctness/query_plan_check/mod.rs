@@ -85,6 +85,12 @@
 //! - **`@context` data availability.** Every contextual value a fetch reads must already be
 //!   fetched wherever the fetch runs. The legacy checker does not check this at all: at run time
 //!   a rewrite path that reaches nothing simply drops the argument, so nothing notices.
+//! - **Connector fetches.** Connectors are outside the model. A connector fetch names its
+//!   connector's synthetic service and is written against the subgraph the connector is defined
+//!   in, so it is checked as a fetch to that subgraph ([`PlanInputs::connector_subgraphs`]), as the
+//!   router aliases it. In the planner's subgraph schemas an entity connector's type carries the
+//!   `@key` expansion fabricates from its `$this` or `$batch`, so its demand is read through that.
+//!   What a connector's own selection resolves is not modelled.
 //! - **`@override` is settled here.** The model's per-plan statements take subgraphs already
 //!   settled under the plan's labels (`Supergraph.settleOverrides`). The checker takes them as
 //!   extracted, with a progressive `@override` left in place, and the labels the plan was planned
@@ -352,7 +358,7 @@ impl<'a> Checker<'a> {
         operation: &'a executable::Operation,
         plan: &QueryPlan,
         root_type: Name,
-        inputs: &PlanInputs,
+        overridden: OverriddenFields,
         options: CheckerOptions,
     ) -> Result<Self, ComparisonError> {
         Ok(Checker {
@@ -367,7 +373,7 @@ impl<'a> Checker<'a> {
             condition_variables: condition_variables(plan),
             root_type,
             options,
-            overridden: overridden_fields_under_labels(subgraphs_by_name, &inputs.override_labels)?,
+            overridden,
         })
     }
 }
@@ -852,6 +858,32 @@ fn subgraph_schema_of<'a>(
                 fetch.subgraph_name
             ))
         })
+}
+
+/// `subgraphs_by_name` with each connector's synthetic service name, `connector_subgraphs`' keys,
+/// naming the schema of the subgraph the connector is defined in, as the router aliases it
+/// (`build_subgraph_schemas`), and with what that subgraph has overridden. A service whose subgraph
+/// is not there is left out, so a fetch naming it is to an unknown subgraph.
+fn with_connector_services(
+    subgraphs_by_name: &IndexMap<Arc<str>, ValidFederationSchema>,
+    connector_subgraphs: &IndexMap<String, String>,
+    overridden: &mut OverriddenFields,
+) -> IndexMap<Arc<str>, ValidFederationSchema> {
+    let mut aliased = subgraphs_by_name.clone();
+    for (service, subgraph) in connector_subgraphs {
+        let Some(schema) = subgraphs_by_name.get(subgraph.as_str()) else {
+            continue;
+        };
+        let service: Arc<str> = Arc::from(service.as_str());
+        if aliased.contains_key(&service) {
+            continue;
+        }
+        aliased.insert(service.clone(), schema.clone());
+        if let Some(fields) = overridden.get(subgraph.as_str()).cloned() {
+            overridden.insert(service, fields);
+        }
+    }
+    aliased
 }
 
 /// Every fetch's own operation is valid against the schema its subgraph serves
@@ -2074,6 +2106,20 @@ pub fn check_plan_with_options(
             ))
         })?;
 
+    // `@override` is settled on the subgraphs themselves, before connectors alias them.
+    let mut overridden =
+        overridden_fields_under_labels(subgraphs_by_name, &inputs.override_labels)?;
+    let with_connectors;
+    let subgraphs_by_name = if inputs.connector_subgraphs.is_empty() {
+        subgraphs_by_name
+    } else {
+        with_connectors = with_connector_services(
+            subgraphs_by_name,
+            &inputs.connector_subgraphs,
+            &mut overridden,
+        );
+        &with_connectors
+    };
     if options.check_fetch_operations_valid {
         check_fetch_operations_valid(subgraphs_by_name, plan)?;
     }
@@ -2083,7 +2129,7 @@ pub fn check_plan_with_options(
         operation,
         plan,
         root_type.clone(),
-        inputs,
+        overridden,
         options,
     )?;
     let Some(node) = &plan.node else {

@@ -1430,6 +1430,7 @@ fn progressive_override_producer_owes_every_member_it_returns() {
     ));
     let label_on = crate::correctness::PlanInputs {
         override_labels: ["percent(50)".to_string()].into_iter().collect(),
+        ..Default::default()
     };
     let check_on = |plan: Value| {
         fixture.check_planned_with(

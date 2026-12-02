@@ -162,16 +162,15 @@ impl CheckBulbTwin for BulbTwinPlanner {
     }
 }
 
-/// Checks a plan `planner` made for `document` with `options`, under the same labels.
+/// Checks a plan `planner` made for `document` with `options`, under the same labels and with the
+/// planner's connectors.
 pub(crate) fn check_planned(
     planner: &QueryPlanner,
     document: &apollo_compiler::validation::Valid<apollo_compiler::ExecutableDocument>,
     plan: &apollo_federation::query_plan::QueryPlan,
     options: &QueryPlanOptions,
 ) -> Result<(), apollo_federation::correctness::CorrectnessError> {
-    let inputs = apollo_federation::correctness::PlanInputs {
-        override_labels: options.override_conditions.iter().cloned().collect(),
-    };
+    let inputs = apollo_federation::correctness::PlanInputs::new(planner, options);
     apollo_federation::correctness::check_plan_with_options(
         planner.api_schema(),
         planner.supergraph_schema(),

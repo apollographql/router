@@ -215,6 +215,31 @@ pub struct PlanInputs {
     /// (`QueryPlanOptions::override_conditions`). Every other label is off, `percent(…)` labels
     /// included, which is also the planner's default.
     pub override_labels: IndexSet<String>,
+
+    /// Each connector's synthetic service name, which its fetches name, with the subgraph the
+    /// connector is defined in (`ConnectorIndex::service_subgraphs`). A connector fetch is read
+    /// against that subgraph's schema, as the router aliases it (`build_subgraph_schemas`). The
+    /// subgraph schemas must then be the planner's (`QueryPlanner::subgraph_schemas`), which give
+    /// an entity connector's type `_entities` and the `@key` its connector is entered by.
+    pub connector_subgraphs: IndexMap<String, String>,
+}
+
+impl PlanInputs {
+    /// What `planner` plans with under `options`: the labels the options turn on and the
+    /// planner's connectors.
+    pub fn new(
+        planner: &crate::query_plan::query_planner::QueryPlanner,
+        options: &crate::query_plan::query_planner::QueryPlanOptions,
+    ) -> Self {
+        PlanInputs {
+            override_labels: options.override_conditions.iter().cloned().collect(),
+            connector_subgraphs: planner
+                .connector_index()
+                .service_subgraphs()
+                .map(|(service, subgraph)| (service.to_string(), subgraph.to_string()))
+                .collect(),
+        }
+    }
 }
 
 /// Check that a query plan is correct for a client operation.

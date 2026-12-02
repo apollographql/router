@@ -772,6 +772,7 @@ fn directive_arguments_equal_after_coercion_are_one_call() {
 // Ports of the model's tests, by what they cover
 
 mod conditional_requires;
+mod connectors;
 mod context_arguments;
 mod context_reads;
 mod deferred_reads;
