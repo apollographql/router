@@ -12,12 +12,12 @@ use http_body::Body as _;
 use opentelemetry::Key;
 use opentelemetry::KeyValue;
 use tower::BoxError;
+use tower::Service as _;
 use tower::ServiceExt;
 use tracing::Instrument;
 
 use super::http::get_uri_details;
 use super::http::http_response_to_graphql_response;
-use crate::Context;
 use crate::error::FetchError;
 use crate::graphql;
 use crate::json_ext::Object;
@@ -37,7 +37,6 @@ use crate::services::http::IncompleteResponseBody;
 use crate::services::http::service::WireByteCount;
 use crate::services::router;
 use crate::services::subgraph;
-use crate::services::subgraph::SubgraphRequestId;
 
 /// Client for interacting with subgraphs.
 #[derive(Clone)]
@@ -70,39 +69,20 @@ impl tower::Service<SubgraphRequest> for SubgraphService {
 
     fn call(&mut self, request: SubgraphRequest) -> Self::Future {
         let service_name = self.service.clone();
-        let PreparedFetch {
-            http_request,
-            context,
-            subgraph_request_id,
-            span,
-        } = match prepare_http(request, &service_name) {
-            Ok(prepared) => prepared,
-            Err(err) => return Box::pin(std::future::ready(Err(err))),
-        };
 
-        // Enter the span so that spans the HTTP service creates while building its future are
-        // children of it.
-        let response = span.in_scope(|| {
-            self.inner.call(HttpRequest {
-                http_request,
-                context: context.clone(),
-            })
-        });
+        let fresh_client = self.inner.clone();
+        let inner = std::mem::replace(&mut self.inner, fresh_client);
 
-        Box::pin(async move {
-            finish_http(response, span, context, subgraph_request_id, &service_name).await
-        })
+        Box::pin(async move { call_http(request, inner, &service_name).await })
     }
 }
 
-struct PreparedFetch {
-    http_request: http::Request<router::Body>,
-    context: Context,
-    subgraph_request_id: SubgraphRequestId,
-    span: tracing::Span,
-}
-
-fn prepare_http(request: SubgraphRequest, service_name: &str) -> Result<PreparedFetch, BoxError> {
+/// call_http makes http calls with modified graphql::Request (body)
+async fn call_http(
+    request: SubgraphRequest,
+    mut client: crate::services::http::BoxCloneService,
+    service_name: &str,
+) -> Result<SubgraphResponse, BoxError> {
     let subgraph_request_event = request
         .context
         .extensions()
@@ -195,31 +175,22 @@ fn prepare_http(request: SubgraphRequest, service_name: &str) -> Result<Prepared
         });
     }
 
-    Ok(PreparedFetch {
-        http_request: request,
-        context,
-        subgraph_request_id,
-        span: subgraph_req_span,
-    })
-}
-
-async fn finish_http(
-    response: BoxFuture<'static, crate::services::http::ServiceResult>,
-    subgraph_req_span: tracing::Span,
-    context: Context,
-    subgraph_request_id: SubgraphRequestId,
-    service_name: &str,
-) -> Result<SubgraphResponse, BoxError> {
     // Perform the actual fetch. If this fails then we didn't manage to make the call at all, so we can't do anything with it.
     let fetch_result: Result<_, FetchError> = async {
-        let response = response.await.map_err(|err| {
-            tracing::error!(fetch_error = ?err);
-            FetchError::SubrequestHttpError {
-                status_code: None,
-                service: service_name.to_string(),
-                reason: err.to_string(),
-            }
-        })?;
+        let response = client
+            .call(HttpRequest {
+                http_request: request,
+                context: context.clone(),
+            })
+            .await
+            .map_err(|err| {
+                tracing::error!(fetch_error = ?err);
+                FetchError::SubrequestHttpError {
+                    status_code: None,
+                    service: service_name.to_string(),
+                    reason: err.to_string(),
+                }
+            })?;
 
         let (mut parts, response_body) = response.http_response.into_parts();
         let body = router::body::into_bytes(response_body)
