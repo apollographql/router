@@ -8,6 +8,7 @@ use super::*;
 use crate::configuration::Configuration;
 use crate::pipeline::tests::stage_stack::required_stage_plugins;
 use crate::services::SupergraphRequest;
+use crate::services::layers::apq::ApqStep;
 use crate::spec::Schema;
 
 mod plugin_instantiation;
@@ -141,8 +142,11 @@ async fn apq_expander_enabled_reports_an_unknown_hash_as_not_found() {
     assert!(configuration.apq.enabled);
 
     let expander = build_apq_expander(&configuration, None);
-    let mut response = expander
-        .supergraph_request(hash_only_apq_request())
+    let ApqStep::Lookup(lookup) = expander.supergraph_request(hash_only_apq_request()) else {
+        panic!("a hash-only request reads the cache");
+    };
+    let mut response = lookup
+        .resolve()
         .await
         .expect_err("a cache miss short-circuits the request");
 
@@ -156,10 +160,10 @@ async fn apq_expander_disabled_rejects_persisted_query_requests() {
     configuration.apq.enabled = false;
 
     let expander = build_apq_expander(&configuration, None);
-    let mut response = expander
-        .supergraph_request(hash_only_apq_request())
-        .await
-        .expect_err("persisted queries are rejected when APQ is disabled");
+    let ApqStep::Ready(Err(mut response)) = expander.supergraph_request(hash_only_apq_request())
+    else {
+        panic!("persisted queries are rejected when APQ is disabled");
+    };
 
     let graphql = response.next_response().await.expect("one response");
     assert_eq!(graphql.errors[0].message, "PersistedQueryNotSupported");

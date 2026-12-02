@@ -279,10 +279,12 @@ impl PluginPrivate for AuthenticationPlugin {
         }
 
         let jwks_manager = router_config.jwks_manager.clone();
-        let configuration = router_config.configuration.clone();
+        let configuration = Arc::new(router_config.configuration.clone());
 
         ServiceBuilder::new()
             .instrument(authentication_service_span())
+            // Not `checkpoint`: verification is CPU work, and `call` can run on a buffer's single
+            // worker task, so it runs in each request's own future instead.
             .checkpoint_async(move |request: router::Request| {
                 let configuration = configuration.clone();
                 let jwks_manager = jwks_manager.clone();
