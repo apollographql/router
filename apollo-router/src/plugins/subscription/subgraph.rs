@@ -771,7 +771,6 @@ async fn subgraph_request(
 
     match &mode {
         Some(SubscriptionMode::Passthrough(ws_conf)) => {
-            // call_websocket for passthrough mode
             return call_websocket(
                 notify,
                 request,
