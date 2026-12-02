@@ -124,12 +124,13 @@ pub mod legacy {
     pub use super::check_plan_with_response_shapes as check_plan;
 }
 
-/// Checks the plan checker makes by default and a caller may turn off.
+/// Checks the plan checker makes or skips at the caller's choice, one option per check.
 ///
-/// Each one reports a real query-planner defect that the planner cannot currently avoid, so it
-/// faults plans the router ships today. They are on so that the checker stays as strict as it can
-/// be and a planner that stops producing a defect shows it. They are options so that a caller for
-/// whom one is too noisy can turn it off, and a corpus run can count each defect on its own.
+/// Turning a check off skips its findings, and the plan is judged on the rest. Most report a real
+/// query-planner defect and are on, so that the checker stays as strict as it can be and a planner
+/// that stops producing a defect shows it; they are options so that a caller for whom one is too
+/// noisy can turn it off, and a corpus run can count each defect on its own. The last three are
+/// lints: each reports a plan that breaks a rule without changing what the router sends or returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckerOptions {
     /// Report a flatten path element narrowed to no runtime type at all — FED-516.
@@ -167,6 +168,29 @@ pub struct CheckerOptions {
     /// field merging on what the plan fetched, where two writes can meet on one object in one
     /// configuration.
     pub check_response_key_clobber: bool,
+
+    /// Report a `requires` entry overwriting a key it read before where the two reads are one:
+    /// every earlier field under the key is the overwriting field, which declares no arguments, and
+    /// the overwriting field reads everything below it the earlier one did. A lint, on by default
+    /// as the model's rule is (`RequiresSet.overwrittenKeys`).
+    ///
+    /// A field after a fragment replaces what the fragment read under its key, where a fragment
+    /// deep-merges, so an overwrite can drop part of what was read; a reread of the same value
+    /// cannot. Overwrites that can change the value sent are reported whatever this says.
+    pub check_duplicate_requires_reads: bool,
+
+    /// Report input key renamers sending two key paths under one key of one representation where
+    /// both read the same fields, field by field, none declaring arguments, so they hold one value.
+    /// A lint, on by default as the model's rule is (`FetchNode.inputRewritesSeparated`). Key paths
+    /// that can hold different values are reported whatever this says.
+    pub check_duplicate_renamed_reads: bool,
+
+    /// Report a fetch selecting `__typename` at an `@interfaceObject` stand-in, where the subgraph
+    /// answers with the interface's name. A lint, off by default: the planner spec rules it out
+    /// (`Subgraph.resolvesField`), but the planners select it and repair it with a later fetch, so
+    /// what the checker must reject is the stand-in's value being read as the object's type. A
+    /// planner's own test suite can turn it on.
+    pub check_interface_object_typename_fetch: bool,
 }
 
 impl Default for CheckerOptions {
@@ -176,6 +200,9 @@ impl Default for CheckerOptions {
             check_requires_conflict: true,
             check_fetch_operations_valid: true,
             check_response_key_clobber: true,
+            check_duplicate_requires_reads: true,
+            check_duplicate_renamed_reads: true,
+            check_interface_object_typename_fetch: false,
         }
     }
 }

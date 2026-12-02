@@ -42,6 +42,7 @@ use super::returned::ReturnedTypes;
 use super::selections::admitted_types;
 use super::selections::apply_key_renamers;
 use super::selections::condition_directives;
+use super::selections::field_output_type;
 use super::selections::inline_fragment_under;
 use super::selections::possible_types;
 use super::selections::selection_set;
@@ -857,9 +858,13 @@ fn sent_under(fetch: &FetchNode, key: &[Name]) -> Vec<(KeyPath, bool)> {
 /// No representation holds two key paths the input rewrites send under one key, as fields under
 /// one response key must merge: no type conditions of the places they are read meet
 /// ([`key_path_type_conditions_meet`]). `Err` names the key.
+///
+/// Unless `check_rereads`, two key paths that read the same fields, none declaring arguments
+/// ([`reread_key_paths`]), are let through: they hold one value, so either may be sent.
 pub(super) fn input_rewrites_separated(
     schema: &ValidFederationSchema,
     fetch: &FetchNode,
+    check_rereads: bool,
 ) -> Result<(), String> {
     for renamed in key_renamings(fetch) {
         let sent = sent_under(fetch, &renamed.new_path());
@@ -876,7 +881,8 @@ pub(super) fn input_rewrites_separated(
                             key_path_type_conditions_meet(condition, other_condition)
                         })
                     });
-                if held_together {
+                if held_together && (check_rereads || !reread_key_paths(schema, fetch, one, other))
+                {
                     return Err(format!(
                         "input key renamers send `{}` and `{}` under one key `{}` in one representation",
                         display_key_path(&one.0),
@@ -888,6 +894,115 @@ pub(super) fn input_rewrites_separated(
         }
     }
     Ok(())
+}
+
+/// Each field each place an entry selection reads the key path `path` goes through, with the type
+/// it is read at, `parent_type` being the type the selection is read at; `None` where a field on the
+/// way is copied whole, or its type is unknown, so what is below it is not read field by field.
+fn entry_key_path_fields(
+    schema: &ValidFederationSchema,
+    parent_type: &Name,
+    selection: &requires_selection::Selection,
+    path: &[Name],
+) -> Vec<Option<Vec<(Name, Name)>>> {
+    match selection {
+        requires_selection::Selection::Field(field) => {
+            let Some((key, rest)) = path.split_first() else {
+                return Vec::new();
+            };
+            if field.alias.as_ref().unwrap_or(&field.name) != key {
+                return Vec::new();
+            }
+            let here = (parent_type.clone(), field.name.clone());
+            if rest.is_empty() {
+                return vec![Some(vec![here])];
+            }
+            let Some(child_type) = field_output_type(schema, parent_type, &field.name) else {
+                return vec![None];
+            };
+            if field.selections.is_empty() {
+                return vec![None];
+            }
+            field
+                .selections
+                .iter()
+                .flat_map(|selection| entry_key_path_fields(schema, &child_type, selection, rest))
+                .map(|below| {
+                    below.map(|below| {
+                        let mut fields = vec![here.clone()];
+                        fields.extend(below);
+                        fields
+                    })
+                })
+                .collect()
+        }
+        requires_selection::Selection::InlineFragment(fragment) => {
+            let parent_type = fragment.type_condition.as_ref().unwrap_or(parent_type);
+            fragment
+                .selections
+                .iter()
+                .flat_map(|selection| entry_key_path_fields(schema, parent_type, selection, path))
+                .collect()
+        }
+    }
+}
+
+/// Whether the supergraph's field `field_name` of `parent_type` declares no arguments, so every
+/// selection of it there is one call.
+fn argument_free(schema: &ValidFederationSchema, parent_type: &Name, field_name: &Name) -> bool {
+    match schema.schema().types.get(parent_type) {
+        Some(ExtendedType::Object(ty)) => ty
+            .fields
+            .get(field_name)
+            .is_some_and(|field| field.arguments.is_empty()),
+        Some(ExtendedType::Interface(ty)) => ty
+            .fields
+            .get(field_name)
+            .is_some_and(|field| field.arguments.is_empty()),
+        _ => false,
+    }
+}
+
+/// Whether two key paths the entries read are reads of one value: every place either is read goes
+/// through the same fields, field by field, and none declares arguments.
+fn reread_key_paths(
+    schema: &ValidFederationSchema,
+    fetch: &FetchNode,
+    one: &(KeyPath, bool),
+    other: &(KeyPath, bool),
+) -> bool {
+    let fields_of = |path: &KeyPath| -> Vec<Option<Vec<(Name, Name)>>> {
+        fetch
+            .requires
+            .iter()
+            .flat_map(|entry| match entry {
+                requires_selection::Selection::InlineFragment(fragment) => {
+                    match &fragment.type_condition {
+                        Some(type_condition) => {
+                            entry_key_path_fields(schema, type_condition, entry, path)
+                        }
+                        None => Vec::new(),
+                    }
+                }
+                requires_selection::Selection::Field(_) => Vec::new(),
+            })
+            .collect()
+    };
+    let readings: Vec<Option<Vec<(Name, Name)>>> = fields_of(&one.0)
+        .into_iter()
+        .chain(fields_of(&other.0))
+        .collect();
+    let Some(Some(first)) = readings.first() else {
+        return false;
+    };
+    readings.iter().all(|reading| {
+        reading.as_ref().is_some_and(|fields| {
+            fields.len() == first.len()
+                && std::iter::zip(fields, first).all(|((parent_type, name), (_, first_name))| {
+                    name == first_name && argument_free(schema, parent_type, name)
+                })
+        })
+    })
 }
 
 /// The input rewrites are idempotent on a demand: renamed by them, the demand keeps its keys, so
@@ -912,46 +1027,109 @@ pub(super) fn input_rewrites_idempotent(
 // Keys an entry overwrites
 //==================================================================================================
 
-/// The keys a selection writes at its own level, through its inline fragments.
-fn keys_written(selection: &requires_selection::Selection, out: &mut Vec<Name>) {
+/// The fields a selection writes at its own level, through its inline fragments, each with the type
+/// it is read at, `parent_type` being the type the selection is read at.
+fn fields_written<'s>(
+    parent_type: &Name,
+    selection: &'s requires_selection::Selection,
+    out: &mut Vec<(Name, &'s requires_selection::Field)>,
+) {
     match selection {
-        requires_selection::Selection::Field(field) => {
-            out.push(field.alias.as_ref().unwrap_or(&field.name).clone())
+        requires_selection::Selection::Field(field) => out.push((parent_type.clone(), field)),
+        requires_selection::Selection::InlineFragment(fragment) => {
+            let parent_type = fragment.type_condition.as_ref().unwrap_or(parent_type);
+            fragment
+                .selections
+                .iter()
+                .for_each(|selection| fields_written(parent_type, selection, out))
         }
-        requires_selection::Selection::InlineFragment(fragment) => fragment
-            .selections
-            .iter()
-            .for_each(|selection| keys_written(selection, out)),
     }
+}
+
+/// Whether `later` reads everything `earlier` does: each selection of `earlier` is in `later`, a
+/// field's or fragment's with what is below it.
+fn reads_include(
+    later: &[requires_selection::Selection],
+    earlier: &[requires_selection::Selection],
+) -> bool {
+    earlier.iter().all(|earlier| {
+        later.iter().any(|later| match (later, earlier) {
+            (
+                requires_selection::Selection::Field(later),
+                requires_selection::Selection::Field(earlier),
+            ) => {
+                later.alias == earlier.alias
+                    && later.name == earlier.name
+                    && reads_include(&later.selections, &earlier.selections)
+            }
+            (
+                requires_selection::Selection::InlineFragment(later),
+                requires_selection::Selection::InlineFragment(earlier),
+            ) => {
+                later.type_condition == earlier.type_condition
+                    && later.conditions == earlier.conditions
+                    && reads_include(&later.selections, &earlier.selections)
+            }
+            _ => false,
+        })
+    })
+}
+
+/// A key a field of a field set overwrites, an earlier selection of the same list having written it.
+pub(super) struct OverwrittenKey {
+    pub(super) key: Name,
+    /// Whether the overwrite reads again what was read before, so the value sent is the same: every
+    /// earlier field written under the key is the overwriting field, which declares no arguments,
+    /// and the overwriting field reads everything below the earlier one does.
+    pub(super) rereads: bool,
 }
 
 /// The keys a field of a field set overwrites, an earlier selection of the same list having written
 /// them, at any level: `execute_selection_set` replaces a field's value under its key, and
-/// deep-merges only a fragment's.
-pub(super) fn overwritten_keys(selections: &[requires_selection::Selection]) -> Vec<Name> {
+/// deep-merges only a fragment's. `parent_type` is the type the field set is read at.
+pub(super) fn overwritten_keys(
+    schema: &ValidFederationSchema,
+    parent_type: &Name,
+    selections: &[requires_selection::Selection],
+) -> Vec<OverwrittenKey> {
     let mut out = Vec::new();
     for (index, selection) in selections.iter().enumerate() {
         match selection {
             requires_selection::Selection::Field(field) => {
-                out.extend(overwritten_keys(&field.selections))
+                let child_type = field_output_type(schema, parent_type, &field.name)
+                    .unwrap_or_else(|| parent_type.clone());
+                out.extend(overwritten_keys(schema, &child_type, &field.selections))
             }
             requires_selection::Selection::InlineFragment(fragment) => {
-                out.extend(overwritten_keys(&fragment.selections))
+                let parent_type = fragment.type_condition.as_ref().unwrap_or(parent_type);
+                out.extend(overwritten_keys(schema, parent_type, &fragment.selections))
             }
         }
         let mut written = Vec::new();
-        keys_written(selection, &mut written);
-        out.extend(
-            selections[index + 1..]
+        fields_written(parent_type, selection, &mut written);
+        for later in &selections[index + 1..] {
+            let requires_selection::Selection::Field(later) = later else {
+                continue;
+            };
+            let key = later.alias.as_ref().unwrap_or(&later.name);
+            let mut earlier = written
                 .iter()
-                .filter_map(|later| match later {
-                    requires_selection::Selection::Field(field) => {
-                        Some(field.alias.as_ref().unwrap_or(&field.name).clone())
-                    }
-                    requires_selection::Selection::InlineFragment(_) => None,
-                })
-                .filter(|key| written.contains(key)),
-        );
+                .filter(|(_, field)| field.alias.as_ref().unwrap_or(&field.name) == key)
+                .peekable();
+            if earlier.peek().is_none() {
+                continue;
+            }
+            let rereads = argument_free(schema, parent_type, &later.name)
+                && earlier.all(|(earlier_type, field)| {
+                    field.name == later.name
+                        && argument_free(schema, earlier_type, &field.name)
+                        && reads_include(&later.selections, &field.selections)
+                });
+            out.push(OverwrittenKey {
+                key: key.clone(),
+                rereads,
+            });
+        }
     }
     out
 }

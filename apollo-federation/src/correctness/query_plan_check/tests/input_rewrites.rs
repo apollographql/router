@@ -224,8 +224,8 @@ fn copied_rewrites_checked(rewrites: &[String]) -> (Result<(), String>, bool) {
         rewrites.join(", ")
     ))
     .expect("valid fetch json");
-    let structure =
-        input_rewrites_well_formed(&fetch).and_then(|()| input_rewrites_separated(schema, &fetch));
+    let structure = input_rewrites_well_formed(&fetch)
+        .and_then(|()| input_rewrites_separated(schema, &fetch, true));
 
     let document = fixture.operation("{ t { b d } }");
     let Selection::Field(t) = &document

@@ -144,7 +144,7 @@ fn check_selects_resolvable(
 ) -> Result<(), String> {
     let schema = &fixture.subgraphs[subgraph];
     let (root_type, selections) = selections(schema, operation);
-    check_fetch_selects_resolvable(subgraph, schema, None, &root_type, &selections)
+    check_fetch_selects_resolvable(subgraph, schema, None, false, &root_type, &selections)
         .map_err(|error| error.to_string())
 }
 
@@ -503,7 +503,8 @@ fn a_deep_interface_chain_is_walked_once() {
         .clone();
     let chain = (0..64).fold("leaf".to_string(), |inner, _| format!("next {{ {inner} }}"));
     let (root_type, selections) = selections(&schema, &format!("{{ root {{ {chain} }} }}"));
-    check_fetch_selects_resolvable("recursive", &schema, None, &root_type, &selections).unwrap();
+    check_fetch_selects_resolvable("recursive", &schema, None, false, &root_type, &selections)
+        .unwrap();
     // The collector of contextual uses walks the same chain, pooling the runtime types below a
     // field, and completes on it. This shows completion on this input, not a growth law.
     let subgraph = Subgraph::new(&schema).expect("a federation subgraph");

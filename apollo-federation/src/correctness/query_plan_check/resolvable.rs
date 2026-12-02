@@ -144,6 +144,9 @@ struct Walk<'a> {
     provided: RefCell<IndexMap<(Name, Name), ProvidesWindow>>,
     /// The fields the subgraph has overridden under the plan's labels.
     overridden: Option<&'a IndexSet<(Name, Name)>>,
+    /// Whether `__typename` at an `@interfaceObject` stand-in is unresolvable, as the planner spec
+    /// has it ([`crate::correctness::CheckerOptions::check_interface_object_typename_fetch`]).
+    interface_object_typename: bool,
 }
 
 impl Walk<'_> {
@@ -211,6 +214,19 @@ impl Walk<'_> {
         for selection in selections {
             let unresolvable = match selection {
                 Selection::Field(field) => {
+                    if self.interface_object_typename
+                        && field.name == "__typename"
+                        && let Some((object_type, _)) = states.iter().find(|(object_type, _)| {
+                            self.schema.subgraph_metadata().is_some_and(|metadata| {
+                                metadata.is_interface_object_type(object_type)
+                            })
+                        })
+                    {
+                        return Ok(Some(format!(
+                            "`__typename` at `{object_type}`, an `@interfaceObject` the subgraph \
+                             answers with the interface's name"
+                        )));
+                    }
                     // Introspection is the router's and the subgraph's alike, never external.
                     if !field.name.starts_with("__") {
                         for (object_type, window) in states {
@@ -275,11 +291,13 @@ impl Walk<'_> {
 
 /// Whether a fetch's operation, its spreads inlined, selects only what its subgraph resolves, read
 /// from `root_type` in the subgraph's schema with no window open there. `overridden` is what the
-/// subgraph has overridden under the plan's labels.
+/// subgraph has overridden under the plan's labels, and `interface_object_typename` whether
+/// `__typename` at an `@interfaceObject` stand-in is unresolvable.
 pub(super) fn check_fetch_selects_resolvable(
     subgraph_name: &str,
     subgraph_schema: &ValidFederationSchema,
     overridden: Option<&IndexSet<(Name, Name)>>,
+    interface_object_typename: bool,
     root_type: &Name,
     selections: &[Selection],
 ) -> Result<(), ComparisonError> {
@@ -289,6 +307,7 @@ pub(super) fn check_fetch_selects_resolvable(
         type_lookup: SchemaTypeLookup::new(subgraph_schema),
         provided: RefCell::default(),
         overridden,
+        interface_object_typename,
     };
     match walk.selections_resolvable(&[(root_type.clone(), ProvidesWindow::new())], selections)? {
         None => Ok(()),

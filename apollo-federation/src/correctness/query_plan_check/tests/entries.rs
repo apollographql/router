@@ -18,6 +18,7 @@ use super::super::requires::entry_selections;
 use super::super::requires::same_keys;
 use super::super::selections::apply_output_renamers;
 use super::Fixture;
+use crate::correctness::CheckerOptions;
 use crate::correctness::CorrectnessError;
 use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::FetchDataRewrite;
@@ -425,8 +426,27 @@ fn alias_beside_plain_field_is_separated_only_across_types() {
     let aliased_book = entry_on("Book", aliased("__require_0_isbn", "isbn"));
     let across_types = renaming_fetch(&[aliased_book.clone(), entry_on("Film", field("isbn"))]);
     let one_type = renaming_fetch(&[aliased_book, entry_on("Book", field("isbn"))]);
-    assert!(input_rewrites_separated(&fixture.supergraph_schema, &across_types).is_ok());
-    assert!(input_rewrites_separated(&fixture.supergraph_schema, &one_type).is_err());
+    assert!(input_rewrites_separated(&fixture.supergraph_schema, &across_types, true).is_ok());
+    assert!(input_rewrites_separated(&fixture.supergraph_schema, &one_type, true).is_err());
+}
+
+// The alias and the plain `isbn` are both `isbn`, which declares no arguments, so a `Book`
+// representation holding both holds one value twice. A lint: reported by default, as the model
+// reports it, and let through with the check off. The alias holding `title` is not.
+#[test]
+fn alias_rereading_a_plain_field_is_reported_as_a_lint() {
+    let fixture = books();
+    let reread = renaming_fetch(&[
+        entry_on("Book", aliased("__require_0_isbn", "isbn")),
+        entry_on("Book", field("isbn")),
+    ]);
+    let other_field = renaming_fetch(&[
+        entry_on("Book", aliased("__require_0_isbn", "title")),
+        entry_on("Book", field("isbn")),
+    ]);
+    assert!(input_rewrites_separated(&fixture.supergraph_schema, &reread, true).is_err());
+    assert!(input_rewrites_separated(&fixture.supergraph_schema, &reread, false).is_ok());
+    assert!(input_rewrites_separated(&fixture.supergraph_schema, &other_field, false).is_err());
 }
 
 // Only `Book` aliases its input, and the renamer applies to every type. No `Film` entry reads the
@@ -540,20 +560,55 @@ fn check_book_notes_rewritten(
     entry: String,
     input_rewrites: &[String],
 ) -> Result<(), CorrectnessError> {
+    check_book_notes_selecting(
+        feed,
+        entry,
+        input_rewrites,
+        "... on Item { note }",
+        CheckerOptions::default(),
+    )
+}
+
+/// [`check_book_notes_rewritten`], with `notes` selecting `cases` and the optional checks in
+/// `options` turned on or off.
+fn check_book_notes_selecting(
+    feed: &str,
+    entry: String,
+    input_rewrites: &[String],
+    cases: &str,
+    options: CheckerOptions,
+) -> Result<(), CorrectnessError> {
     let fixture = books();
     let plan = root_then_entities(
         &fixture,
         &feed_fetch(feed, None),
         FEED_PATH,
-        &fetch_json(
-            "notes",
-            &[],
-            &[entry],
-            input_rewrites,
-            "... on Item { note }",
-        ),
+        &fetch_json("notes", &[], &[entry], input_rewrites, cases),
     );
-    fixture.check(&plan, "{ feed { ... on Book { note } } }")
+    fixture.check_with(&plan, "{ feed { ... on Book { note } } }", options)
+}
+
+// `notes` answers `__typename` at `Item`, its stand-in for `Book`, with `Item`. Selecting it is
+// accepted by default, as nothing reads it as the type here; a lint reports it.
+#[test]
+fn typename_at_an_interface_object_is_reported_only_by_its_lint() {
+    let check = |options| {
+        check_book_notes_selecting(
+            "isbn",
+            entry_on("Book", field("isbn")),
+            &[send_as("Item")],
+            "... on Item { __typename note }",
+            options,
+        )
+    };
+    check(CheckerOptions::default()).unwrap();
+    assert_rejected(
+        check(CheckerOptions {
+            check_interface_object_typename_fetch: true,
+            ..Default::default()
+        }),
+        "`__typename` at `Item`, an `@interfaceObject`",
+    );
 }
 
 // `isbn` aliased for a `Book` and named back by a renamer scoped to `Book`, which an input renamer
@@ -818,6 +873,17 @@ fn check_t(
     cases: &str,
     asked: &str,
 ) -> Result<(), CorrectnessError> {
+    check_t_with(fetched, entries, cases, asked, CheckerOptions::default())
+}
+
+/// [`check_t`], with the optional checks in `options` turned on or off.
+fn check_t_with(
+    fetched: &str,
+    entries: &[String],
+    cases: &str,
+    asked: &str,
+    options: CheckerOptions,
+) -> Result<(), CorrectnessError> {
     let fixture = representations();
     let variables = |text: &str| {
         ["x", "y"]
@@ -846,7 +912,11 @@ fn check_t(
     } else {
         format!("({})", declared.join(", "))
     };
-    fixture.check(&plan, &format!("query{declarations} {{ t {{ {asked} }} }}"))
+    fixture.check_with(
+        &plan,
+        &format!("query{declarations} {{ t {{ {asked} }} }}"),
+        options,
+    )
 }
 
 const KEY_AND_A: &str = "__typename id a";
@@ -1193,12 +1263,28 @@ fn case_fragment_excluded_outright_demands_nothing() {
 
 /// `second` asked for `both`, whose `u { left right }` the entry reads as `selections`.
 fn check_both(selections: Vec<String>) -> Result<(), CorrectnessError> {
-    check_t(
+    check_both_with(selections, CheckerOptions::default())
+}
+
+/// [`check_both`], with the optional checks in `options` turned on or off.
+fn check_both_with(
+    selections: Vec<String>,
+    options: CheckerOptions,
+) -> Result<(), CorrectnessError> {
+    check_t_with(
         "__typename id u { left right }",
         &[on("T", &key_inputs_and(selections))],
         "... on T { both }",
         "both",
+        options,
     )
+}
+
+fn no_duplicate_requires_reads() -> CheckerOptions {
+    CheckerOptions {
+        check_duplicate_requires_reads: false,
+        ..Default::default()
+    }
 }
 
 // `u { right }` is read inside a fragment, then `u { left }` as a field after it, which replaces
@@ -1210,6 +1296,36 @@ fn field_overwriting_what_a_fragment_read_is_rejected() {
             on("T", &[field_with("u", &[field("right")])]),
             field_with("u", &[field("left")]),
         ]),
+        "overwrites `u`, which it read before",
+    );
+}
+
+// The field after the fragment reads again all the fragment read of `u`, which declares no
+// arguments, so it replaces `u` with the same value. A lint: reported by default, as the model
+// reports it, and accepted with the check off.
+#[test]
+fn field_rereading_what_a_fragment_read_is_reported_as_a_lint() {
+    let reread = || {
+        vec![
+            on("T", &[field_with("u", &[field("right")])]),
+            field_with("u", &[field("left"), field("right")]),
+        ]
+    };
+    assert_rejected(check_both(reread()), "overwrites `u`, which it read before");
+    check_both_with(reread(), no_duplicate_requires_reads()).unwrap();
+}
+
+// The overwrite drops the `right` the fragment read, whatever the check says.
+#[test]
+fn field_overwriting_what_a_fragment_read_is_rejected_with_the_lint_off() {
+    assert_rejected(
+        check_both_with(
+            vec![
+                on("T", &[field_with("u", &[field("right")])]),
+                field_with("u", &[field("left")]),
+            ],
+            no_duplicate_requires_reads(),
+        ),
         "overwrites `u`, which it read before",
     );
 }

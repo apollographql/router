@@ -729,6 +729,7 @@ impl<'a> Checker<'a> {
             &fetch.subgraph_name,
             subgraph_schema,
             self.overridden.get(fetch.subgraph_name.as_ref()),
+            self.options.check_interface_object_typename_fetch,
             &root_type,
             &body,
         )?;
@@ -1039,10 +1040,17 @@ impl Checker<'_> {
 
         for entry in &entries {
             self.check_entry_agrees_with_rewrites(fetch, entry)?;
-            if let Some(key) = overwritten_keys(std::slice::from_ref(entry.item)).first() {
+            if let Some(overwritten) = overwritten_keys(
+                self.supergraph_schema,
+                entry.require_type,
+                std::slice::from_ref(entry.item),
+            )
+            .into_iter()
+            .find(|overwritten| self.options.check_duplicate_requires_reads || !overwritten.rereads)
+            {
                 return Err(fail(format!(
-                    "`requires` entry {} overwrites `{key}`, which it read before",
-                    entry.item
+                    "`requires` entry {} overwrites `{}`, which it read before",
+                    entry.item, overwritten.key
                 )));
             }
             let read = self.required_at(
@@ -1061,7 +1069,12 @@ impl Checker<'_> {
                 })?;
         }
         input_rewrites_well_formed(fetch).map_err(fail)?;
-        input_rewrites_separated(self.supergraph_schema, fetch).map_err(fail)?;
+        input_rewrites_separated(
+            self.supergraph_schema,
+            fetch,
+            self.options.check_duplicate_renamed_reads,
+        )
+        .map_err(fail)?;
 
         for (entity_type, entity_selections) in &cases {
             self.check_representation_meets_case(
