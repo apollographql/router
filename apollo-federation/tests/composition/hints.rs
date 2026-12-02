@@ -2348,3 +2348,98 @@ mod directive_argument_inconsistencies {
         );
     }
 }
+
+mod hint_level_filter {
+    use apollo_federation::composition::CompositionOptions;
+    use apollo_federation::supergraph::HintLevel;
+    use test_log::test;
+
+    use super::*;
+    use crate::composition::compose_as_fed2_subgraphs_with_options;
+
+    // Raises one hint per level: an output enum value missing from a subgraph is DEBUG, a field
+    // type that differs only in nullability is INFO, and an input enum value missing is WARN.
+    const SUBGRAPH1: ServiceDefinition<'static> = ServiceDefinition {
+        name: "Subgraph1",
+        type_defs: r#"
+            type Query {
+                a(i: In): Out
+                v: V
+            }
+
+            enum In { I1 I2 }
+            enum Out { O1 O2 }
+
+            type V @shareable {
+                a: Int
+            }
+        "#,
+    };
+
+    const SUBGRAPH2: ServiceDefinition<'static> = ServiceDefinition {
+        name: "Subgraph2",
+        type_defs: r#"
+            enum In { I1 }
+            enum Out { O1 }
+
+            type V @shareable {
+                a: Int!
+            }
+        "#,
+    };
+
+    fn hint_codes(min_hint_level: HintLevel) -> Vec<String> {
+        let options = CompositionOptions {
+            min_hint_level,
+            ..Default::default()
+        };
+        let supergraph = compose_as_fed2_subgraphs_with_options(&[SUBGRAPH1, SUBGRAPH2], options)
+            .expect("composes");
+        let mut codes: Vec<String> = supergraph
+            .hints()
+            .iter()
+            .map(|hint| format!("{} {}", hint.level().name(), hint.code()))
+            .collect();
+        codes.sort();
+        codes
+    }
+
+    #[test]
+    fn defaults_to_debug() {
+        assert_eq!(
+            CompositionOptions::default().min_hint_level,
+            HintLevel::Debug
+        );
+    }
+
+    #[test]
+    fn debug_keeps_all_hints() {
+        assert_eq!(
+            hint_codes(HintLevel::Debug),
+            [
+                "DEBUG INCONSISTENT_ENUM_VALUE_FOR_OUTPUT_ENUM",
+                "INFO INCONSISTENT_BUT_COMPATIBLE_FIELD_TYPE",
+                "WARN INCONSISTENT_ENUM_VALUE_FOR_INPUT_ENUM",
+            ]
+        );
+    }
+
+    #[test]
+    fn info_drops_debug_hints() {
+        assert_eq!(
+            hint_codes(HintLevel::Info),
+            [
+                "INFO INCONSISTENT_BUT_COMPATIBLE_FIELD_TYPE",
+                "WARN INCONSISTENT_ENUM_VALUE_FOR_INPUT_ENUM",
+            ]
+        );
+    }
+
+    #[test]
+    fn warn_drops_debug_and_info_hints() {
+        assert_eq!(
+            hint_codes(HintLevel::Warn),
+            ["WARN INCONSISTENT_ENUM_VALUE_FOR_INPUT_ENUM"]
+        );
+    }
+}
