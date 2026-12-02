@@ -154,7 +154,7 @@ impl PluginPrivate for MockSubgraphsPlugin {
                         request.subgraph_request.body(),
                     )
                     .unwrap_or_else(|e| {
-                        graphql::Response::builder()
+                        graphql::Response::unchecked_builder()
                             .errors(e.into_iter().map(Into::into).collect())
                             .build()
                     })

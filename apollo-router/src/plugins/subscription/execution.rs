@@ -142,7 +142,7 @@ pub struct SubscriptionTaskParams {
 }
 
 fn subscription_fatal_error(message: impl Into<String>, extension_code: &str) -> Response {
-    Response::builder()
+    Response::unchecked_builder()
         .subscribed(false)
         .extension(SUBSCRIPTION_ERROR_EXTENSION_KEY, true)
         .error(

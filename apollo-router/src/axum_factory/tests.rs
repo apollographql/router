@@ -2298,13 +2298,13 @@ async fn deferred_response_shape() -> Result<(), ApolloRouterError> {
     let driver = tokio::spawn(async move {
         let (req, responder) = handle.next_request().await.unwrap();
         let body = stream::iter(vec![
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .data(json!({
                     "me": "id",
                 }))
                 .has_next(true)
                 .build(),
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .incremental(vec![
                     graphql::IncrementalResponse::defer_payload_builder()
                         .data(json!({
@@ -2316,7 +2316,9 @@ async fn deferred_response_shape() -> Result<(), ApolloRouterError> {
                 ])
                 .has_next(true)
                 .build(),
-            graphql::Response::builder().has_next(false).build(),
+            graphql::Response::unchecked_builder()
+                .has_next(false)
+                .build(),
         ])
         .boxed();
         responder.send_response(SupergraphResponse::new_from_response(
@@ -2377,7 +2379,7 @@ async fn multipart_response_shape_with_one_chunk() -> Result<(), ApolloRouterErr
     let driver = tokio::spawn(async move {
         let (req, responder) = handle.next_request().await.unwrap();
         let body = stream::iter(vec![
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .data(json!({
                     "me": "name",
                 }))

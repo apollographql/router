@@ -380,7 +380,7 @@ impl ConnectorCacheService {
                     return Ok(connect::Response {
                         response: http::Response::builder()
                             .body(
-                                graphql::Response::builder()
+                                graphql::Response::unchecked_builder()
                                     .error(
                                         graphql::Error::request_error_builder()
                                             .message(format!(
@@ -888,7 +888,7 @@ impl ConnectorCacheService {
                     let response = connect::Response {
                         response: http::Response::builder()
                             .body(
-                                graphql::Response::builder()
+                                graphql::Response::unchecked_builder()
                                     .data(data)
                                     .errors(new_errors)
                                     .build(),

@@ -658,7 +658,7 @@ impl DeferredNode {
 
                 if let Err(e) = tx
                     .send(
-                        Response::builder()
+                        Response::unchecked_builder()
                             .data(v)
                             .errors(err)
                             .and_path(Some(deferred_path.clone()))
@@ -680,7 +680,7 @@ impl DeferredNode {
 
                 if let Err(e) = tx
                     .send(
-                        Response::builder()
+                        Response::unchecked_builder()
                             .data(value)
                             .errors(errors)
                             .and_path(Some(deferred_path.clone()))

@@ -1292,7 +1292,7 @@ impl Query {
         if errors.is_empty() {
             Ok(())
         } else {
-            Err(Response::builder().errors(errors).build())
+            Err(Response::unchecked_builder().errors(errors).build())
         }
     }
 

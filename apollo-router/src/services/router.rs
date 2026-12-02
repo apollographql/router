@@ -245,7 +245,7 @@ impl Response {
         }
 
         // Build a response
-        let b = graphql::Response::builder()
+        let b = graphql::Response::unchecked_builder()
             .and_label(label)
             .and_path(path)
             .errors(errors)
@@ -340,7 +340,7 @@ impl Response {
         }
 
         // Build a response
-        let b = graphql::Response::builder()
+        let b = graphql::Response::unchecked_builder()
             .and_label(label)
             .and_path(path)
             .errors(errors)

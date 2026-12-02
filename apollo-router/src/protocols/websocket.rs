@@ -256,7 +256,7 @@ impl ServerMessage {
             }
             ServerMessage::Error { id: _, payload } => (
                 Some(
-                    graphql::Response::builder()
+                    graphql::Response::unchecked_builder()
                         .errors(payload.into())
                         .subscribed(false)
                         .build(),
@@ -724,7 +724,7 @@ where
                     // The connection ended without a protocol-level Complete — an unexpected drop
                     // the reconnect machinery can recover from.
                     Poll::Ready(Some(SubscriptionEvent::Disconnected(
-                        graphql::Response::builder()
+                        graphql::Response::unchecked_builder()
                             .error(
                                 graphql::Error::request_error_builder()
                                     .message("websocket connection closed unexpectedly")
@@ -1219,7 +1219,7 @@ mod tests {
             let next_payload = response_of(gql_read_stream.next().await.unwrap());
             assert_eq!(
                 next_payload,
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .subscribed(true)
                     .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                     .build()
@@ -1370,7 +1370,7 @@ mod tests {
             let next_payload = response_of(gql_read_stream.next().await.unwrap());
             assert_eq!(
                 next_payload,
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .subscribed(true)
                     .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                     .build()
@@ -1478,7 +1478,7 @@ mod tests {
     }
 
     fn transport_error_response(code: &str) -> graphql::Response {
-        graphql::Response::builder()
+        graphql::Response::unchecked_builder()
             .subscribed(false)
             .error(
                 graphql::Error::request_error_builder()
@@ -1514,7 +1514,7 @@ mod tests {
         // The deserialize error is built without `subscribed(false)`, so `subscribed` is None.
         // It must still be recognized so it is suppressed during a reconnect window rather than
         // tearing down HTTP-multipart clients (where `subscribed.unwrap_or(false)` is false).
-        let parse = graphql::Response::builder()
+        let parse = graphql::Response::unchecked_builder()
             .error(
                 graphql::Error::request_error_builder()
                     .message("cannot deserialize")
@@ -1528,7 +1528,9 @@ mod tests {
 
     #[test]
     fn transient_transport_error_ignores_data_and_application_errors() {
-        let data = graphql::Response::builder().subscribed(true).build();
+        let data = graphql::Response::unchecked_builder()
+            .subscribed(true)
+            .build();
         assert!(!is_transient_transport_error(&data));
 
         // A genuine subgraph application error (different code) is not a transport error.

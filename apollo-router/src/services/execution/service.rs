@@ -209,7 +209,7 @@ impl ExecutionService {
                             .as_secs() as i64;
                         if ts < now {
                             tracing::debug!("token has expired, shut down the subscription");
-                            response = Response::builder()
+                            response = Response::unchecked_builder()
                                 .has_next(false)
                                 .error(
                                     Error::request_error_builder()
@@ -269,7 +269,7 @@ impl ExecutionService {
             .unwrap_or(false)
         {
             if response.has_next == Some(false) {
-                return Some(Response::builder().has_next(false).build());
+                return Some(Response::unchecked_builder().has_next(false).build());
             } else {
                 return None;
             }
@@ -437,7 +437,7 @@ impl ExecutionService {
         path.push(PathElement::Fragment(type_name.to_owned()));
         data.select_values_and_paths_mut(schema, &path, |object_path, object| {
             deferred_responses.push(
-                Response::builder()
+                Response::unchecked_builder()
                     .and_label(response.label.clone())
                     .path(object_path.clone())
                     .data(std::mem::take(object))
@@ -519,7 +519,7 @@ impl ExecutionService {
             .collect();
 
         Some(
-            Response::builder()
+            Response::unchecked_builder()
                 .has_next(has_next)
                 .incremental(incremental)
                 .build(),
@@ -581,8 +581,8 @@ fn filter_stream(
         // last message, so we add an empty one
         if !seen_last_message {
             let res = match stream_mode {
-                StreamMode::Defer => Response::builder().has_next(false).build(),
-                StreamMode::Subscription => Response::builder().subscribed(false).build(),
+                StreamMode::Defer => Response::unchecked_builder().has_next(false).build(),
+                StreamMode::Subscription => Response::unchecked_builder().subscribed(false).build(),
             };
             sender.send(res).await.map_err(|_| SendError(()))?;
         }
@@ -714,7 +714,7 @@ mod tests {
     fn deferred_responses(sub_responses: Vec<(Path, Value)>) -> Vec<Response> {
         sub_responses
             .into_iter()
-            .map(|(path, data)| Response::builder().path(path).data(data).build())
+            .map(|(path, data)| Response::unchecked_builder().path(path).data(data).build())
             .collect()
     }
 
@@ -874,7 +874,7 @@ mod tests {
         #[case] expected_messages: Vec<Vec<&str>>,
     ) {
         let query = make_test_query();
-        let response = Response::builder().errors(errors).build();
+        let response = Response::unchecked_builder().errors(errors).build();
 
         let result = ExecutionService::process_incremental_response(
             &query,
@@ -903,7 +903,7 @@ mod tests {
     #[test]
     fn null_data_sub_response_with_no_errors_is_filtered_out() {
         let query = make_test_query();
-        let response = Response::builder().build();
+        let response = Response::unchecked_builder().build();
         let sub_responses = vec![(path(vec![key("topProducts"), index(0)]), Value::Null)];
 
         let result = ExecutionService::process_incremental_response(
@@ -921,7 +921,7 @@ mod tests {
     #[test]
     fn null_data_sub_response_with_errors_is_kept() {
         let query = make_test_query();
-        let response = Response::builder()
+        let response = Response::unchecked_builder()
             .errors(vec![make_execution_error(
                 path(vec![key("topProducts"), index(0)]),
                 "err",
@@ -945,7 +945,7 @@ mod tests {
     #[test]
     fn has_next_is_propagated() {
         let query = make_test_query();
-        let response = Response::builder().build();
+        let response = Response::unchecked_builder().build();
         let sub_responses = vec![(
             path(vec![key("topProducts"), index(0)]),
             Value::Object(Object::default()),
@@ -979,7 +979,7 @@ mod tests {
             &query.defer_stats,
         )
         .unwrap();
-        let response = Response::builder()
+        let response = Response::unchecked_builder()
             .label("d".to_string())
             .path(Path::from("children"))
             .data(json!({"children": [{"status": "ACTIVE"}, {"status": "ARCHIVED"}]}))
@@ -1029,7 +1029,7 @@ mod tests {
         let context = crate::Context::new();
         let mut nullified_paths = Vec::new();
         let mut process = |label: &str, data: Value| {
-            let response = Response::builder()
+            let response = Response::unchecked_builder()
                 .label(label.to_string())
                 .path(Path::from("children"))
                 .data(data)

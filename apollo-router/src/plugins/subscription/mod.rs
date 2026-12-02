@@ -486,7 +486,7 @@ mod tests {
 
         assert_eq!(
             msg,
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .subscribed(true)
                 .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                 .build()
@@ -724,7 +724,7 @@ mod tests {
 
         assert_eq!(
             msg,
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .subscribed(true)
                 .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                 .build()
@@ -826,7 +826,7 @@ mod tests {
         assert_response_eq_ignoring_error_id!(
             subgraph_response.response.body(),
             // XXX(@goto-bus-stop): data: null + a request error is not valid GraphQL
-            &graphql::Response::builder()
+            &graphql::Response::unchecked_builder()
                 .data(serde_json_bytes::Value::Null)
                 .error(
                     graphql::Error::request_error_builder()

@@ -1332,7 +1332,7 @@ mod tests {
         let message = gql_stream.next().await.unwrap();
         assert_eq!(
             message,
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .subscribed(true)
                 .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                 .build()
@@ -1424,7 +1424,7 @@ mod tests {
             let message = gql_stream.next().await.unwrap();
             assert_eq!(
                 message,
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .subscribed(true)
                     .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                     .build()
@@ -1608,7 +1608,7 @@ mod tests {
             .expect("client 2's stream ended instead of delivering data");
             assert_eq!(
                 message,
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .subscribed(true)
                     .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                     .build()
@@ -1667,7 +1667,7 @@ mod tests {
             let first = gql_stream.next().await.unwrap();
             assert_eq!(
                 first,
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .subscribed(true)
                     .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                     .build()
@@ -2389,7 +2389,7 @@ mod tests {
         let first = gql_stream.next().await.unwrap();
         assert_eq!(
             first,
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .subscribed(true)
                 .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                 .build()
@@ -2407,7 +2407,7 @@ mod tests {
         };
         assert_eq!(
             second,
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .subscribed(true)
                 .data(serde_json_bytes::json!({"userWasCreated": {"username": "grace_hopper"}}))
                 .build()
@@ -2468,7 +2468,7 @@ mod tests {
         let first = gql_stream.next().await.unwrap();
         assert_eq!(
             first,
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .subscribed(true)
                 .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                 .build()
@@ -2484,7 +2484,7 @@ mod tests {
         };
         assert_eq!(
             second,
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .subscribed(true)
                 .data(serde_json_bytes::json!({"userWasCreated": {"username": "grace_hopper"}}))
                 .build()
@@ -2543,7 +2543,7 @@ mod tests {
             assert!(first.is_some(), "stream ended before initial data event");
             assert_eq!(
                 first.unwrap(),
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .subscribed(true)
                     .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                     .build()
@@ -2561,7 +2561,7 @@ mod tests {
             };
             assert_eq!(
                 second,
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .subscribed(true)
                     .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                     .build()
@@ -2636,7 +2636,7 @@ mod tests {
             let first = gql_stream.next().await.unwrap();
             assert_eq!(
                 first,
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .subscribed(true)
                     .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                     .build()
@@ -2814,7 +2814,7 @@ mod tests {
             let first = gql_stream.next().await.unwrap();
             assert_eq!(
                 first,
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .subscribed(true)
                     .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                     .build()

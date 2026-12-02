@@ -103,7 +103,7 @@ impl Response {
             .and_extension_code(extension_code)
             .build();
 
-        Self::builder().error(error).build()
+        Self::unchecked_builder().error(error).build()
     }
 
     /// Returns a builder that builds a GraphQL [Execution Result] response with data and optional extensions.
@@ -115,7 +115,10 @@ impl Response {
     /// [Execution Result]: https://spec.graphql.org/September2025/#sec-Execution-Result
     #[builder(visibility = "pub")]
     fn data_new(data: Value, extensions: Map<ByteString, Value>) -> Self {
-        Self::builder().data(data).extensions(extensions).build()
+        Self::unchecked_builder()
+            .data(data)
+            .extensions(extensions)
+            .build()
     }
 
     /// Returns a builder that builds a GraphQL [Execution Result] response.
@@ -138,16 +141,24 @@ impl Response {
             return Err("Response::execution_builder() received a request error, but only execution errors are allowed".into());
         }
 
-        Ok(Self::builder()
+        Ok(Self::unchecked_builder()
             .data(data)
             .errors(errors)
             .extensions(extensions)
             .build())
     }
 
-    /// DO NOT USE!
+    /// Returns a builder for GraphQL responses.
+    ///
+    /// This builder does not check its inputs and allows building spec-invalid GraphQL responses.
+    /// Where available, prefer using one of the other builders:
+    /// - [Self::execution_builder]
+    /// - [Self::request_error_builder]
+    /// - [Self::data_builder]
+    ///
+    /// Some other use cases do not yet have a safe builder path.
     #[builder(visibility = "pub")]
-    fn new(
+    fn unchecked_new(
         label: Option<String>,
         data: Option<Value>,
         path: Option<Path>,
@@ -429,7 +440,7 @@ mod tests {
                 .build(),
         ];
 
-        let mut response = Response::builder().build();
+        let mut response = Response::unchecked_builder().build();
         response.append_errors(&mut errors_to_append);
         assert_eq!(response.errors, expected_errors);
     }
@@ -571,7 +582,7 @@ mod tests {
         let response = result.unwrap();
         assert_response_eq_ignoring_error_id!(
             response,
-            Response::builder()
+            Response::unchecked_builder()
                 .label("part".to_owned())
                 .data(json!({
                   "hero": {

@@ -629,7 +629,7 @@ impl PluginPrivate for DemandControl {
                                 Err(err) => {
                                     Either::Right(stream::iter(vec![
                                         // This is the error we are returning to the user
-                                        Ok(graphql::Response::builder()
+                                        Ok(graphql::Response::unchecked_builder()
                                             .errors(
                                                 err.into_graphql_errors().expect(
                                                     "must be able to convert to graphql error",

@@ -847,7 +847,10 @@ mod test {
         );
         assert_eq!(
             selector
-                .on_response_event(&crate::graphql::Response::builder().build(), &context)
+                .on_response_event(
+                    &crate::graphql::Response::unchecked_builder().build(),
+                    &context
+                )
                 .unwrap(),
             true.into()
         );
@@ -1210,7 +1213,10 @@ mod test {
         // Test on_response_event
         assert_eq!(
             selector
-                .on_response_event(&crate::graphql::Response::builder().build(), &context)
+                .on_response_event(
+                    &crate::graphql::Response::unchecked_builder().build(),
+                    &context
+                )
                 .unwrap(),
             expected_id
         );
@@ -1587,7 +1593,7 @@ mod test {
             Some(opentelemetry::Value::Bool(true))
         );
 
-        let chunk_no_errors = graphql::Response::builder().build();
+        let chunk_no_errors = graphql::Response::unchecked_builder().build();
         assert_eq!(
             selector_true.on_response_event(&chunk_no_errors, &crate::Context::default()),
             Some(opentelemetry::Value::Bool(false))
@@ -1610,7 +1616,7 @@ mod test {
     #[test]
     fn supergraph_response_non_singular_paths_are_always_arrays() {
         let context = crate::Context::new();
-        let response = crate::graphql::Response::builder()
+        let response = crate::graphql::Response::unchecked_builder()
             .data(serde_json_bytes::json!({"products": [{"id": "a"}]}))
             .errors(vec![
                 crate::graphql::Error::request_error_builder()

@@ -397,7 +397,7 @@ fn execute_introspection(
         Ok(response) => response.into(),
         Err(e) => {
             let error = e.to_graphql_error(&doc.executable.sources);
-            graphql::Response::builder().error(error).build()
+            graphql::Response::unchecked_builder().error(error).build()
         }
     }
 }

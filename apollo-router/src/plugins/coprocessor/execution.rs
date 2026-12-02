@@ -1022,19 +1022,19 @@ mod tests {
             responder.send_response(
                 execution::Response::fake_stream_builder()
                     .response(
-                        graphql::Response::builder()
+                        graphql::Response::unchecked_builder()
                             .data(json!({ "test": 1 }))
                             .has_next(true)
                             .build(),
                     )
                     .response(
-                        graphql::Response::builder()
+                        graphql::Response::unchecked_builder()
                             .data(json!({ "test": 2 }))
                             .has_next(true)
                             .build(),
                     )
                     .response(
-                        graphql::Response::builder()
+                        graphql::Response::unchecked_builder()
                             .data(json!({ "test": 3 }))
                             .has_next(false)
                             .build(),
@@ -1137,13 +1137,13 @@ mod tests {
                 responder.send_response(
                     execution::Response::fake_stream_builder()
                         .response(
-                            graphql::Response::builder()
+                            graphql::Response::unchecked_builder()
                                 .data(json!({ "test": 1 }))
                                 .has_next(true)
                                 .build(),
                         )
                         .response(
-                            graphql::Response::builder()
+                            graphql::Response::unchecked_builder()
                                 .data(json!({ "test": 2 }))
                                 .has_next(false)
                                 .build(),

@@ -3328,7 +3328,7 @@ mod tests {
                                     errors,
                                     extensions,
                                 } => {
-                                    let response = graphql::Response::builder()
+                                    let response = graphql::Response::unchecked_builder()
                                         .and_data(data)
                                         .and_path(path)
                                         .errors(errors)
@@ -4004,7 +4004,7 @@ mod tests {
             custom_instruments.on_response(&supergraph_response);
             // XXX(@goto-bus-stop): we can have data + a request error here, this is incorrect
             custom_instruments.on_response_event(
-                &graphql::Response::builder()
+                &graphql::Response::unchecked_builder()
                     .data(json!({
                         "price": 500
                     }))
@@ -4086,7 +4086,7 @@ mod tests {
             custom_instruments.on_response_event(
                 // XXX(@goto-bus-stop): this reports partial data and a request error, which is
                 // not allowed by graphql spec
-                &graphql::Response::builder()
+                &graphql::Response::unchecked_builder()
                     .data(json!({
                         "price": 500
                     }))

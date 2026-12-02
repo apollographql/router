@@ -1841,8 +1841,8 @@ async fn test_rhai_metric_deferred_response_causes_multiple_executions() {
         let ctx = Context::default();
         let deferred_response = SupergraphResponse::fake_stream_builder()
             .responses(vec![
-                graphql::Response::builder().build(),
-                graphql::Response::builder().build(),
+                graphql::Response::unchecked_builder().build(),
+                graphql::Response::unchecked_builder().build(),
             ])
             .context(ctx.clone())
             .build()

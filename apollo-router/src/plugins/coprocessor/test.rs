@@ -1622,7 +1622,7 @@ mod tests {
         let supergraph_driver = tokio::spawn(async move {
             let (req, responder) = handle_supergraph.next_request().await.unwrap();
             responder.send_response(supergraph::Response::new_from_graphql_response(
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .data(Value::Null)
                     .subscribed(true)
                     .build(),
@@ -1696,7 +1696,7 @@ mod tests {
         let supergraph_driver = tokio::spawn(async move {
             let (req, responder) = handle_supergraph.next_request().await.unwrap();
             responder.send_response(supergraph::Response::new_from_graphql_response(
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .data(Value::Null)
                     .subscribed(true)
                     .build(),
@@ -4644,7 +4644,7 @@ mod tests {
     }
 
     fn invalid_response() -> crate::graphql::Response {
-        crate::graphql::Response::builder().build() // No data, no errors
+        crate::graphql::Response::unchecked_builder().build() // No data, no errors
     }
 
     fn valid_copro_body() -> Value {
@@ -4744,7 +4744,7 @@ mod tests {
         // Test selective: only errors
         // XXX(@goto-bus-stop): we use a response with data + a request error here, which is not
         // valid by graphql spec
-        let response_with_errors = graphql::Response::builder()
+        let response_with_errors = graphql::Response::unchecked_builder()
             .data(serde_json_bytes::json!({"test": "data"}))
             .errors(vec![
                 graphql::Error::request_error_builder()
@@ -5001,7 +5001,7 @@ mod tests {
         // Original response with data, errors, and extensions
         // XXX(@goto-bus-stop): we use a response with data + a request error here, which is not
         // valid by graphql spec
-        let original = graphql::Response::builder()
+        let original = graphql::Response::unchecked_builder()
             .data(json!({"original": "data"}))
             .error(
                 graphql::Error::request_error_builder()
@@ -5913,11 +5913,11 @@ mod tests {
 
                 let graphql_chunks = vec![
                     // Chunk 1: successful response — condition will not fire
-                    Response::builder()
+                    Response::unchecked_builder()
                         .data(serde_json_bytes::json!({"hello": "world"}))
                         .build(),
                     // Chunk 2: response with errors — condition will fire
-                    Response::builder()
+                    Response::unchecked_builder()
                         .errors(vec![
                             GraphQLError::request_error_builder()
                                 .message("deferred error")

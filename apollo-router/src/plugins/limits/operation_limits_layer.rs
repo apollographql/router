@@ -164,7 +164,9 @@ where
                 "MAX_ALIASES_LIMIT",
                 "Maximum aliases limit exceeded in this operation",
             );
-            let graphql_response = graphql::Response::builder().errors(errors).build();
+            let graphql_response = graphql::Response::unchecked_builder()
+                .errors(errors)
+                .build();
 
             let response = http::Response::builder()
                 .status(http::StatusCode::BAD_REQUEST)

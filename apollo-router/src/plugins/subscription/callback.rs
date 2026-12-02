@@ -381,7 +381,7 @@ impl Service<router::Request> for CallbackService {
                                         subscriptions.complete = true
                                     );
                                     if let Err(_err) = handle.send_sync(
-                                        graphql::Response::builder().errors(errors).build(),
+                                        graphql::Response::unchecked_builder().errors(errors).build(),
                                     ) {
                                        return router::Response::error_builder()
                                             .status_code(StatusCode::NOT_FOUND)

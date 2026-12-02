@@ -951,7 +951,7 @@ mod tests {
         let schema = test_schema();
         let node = make_fetch_node(vec![]);
         let current_dir = Path(dir_elements);
-        let response = graphql::Response::builder()
+        let response = graphql::Response::unchecked_builder()
             .error(make_error(error_path))
             .build();
 
@@ -969,7 +969,7 @@ mod tests {
         let current_dir = Path(vec![key("root")]);
         // XXX(@goto-bus-stop): we have a mix of execution errors and request errors here, is
         // that correct?
-        let response = graphql::Response::builder()
+        let response = graphql::Response::unchecked_builder()
             .error(
                 graphql::Error::execution_error_builder()
                     .message("error 1")
@@ -1069,7 +1069,7 @@ mod tests {
         let current_dir = Path(dir_elements);
         // XXX@(goto-bus-stop): we can have data + a request error here when `error_path` is None,
         // this is incorrect
-        let response = graphql::Response::builder()
+        let response = graphql::Response::unchecked_builder()
             .data(json!({"_entities": []}))
             .error(make_error(error_path))
             .build();
@@ -1107,7 +1107,7 @@ mod tests {
         let current_dir = Path(dir_elements);
         // XXX@(goto-bus-stop): we can have data + a request error here when `error_path` is None,
         // this is incorrect
-        let response = graphql::Response::builder()
+        let response = graphql::Response::unchecked_builder()
             .data(json!({"_entities": []}))
             .error(make_error(error_path))
             .build();
@@ -1604,7 +1604,7 @@ mod tests {
         let node = make_fetch_node(make_requires());
         let current_dir = Path(vec![key("users"), flatten()]);
         // XXX(@goto-bus-stop): we use data + a request error here, this is incorrect
-        let response = graphql::Response::builder()
+        let response = graphql::Response::unchecked_builder()
             .data(json!({"something": "else"}))
             .error(
                 graphql::Error::request_error_builder()
@@ -1659,7 +1659,7 @@ mod tests {
         let node = make_fetch_node(make_requires());
         let current_dir = Path(vec![key("users"), flatten(), key("reviews")]);
         let expected_fallback = Path(vec![key("users")]);
-        let response = graphql::Response::builder()
+        let response = graphql::Response::unchecked_builder()
             // XXX(@goto-bus-stop): we have a mix of execution errors and request errors here, is
             // that correct?
             .error(
@@ -1702,7 +1702,7 @@ mod tests {
         let node = make_fetch_node(make_requires());
         let current_dir = Path(vec![key("items"), flatten()]);
         let expected_fallback = Path(vec![key("items")]);
-        let response = graphql::Response::builder()
+        let response = graphql::Response::unchecked_builder()
             .data(json!({"something": "else"}))
             // XXX(@goto-bus-stop): we have a mix of execution errors and request errors here, is
             // that correct?
@@ -1758,7 +1758,7 @@ mod tests {
         let expected_fallback = Path(vec![key("products")]);
         // XXX(@goto-bus-stop): we have partial data + a request error here, which is invalid by
         // graphql spec. Should this use an execution error instead?
-        let response = graphql::Response::builder()
+        let response = graphql::Response::unchecked_builder()
             .data(json!({"_entities": 42}))
             .error(
                 graphql::Error::unchecked_builder()
@@ -1810,7 +1810,7 @@ mod tests {
             vec![Path(vec![key("users"), index(0)])],
             vec![Path(vec![key("users"), index(1)])],
         ];
-        let response = graphql::Response::builder()
+        let response = graphql::Response::unchecked_builder()
             .data(json!({"_entities": [{"name": "Alice"}, null]}))
             .error(
                 graphql::Error::execution_error_builder()

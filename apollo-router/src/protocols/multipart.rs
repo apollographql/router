@@ -543,12 +543,12 @@ mod tests {
             let span_guard = span.enter();
 
             let responses = vec![
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .data(serde_json_bytes::Value::String(ByteString::from("data")))
                     .subscribed(true)
                     .build(),
                 // Empty response signals server-side close
-                graphql::Response::builder().build(),
+                graphql::Response::unchecked_builder().build(),
             ];
             let gql_responses = stream::iter(responses);
             let mut protocol = Multipart::new(gql_responses, ProtocolMode::Subscription)
@@ -590,11 +590,11 @@ mod tests {
             let span = tracing::info_span!("test_span");
             let _span_guard = span.enter();
             let responses = vec![
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .data(serde_json_bytes::Value::String(ByteString::from("data")))
                     .subscribed(true)
                     .build(),
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .data(serde_json_bytes::Value::String(ByteString::from("final")))
                     .subscribed(false) // Server close with final data
                     .build(),
@@ -743,7 +743,7 @@ mod tests {
             let span = tracing::info_span!("test_span");
             let _span_guard = span.enter();
             let responses = vec![
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .data(serde_json_bytes::Value::String(ByteString::from("data")))
                     .subscribed(true)
                     .build(),
@@ -796,11 +796,11 @@ mod tests {
             let span = tracing::info_span!("test_span");
             let _span_guard = span.enter();
             let responses = vec![
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .data(serde_json_bytes::Value::String(ByteString::from("data")))
                     .subscribed(true)
                     .build(),
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .error(
                         graphql::Error::request_error_builder()
                             .message("subscription has been closed due to a schema reload")
@@ -848,12 +848,12 @@ mod tests {
             let span = tracing::info_span!("test_span");
             let _span_guard = span.enter();
             let responses = vec![
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .data(serde_json_bytes::Value::String(ByteString::from("data")))
                     .subscribed(true)
                     .build(),
                 // Config reload error response
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .error(
                         graphql::Error::request_error_builder()
                             .message("subscription has been closed due to a configuration reload")
@@ -901,11 +901,11 @@ mod tests {
             let span = tracing::info_span!("test_span");
             let _span_guard = span.enter();
             let responses = vec![
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .data(serde_json_bytes::Value::String(ByteString::from("data")))
                     .subscribed(true)
                     .build(),
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .error(
                         graphql::Error::request_error_builder()
                             .message(
@@ -955,11 +955,11 @@ mod tests {
         let span = tracing::info_span!("test_span");
         let _span_guard = span.enter();
         let responses = vec![
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .data(serde_json_bytes::Value::String(ByteString::from("initial")))
                 .has_next(true)
                 .build(),
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .data(serde_json_bytes::Value::String(ByteString::from(
                     "deferred",
                 )))
@@ -993,7 +993,7 @@ mod tests {
         let span = tracing::info_span!("test_span");
         let _span_guard = span.enter();
         let responses = vec![
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .data(serde_json_bytes::Value::String(ByteString::from("data")))
                 .has_next(false)
                 .build(),
@@ -1051,11 +1051,11 @@ mod tests {
         let span = tracing::info_span!("test_span");
         let _span_guard = span.enter();
         let responses = vec![
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .data(serde_json_bytes::Value::String(ByteString::from("initial")))
                 .has_next(true) // More data expected
                 .build(),
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .data(serde_json_bytes::Value::String(ByteString::from(
                     "deferred1",
                 )))
@@ -1094,11 +1094,11 @@ mod tests {
         let span = tracing::info_span!("test_span");
         let _span_guard = span.enter();
         let responses = vec![
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .data(serde_json_bytes::Value::String(ByteString::from("initial")))
                 .has_next(true)
                 .build(),
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .error(
                     graphql::Error::request_error_builder()
                         .message("HTTP fetch failed from 'reviews': 500 Internal Server Error")
@@ -1134,7 +1134,7 @@ mod tests {
         let span = tracing::info_span!("test_span");
         let _span_guard = span.enter();
         let responses = vec![
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .error(
                     graphql::Error::request_error_builder()
                         .message("HTTP fetch failed from 'products': connection refused")
@@ -1171,12 +1171,14 @@ mod tests {
         let span = tracing::info_span!("test_span");
         let _span_guard = span.enter();
         let responses = vec![
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .data(serde_json_bytes::Value::String(ByteString::from("initial")))
                 .has_next(true)
                 .build(),
             // Final chunk with no data and no errors — abnormal termination
-            graphql::Response::builder().has_next(false).build(),
+            graphql::Response::unchecked_builder()
+                .has_next(false)
+                .build(),
         ];
         let gql_responses = stream::iter(responses);
         let mut protocol = Multipart::new(gql_responses, ProtocolMode::Defer);
@@ -1206,7 +1208,7 @@ mod tests {
         let span = tracing::info_span!("test_span");
         let _span_guard = span.enter();
         let responses = vec![
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .data(serde_json_bytes::Value::String(ByteString::from("partial")))
                 .error(
                     graphql::Error::request_error_builder()
@@ -1294,7 +1296,7 @@ mod tests {
 
             // Pass the counter without with_stashed_attributes so that only the
             // context-read path contributes the subgraph/client attributes
-            let responses = vec![graphql::Response::builder().build()]; // empty → ServerClose
+            let responses = vec![graphql::Response::unchecked_builder().build()]; // empty → ServerClose
             let gql_responses = stream::iter(responses);
             let mut protocol = Multipart::new(gql_responses, ProtocolMode::Subscription)
                 .with_terminated_counter(Some(counter));
@@ -1319,25 +1321,25 @@ mod tests {
     #[tokio::test]
     async fn test_heartbeat_and_boundaries() {
         let responses = vec![
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .data(serde_json_bytes::Value::String(ByteString::from(
                     String::from("foo"),
                 )))
                 .subscribed(true)
                 .build(),
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .data(serde_json_bytes::Value::String(ByteString::from(
                     String::from("bar"),
                 )))
                 .subscribed(true)
                 .build(),
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .data(serde_json_bytes::Value::String(ByteString::from(
                     String::from("foobar"),
                 )))
                 .subscribed(true)
                 .build(),
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .data(serde_json_bytes::Value::Null)
                 .extension(
                     "test",
@@ -1345,7 +1347,7 @@ mod tests {
                 )
                 .subscribed(true)
                 .build(),
-            graphql::Response::builder().build(),
+            graphql::Response::unchecked_builder().build(),
         ];
         let gql_responses = stream::iter(responses);
 
@@ -1444,7 +1446,7 @@ mod tests {
             sleep(std::time::Duration::from_millis(30)).await;
             let _ = tx
                 .send(
-                    graphql::Response::builder()
+                    graphql::Response::unchecked_builder()
                         .data(serde_json_bytes::Value::String(ByteString::from(
                             String::from("test"),
                         )))
@@ -1513,7 +1515,7 @@ mod tests {
             let _span_guard = span.enter();
 
             let responses = vec![
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .error(
                         graphql::Error::request_error_builder()
                             .message("cannot read message from websocket")
@@ -1566,7 +1568,7 @@ mod tests {
             let span = tracing::info_span!("test_span");
             let _span_guard = span.enter();
 
-            let responses = vec![graphql::Response::builder()
+            let responses = vec![graphql::Response::unchecked_builder()
                 .error(
                     graphql::Error::request_error_builder()
                         .message(
@@ -1649,7 +1651,7 @@ mod tests {
             let span = tracing::info_span!("test_span");
             let _span_guard = span.enter();
             let responses = vec![
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .data(serde_json_bytes::Value::String(ByteString::from("data")))
                     .subscribed(true)
                     .build(),

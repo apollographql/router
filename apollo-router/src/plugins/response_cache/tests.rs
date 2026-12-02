@@ -7537,7 +7537,7 @@ fn toggled_subgraph_service(
                 .status(status)
                 .header(CACHE_CONTROL, cache_control)
                 .body(
-                    graphql::Response::builder()
+                    graphql::Response::unchecked_builder()
                         .and_data(data)
                         .errors(errors)
                         .build(),

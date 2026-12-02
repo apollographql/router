@@ -307,7 +307,7 @@ impl Response {
         id: Option<SubgraphRequestId>,
     ) -> Self {
         // Build a response
-        let res = graphql::Response::builder()
+        let res = graphql::Response::unchecked_builder()
             .and_label(label)
             .data(data.unwrap_or_default())
             .and_path(path)

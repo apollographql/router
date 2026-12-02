@@ -1625,8 +1625,12 @@ mod tests {
                 SupergraphResponse::fake_builder()
                     .context(req.context)
                     .data(
-                        serde_json::to_value(graphql::Response::builder().errors(errors).build())
-                            .unwrap(),
+                        serde_json::to_value(
+                            graphql::Response::unchecked_builder()
+                                .errors(errors)
+                                .build(),
+                        )
+                        .unwrap(),
                     )
                     .build()
                     .unwrap(),
