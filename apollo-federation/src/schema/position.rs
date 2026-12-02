@@ -7658,6 +7658,92 @@ pub(crate) enum DirectiveTargetPosition {
 }
 
 impl DirectiveTargetPosition {
+    /// Replaces the arguments of this position's applications of the named directive. `update` is
+    /// given the schema and each of those applications, and returns the application's new
+    /// arguments, or `None` to leave it as it is.
+    ///
+    /// This can't change which directives are applied where, so (unlike mutating a position's
+    /// directives directly) it leaves the schema's referencers valid. Nothing is made mutable for
+    /// an application that's left as it is.
+    pub(crate) fn update_directive_arguments(
+        &self,
+        schema: &mut FederationSchema,
+        directive_name: &Name,
+        mut update: impl FnMut(&FederationSchema, &Node<Directive>) -> Option<Vec<Node<Argument>>>,
+    ) -> Result<(), FederationError> {
+        if !self.exists_in(schema) {
+            bail!("Schema has no \"{self}\" to update the arguments of @{directive_name} on");
+        }
+        // The new arguments are worked out before anything is mutated, so that `update` can read
+        // the schema. They're kept with the index of their application in the position's
+        // directives, which is how the application is found again to be mutated.
+        let mut updates: Vec<(usize, Vec<Node<Argument>>)> = self
+            .get_all_applied_directives(schema)
+            .into_iter()
+            .enumerate()
+            .filter(|(_, directive)| directive.name == *directive_name)
+            .filter_map(|(index, directive)| Some((index, update(schema, directive)?)))
+            .collect();
+        if updates.is_empty() {
+            return Ok(());
+        }
+
+        let mut applied = 0;
+        let mut apply = |(index, directive): (usize, &mut Node<Directive>)| {
+            if let Some((_, arguments)) = updates.iter_mut().find(|(i, _)| *i == index) {
+                directive.make_mut().arguments = std::mem::take(arguments);
+                applied += 1;
+            }
+        };
+        // Type definitions and the schema definition hold their directives as components, and
+        // everything else holds them as nodes.
+        macro_rules! components {
+            ($definition:expr) => {
+                $definition
+                    .make_mut()
+                    .directives
+                    .iter_mut()
+                    .map(|directive| &mut directive.node)
+                    .enumerate()
+                    .for_each(&mut apply)
+            };
+        }
+        macro_rules! nodes {
+            ($definition:expr) => {
+                $definition
+                    .make_mut()
+                    .directives
+                    .iter_mut()
+                    .enumerate()
+                    .for_each(&mut apply)
+            };
+        }
+        let raw_schema = &mut schema.schema;
+        match self {
+            Self::Schema(pos) => components!(pos.make_mut(raw_schema)),
+            Self::ScalarType(pos) => components!(pos.make_mut(raw_schema)?),
+            Self::ObjectType(pos) => components!(pos.make_mut(raw_schema)?),
+            Self::ObjectField(pos) => nodes!(pos.make_mut(raw_schema)?),
+            Self::ObjectFieldArgument(pos) => nodes!(pos.make_mut(raw_schema)?),
+            Self::InterfaceType(pos) => components!(pos.make_mut(raw_schema)?),
+            Self::InterfaceField(pos) => nodes!(pos.make_mut(raw_schema)?),
+            Self::InterfaceFieldArgument(pos) => nodes!(pos.make_mut(raw_schema)?),
+            Self::UnionType(pos) => components!(pos.make_mut(raw_schema)?),
+            Self::EnumType(pos) => components!(pos.make_mut(raw_schema)?),
+            Self::EnumValue(pos) => nodes!(pos.make_mut(raw_schema)?),
+            Self::InputObjectType(pos) => components!(pos.make_mut(raw_schema)?),
+            Self::InputObjectField(pos) => nodes!(pos.make_mut(raw_schema)?),
+            Self::DirectiveArgument(pos) => nodes!(pos.make_mut(raw_schema)?),
+        }
+        if applied != updates.len() {
+            bail!(
+                "Updated the arguments of {applied} applications of @{directive_name} on \"{self}\", but expected to update {}",
+                updates.len()
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn exists_in(&self, schema: &FederationSchema) -> bool {
         match self {
             Self::Schema(_) => true,

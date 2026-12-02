@@ -18,6 +18,35 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## 📚 Documentation
 -->
 
+# [2.19.2](unreleased) - Unreleased
+
+## 🐛 Fixes
+
+### Coerce and validate the values of `@requiresScopes` and `@policy`
+
+Composition now applies GraphQL list input coercion to the `scopes` argument of `@requiresScopes` and the `policies` argument of `@policy`, and rejects scopes and policies that aren't strings.
+
+Both arguments are lists of lists, and GraphQL accepts a single value in place of a list, so `"a"` and `["a", "b"]` are valid. Composition previously didn't coerce values that aren't lists of lists, with these results:
+
+1. When composition didn't need to merge the value, it was written to the supergraph schema as it was, where the router ignored it.
+2. When composition merged the value with a different one, the merged requirement was wrong. A single value was left out of it. A flat list emptied it, which also removed the requirements it was merged with. Composition merges values when:
+   - A type or field has the directive in several subgraphs.
+   - Implementations of an interface have the directive. The interface gets the merged requirement.
+   - A field of an `@interfaceObject` type and the same field of an implementing type have the directive.
+3. The transitive access control check for `@requires` and `@fromContext` treated the value as no requirement.
+
+Each of these could result in unauthorized access to protected data.
+
+Composition now coerces the value before using it: `"a"` becomes `[["a"]]`, and `["a", "b"]` becomes `[["a"], ["b"]]`, which requires `a` **OR** `b`. Because that's easy to misread, composition reports an `IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT` hint for each value it coerces. To avoid the hint, write the value as a list of lists.
+
+Composition also now reports a `NON_STRING_AUTH_REQUIREMENT` error for a scope or policy that isn't a string, such as `[[admin]]`, `[[1]]`, or the extra level of lists in `[[["admin"]]]`. The router can only match strings, so such a requirement wasn't enforced as written.
+
+**Schemas that composed before may now fail to compose or report this hint.** Besides `NON_STRING_AUTH_REQUIREMENT`, composition can now report `MISSING_TRANSITIVE_AUTH_REQUIREMENTS` where it previously missed a requirement.
+
+**Recompose your supergraph to get the fix.** A router release with the matching fix enforces values that were written to the supergraph schema as they were, so it covers the first case above. The other two cases need recomposition.
+
+By [@sachindshinde](https://github.com/sachindshinde)
+
 # [2.19.0](https://crates.io/crates/apollo-federation/2.19.0) - 2026-10-22
 
 ## 🐛 Fixes
