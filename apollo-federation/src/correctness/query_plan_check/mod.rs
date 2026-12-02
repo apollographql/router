@@ -106,6 +106,10 @@
 //! rejects a plan whose data never collides. The legacy checker does not hit this because it
 //! renames inside a response shape, where the two never meet.
 //!
+//! What field merging is there to prevent, two fetches writing different fields under one key of
+//! one object, is checked on its own instead ([`CheckerOptions::check_response_key_clobber`]):
+//! its name-and-arguments half, where two writes can meet on one object in one configuration.
+//!
 //! The third is assembled out of `@key` and `@requires` field sets, which supergraph composition
 //! has already validated, so re-checking them here would only cost time, and the fourth is one
 //! field mounted where the plan already reaches.
@@ -135,6 +139,7 @@
 //! the declaration changes nothing either decides; it is only what makes the synthesized guard
 //! well-typed. Both sides get the same treatment, so they still agree on what they share.
 
+mod clobber;
 mod context;
 mod representation;
 mod requires;
@@ -160,6 +165,7 @@ use apollo_compiler::name;
 use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::validation::Valid;
 
+use self::clobber::check_no_clobber;
 use self::context::ContextSite;
 use self::context::ContextUse;
 use self::context::check_context_arguments_pass_variables;
@@ -2051,6 +2057,9 @@ pub fn check_plan_with_options(
         return Ok(());
     };
     let walked = checker.walk_top_level(node)?;
+    if options.check_response_key_clobber {
+        check_no_clobber(&checker.supergraph_types, &root_type, &walked.fetched)?;
+    }
 
     // Completeness: everything the plan fetches, read as one operation, must include the client
     // operation, narrowed to what the plan's fetches return of the object types the API schema has.

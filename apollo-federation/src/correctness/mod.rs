@@ -156,6 +156,16 @@ pub struct CheckerOptions {
     /// plan is walked, so an invalid fetch is reported as such rather than as whatever the walk
     /// trips on.
     pub check_fetch_operations_valid: bool,
+
+    /// Report two fetches writing different fields, or one field with different arguments, under
+    /// one response key of one object.
+    ///
+    /// The router overwrites a scalar on merge, so the client gets whichever value was written
+    /// last. Completeness cannot see it, being inclusion; the model rules it out only by a premise
+    /// the checker cannot decide in full. Rust only: this decides the name-and-arguments half of
+    /// field merging on what the plan fetched, where two writes can meet on one object in one
+    /// configuration.
+    pub check_response_key_clobber: bool,
 }
 
 impl Default for CheckerOptions {
@@ -164,6 +174,7 @@ impl Default for CheckerOptions {
             check_empty_flatten_path_type_condition: true,
             check_requires_conflict: true,
             check_fetch_operations_valid: true,
+            check_response_key_clobber: true,
         }
     }
 }
