@@ -148,6 +148,14 @@ pub struct CheckerOptions {
     /// demand the entry is compared against is a concatenation of the two field sets, which
     /// `query_compare` reads as one call because GraphQL validation would have merged them.
     pub check_requires_conflict: bool,
+
+    /// Report a fetch whose own operation is not valid against the schema its subgraph serves.
+    ///
+    /// The subgraph rejects such a fetch whole. The model takes every fetch operation to be valid
+    /// (`FetchOperationsValid`) as a premise it does not decide; this discharges it, before the
+    /// plan is walked, so an invalid fetch is reported as such rather than as whatever the walk
+    /// trips on.
+    pub check_fetch_operations_valid: bool,
 }
 
 impl Default for CheckerOptions {
@@ -155,6 +163,7 @@ impl Default for CheckerOptions {
         Self {
             check_empty_flatten_path_type_condition: true,
             check_requires_conflict: true,
+            check_fetch_operations_valid: true,
         }
     }
 }

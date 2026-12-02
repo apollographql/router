@@ -94,8 +94,9 @@
 //! each entity fetch has already fetched, what each `@key` demands of each entity case as its
 //! entries send it, narrowed by their conditions and as each must already have fetched it, and
 //! `__typename` mounted at each type-conditioned element of its path. It also takes every fetch's
-//! own operation to be valid against its subgraph (`FetchOperationsValid`), as parsing it against
-//! that subgraph already requires. The checker does not decide any of them.
+//! own operation to be valid against its subgraph (`FetchOperationsValid`). The checker decides
+//! that last one, before the walk ([`CheckerOptions::check_fetch_operations_valid`]); the first
+//! four it does not.
 //!
 //! The first two are read off the buffer of what the plan has fetched, and that buffer is a
 //! *response shape written in selection syntax*: it keys a response name by type condition and has
@@ -190,6 +191,7 @@ use self::requires::requires_of_selections;
 use self::requires::same_keys;
 use self::resolvable::check_fetch_selects_resolvable;
 use self::returned::ReturnedTypes;
+use self::returned::fetches_at;
 use self::selections::apply_key_renamers;
 use self::selections::apply_output_renamers;
 use self::selections::collapse_fragments;
@@ -783,14 +785,7 @@ impl<'a> Checker<'a> {
         &self,
         fetch: &FetchNode,
     ) -> Result<&'a ValidFederationSchema, ComparisonError> {
-        self.subgraphs_by_name
-            .get(fetch.subgraph_name.as_ref())
-            .ok_or_else(|| {
-                ComparisonError::new(format!(
-                    "fetch to unknown subgraph `{}`",
-                    fetch.subgraph_name
-                ))
-            })
+        subgraph_schema_of(self.subgraphs_by_name, fetch)
     }
 
     /// A fetch's own operation, its fragment spreads inlined, and its root type in the subgraph's
@@ -817,6 +812,51 @@ fn coerced_for_comparison(
     let mut document = document.clone().into_inner();
     coerce_executable_values_for_comparison(schema.schema(), &mut document);
     Valid::assume_valid(document)
+}
+
+/// The schema of the subgraph a fetch is sent to.
+fn subgraph_schema_of<'a>(
+    subgraphs_by_name: &'a IndexMap<Arc<str>, ValidFederationSchema>,
+    fetch: &FetchNode,
+) -> Result<&'a ValidFederationSchema, ComparisonError> {
+    subgraphs_by_name
+        .get(fetch.subgraph_name.as_ref())
+        .ok_or_else(|| {
+            ComparisonError::new(format!(
+                "fetch to unknown subgraph `{}`",
+                fetch.subgraph_name
+            ))
+        })
+}
+
+/// Every fetch's own operation is valid against the schema its subgraph serves
+/// (`FetchOperationsValid`), which already has `_entities`, `_Any` and `__typename`. The model
+/// takes it as a premise; this decides it, before the walk. Each operation is validated as
+/// written, not as coerced for comparison.
+fn check_fetch_operations_valid(
+    subgraphs_by_name: &IndexMap<Arc<str>, ValidFederationSchema>,
+    plan: &QueryPlan,
+) -> Result<(), ComparisonError> {
+    for (_, fetch) in fetches_at(plan) {
+        let subgraph_schema = subgraph_schema_of(subgraphs_by_name, fetch)?;
+        let parsed = fetch.operation_document.as_parsed().map_err(|e| {
+            ComparisonError::new(format!(
+                "fetch to {}: operation document is not parsed: {e}",
+                fetch.subgraph_name
+            ))
+        })?;
+        if let Err(invalid) = (**parsed)
+            .clone()
+            .into_inner()
+            .validate(subgraph_schema.schema())
+        {
+            return Err(ComparisonError::new(format!(
+                "fetch to {}: its operation is not valid against the subgraph's schema:\n{}",
+                fetch.subgraph_name, invalid.errors
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A fetch's own operation, its fragment spreads inlined, and its root type in the subgraph's
@@ -1994,6 +2034,9 @@ pub fn check_plan_with_options(
             ))
         })?;
 
+    if options.check_fetch_operations_valid {
+        check_fetch_operations_valid(subgraphs_by_name, plan)?;
+    }
     let checker = Checker::new(
         supergraph_schema,
         subgraphs_by_name,

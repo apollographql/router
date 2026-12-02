@@ -70,6 +70,23 @@ impl Fixture {
         )
     }
 
+    /// [`Self::check`], with the optional checks in `options` turned on or off.
+    fn check_with(
+        &self,
+        plan: &QueryPlan,
+        operation: &str,
+        options: crate::correctness::CheckerOptions,
+    ) -> Result<(), CorrectnessError> {
+        crate::correctness::check_plan_with_options(
+            &self.api_schema,
+            &self.supergraph_schema,
+            &self.subgraphs,
+            &self.operation(operation),
+            plan,
+            options,
+        )
+    }
+
     /// Parses every fetch's operation against its own subgraph, which a plan read from JSON has
     /// not done yet.
     fn init_operations(&self, node: &mut PlanNode) {
@@ -740,6 +757,7 @@ mod context_arguments;
 mod context_reads;
 mod deferred_reads;
 mod entries;
+mod fetch_operations;
 mod formatting_typenames;
 mod growing_families;
 mod inaccessible_types;

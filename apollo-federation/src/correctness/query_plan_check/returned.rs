@@ -626,7 +626,7 @@ fn entities_selections(body: &[Selection]) -> Vec<Selection> {
 
 /// Every fetch node of a plan with the path it runs at: the paths of the flatten nodes above it,
 /// appended in order, a subscription's primary fetch included.
-fn fetches_at(plan: &QueryPlan) -> Vec<(Vec<FetchDataPathElement>, &FetchNode)> {
+pub(super) fn fetches_at(plan: &QueryPlan) -> Vec<(Vec<FetchDataPathElement>, &FetchNode)> {
     fn walk<'a>(
         path: &[FetchDataPathElement],
         node: &'a PlanNode,
