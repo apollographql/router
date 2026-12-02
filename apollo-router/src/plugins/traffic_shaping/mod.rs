@@ -8,6 +8,7 @@
 //!
 mod admission;
 mod deduplication;
+mod rate_limit;
 mod timeout;
 
 use std::collections::HashMap;
@@ -34,16 +35,16 @@ use tower::util::option_layer;
 use self::admission::ConnectorSourceErrorResponseLayer;
 use self::admission::SubgraphErrorResponseLayer;
 use self::deduplication::QueryDeduplicationLayer;
+use self::rate_limit::ClonedRateLimitLayer;
 use self::timeout::ConnectorSourceTimeoutLayer;
 use self::timeout::SubgraphTimeoutLayer;
 use crate::configuration::shared::DnsResolutionStrategy;
 use crate::configuration::shared::default_pool_idle_timeout;
 use crate::configuration::shared::without_default;
 use crate::graphql;
-use crate::layers::DEFAULT_BUFFER_SIZE;
 use crate::layers::OptionLayer;
 use crate::layers::ServiceBuilderExt;
-use crate::layers::unconstrained_buffer::UnconstrainedBufferLayer;
+use crate::layers::pooled::PooledLayer;
 use crate::pipeline::HttpClientTarget;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginPrivate;
@@ -52,7 +53,6 @@ use crate::services::SubgraphRequest;
 use crate::services::connector;
 use crate::services::http::service::Compression;
 use crate::services::router;
-use crate::services::subgraph;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const APOLLO_TRAFFIC_SHAPING: &str = "apollo.traffic_shaping";
@@ -513,11 +513,11 @@ impl TrafficShaping {
     /// Returns the rate limit for `target`, when `global_rate_limit` is configured for it.
     ///
     /// The rate configuration is cached per target for the plugin's lifetime. Each service built
-    /// from the layer has an independent counter.
+    /// from the layer, and each clone of one, has an independent counter.
     pub(crate) fn rate_limit_layer(
         &self,
         target: &HttpClientTarget,
-    ) -> OptionLayer<RateLimitLayer> {
+    ) -> OptionLayer<ClonedRateLimitLayer> {
         let (rate_limits, key, conf) = match target {
             HttpClientTarget::Subgraph(name) => (
                 &self.rate_limit_subgraphs,
@@ -533,11 +533,13 @@ impl TrafficShaping {
             ),
         };
         option_layer(conf.map(|conf| {
-            rate_limits
-                .lock()
-                .entry(key.to_string())
-                .or_insert_with(|| RateLimitLayer::new(conf.capacity.into(), *conf.interval))
-                .clone()
+            ClonedRateLimitLayer(
+                rate_limits
+                    .lock()
+                    .entry(key.to_string())
+                    .or_insert_with(|| RateLimitLayer::new(conf.capacity.into(), *conf.interval))
+                    .clone(),
+            )
         }))
     }
 
@@ -603,16 +605,13 @@ impl TrafficShaping {
         )
     }
 
-    /// Returns the buffer beneath this subgraph's shaping layers, which gives the rate limit
-    /// and load shedding above it a backpressure surface.
+    /// Returns a pool of copies of the stack beneath this subgraph's shaping layers, so the
+    /// shaping layers above it can be cloned.
     pub(crate) fn subgraph_backpressure_buffer_layer(
         &self,
         name: &str,
-    ) -> OptionLayer<UnconstrainedBufferLayer<subgraph::Request>> {
-        option_layer(
-            self.subgraph_shaping(name)
-                .map(|_| UnconstrainedBufferLayer::new(DEFAULT_BUFFER_SIZE)),
-        )
+    ) -> OptionLayer<PooledLayer> {
+        option_layer(self.subgraph_shaping(name).map(|_| PooledLayer))
     }
 
     /// Returns a layer that answers a request to this connector source, keyed by
@@ -675,16 +674,13 @@ impl TrafficShaping {
         )
     }
 
-    /// Returns the buffer beneath this connector source's shaping layers, which gives the rate
-    /// limit and load shedding above it a backpressure surface.
+    /// Returns a pool of copies of the stack beneath this connector source's shaping layers, so
+    /// the shaping layers above it can be cloned.
     pub(crate) fn connector_source_backpressure_buffer_layer(
         &self,
         source: &str,
-    ) -> OptionLayer<UnconstrainedBufferLayer<connector::request_service::Request>> {
-        option_layer(
-            self.connector_source_shaping(source)
-                .map(|_| UnconstrainedBufferLayer::new(DEFAULT_BUFFER_SIZE)),
-        )
+    ) -> OptionLayer<PooledLayer> {
+        option_layer(self.connector_source_shaping(source).map(|_| PooledLayer))
     }
 }
 

@@ -23,7 +23,7 @@ use tower::Service;
 use tower::ServiceBuilder;
 use tower::ServiceExt as _;
 use tower::load_shed::error::Overloaded;
-use tower::util::BoxService;
+use tower::util::BoxCloneService;
 
 use super::rate_limit_error;
 use crate::layers::ServiceBuilderExt as _;
@@ -36,10 +36,13 @@ pub(crate) struct SubgraphErrorResponseLayer;
 
 impl<S> Layer<S> for SubgraphErrorResponseLayer
 where
-    S: Service<subgraph::Request, Response = subgraph::Response, Error = BoxError> + Send + 'static,
+    S: Service<subgraph::Request, Response = subgraph::Response, Error = BoxError>
+        + Clone
+        + Send
+        + 'static,
     S::Future: Send + 'static,
 {
-    type Service = BoxService<subgraph::Request, subgraph::Response, BoxError>;
+    type Service = BoxCloneService<subgraph::Request, subgraph::Response, BoxError>;
 
     fn layer(&self, inner: S) -> Self::Service {
         ServiceBuilder::new()
@@ -62,7 +65,7 @@ where
                 },
             )
             .service(inner)
-            .boxed()
+            .boxed_clone()
     }
 }
 
@@ -72,11 +75,12 @@ pub(crate) struct ConnectorSourceErrorResponseLayer;
 impl<S> Layer<S> for ConnectorSourceErrorResponseLayer
 where
     S: Service<request_service::Request, Response = request_service::Response, Error = BoxError>
+        + Clone
         + Send
         + 'static,
     S::Future: Send + 'static,
 {
-    type Service = BoxService<request_service::Request, request_service::Response, BoxError>;
+    type Service = BoxCloneService<request_service::Request, request_service::Response, BoxError>;
 
     fn layer(&self, inner: S) -> Self::Service {
         ServiceBuilder::new()
@@ -105,7 +109,7 @@ where
                 },
             )
             .service(inner)
-            .boxed()
+            .boxed_clone()
     }
 }
 
@@ -128,9 +132,9 @@ mod tests {
 
     /// The response the error-response layer gives when the service beneath it fails with `error`.
     async fn respond_to(error: BoxError) -> Result<SubgraphResponse, BoxError> {
-        let mut error = Some(error);
+        let error = std::sync::Arc::new(std::sync::Mutex::new(Some(error)));
         let failing = tower::service_fn(move |_: SubgraphRequest| {
-            let error = error.take().expect("called once");
+            let error = error.lock().unwrap().take().expect("called once");
             async move { Err::<SubgraphResponse, _>(error) }
         });
         SubgraphErrorResponseLayer
@@ -169,9 +173,9 @@ mod tests {
     /// The response the connector source error-response layer gives when the service beneath it
     /// fails with `error`.
     async fn source_responds_to(error: BoxError) -> Result<request_service::Response, BoxError> {
-        let mut error = Some(error);
+        let error = std::sync::Arc::new(std::sync::Mutex::new(Some(error)));
         let failing = tower::service_fn(move |_: request_service::Request| {
-            let error = error.take().expect("called once");
+            let error = error.lock().unwrap().take().expect("called once");
             async move { Err::<request_service::Response, _>(error) }
         });
         ConnectorSourceErrorResponseLayer

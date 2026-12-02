@@ -22,11 +22,9 @@ use crate::cache::DeduplicatingCache;
 use crate::cache::redis::RedisCacheStorage;
 use crate::introspection;
 use crate::introspection::IntrospectionService;
-use crate::layers::DEFAULT_BUFFER_SIZE;
 use crate::layers::InternalServiceBuilderExt as _;
-use crate::layers::ServiceBuilderExt as _;
+use crate::layers::pooled::PooledLayer;
 use crate::layers::pooled::PooledService;
-use crate::layers::unconstrained_buffer::UnconstrainedBuffer;
 use crate::plugins::authorization::AuthorizationPlugin;
 use crate::plugins::batching::BatchingPlugin;
 use crate::plugins::circuit_breaker::CircuitBreaker;
@@ -235,9 +233,9 @@ pub(crate) fn build_subgraph_service(
 
     // The stack is boxed at three points, so no layer wraps a type that names the whole stack
     // beneath it; [`box_layer`] explains why that matters. The trade-off is one boxed future
-    // per box on every fetch. The outermost box sits *inside* the per-subgraph buffer, as in
+    // per box on every fetch. The outermost box sits *inside* the per-subgraph pool, as in
     // [`build_connector_request_services`], so [`SubgraphServices::get`], which runs once per
-    // fetch node per request, only adds the box that erases that buffer.
+    // fetch node per request, only adds the box that erases that pool.
     let service = ServiceBuilder::new()
         .layer(box_clone_layer())
         .apply_required_plugin_layer(plugins, |p: &IncludeSubgraphErrors| {
@@ -247,21 +245,17 @@ pub(crate) fn build_subgraph_service(
         .apply_plugin_layer(plugins, Telemetry::instrument_subgraph_layer)
         .apply_plugin_layer(plugins, Telemetry::subgraph_ftv1_layer)
         // Traffic shaping runs outside every plugin hook and inside telemetry, which records
-        // what it rejects. The `admission` module in traffic shaping explains the order of this
-        // buffer and the three layers after it. The buffer is placed even without shaping
-        // configuration: the rate limit can't be cloned, and the telemetry layers need a
-        // service they can clone. The timeout answers its own errors, so it doesn't depend on
-        // the layers above it.
-        .buffered()
-        // The rate limit can't be cloned, so neither box beneath this buffer needs `Clone`; the
-        // buffer is what makes the stack cloneable again.
-        .layer(box_layer())
+        // what it rejects. The `admission` module in traffic shaping explains the order of the
+        // three layers after this pool. Each pooled copy has its own rate limiter, so a
+        // configured rate applies per copy, not per subgraph.
+        .layer(PooledLayer)
+        .layer(box_clone_layer())
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_error_response_layer(name)
         })
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| t.load_shed_layer(&target))
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| t.rate_limit_layer(&target))
-        .layer(box_layer())
+        .layer(box_clone_layer())
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_deduplication_layer(name)
         })
@@ -291,9 +285,7 @@ pub(crate) fn build_subgraph_service(
         .layer(content_negotiation::SubgraphContentNegotiationLayer::default())
         .service(SubgraphService::new(name, http_service));
 
-    // We apply the buffered() here separately so it works on an inner BoxCloneService, which makes
-    // the type easier to name
-    ServiceBuilder::new().buffered().service(service)
+    PooledService::new(service)
 }
 
 /// Builds the full service stack for every subgraph, keyed by subgraph name.
@@ -321,19 +313,18 @@ pub(crate) fn build_connector_request_services(
     let mut map = HashMap::with_capacity(connector_http_services.len());
     for (source, http_client) in connector_http_services.into_iter() {
         let target = HttpClientTarget::ConnectorSource(source.as_str().into());
-        // One buffer per connector source provides per-source backpressure and lets
-        // every clone from [`ConnectorRequestServices::get`] share this stack. It mirrors
-        // the per-subgraph buffer in [`build_subgraph_service`], whose comment explains the
-        // boxes.
-        let service = UnconstrainedBuffer::new(
+        // One pool per connector source lets every clone from [`ConnectorRequestServices::get`]
+        // share copies of this stack. It mirrors the per-subgraph pool in
+        // [`build_subgraph_service`], whose comment explains the boxes.
+        let service = PooledService::new(
             ServiceBuilder::new()
                 .layer(box_clone_layer())
                 .apply_required_plugin_layer(plugins, |h: &Headers| {
                     h.connector_headers_layer(&source)
                 })
                 .apply_plugin_layer(plugins, Telemetry::instrument_connector_layer)
-                .buffered()
-                .layer(box_layer())
+                .layer(PooledLayer)
+                .layer(box_clone_layer())
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
                     t.connector_source_error_response_layer(&source)
                 })
@@ -346,7 +337,7 @@ pub(crate) fn build_connector_request_services(
                 // The operation's `max_requests` is admission too: a request over it is never sent,
                 // so no plugin hook sees it.
                 .layer(RequestLimitLayer)
-                .layer(box_layer())
+                .layer(box_clone_layer())
                 .apply_plugin_layer(plugins, |c: &CircuitBreaker| {
                     c.connector_source_circuit_layer(&source)
                 })
@@ -363,7 +354,6 @@ pub(crate) fn build_connector_request_services(
                     plugin.connector_request_service(service, source.clone())
                 })
                 .service(ConnectorRequestService { http_client }.boxed_clone()),
-            DEFAULT_BUFFER_SIZE,
         );
         map.insert(source, service);
     }
@@ -391,6 +381,7 @@ type BoxingLayer<S, Boxed> = LayerFn<fn(S) -> Boxed>;
 ///
 /// In debug builds, when the stack is built, if the boxed service's type name is longer than
 /// [`MAX_BOXED_TYPE_NAME_LEN`], or if it wraps one optional layer's `Either` directly in another.
+#[allow(dead_code)] // Every boxed stack is pooled, so each box must be cloneable.
 fn box_layer<S, Req>() -> BoxingLayer<S, BoxService<Req, S::Response, S::Error>>
 where
     S: Service<Req> + Send + 'static,
@@ -475,10 +466,7 @@ fn build_connector_services(
             })
             .service(service.boxed_clone())
             .boxed_clone();
-        services.insert(
-            service_name.to_string(),
-            UnconstrainedBuffer::new(service, DEFAULT_BUFFER_SIZE),
-        );
+        services.insert(service_name.to_string(), PooledService::new(service));
     }
 
     ConnectorServices {

@@ -20,6 +20,7 @@ use std::task::Context;
 use std::task::Poll;
 
 use parking_lot::Mutex;
+use tower::Layer;
 use tower::Service;
 
 /// A cloneable handle to a pool of copies of a service. See the [module documentation](self).
@@ -75,6 +76,23 @@ impl<S> PooledService<S> {
             }),
             ready: None,
         }
+    }
+}
+
+// SAFETY: a shared `&PooledService` only reaches `pool`, through `Clone`, and `Pool<S>` is
+// `Sync` when `S: Send` because every field of `S` it holds is behind a `Mutex`. `ready` is
+// only touched through `&mut self`, so it is never shared between threads.
+unsafe impl<S: Send> Sync for PooledService<S> {}
+
+/// A layer that puts a [`PooledService`] over the service beneath it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PooledLayer;
+
+impl<S> Layer<S> for PooledLayer {
+    type Service = PooledService<S>;
+
+    fn layer(&self, service: S) -> Self::Service {
+        PooledService::new(service)
     }
 }
 
