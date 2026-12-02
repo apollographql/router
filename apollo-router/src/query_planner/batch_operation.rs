@@ -65,6 +65,7 @@ pub(crate) struct MemberPiece {
 }
 
 /// The operations of a plan's flattens whose members go out together, by flatten node id.
+#[allow(dead_code, reason = "sent once flatten members execute")]
 #[derive(Debug, Default)]
 pub(crate) struct BatchOperations(HashMap<NodeId, Arc<BatchOperation>>);
 
@@ -80,6 +81,7 @@ impl BatchOperations {
 
     /// The operation `flatten`'s members share, where `flatten` is a node of the plan these were
     /// prepared from.
+    #[allow(dead_code, reason = "sent once flatten members execute")]
     pub(crate) fn get(&self, flatten: &FlattenNode) -> Option<&Arc<BatchOperation>> {
         self.0.get(&flatten.node_id)
     }
@@ -156,6 +158,7 @@ impl BatchOperation {
 
 /// The operation that sends the members with `pieces` together, and the variables it defines.
 /// Its type, name and directives are the first piece's.
+#[allow(dead_code, reason = "sent once flatten members execute")]
 pub(crate) fn join<'a>(
     pieces: impl IntoIterator<Item = &'a MemberPiece>,
 ) -> (Valid<ExecutableDocument>, Vec<&'a str>) {
