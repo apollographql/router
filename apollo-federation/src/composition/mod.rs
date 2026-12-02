@@ -168,6 +168,11 @@ pub fn pre_merge_validations(subgraphs: &[Subgraph<Validated>]) -> Result<(), Co
     if !selection_map_errors.is_empty() {
         return Err(CompositionFailure::from_errors(selection_map_errors));
     }
+    let stable_key_errors =
+        crate::composite_schemas::stable_keys::validate_stable_key_fields(subgraphs);
+    if !stable_key_errors.is_empty() {
+        return Err(CompositionFailure::from_errors(stable_key_errors));
+    }
     // TODO: (FED-713) Implement any pre-merge validations that require knowledge of all subgraphs.
     Ok(())
 }

@@ -923,6 +923,8 @@ pub enum SingleFederationError {
     #[error("{message}")]
     IsFieldsHasArguments { message: String },
     #[error("{message}")]
+    StableKeyFieldHasArguments { message: String },
+    #[error("{message}")]
     IsInvalidFields { message: String },
     #[error("{message}")]
     RequireInvalidSyntax { message: String },
@@ -1261,6 +1263,9 @@ impl SingleFederationError {
             SingleFederationError::IsInvalidFieldType { .. } => ErrorCode::IsInvalidFieldType,
             SingleFederationError::IsInvalidUsage { .. } => ErrorCode::IsInvalidUsage,
             SingleFederationError::IsFieldsHasArguments { .. } => ErrorCode::IsFieldsHasArguments,
+            SingleFederationError::StableKeyFieldHasArguments { .. } => {
+                ErrorCode::StableKeyFieldHasArguments
+            }
             SingleFederationError::IsInvalidFields { .. } => ErrorCode::IsInvalidFields,
             SingleFederationError::RequireInvalidSyntax { .. } => ErrorCode::RequireInvalidSyntax,
             SingleFederationError::RequireInvalidFieldType { .. } => {
@@ -2694,6 +2699,17 @@ static IS_FIELDS_HAS_ARGUMENTS: LazyLock<ErrorCodeDefinition> = LazyLock::new(||
     )
 });
 
+static STABLE_KEY_FIELD_HAS_ARGUMENTS: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
+    ErrorCodeDefinition::new(
+        "STABLE_KEY_FIELD_HAS_ARGUMENTS".to_owned(),
+        "A field that is part of a stable key declares arguments in a source schema.".to_owned(),
+        Some(ErrorCodeMetadata {
+            added_in: "3.0.0",
+            replaces: &[],
+        }),
+    )
+});
+
 static IS_INVALID_FIELDS: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
     ErrorCodeDefinition::new(
         "IS_INVALID_FIELDS".to_owned(),
@@ -3176,6 +3192,7 @@ pub enum ErrorCode {
     IsInvalidFieldType,
     IsInvalidUsage,
     IsFieldsHasArguments,
+    StableKeyFieldHasArguments,
     IsInvalidFields,
     RequireInvalidSyntax,
     RequireInvalidFieldType,
@@ -3332,6 +3349,7 @@ impl ErrorCode {
             ErrorCode::IsInvalidFieldType => &IS_INVALID_FIELD_TYPE,
             ErrorCode::IsInvalidUsage => &IS_INVALID_USAGE,
             ErrorCode::IsFieldsHasArguments => &IS_FIELDS_HAS_ARGUMENTS,
+            ErrorCode::StableKeyFieldHasArguments => &STABLE_KEY_FIELD_HAS_ARGUMENTS,
             ErrorCode::IsInvalidFields => &IS_INVALID_FIELDS,
             ErrorCode::RequireInvalidSyntax => &REQUIRE_INVALID_SYNTAX,
             ErrorCode::RequireInvalidFieldType => &REQUIRE_INVALID_FIELD_TYPE,
