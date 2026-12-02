@@ -149,7 +149,7 @@ mod tests {
     use crate::json_ext::Path;
 
     fn declared(message: &str) -> graphql::Error {
-        graphql::Error::builder()
+        graphql::Error::execution_error_builder()
             .message(message)
             .path(Path::from("account/balance"))
             .extension_code("CONNECTORS_MAPPING_ERROR")
@@ -158,7 +158,7 @@ mod tests {
     }
 
     fn failed(message: &str) -> graphql::Error {
-        graphql::Error::builder()
+        graphql::Error::request_error_builder()
             .message(message)
             .extension_code("CONNECTORS_FETCH")
             .build()
@@ -195,7 +195,7 @@ mod tests {
     fn a_reported_path_is_a_response_path() {
         let context = Context::new();
         let mut errors = vec![
-            graphql::Error::builder()
+            graphql::Error::execution_error_builder()
                 .message("bad code")
                 .path(Path::from("account/rows/0/code"))
                 .extension_code("CONNECTORS_MAPPING_ERROR")

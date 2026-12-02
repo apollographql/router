@@ -630,13 +630,9 @@ where
             Ok(response) => response,
             Err(e) => {
                 tracing::error!("coprocessor error handling deferred supergraph response: {e}");
-                graphql::Response::builder()
-                    .error(
-                        Error::builder()
-                            .message("Internal error handling deferred response")
-                            .extension_code("INTERNAL_ERROR")
-                            .build(),
-                    )
+                graphql::Response::request_error_builder()
+                    .message("Internal error handling deferred response")
+                    .extension_code("INTERNAL_ERROR")
                     .build()
             }
         });
@@ -1143,19 +1139,19 @@ mod tests {
             responder.send_response(
                 supergraph::Response::fake_stream_builder()
                     .response(
-                        graphql::Response::builder()
+                        graphql::Response::unchecked_builder()
                             .data(json!({ "test": 1 }))
                             .has_next(true)
                             .build(),
                     )
                     .response(
-                        graphql::Response::builder()
+                        graphql::Response::unchecked_builder()
                             .data(json!({ "test": 2 }))
                             .has_next(true)
                             .build(),
                     )
                     .response(
-                        graphql::Response::builder()
+                        graphql::Response::unchecked_builder()
                             .data(json!({ "test": 3 }))
                             .has_next(false)
                             .build(),
@@ -1263,19 +1259,19 @@ mod tests {
             responder.send_response(
                 supergraph::Response::fake_stream_builder()
                     .response(
-                        graphql::Response::builder()
+                        graphql::Response::unchecked_builder()
                             .data(json!({ "test": 1 }))
                             .has_next(true)
                             .build(),
                     )
                     .response(
-                        graphql::Response::builder()
+                        graphql::Response::unchecked_builder()
                             .data(json!({ "test": 2 }))
                             .has_next(true)
                             .build(),
                     )
                     .response(
-                        graphql::Response::builder()
+                        graphql::Response::unchecked_builder()
                             .data(json!({ "test": 3 }))
                             .has_next(false)
                             .build(),
@@ -1387,16 +1383,16 @@ mod tests {
                     supergraph::Response::fake_stream_builder()
                         // Chunk 1: no errors — on_graphql_error condition is false → not called
                         .response(
-                            graphql::Response::builder()
+                            graphql::Response::unchecked_builder()
                                 .data(json!({ "test": 1 }))
                                 .has_next(true)
                                 .build(),
                         )
                         // Chunk 2: has errors — on_graphql_error condition is true → coprocessor called
                         .response(
-                            graphql::Response::builder()
+                            graphql::Response::unchecked_builder()
                                 .error(
-                                    crate::graphql::Error::builder()
+                                    crate::graphql::Error::request_error_builder()
                                         .message("deferred error")
                                         .build(),
                                 )

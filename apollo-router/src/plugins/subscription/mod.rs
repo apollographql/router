@@ -321,7 +321,7 @@ impl PluginPrivate for Subscription {
                             .context(req.context)
                             .subgraph_name(req.subgraph_name)
                             .error(
-                                graphql::Error::builder()
+                                graphql::Error::request_error_builder()
                                     .message("cannot execute a subscription if it's not enabled in the configuration")
                                     .extension_code("SUBSCRIPTION_DISABLED")
                                     .build(),
@@ -471,7 +471,7 @@ mod tests {
         .body(router::body::from_bytes(
             serde_json::to_vec(&callback::CallbackPayload::Subscription(callback::SubscriptionPayload::Next {
                 id: new_sub_id.clone(),
-                payload: Box::new(graphql::Response::builder()
+                payload: Box::new(graphql::Response::data_builder()
                     .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                     .build()),
                 verifier: verifier.clone(),
@@ -486,7 +486,7 @@ mod tests {
 
         assert_eq!(
             msg,
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .subscribed(true)
                 .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                 .build()
@@ -500,7 +500,7 @@ mod tests {
         .body(router::body::from_bytes(
             serde_json::to_vec(&callback::CallbackPayload::Subscription(callback::SubscriptionPayload::Next {
                 id: new_sub_id.clone(),
-                payload: Box::new(graphql::Response::builder()
+                payload: Box::new(graphql::Response::data_builder()
                     .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                     .build()),
                 verifier: verifier.clone(),
@@ -609,7 +609,7 @@ mod tests {
         .body(router::body::from_bytes(
             serde_json::to_vec(&callback::CallbackPayload::Subscription(callback::SubscriptionPayload::Next {
                 id: new_sub_id.clone(),
-                payload: Box::new(graphql::Response::builder()
+                payload: Box::new(graphql::Response::data_builder()
                     .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                     .build()),
                 verifier: verifier.clone(),
@@ -709,7 +709,7 @@ mod tests {
         .body(router::body::from_bytes(
             serde_json::to_vec(&callback::CallbackPayload::Subscription(callback::SubscriptionPayload::Next {
                 id: new_sub_id.clone(),
-                payload: Box::new(graphql::Response::builder()
+                payload: Box::new(graphql::Response::data_builder()
                     .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                     .build()),
                 verifier: verifier.clone(),
@@ -724,7 +724,7 @@ mod tests {
 
         assert_eq!(
             msg,
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .subscribed(true)
                 .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                 .build()
@@ -738,7 +738,7 @@ mod tests {
                 callback::SubscriptionPayload::Complete {
                     id: new_sub_id.clone(),
                     errors: Some(vec![
-                        graphql::Error::builder()
+                        graphql::Error::request_error_builder()
                             .message("cannot complete the subscription")
                             .extension_code("SUBSCRIPTION_ERROR")
                             .build(),
@@ -754,13 +754,9 @@ mod tests {
         let msg = handler.next().await.unwrap();
         assert_response_eq_ignoring_error_id!(
             msg,
-            graphql::Response::builder()
-                .errors(vec![
-                    graphql::Error::builder()
-                        .message("cannot complete the subscription")
-                        .extension_code("SUBSCRIPTION_ERROR")
-                        .build()
-                ])
+            graphql::Response::request_error_builder()
+                .message("cannot complete the subscription")
+                .extension_code("SUBSCRIPTION_ERROR")
                 .build()
         );
 
@@ -771,7 +767,7 @@ mod tests {
         .body(router::body::from_bytes(
             serde_json::to_vec(&callback::CallbackPayload::Subscription(callback::SubscriptionPayload::Next {
                 id: new_sub_id.clone(),
-                payload: Box::new(graphql::Response::builder()
+                payload: Box::new(graphql::Response::data_builder()
                     .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                     .build()),
                 verifier,
@@ -829,10 +825,11 @@ mod tests {
 
         assert_response_eq_ignoring_error_id!(
             subgraph_response.response.body(),
-            &graphql::Response::builder()
+            // XXX(@goto-bus-stop): data: null + a request error is not valid GraphQL
+            &graphql::Response::unchecked_builder()
                 .data(serde_json_bytes::Value::Null)
                 .error(
-                    graphql::Error::builder()
+                    graphql::Error::request_error_builder()
                         .message(
                             "cannot execute a subscription if it's not enabled in the configuration"
                         )

@@ -156,7 +156,9 @@ impl FetchError {
             }
         }
 
-        Error::builder()
+        // We'll use an unchecked builder as the error could be a request error or an execution
+        // error
+        Error::unchecked_builder()
             .message(self.to_string())
             .locations(Vec::default())
             .and_path(path)
@@ -335,19 +337,19 @@ impl IntoGraphQLErrors for FederationErrorBridge {
     fn into_graphql_errors(self) -> Result<Vec<Error>, Self> {
         match self {
             FederationErrorBridge::UnknownOperation(msg) => Ok(vec![
-                Error::builder()
+                Error::request_error_builder()
                     .message(msg)
                     .extension_code("GRAPHQL_VALIDATION_FAILED")
                     .build(),
             ]),
             FederationErrorBridge::OperationNameNotProvided(msg) => Ok(vec![
-                Error::builder()
+                Error::request_error_builder()
                     .message(msg)
                     .extension_code("GRAPHQL_VALIDATION_FAILED")
                     .build(),
             ]),
             FederationErrorBridge::QueryPlanComplexityExceeded(msg) => Ok(vec![
-                Error::builder()
+                Error::request_error_builder()
                     .message(msg)
                     .extension_code(QUERY_PLAN_COMPLEXITY_EXCEEDED)
                     .build(),
@@ -363,7 +365,7 @@ impl IntoGraphQLErrors for Vec<apollo_compiler::response::GraphQLError> {
         Ok(self
             .into_iter()
             .map(|err| {
-                Error::builder()
+                Error::request_error_builder()
                     .message(err.message)
                     .locations(
                         err.locations
@@ -493,7 +495,7 @@ impl IntoGraphQLErrors for ParseErrors {
             .errors
             .iter()
             .map(|diagnostic| {
-                Error::builder()
+                Error::request_error_builder()
                     .message(diagnostic.error.to_string())
                     .locations(
                         diagnostic
@@ -525,7 +527,7 @@ impl ValidationErrors {
         self.errors
             .iter()
             .map(|diagnostic| {
-                Error::builder()
+                Error::request_error_builder()
                     .message(diagnostic.message.to_string())
                     .locations(
                         diagnostic
@@ -612,7 +614,7 @@ mod tests {
             service: String::from("my_service"),
             reason: String::from("invalid request"),
         };
-        let expected_gql_error = graphql::Error::builder()
+        let expected_gql_error = graphql::Error::request_error_builder()
             .message("HTTP fetch failed: invalid request")
             .extension_code("SUBREQUEST_HTTP_ERROR")
             .extension("reason", Value::String("invalid request".into()))
@@ -638,7 +640,7 @@ mod tests {
             .into_graphql_errors()
             .expect("complexity errors must convert to a GraphQL error, not an internal error");
 
-        let expected_gql_error = graphql::Error::builder()
+        let expected_gql_error = graphql::Error::request_error_builder()
             .message("Number of non-local selections exceeds limit of 100000")
             .extension_code(QUERY_PLAN_COMPLEXITY_EXCEEDED)
             .build();

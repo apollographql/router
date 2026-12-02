@@ -56,7 +56,7 @@ impl From<RuntimeError> for graphql::Error {
     fn from(error: RuntimeError) -> Self {
         let path: Path = (&error.path).into();
 
-        let mut err = graphql::Error::builder()
+        let mut err = graphql::Error::execution_error_builder()
             .message(&error.message)
             .extensions(error.extensions())
             .extension_code(error.code())
@@ -427,10 +427,11 @@ pub(crate) fn aggregate_responses(
         response: http::Response::builder()
             .extension(has_declared_errors)
             .body(
-                graphql::Response::builder()
+                graphql::Response::execution_builder()
                     .data(data)
                     .errors(errors)
-                    .build(),
+                    .build()
+                    .expect("errors are all execution errors"),
             )
             .unwrap(),
     })
@@ -1012,7 +1013,7 @@ mod tests {
     /// does not claim, theirs or `selectionPath`, are left where they are.
     #[test]
     fn the_router_owns_the_connector_extension_of_a_declared_error() {
-        let mut error = graphql::Error::builder()
+        let mut error = graphql::Error::request_error_builder()
             .message("bad code")
             .extension_code("CONNECTORS_MAPPING_ERROR")
             .extension(
@@ -1050,7 +1051,9 @@ mod tests {
     /// coordinate is reported either way.
     #[test]
     fn a_declared_error_with_no_connector_extension_gains_one() {
-        let mut error = graphql::Error::builder().message("bad code").build();
+        let mut error = graphql::Error::request_error_builder()
+            .message("bad code")
+            .build();
 
         stamp_connector_coordinate(&mut error, Some("subgraph:Query.rows[0]".to_string()));
 

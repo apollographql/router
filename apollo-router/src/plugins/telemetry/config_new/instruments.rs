@@ -3328,7 +3328,7 @@ mod tests {
                                     errors,
                                     extensions,
                                 } => {
-                                    let response = graphql::Response::builder()
+                                    let response = graphql::Response::unchecked_builder()
                                         .and_data(data)
                                         .and_path(path)
                                         .errors(errors)
@@ -3994,7 +3994,7 @@ mod tests {
                 .header("x-my-header", "TEST")
                 .header("content-length", "35")
                 .errors(vec![
-                    graphql::Error::builder()
+                    graphql::Error::request_error_builder()
                         .message("nope")
                         .extension_code("NOPE")
                         .build(),
@@ -4002,13 +4002,14 @@ mod tests {
                 .build()
                 .unwrap();
             custom_instruments.on_response(&supergraph_response);
+            // XXX(@goto-bus-stop): we can have data + a request error here, this is incorrect
             custom_instruments.on_response_event(
-                &graphql::Response::builder()
+                &graphql::Response::unchecked_builder()
                     .data(json!({
                         "price": 500
                     }))
                     .errors(vec![
-                        graphql::Error::builder()
+                        graphql::Error::request_error_builder()
                             .message("nope")
                             .extension_code("NOPE")
                             .build(),
@@ -4074,7 +4075,7 @@ mod tests {
                 .header("content-type", "application/json")
                 .header("content-length", "35")
                 .errors(vec![
-                    graphql::Error::builder()
+                    graphql::Error::request_error_builder()
                         .message("nope")
                         .extension_code("NOPE")
                         .build(),
@@ -4083,12 +4084,14 @@ mod tests {
                 .unwrap();
             custom_instruments.on_response(&supergraph_response);
             custom_instruments.on_response_event(
-                &graphql::Response::builder()
+                // XXX(@goto-bus-stop): this reports partial data and a request error, which is
+                // not allowed by graphql spec
+                &graphql::Response::unchecked_builder()
                     .data(json!({
                         "price": 500
                     }))
                     .errors(vec![
-                        graphql::Error::builder()
+                        graphql::Error::unchecked_builder()
                             .message("nope")
                             .extension_code("NOPE")
                             .build(),
@@ -4157,7 +4160,7 @@ mod tests {
                 .unwrap();
             custom_instruments.on_response(&supergraph_response);
             custom_instruments.on_response_event(
-                &graphql::Response::builder()
+                &graphql::Response::data_builder()
                     .data(serde_json_bytes::json!({"foo": "bar"}))
                     .build(),
                 &supergraph_req.context,

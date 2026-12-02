@@ -30,7 +30,6 @@ use crate::Context;
 use crate::assert_response_eq_ignoring_error_id;
 use crate::assert_snapshot_subscriber;
 use crate::graphql;
-use crate::graphql::Error;
 use crate::graphql::Request;
 use crate::http_ext;
 use crate::metrics::FutureMetricsExt;
@@ -748,13 +747,9 @@ async fn it_can_process_om_subgraph_forbidden_with_graphql_payload() {
     assert_eq!(processed_error.status, StatusCode::FORBIDDEN);
     assert_response_eq_ignoring_error_id!(
         processed_error.body.unwrap(),
-        graphql::Response::builder()
-            .errors(vec![{
-                Error::builder()
-                    .message("I have raised a 403")
-                    .extension_code("ACCESS_DENIED")
-                    .build()
-            }])
+        graphql::Response::request_error_builder()
+            .message("I have raised a 403")
+            .extension_code("ACCESS_DENIED")
             .build()
     );
 }
@@ -770,7 +765,7 @@ async fn it_can_process_om_subgraph_200_with_graphql_data() {
     assert_eq!(
         processed_error.body,
         Some(
-            graphql::Response::builder()
+            graphql::Response::data_builder()
                 .data(serde_json::json!({ "name": "Ada Lovelace"}))
                 .build()
         )
@@ -1846,8 +1841,8 @@ async fn test_rhai_metric_deferred_response_causes_multiple_executions() {
         let ctx = Context::default();
         let deferred_response = SupergraphResponse::fake_stream_builder()
             .responses(vec![
-                graphql::Response::builder().build(),
-                graphql::Response::builder().build(),
+                graphql::Response::unchecked_builder().build(),
+                graphql::Response::unchecked_builder().build(),
             ])
             .context(ctx.clone())
             .build()

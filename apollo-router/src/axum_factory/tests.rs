@@ -602,7 +602,7 @@ async fn it_displays_sandbox_with_different_supergraph_path() {
 
 #[tokio::test]
 async fn it_compress_response_body() -> Result<(), ApolloRouterError> {
-    let expected_response = graphql::Response::builder()
+    let expected_response = graphql::Response::data_builder()
         .data(json!({"response": "yayyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"})) // Body must be bigger than 32 to be compressed
         .build();
     let example_response = expected_response.clone();
@@ -696,7 +696,7 @@ async fn gzip(json: serde_json::Value) -> Vec<u8> {
 async fn it_decompress_request_body() -> Result<(), ApolloRouterError> {
     let original_body = json!({ "query": "query { me { name } }" });
     let compressed_body = gzip(original_body).await;
-    let expected_response = graphql::Response::builder()
+    let expected_response = graphql::Response::data_builder()
         .data(json!({"response": "yayyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"})) // Body must be bigger than 32 to be compressed
         .build();
     let example_response = expected_response.clone();
@@ -841,7 +841,7 @@ async fn malformed_request() -> Result<(), ApolloRouterError> {
 
 #[tokio::test]
 async fn response() -> Result<(), ApolloRouterError> {
-    let expected_response = graphql::Response::builder()
+    let expected_response = graphql::Response::data_builder()
         .data(json!({"response": "yay"}))
         .build();
     let example_response = expected_response.clone();
@@ -945,7 +945,7 @@ async fn bad_response() -> Result<(), ApolloRouterError> {
 
 #[tokio::test]
 async fn response_with_root_wildcard() -> Result<(), ApolloRouterError> {
-    let expected_response = graphql::Response::builder()
+    let expected_response = graphql::Response::data_builder()
         .data(json!({"response": "yay"}))
         .build();
     let example_response = expected_response.clone();
@@ -1039,7 +1039,7 @@ async fn response_with_root_wildcard() -> Result<(), ApolloRouterError> {
 
 #[tokio::test]
 async fn response_with_custom_endpoint() -> Result<(), ApolloRouterError> {
-    let expected_response = graphql::Response::builder()
+    let expected_response = graphql::Response::data_builder()
         .data(json!({"response": "yay"}))
         .build();
     let example_response = expected_response.clone();
@@ -1112,7 +1112,7 @@ async fn response_with_custom_endpoint() -> Result<(), ApolloRouterError> {
 
 #[tokio::test]
 async fn response_with_custom_prefix_endpoint() -> Result<(), ApolloRouterError> {
-    let expected_response = graphql::Response::builder()
+    let expected_response = graphql::Response::data_builder()
         .data(json!({"response": "yay"}))
         .build();
     let example_response = expected_response.clone();
@@ -1184,7 +1184,7 @@ async fn response_with_custom_prefix_endpoint() -> Result<(), ApolloRouterError>
 
 #[tokio::test]
 async fn response_with_custom_endpoint_wildcard() -> Result<(), ApolloRouterError> {
-    let expected_response = graphql::Response::builder()
+    let expected_response = graphql::Response::data_builder()
         .data(json!({"response": "yay"}))
         .build();
     let example_response = expected_response.clone();
@@ -1452,7 +1452,7 @@ async fn it_validates_get_request_content_type() -> Result<(), ApolloRouterError
         for _ in 0..4 {
             let (req, responder) = handle.next_request().await.unwrap();
             responder.send_response(SupergraphResponse::new_from_graphql_response(
-                graphql::Response::builder()
+                graphql::Response::data_builder()
                     .data(json!({"response": "hey"}))
                     .build(),
                 req.context,
@@ -1648,7 +1648,7 @@ async fn it_errors_on_bad_accept_header() -> Result<(), ApolloRouterError> {
 #[test(tokio::test)]
 async fn it_returns_graphql_response_json_content_type_when_accepted()
 -> Result<(), ApolloRouterError> {
-    let expected_response = graphql::Response::builder()
+    let expected_response = graphql::Response::data_builder()
         .data(json!({"__typename": "Query"}))
         .build();
     let example_response = expected_response.clone();
@@ -1696,7 +1696,7 @@ async fn it_returns_graphql_response_json_content_type_when_accepted()
 #[test(tokio::test)]
 async fn it_prefers_graphql_response_json_when_accepted_alongside_lower_priority_json()
 -> Result<(), ApolloRouterError> {
-    let expected_response = graphql::Response::builder()
+    let expected_response = graphql::Response::data_builder()
         .data(json!({"__typename": "Query"}))
         .build();
     let example_response = expected_response.clone();
@@ -2245,7 +2245,7 @@ async fn response_shape() -> Result<(), ApolloRouterError> {
     let driver = tokio::spawn(async move {
         let (req, responder) = handle.next_request().await.unwrap();
         responder.send_response(SupergraphResponse::new_from_graphql_response(
-            graphql::Response::builder()
+            graphql::Response::data_builder()
                 .data(json!({
                     "test": "hello"
                 }))
@@ -2298,24 +2298,27 @@ async fn deferred_response_shape() -> Result<(), ApolloRouterError> {
     let driver = tokio::spawn(async move {
         let (req, responder) = handle.next_request().await.unwrap();
         let body = stream::iter(vec![
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .data(json!({
                     "me": "id",
                 }))
                 .has_next(true)
                 .build(),
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .incremental(vec![
-                    graphql::IncrementalResponse::builder()
+                    graphql::IncrementalResponse::defer_payload_builder()
                         .data(json!({
                             "name": "Ada"
                         }))
                         .path(Path::from("me"))
-                        .build(),
+                        .build()
+                        .expect("no request errors added"),
                 ])
                 .has_next(true)
                 .build(),
-            graphql::Response::builder().has_next(false).build(),
+            graphql::Response::unchecked_builder()
+                .has_next(false)
+                .build(),
         ])
         .boxed();
         responder.send_response(SupergraphResponse::new_from_response(
@@ -2376,7 +2379,7 @@ async fn multipart_response_shape_with_one_chunk() -> Result<(), ApolloRouterErr
     let driver = tokio::spawn(async move {
         let (req, responder) = handle.next_request().await.unwrap();
         let body = stream::iter(vec![
-            graphql::Response::builder()
+            graphql::Response::unchecked_builder()
                 .data(json!({
                     "me": "name",
                 }))
@@ -2813,7 +2816,7 @@ async fn test_defer_is_not_buffered_with_compression() {
 #[cfg(unix)]
 async fn listening_to_unix_socket() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let expected_response = graphql::Response::builder()
+    let expected_response = graphql::Response::data_builder()
         .data(json!({"response": "yay"}))
         .build();
     let example_response = expected_response.clone();

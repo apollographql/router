@@ -80,7 +80,7 @@ where
                 .status_code(http::StatusCode::INTERNAL_SERVER_ERROR)
                 .context(req.context)
                 .error(
-                    graphql::Error::builder()
+                    graphql::Error::request_error_builder()
                         .message("Cannot find executable document")
                         .extension_code("MISSING_EXECUTABLE_DOCUMENT")
                         .build(),
@@ -97,7 +97,7 @@ where
                 .status_code(http::StatusCode::INTERNAL_SERVER_ERROR)
                 .context(req.context)
                 .error(
-                    graphql::Error::builder()
+                    graphql::Error::request_error_builder()
                         .message("Cannot find the operation's counts")
                         .extension_code("MISSING_OPERATION_COUNTS")
                         .build(),
@@ -137,7 +137,7 @@ where
             let mut build = |exceeded, code, message| {
                 if exceeded {
                     errors.push(
-                        graphql::Error::builder()
+                        graphql::Error::request_error_builder()
                             .message(message)
                             .extension_code(code)
                             .build(),
@@ -164,7 +164,9 @@ where
                 "MAX_ALIASES_LIMIT",
                 "Maximum aliases limit exceeded in this operation",
             );
-            let graphql_response = graphql::Response::builder().errors(errors).build();
+            let graphql_response = graphql::Response::unchecked_builder()
+                .errors(errors)
+                .build();
 
             let response = http::Response::builder()
                 .status(http::StatusCode::BAD_REQUEST)

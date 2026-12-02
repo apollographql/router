@@ -138,7 +138,7 @@ impl FormatTest {
         let api_schema = schema.api_schema();
         let query =
             Query::parse(query, None, &schema, &Default::default()).expect("could not parse query");
-        let mut response = Response::builder().data(response).build();
+        let mut response = Response::data_builder().data(response).build();
 
         query.format_response(
             &mut response,
@@ -7127,7 +7127,7 @@ fn fragment_on_interface_on_query() {
     let api_schema = schema.api_schema();
     let query =
         Query::parse(query, None, &schema, &Default::default()).expect("could not parse query");
-    let mut response = Response::builder()
+    let mut response = Response::data_builder()
         .data(json! {{
             "object": {
                 "__typename": "MyObject",
@@ -7829,7 +7829,7 @@ fn format_filtered_then_original(
     schema: &Schema,
     data: Value,
 ) -> crate::graphql::Response {
-    let mut response = crate::graphql::Response::builder().data(data).build();
+    let mut response = crate::graphql::Response::data_builder().data(data).build();
 
     query.format_response_filtered_then_original(
         &mut response,

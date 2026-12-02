@@ -129,7 +129,7 @@ pub(super) fn http_response_to_graphql_response(
                         service: service_name.to_owned(),
                         reason: error.reason,
                     };
-                    graphql::Response::builder()
+                    graphql::Response::unchecked_builder()
                         .error(error.to_graphql_error(None))
                         .build()
                 })
@@ -144,7 +144,7 @@ pub(super) fn http_response_to_graphql_response(
                     original_response = "<empty response body>".into()
                 }
                 graphql::Response::from_bytes(body).unwrap_or_else(|_error| {
-                    graphql::Response::builder()
+                    graphql::Response::unchecked_builder()
                         .error(
                             FetchError::SubrequestMalformedResponse {
                                 service: service_name.to_string(),
@@ -158,7 +158,7 @@ pub(super) fn http_response_to_graphql_response(
         }
         (content_type, body, _) => {
             // Something went wrong, compose a response with errors if they are present
-            let mut graphql_response = graphql::Response::builder().build();
+            let mut graphql_response = graphql::Response::unchecked_builder().build();
             if let Err(err) = content_type {
                 graphql_response.errors.push(err.to_graphql_error(None));
             }
@@ -226,7 +226,7 @@ mod tests {
         let body = Ok(Bytes::from_static(br#"{"data":{}}"#));
         let actual = http_response_to_graphql_response("test_service", body, &parts);
 
-        let expected = graphql::Response::builder()
+        let expected = graphql::Response::data_builder()
             .data(serde_json_bytes::json!({}))
             .build();
         assert_eq!(actual, expected);
@@ -243,7 +243,7 @@ mod tests {
         let body = Ok(Bytes::from_static(br#"{"data":{}}"#));
         let actual = http_response_to_graphql_response("test_service", body, &parts);
 
-        let expected = graphql::Response::builder()
+        let expected = graphql::Response::unchecked_builder()
             .data(serde_json_bytes::json!({}))
             .error(
                 super::FetchError::SubrequestHttpError {
@@ -275,7 +275,7 @@ mod tests {
 
         let actual = http_response_to_graphql_response("test_service", body, &parts);
 
-        let expected = graphql::Response::builder()
+        let expected = graphql::Response::data_builder()
             .data(json["data"].take())
             .build();
         assert_eq!(actual, expected);
@@ -283,7 +283,7 @@ mod tests {
 
     #[test]
     fn it_converts_http_with_graphql_errors_to_graphql() {
-        let error = graphql::Error::builder()
+        let error = graphql::Error::request_error_builder()
             .message("error was encountered for test")
             .extension_code("SOME_EXTENSION")
             .extension("service", "test_service")
@@ -306,7 +306,8 @@ mod tests {
 
         let actual = http_response_to_graphql_response("test_service", body, &parts);
 
-        let expected = graphql::Response::builder()
+        // XXX(@goto-bus-stop): we use data + a request error here, this is incorrect
+        let expected = graphql::Response::unchecked_builder()
             .data(json["data"].take())
             .error(error)
             .build();
@@ -315,7 +316,7 @@ mod tests {
 
     #[test]
     fn it_converts_error_http_with_graphql_errors_to_graphql() {
-        let error = graphql::Error::builder()
+        let error = graphql::Error::request_error_builder()
             .message("error was encountered for test")
             .extension_code("SOME_EXTENSION")
             .extension("service", "test_service")
@@ -338,7 +339,8 @@ mod tests {
 
         let actual = http_response_to_graphql_response("test_service", body, &parts);
 
-        let expected = graphql::Response::builder()
+        // XXX(@goto-bus-stop): we use data + a request error here, this is incorrect
+        let expected = graphql::Response::unchecked_builder()
             .data(json["data"].take())
             .error(
                 super::FetchError::SubrequestHttpError {

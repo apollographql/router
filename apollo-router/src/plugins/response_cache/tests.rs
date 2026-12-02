@@ -7459,7 +7459,7 @@ fn toggled_subgraph_service(
         calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let healthy_data = healthy_data.clone();
         async move {
-            let error = graphql::Error::builder()
+            let error = graphql::Error::request_error_builder()
                 .message("subgraph failure")
                 .extension_code("SUBGRAPH_FAILURE")
                 .build();
@@ -7537,7 +7537,7 @@ fn toggled_subgraph_service(
                 .status(status)
                 .header(CACHE_CONTROL, cache_control)
                 .body(
-                    graphql::Response::builder()
+                    graphql::Response::unchecked_builder()
                         .and_data(data)
                         .errors(errors)
                         .build(),

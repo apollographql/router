@@ -223,7 +223,7 @@ mod tests {
 
     /// One declared error, as it looks on arrival from a connector fetch.
     fn declared() -> graphql::Error {
-        graphql::Error::builder()
+        graphql::Error::execution_error_builder()
             .message("balance unavailable")
             .path(Path::from("account/balance"))
             .extension_code("CONNECTORS_MAPPING_ERROR")

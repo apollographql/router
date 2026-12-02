@@ -256,7 +256,7 @@ impl ServerMessage {
             }
             ServerMessage::Error { id: _, payload } => (
                 Some(
-                    graphql::Response::builder()
+                    graphql::Response::unchecked_builder()
                         .errors(payload.into())
                         .subscribed(false)
                         .build(),
@@ -315,7 +315,7 @@ where
             None => ClientMessage::ConnectionInit { payload: None },
         };
         stream.send(connection_init_msg).await.map_err(|_err| {
-            graphql::Error::builder()
+            graphql::Error::request_error_builder()
                 .message("cannot send connection init through websocket connection")
                 .extension_code("WEBSOCKET_INIT_ERROR")
                 .build()
@@ -343,13 +343,13 @@ where
         let resp = tokio::time::timeout(CONNECTION_ACK_TIMEOUT, first_non_ping_payload)
             .await
             .map_err(|_| {
-                graphql::Error::builder()
+                graphql::Error::request_error_builder()
                     .message("cannot receive connection ack from websocket connection")
                     .extension_code("WEBSOCKET_ACK_ERROR_TIMEOUT")
                     .build()
             })?;
         if !matches!(resp, Some(Ok(ServerMessage::ConnectionAck))) {
-            return Err(graphql::Error::builder()
+            return Err(graphql::Error::request_error_builder()
                 .message(format!("didn't receive the connection ack from websocket connection but instead got: {resp:?}"))
                 .extension_code("WEBSOCKET_ACK_ERROR")
                 .build());
@@ -378,7 +378,7 @@ where
                 SubscriptionStream::new(self.stream, self.id, self.protocol, heartbeat_interval)
             })
             .map_err(|_err| {
-                graphql::Error::builder()
+                graphql::Error::request_error_builder()
                     .message("cannot send to websocket connection")
                     .extension_code("WEBSOCKET_CONNECTION_ERROR")
                     .build()
@@ -466,7 +466,7 @@ where
                     Ok(ServerMessage::Error {
                         id: Some(id.to_string()),
                         payload: ServerError::Error(
-                            graphql::Error::builder()
+                            graphql::Error::request_error_builder()
                                 .message(format!("websocket connection has been closed with error code '{code}' and reason '{reason}'"))
                                 .extension_code(WEBSOCKET_CLOSE_ERROR_CODE)
                                 .build(),
@@ -481,7 +481,7 @@ where
                 Ok(ServerMessage::Error {
                     id: Some(id.to_string()),
                     payload: ServerError::Error(
-                        graphql::Error::builder()
+                        graphql::Error::request_error_builder()
                             .message("cannot read message from websocket")
                             .extension_code(WEBSOCKET_MESSAGE_ERROR_CODE)
                             .build(),
@@ -705,15 +705,11 @@ where
                     // A message we cannot deserialize. The connection itself is still readable, so
                     // this is a transient error on a live stream, not a drop — keep the stream open.
                     Poll::Ready(Some(SubscriptionEvent::TransientError(
-                        graphql::Response::builder()
-                            .error(
-                                graphql::Error::builder()
-                                    .message(format!(
-                                        "cannot deserialize websocket server message: {err:?}"
-                                    ))
-                                    .extension_code(INVALID_WEBSOCKET_SERVER_MESSAGE_FORMAT_CODE)
-                                    .build(),
-                            )
+                        graphql::Response::request_error_builder()
+                            .message(format!(
+                                "cannot deserialize websocket server message: {err:?}"
+                            ))
+                            .extension_code(INVALID_WEBSOCKET_SERVER_MESSAGE_FORMAT_CODE)
                             .build(),
                     )))
                 }
@@ -728,9 +724,9 @@ where
                     // The connection ended without a protocol-level Complete — an unexpected drop
                     // the reconnect machinery can recover from.
                     Poll::Ready(Some(SubscriptionEvent::Disconnected(
-                        graphql::Response::builder()
+                        graphql::Response::unchecked_builder()
                             .error(
-                                graphql::Error::builder()
+                                graphql::Error::request_error_builder()
                                     .message("websocket connection closed unexpectedly")
                                     .extension_code(WEBSOCKET_CLOSE_ERROR_CODE)
                                     .build(),
@@ -763,7 +759,7 @@ where
             Poll::Pending => Poll::Pending,
         }
         .map_err(|err| {
-            graphql::Error::builder()
+            graphql::Error::request_error_builder()
                 .message(format!("cannot establish websocket connection: {err}"))
                 .extension_code("WEBSOCKET_CONNECTION_ERROR")
                 .build()
@@ -774,7 +770,7 @@ where
         let mut this = self.project();
 
         Pin::new(&mut this.stream).start_send(item).map_err(|_err| {
-            graphql::Error::builder()
+            graphql::Error::request_error_builder()
                 .message("cannot send to websocket connection")
                 .extension_code("WEBSOCKET_CONNECTION_ERROR")
                 .build()
@@ -787,7 +783,7 @@ where
     ) -> Poll<Result<(), Self::Error>> {
         let mut this = self.project();
         Pin::new(&mut this.stream).poll_flush(cx).map_err(|_err| {
-            graphql::Error::builder()
+            graphql::Error::request_error_builder()
                 .message("cannot flush to websocket connection")
                 .extension_code("WEBSOCKET_CONNECTION_ERROR")
                 .build()
@@ -851,7 +847,7 @@ where
         }
 
         Pin::new(&mut this.stream).poll_close(cx).map_err(|_err| {
-            graphql::Error::builder()
+            graphql::Error::request_error_builder()
                 .message("cannot close websocket connection")
                 .extension_code("WEBSOCKET_CONNECTION_ERROR")
                 .build()
@@ -886,121 +882,151 @@ mod tests {
         port: Option<u16>,
     ) -> SocketAddr {
         let ws_handler = move |ws: WebSocketUpgrade| async move {
-            let res = ws.protocols([GRAPHQL_WS_SUBPROTOCOL]).on_upgrade(move |mut socket| async move {
-                let connection_init = socket.recv().await.unwrap().unwrap().into_text().unwrap();
-                let init_msg: ClientMessage = serde_json::from_str(&connection_init).unwrap();
-                if let ClientMessage::ConnectionInit { payload } = init_msg {
-                    assert_eq!(payload, Some(serde_json_bytes::json!({"connectionParams": {
-                        "token": "XXX"
-                    }})));
-                } else {
-                   panic!("it should be a connection init message");
-                }
+            let res =
+                ws.protocols([GRAPHQL_WS_SUBPROTOCOL])
+                    .on_upgrade(move |mut socket| async move {
+                        let connection_init =
+                            socket.recv().await.unwrap().unwrap().into_text().unwrap();
+                        let init_msg: ClientMessage =
+                            serde_json::from_str(&connection_init).unwrap();
+                        if let ClientMessage::ConnectionInit { payload } = init_msg {
+                            assert_eq!(
+                                payload,
+                                Some(serde_json_bytes::json!({"connectionParams": {
+                                    "token": "XXX"
+                                }}))
+                            );
+                        } else {
+                            panic!("it should be a connection init message");
+                        }
 
-                if send_ping {
-                    // It turns out some servers may send Pings before they even ack the connection.
-                    socket
-                        .send(AxumWsMessage::Ping(Bytes::new()))
-                        .await
-                        .unwrap();
+                        if send_ping {
+                            // It turns out some servers may send Pings before they even ack the connection.
+                            socket
+                                .send(AxumWsMessage::Ping(Bytes::new()))
+                                .await
+                                .unwrap();
 
-                    let pong_message = socket.recv().await.unwrap().unwrap();
-                    assert_eq!(pong_message, AxumWsMessage::Pong(Bytes::new()));
-                }
+                            let pong_message = socket.recv().await.unwrap().unwrap();
+                            assert_eq!(pong_message, AxumWsMessage::Pong(Bytes::new()));
+                        }
 
-                socket
-                    .send(AxumWsMessage::text(
-                        serde_json::to_string(&ServerMessage::ConnectionAck).unwrap(),
-                    ))
-                    .await
-                    .unwrap();
-                let new_message = socket.recv().await.unwrap().unwrap().into_text().unwrap();
-                let subscribe_msg: ClientMessage = serde_json::from_str(&new_message).unwrap();
-                assert!(matches!(subscribe_msg, ClientMessage::Subscribe { .. }));
-                #[allow(unused_assignments)]
-                let mut client_id = None;
-                if let ClientMessage::Subscribe { payload, id } = subscribe_msg {
-                    client_id = Some(id);
-                    assert_eq!(
-                        payload,
-                        Request::builder()
-                            .query("subscription {\n  userWasCreated {\n    username\n  }\n}")
-                            .build()
-                    );
-                } else {
-                    panic!("we should receive a subscribe message");
-                }
+                        socket
+                            .send(AxumWsMessage::text(
+                                serde_json::to_string(&ServerMessage::ConnectionAck).unwrap(),
+                            ))
+                            .await
+                            .unwrap();
+                        let new_message =
+                            socket.recv().await.unwrap().unwrap().into_text().unwrap();
+                        let subscribe_msg: ClientMessage =
+                            serde_json::from_str(&new_message).unwrap();
+                        assert!(matches!(subscribe_msg, ClientMessage::Subscribe { .. }));
+                        #[allow(unused_assignments)]
+                        let mut client_id = None;
+                        if let ClientMessage::Subscribe { payload, id } = subscribe_msg {
+                            client_id = Some(id);
+                            assert_eq!(
+                                payload,
+                                Request::builder()
+                                    .query(
+                                        "subscription {\n  userWasCreated {\n    username\n  }\n}"
+                                    )
+                                    .build()
+                            );
+                        } else {
+                            panic!("we should receive a subscribe message");
+                        }
 
-                socket
-                    .send(AxumWsMessage::text("coucou"))
-                    .await
-                    .unwrap();
+                        socket.send(AxumWsMessage::text("coucou")).await.unwrap();
 
-                if let Some(duration) = heartbeat_interval {
-                   tokio::time::pause();
-                   assert!(
-                       socket.next().now_or_never().is_none(),
-                       "It should be no pending messages"
-                   );
+                        if let Some(duration) = heartbeat_interval {
+                            tokio::time::pause();
+                            assert!(
+                                socket.next().now_or_never().is_none(),
+                                "It should be no pending messages"
+                            );
 
-                   // Use `advance` (deterministic) rather than `sleep` (which can auto-advance
-                   // further while we await network I/O below, firing extra heartbeat ticks
-                   // and racing the "no pending messages" assertion that follows).
-                   tokio::time::advance(duration).await;
+                            // Use `advance` (deterministic) rather than `sleep` (which can auto-advance
+                            // further while we await network I/O below, firing extra heartbeat ticks
+                            // and racing the "no pending messages" assertion that follows).
+                            tokio::time::advance(duration).await;
 
-                   // Resume real time BEFORE awaiting the network read of the heartbeat ping.
-                   // While paused, awaiting I/O can trigger tokio's idle auto-advance, which
-                   // would cause the client's heartbeat interval to tick again (every 60s of
-                   // virtual time) and produce additional pending messages. Once resumed, the
-                   // next interval tick is 60s of real time away, well past the test lifetime.
-                   tokio::time::resume();
+                            // Resume real time BEFORE awaiting the network read of the heartbeat ping.
+                            // While paused, awaiting I/O can trigger tokio's idle auto-advance, which
+                            // would cause the client's heartbeat interval to tick again (every 60s of
+                            // virtual time) and produce additional pending messages. Once resumed, the
+                            // next interval tick is 60s of real time away, well past the test lifetime.
+                            tokio::time::resume();
 
-                   let ping_message = socket.next().await.unwrap().unwrap();
-                   assert_eq!(ping_message, AxumWsMessage::text(
-                       serde_json::to_string(&ClientMessage::Ping { payload: None }).unwrap(),
-                   ));
+                            let ping_message = socket.next().await.unwrap().unwrap();
+                            assert_eq!(
+                                ping_message,
+                                AxumWsMessage::text(
+                                    serde_json::to_string(&ClientMessage::Ping { payload: None })
+                                        .unwrap(),
+                                )
+                            );
 
-                   assert!(
-                       socket.next().now_or_never().is_none(),
-                       "It should be no pending messages"
-                   );
-                }
+                            assert!(
+                                socket.next().now_or_never().is_none(),
+                                "It should be no pending messages"
+                            );
+                        }
 
-                socket
-                    .send(AxumWsMessage::text(
-                        serde_json::to_string(&ServerMessage::Next { id: client_id.clone().unwrap(), payload: graphql::Response::builder().data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}})).build() }).unwrap(),
-                    ))
-                    .await
-                    .unwrap();
+                        socket
+                            .send(AxumWsMessage::text(
+                                serde_json::to_string(&ServerMessage::Next {
+                                    id: client_id.clone().unwrap(),
+                                    payload: graphql::Response::data_builder()
+                                        .data(serde_json_bytes::json!({
+                                            "userWasCreated": {
+                                                "username": "ada_lovelace",
+                                            },
+                                        }))
+                                        .build(),
+                                })
+                                .unwrap(),
+                            ))
+                            .await
+                            .unwrap();
 
-                socket
-                    .send(AxumWsMessage::Ping(Bytes::new()))
-                    .await
-                    .unwrap();
+                        socket
+                            .send(AxumWsMessage::Ping(Bytes::new()))
+                            .await
+                            .unwrap();
 
-                let pong_message = socket.next().await.unwrap().unwrap();
-                assert_eq!(pong_message, AxumWsMessage::Pong(Bytes::new()));
+                        let pong_message = socket.next().await.unwrap().unwrap();
+                        assert_eq!(pong_message, AxumWsMessage::Pong(Bytes::new()));
 
-                socket
-                    .send(AxumWsMessage::Ping(Bytes::new()))
-                    .await
-                    .unwrap();
+                        socket
+                            .send(AxumWsMessage::Ping(Bytes::new()))
+                            .await
+                            .unwrap();
 
-                let pong_message = socket.next().await.unwrap().unwrap();
-                assert_eq!(pong_message, AxumWsMessage::Pong(Bytes::new()));
+                        let pong_message = socket.next().await.unwrap().unwrap();
+                        assert_eq!(pong_message, AxumWsMessage::Pong(Bytes::new()));
 
-                socket
-                    .send(AxumWsMessage::text(
-                        serde_json::to_string(&ServerMessage::Complete { id: client_id.unwrap() }).unwrap(),
-                    ))
-                    .await
-                    .unwrap();
+                        socket
+                            .send(AxumWsMessage::text(
+                                serde_json::to_string(&ServerMessage::Complete {
+                                    id: client_id.unwrap(),
+                                })
+                                .unwrap(),
+                            ))
+                            .await
+                            .unwrap();
 
-                let terminate_sub = socket.recv().await.unwrap().unwrap().into_text().unwrap();
-                let terminate_msg: ClientMessage = serde_json::from_str(&terminate_sub).unwrap();
-                assert!(matches!(terminate_msg, ClientMessage::OldConnectionTerminate));
-                socket.close().await.unwrap();
-            });
+                        let terminate_sub =
+                            socket.recv().await.unwrap().unwrap().into_text().unwrap();
+                        let terminate_msg: ClientMessage =
+                            serde_json::from_str(&terminate_sub).unwrap();
+                        assert!(matches!(
+                            terminate_msg,
+                            ClientMessage::OldConnectionTerminate
+                        ));
+                        socket.close().await.unwrap();
+                    });
 
             Ok::<_, Infallible>(res)
         };
@@ -1021,77 +1047,91 @@ mod tests {
         port: Option<u16>,
     ) -> SocketAddr {
         let ws_handler = move |ws: WebSocketUpgrade| async move {
-            let res = ws.protocols([SUBSCRIPTIONS_TRANSPORT_WS_SUBPROTOCOL]).on_upgrade(move |mut socket| async move {
-                let init_connection = socket.recv().await.unwrap().unwrap().into_text().unwrap();
-                let init_msg: ClientMessage = serde_json::from_str(&init_connection).unwrap();
-                assert!(matches!(init_msg, ClientMessage::ConnectionInit { .. }));
+            let res = ws
+                .protocols([SUBSCRIPTIONS_TRANSPORT_WS_SUBPROTOCOL])
+                .on_upgrade(move |mut socket| async move {
+                    let init_connection =
+                        socket.recv().await.unwrap().unwrap().into_text().unwrap();
+                    let init_msg: ClientMessage = serde_json::from_str(&init_connection).unwrap();
+                    assert!(matches!(init_msg, ClientMessage::ConnectionInit { .. }));
 
-                if send_ping {
-                    // It turns out some servers may send Pings before they even ack the connection.
+                    if send_ping {
+                        // It turns out some servers may send Pings before they even ack the connection.
+                        socket
+                            .send(AxumWsMessage::Ping(Bytes::new()))
+                            .await
+                            .unwrap();
+                        let pong_message = socket.recv().await.unwrap().unwrap();
+                        assert_eq!(pong_message, AxumWsMessage::Pong(Bytes::new()));
+                    }
                     socket
-                        .send(AxumWsMessage::Ping(Bytes::new()))
+                        .send(AxumWsMessage::text(
+                            serde_json::to_string(&ServerMessage::ConnectionAck).unwrap(),
+                        ))
                         .await
                         .unwrap();
-                    let pong_message = socket.recv().await.unwrap().unwrap();
-                    assert_eq!(pong_message, AxumWsMessage::Pong(Bytes::new()));
-                }
-                socket
-                    .send(AxumWsMessage::text(
-                        serde_json::to_string(&ServerMessage::ConnectionAck).unwrap(),
-                    ))
-                    .await
-                    .unwrap();
-                socket
-                    .send(AxumWsMessage::text(
-                        serde_json::to_string(&ServerMessage::KeepAlive).unwrap(),
-                    ))
-                    .await
-                    .unwrap();
-                let new_message = socket.recv().await.unwrap().unwrap().into_text().unwrap();
-                let subscribe_msg: ClientMessage = serde_json::from_str(&new_message).unwrap();
-                assert!(matches!(subscribe_msg, ClientMessage::OldStart { .. }));
-                #[allow(unused_assignments)]
-                let mut client_id = None;
-                if let ClientMessage::OldStart { payload, id } = subscribe_msg {
-                    client_id = Some(id);
-                    assert_eq!(
-                        payload,
-                        Request::builder()
-                            .query("subscription {\n  userWasCreated {\n    username\n  }\n}")
-                            .build()
-                    );
-                } else {
-                    panic!("we should receive a subscribe message");
-                }
+                    socket
+                        .send(AxumWsMessage::text(
+                            serde_json::to_string(&ServerMessage::KeepAlive).unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                    let new_message = socket.recv().await.unwrap().unwrap().into_text().unwrap();
+                    let subscribe_msg: ClientMessage = serde_json::from_str(&new_message).unwrap();
+                    assert!(matches!(subscribe_msg, ClientMessage::OldStart { .. }));
+                    #[allow(unused_assignments)]
+                    let mut client_id = None;
+                    if let ClientMessage::OldStart { payload, id } = subscribe_msg {
+                        client_id = Some(id);
+                        assert_eq!(
+                            payload,
+                            Request::builder()
+                                .query("subscription {\n  userWasCreated {\n    username\n  }\n}")
+                                .build()
+                        );
+                    } else {
+                        panic!("we should receive a subscribe message");
+                    }
 
-                socket
-                    .send(AxumWsMessage::text("coucou"))
-                    .await
-                    .unwrap();
+                    socket.send(AxumWsMessage::text("coucou")).await.unwrap();
 
-                socket
-                    .send(AxumWsMessage::text(
-                        serde_json::to_string(&ServerMessage::Next { id: client_id.clone().unwrap(), payload: graphql::Response::builder().data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}})).build() }).unwrap(),
-                    ))
-                    .await
-                    .unwrap();
-                socket
-                    .send(AxumWsMessage::text(
-                        serde_json::to_string(&ServerMessage::KeepAlive).unwrap(),
-                    ))
-                    .await
-                    .unwrap();
+                    socket
+                        .send(AxumWsMessage::text(
+                            serde_json::to_string(&ServerMessage::Next {
+                                id: client_id.clone().unwrap(),
+                                payload: graphql::Response::data_builder()
+                                    .data(serde_json_bytes::json!({
+                                        "userWasCreated": {
+                                            "username": "ada_lovelace",
+                                        },
+                                    }))
+                                    .build(),
+                            })
+                            .unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                    socket
+                        .send(AxumWsMessage::text(
+                            serde_json::to_string(&ServerMessage::KeepAlive).unwrap(),
+                        ))
+                        .await
+                        .unwrap();
 
-                let stop_sub = socket.recv().await.unwrap().unwrap().into_text().unwrap();
-                let stop_msg: ClientMessage = serde_json::from_str(&stop_sub).unwrap();
-                assert!(matches!(stop_msg, ClientMessage::OldStop { .. }));
+                    let stop_sub = socket.recv().await.unwrap().unwrap().into_text().unwrap();
+                    let stop_msg: ClientMessage = serde_json::from_str(&stop_sub).unwrap();
+                    assert!(matches!(stop_msg, ClientMessage::OldStop { .. }));
 
-                let terminate_sub = socket.recv().await.unwrap().unwrap().into_text().unwrap();
-                let terminate_msg: ClientMessage = serde_json::from_str(&terminate_sub).unwrap();
-                assert!(matches!(terminate_msg, ClientMessage::OldConnectionTerminate));
+                    let terminate_sub = socket.recv().await.unwrap().unwrap().into_text().unwrap();
+                    let terminate_msg: ClientMessage =
+                        serde_json::from_str(&terminate_sub).unwrap();
+                    assert!(matches!(
+                        terminate_msg,
+                        ClientMessage::OldConnectionTerminate
+                    ));
 
-                socket.close().await.unwrap();
-            });
+                    socket.close().await.unwrap();
+                });
 
             Ok::<_, Infallible>(res)
         };
@@ -1161,17 +1201,13 @@ mod tests {
                 .unwrap();
 
             // The connection ack is not counted as a subscription event.
-
             let next_payload = response_of(gql_read_stream.next().await.unwrap());
-            assert_response_eq_ignoring_error_id!(next_payload, graphql::Response::builder()
-                .error(
-                    graphql::Error::builder()
-                        .message(
-                            "cannot deserialize websocket server message: Error(\"expected value\", line: 1, column: 1)".to_string())
-                        .extension_code("INVALID_WEBSOCKET_SERVER_MESSAGE_FORMAT")
-                        .build(),
-                )
-                .build()
+            assert_response_eq_ignoring_error_id!(
+                next_payload,
+                graphql::Response::request_error_builder()
+                    .message(r#"cannot deserialize websocket server message: Error("expected value", line: 1, column: 1)"#.to_string())
+                    .extension_code("INVALID_WEBSOCKET_SERVER_MESSAGE_FORMAT")
+                    .build()
             );
             // Counts 1 for the invalid message
             assert_counter!(
@@ -1183,7 +1219,7 @@ mod tests {
             let next_payload = response_of(gql_read_stream.next().await.unwrap());
             assert_eq!(
                 next_payload,
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .subscribed(true)
                     .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                     .build()
@@ -1316,17 +1352,13 @@ mod tests {
                 .unwrap();
 
             // The connection ack is not counted as a subscription event.
-
             let next_payload = response_of(gql_read_stream.next().await.unwrap());
-            assert_response_eq_ignoring_error_id!(next_payload, graphql::Response::builder()
-                .error(
-                    graphql::Error::builder()
-                        .message(
-                            "cannot deserialize websocket server message: Error(\"expected value\", line: 1, column: 1)".to_string())
-                        .extension_code("INVALID_WEBSOCKET_SERVER_MESSAGE_FORMAT")
-                        .build(),
-                )
-                .build()
+            assert_response_eq_ignoring_error_id!(
+                next_payload,
+                graphql::Response::request_error_builder()
+                    .message(r#"cannot deserialize websocket server message: Error("expected value", line: 1, column: 1)"#.to_string())
+                    .extension_code("INVALID_WEBSOCKET_SERVER_MESSAGE_FORMAT")
+                    .build()
             );
             // Counts 2 for the keepalive and invalid message
             assert_counter!(
@@ -1338,7 +1370,7 @@ mod tests {
             let next_payload = response_of(gql_read_stream.next().await.unwrap());
             assert_eq!(
                 next_payload,
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .subscribed(true)
                     .data(serde_json_bytes::json!({"userWasCreated": {"username": "ada_lovelace"}}))
                     .build()
@@ -1446,10 +1478,10 @@ mod tests {
     }
 
     fn transport_error_response(code: &str) -> graphql::Response {
-        graphql::Response::builder()
+        graphql::Response::unchecked_builder()
             .subscribed(false)
             .error(
-                graphql::Error::builder()
+                graphql::Error::request_error_builder()
                     .message("transport error")
                     .extension_code(code)
                     .build(),
@@ -1482,9 +1514,9 @@ mod tests {
         // The deserialize error is built without `subscribed(false)`, so `subscribed` is None.
         // It must still be recognized so it is suppressed during a reconnect window rather than
         // tearing down HTTP-multipart clients (where `subscribed.unwrap_or(false)` is false).
-        let parse = graphql::Response::builder()
+        let parse = graphql::Response::unchecked_builder()
             .error(
-                graphql::Error::builder()
+                graphql::Error::request_error_builder()
                     .message("cannot deserialize")
                     .extension_code(INVALID_WEBSOCKET_SERVER_MESSAGE_FORMAT_CODE)
                     .build(),
@@ -1496,7 +1528,9 @@ mod tests {
 
     #[test]
     fn transient_transport_error_ignores_data_and_application_errors() {
-        let data = graphql::Response::builder().subscribed(true).build();
+        let data = graphql::Response::unchecked_builder()
+            .subscribed(true)
+            .build();
         assert!(!is_transient_transport_error(&data));
 
         // A genuine subgraph application error (different code) is not a transport error.

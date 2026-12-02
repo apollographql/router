@@ -71,6 +71,7 @@ mod tests {
 
     use super::super::*;
     use crate::assert_response_eq_ignoring_error_id;
+    use crate::graphql;
     use crate::graphql::Response;
     use crate::json_ext::Object;
     use crate::json_ext::Value;
@@ -1621,7 +1622,7 @@ mod tests {
         let supergraph_driver = tokio::spawn(async move {
             let (req, responder) = handle_supergraph.next_request().await.unwrap();
             responder.send_response(supergraph::Response::new_from_graphql_response(
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .data(Value::Null)
                     .subscribed(true)
                     .build(),
@@ -1695,7 +1696,7 @@ mod tests {
         let supergraph_driver = tokio::spawn(async move {
             let (req, responder) = handle_supergraph.next_request().await.unwrap();
             responder.send_response(supergraph::Response::new_from_graphql_response(
-                graphql::Response::builder()
+                graphql::Response::unchecked_builder()
                     .data(Value::Null)
                     .subscribed(true)
                     .build(),
@@ -3393,7 +3394,7 @@ mod tests {
 
     #[test]
     fn test_handle_graphql_response_validation_enabled() {
-        let original = graphql::Response::builder()
+        let original = graphql::Response::data_builder()
             .data(json!({"test": "original"}))
             .build();
 
@@ -3427,7 +3428,7 @@ mod tests {
 
     #[test]
     fn test_handle_graphql_response_validation_disabled() {
-        let original = graphql::Response::builder()
+        let original = graphql::Response::data_builder()
             .data(json!({"test": "original"}))
             .build();
 
@@ -3465,7 +3466,7 @@ mod tests {
 
     #[test]
     fn test_handle_graphql_response_validation_disabled_empty_response() {
-        let original = graphql::Response::builder()
+        let original = graphql::Response::data_builder()
             .data(json!({"test": "original"}))
             .build();
 
@@ -3488,7 +3489,7 @@ mod tests {
 
     #[test]
     fn test_handle_graphql_response_validation_enabled_empty_response() {
-        let original = graphql::Response::builder()
+        let original = graphql::Response::data_builder()
             .data(json!({"test": "original"}))
             .build();
 
@@ -4157,12 +4158,13 @@ mod tests {
             tower_test::mock::pair::<subgraph::Request, subgraph::Response>();
         let subgraph_driver = tokio::spawn(async move {
             let (req, responder) = handle_subgraph.next_request().await.unwrap();
-            use crate::graphql::Error;
+            // XXX(@goto-bus-stop): we use a response with partial data + a request error here,
+            // which is not valid by graphql spec
             responder.send_response(
                 subgraph::Response::builder()
                     .data(json!({ "test": 1234_u32 }))
                     .error(
-                        Error::builder()
+                        graphql::Error::request_error_builder()
                             .message("test error")
                             .extension_code("TEST_ERROR")
                             .build(),
@@ -4255,11 +4257,13 @@ mod tests {
         let subgraph_driver = tokio::spawn(async move {
             let (req, responder) = handle_subgraph.next_request().await.unwrap();
             use crate::graphql::Error;
+            // XXX(@goto-bus-stop): we use a response with partial data + a request error here,
+            // which is not valid by graphql spec
             responder.send_response(
                 subgraph::Response::builder()
                     .data(json!({ "test": 1234_u32 }))
                     .error(
-                        Error::builder()
+                        Error::request_error_builder()
                             .message("test error")
                             .extension_code("TEST_ERROR")
                             .build(),
@@ -4627,25 +4631,20 @@ mod tests {
 
     // Helper functions for readable tests
     fn valid_response() -> crate::graphql::Response {
-        crate::graphql::Response::builder()
+        crate::graphql::Response::data_builder()
             .data(json!({"field": "value"}))
             .build()
     }
 
-    fn valid_response_with_errors() -> crate::graphql::Response {
-        use crate::graphql::Error;
-        crate::graphql::Response::builder()
-            .errors(vec![
-                Error::builder()
-                    .message("error")
-                    .extension_code("TEST")
-                    .build(),
-            ])
+    fn valid_response_with_request_error() -> crate::graphql::Response {
+        graphql::Response::request_error_builder()
+            .message("error")
+            .extension_code("TEST")
             .build()
     }
 
     fn invalid_response() -> crate::graphql::Response {
-        crate::graphql::Response::builder().build() // No data, no errors
+        crate::graphql::Response::unchecked_builder().build() // No data, no errors
     }
 
     fn valid_copro_body() -> Value {
@@ -4660,7 +4659,7 @@ mod tests {
     fn test_minimal_graphql_validation() {
         assert!(is_graphql_response_minimally_valid(&valid_response()));
         assert!(is_graphql_response_minimally_valid(
-            &valid_response_with_errors()
+            &valid_response_with_request_error()
         ));
         assert!(!is_graphql_response_minimally_valid(&invalid_response()));
     }
@@ -4743,10 +4742,14 @@ mod tests {
         assert!(body.get("data").is_some());
 
         // Test selective: only errors
-        let response_with_errors = graphql::Response::builder()
+        // XXX(@goto-bus-stop): we use a response with data + a request error here, which is not
+        // valid by graphql spec
+        let response_with_errors = graphql::Response::unchecked_builder()
             .data(serde_json_bytes::json!({"test": "data"}))
             .errors(vec![
-                graphql::Error::builder().message("test error").build(),
+                graphql::Error::request_error_builder()
+                    .message("test error")
+                    .build(),
             ])
             .extensions(serde_json_bytes::Map::from_iter([(
                 "ext_key".into(),
@@ -4824,7 +4827,7 @@ mod tests {
         // This ensures coprocessors receive a consistent structure
 
         // Response with data but no errors or extensions
-        let response_data_only = graphql::Response::builder()
+        let response_data_only = graphql::Response::data_builder()
             .data(serde_json_bytes::json!({"test": "data"}))
             .build();
 
@@ -4872,10 +4875,8 @@ mod tests {
         );
 
         // When data is configured but is None, should send data: null
-        let response_no_data = graphql::Response::builder()
-            .errors(vec![
-                graphql::Error::builder().message("test error").build(),
-            ])
+        let response_no_data = graphql::Response::request_error_builder()
+            .message("test error")
             .build();
 
         let result = filter_graphql_response_body(
@@ -4888,6 +4889,8 @@ mod tests {
         );
         assert!(result.is_some());
         let body = result.unwrap();
+        // XXX(@goto-bus-stop): this is not really up to graphql spec: if there are request errors,
+        // data is required to be *absent* rather than null
         assert!(
             body.get("data").is_some(),
             "data field should be included even when null"
@@ -4996,9 +4999,15 @@ mod tests {
         use crate::plugins::coprocessor::BodyFieldsConf;
 
         // Original response with data, errors, and extensions
-        let original = graphql::Response::builder()
+        // XXX(@goto-bus-stop): we use a response with data + a request error here, which is not
+        // valid by graphql spec
+        let original = graphql::Response::unchecked_builder()
             .data(json!({"original": "data"}))
-            .error(Error::builder().message("original error").build())
+            .error(
+                graphql::Error::request_error_builder()
+                    .message("original error")
+                    .build(),
+            )
             .extension("original_ext", json!("original_value"))
             .build();
 
@@ -5904,13 +5913,15 @@ mod tests {
 
                 let graphql_chunks = vec![
                     // Chunk 1: successful response — condition will not fire
-                    Response::builder()
+                    Response::unchecked_builder()
                         .data(serde_json_bytes::json!({"hello": "world"}))
                         .build(),
                     // Chunk 2: response with errors — condition will fire
-                    Response::builder()
+                    Response::unchecked_builder()
                         .errors(vec![
-                            GraphQLError::builder().message("deferred error").build(),
+                            GraphQLError::request_error_builder()
+                                .message("deferred error")
+                                .build(),
                         ])
                         .build(),
                 ];

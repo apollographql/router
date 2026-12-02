@@ -77,7 +77,7 @@ where
             None => {
                 // Only a misbuilt pipeline gets here; fail the request rather than panic.
                 let errors = vec![
-                    Error::builder()
+                    Error::request_error_builder()
                         .message("Cannot find executable document".to_string())
                         .extension_code("MISSING_EXECUTABLE_DOCUMENT")
                         .build(),

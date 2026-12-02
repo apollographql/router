@@ -142,11 +142,11 @@ pub struct SubscriptionTaskParams {
 }
 
 fn subscription_fatal_error(message: impl Into<String>, extension_code: &str) -> Response {
-    Response::builder()
+    Response::unchecked_builder()
         .subscribed(false)
         .extension(SUBSCRIPTION_ERROR_EXTENSION_KEY, true)
         .error(
-            graphql::Error::builder()
+            graphql::Error::request_error_builder()
                 .message(message)
                 .extension_code(extension_code)
                 .build(),
@@ -495,10 +495,11 @@ mod tests {
                 .body(graphql::Request::builder().build())
                 .unwrap();
 
-            let events: BoxGqlStream = Box::pin(
-                futures::stream::iter(1u64..)
-                    .map(|n| graphql::Response::builder().data(json!({ "n": n })).build()),
-            );
+            let events: BoxGqlStream = Box::pin(futures::stream::iter(1u64..).map(|n| {
+                graphql::Response::data_builder()
+                    .data(json!({ "n": n }))
+                    .build()
+            }));
             let (stream_tx, stream_rx) = mpsc::channel(1);
             stream_tx.try_send(events).unwrap();
 

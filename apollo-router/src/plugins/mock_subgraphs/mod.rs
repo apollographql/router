@@ -154,18 +154,14 @@ impl PluginPrivate for MockSubgraphsPlugin {
                         request.subgraph_request.body(),
                     )
                     .unwrap_or_else(|e| {
-                        graphql::Response::builder()
+                        graphql::Response::unchecked_builder()
                             .errors(e.into_iter().map(Into::into).collect())
                             .build()
                     })
                 } else {
-                    graphql::Response::builder()
-                        .error(
-                            graphql::Error::builder()
-                                .message("subgraph mock not configured")
-                                .extension_code("SUBGRAPH_MOCK_NOT_CONFIGURED")
-                                .build(),
-                        )
+                    graphql::Response::request_error_builder()
+                        .message("subgraph mock not configured")
+                        .extension_code("SUBGRAPH_MOCK_NOT_CONFIGURED")
                         .build()
                 };
                 let response = response.body(body).unwrap();
@@ -224,11 +220,12 @@ fn subgraph_call(
         .raw_variable_values(&request.variables)
         .execute_sync(&initial_value);
     match result {
-        Ok(response) => Ok(graphql::Response::builder()
-            .data(Some(JsonValue::from(response.data)))
+        Ok(response) => Ok(graphql::Response::execution_builder()
+            .data(JsonValue::from(response.data))
             .errors(response.errors.into_iter().map(Into::into).collect())
             .extensions(response_extensions.into_inner())
-            .build()),
+            .build()
+            .expect("errors are execution errors")),
         Err(request_error) => Err(vec![request_error.to_graphql_error(&doc.sources)]),
     }
 }

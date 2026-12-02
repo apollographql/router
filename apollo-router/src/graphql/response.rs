@@ -8,9 +8,11 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json_bytes::ByteString;
 use serde_json_bytes::Map;
+use tower::BoxError;
 
 use crate::error::Error;
 use crate::graphql::IntoGraphQLErrors;
+use crate::graphql::Location;
 use crate::json_ext::Object;
 use crate::json_ext::Path;
 use crate::json_ext::Value;
@@ -64,9 +66,99 @@ pub struct Response {
 
 #[buildstructor::buildstructor]
 impl Response {
-    /// Constructor
+    /// Returns a builder that builds a GraphQL [Request Error Result] response with a single
+    /// [Request Error].
+    ///
+    /// This produces a GraphQL response of the shape:
+    /// ```json
+    /// {
+    ///   "errors": [{
+    ///     "message": "",
+    ///     "extensions": { "code": "" }
+    ///   }]
+    /// }
+    /// ```
+    ///
+    /// ## Builder methods
+    /// - `.message(impl Into<`[`String`]`>` - Required: a human-readable error description
+    /// - `.extension_code(impl Into<`[`String`]`>` - Recommended: a machine-readable error code
+    /// - `.location(impl Into<`[`Location`]`>` - Optional: location in GraphQL source text that
+    ///   caused the error
+    /// - `.extension(impl Into<`[`ByteString`]`>, impl Into<`[`Value`]`>)` - Optional: add a field
+    ///   to the error's extensions object.
+    ///
+    /// [Request Error Result]: https://spec.graphql.org/September2025/#sec-Request-Error-Result
+    /// [Request Error]: https://spec.graphql.org/September2025/#sec-Errors.Request-Errors
     #[builder(visibility = "pub")]
-    fn new(
+    fn request_error_new(
+        message: String,
+        extension_code: Option<String>,
+        locations: Vec<Location>,
+        extensions: Map<ByteString, Value>,
+    ) -> Self {
+        let error = Error::request_error_builder()
+            .message(message)
+            .locations(locations)
+            .extensions(extensions)
+            .and_extension_code(extension_code)
+            .build();
+
+        Self::unchecked_builder().error(error).build()
+    }
+
+    /// Returns a builder that builds a GraphQL [Execution Result] response with data and optional extensions.
+    ///
+    /// Data can be null but must be present.
+    ///
+    /// GraphQL Errors are not supported by this builder.
+    ///
+    /// [Execution Result]: https://spec.graphql.org/September2025/#sec-Execution-Result
+    #[builder(visibility = "pub")]
+    fn data_new(data: Value, extensions: Map<ByteString, Value>) -> Self {
+        Self::unchecked_builder()
+            .data(data)
+            .extensions(extensions)
+            .build()
+    }
+
+    /// Returns a builder that builds a GraphQL [Execution Result] response.
+    /// An Execution Result contains (partial) data and optional [Execution Error]s. Data can be null but must be present.
+    ///
+    /// ## Errors
+    /// This builder returns an error if any of the `.error()` or `.errors()` calls
+    /// contain [Request Error]s. A GraphQL response with data must only contain [Execution Error]s.
+    ///
+    /// [Execution Result]: https://spec.graphql.org/September2025/#sec-Execution-Result
+    /// [Request Error]: https://spec.graphql.org/September2025/#sec-Errors.Request-Errors
+    /// [Execution Error]: https://spec.graphql.org/September2025/#sec-Errors.Execution-Errors
+    #[builder(visibility = "pub")]
+    fn execution_new(
+        data: Value,
+        errors: Vec<Error>,
+        extensions: Map<ByteString, Value>,
+    ) -> Result<Self, BoxError> {
+        if errors.iter().any(|error| !error.is_execution_error()) {
+            return Err("Response::execution_builder() received a request error, but only execution errors are allowed".into());
+        }
+
+        Ok(Self::unchecked_builder()
+            .data(data)
+            .errors(errors)
+            .extensions(extensions)
+            .build())
+    }
+
+    /// Returns a builder for GraphQL responses.
+    ///
+    /// This builder does not check its inputs and allows building spec-invalid GraphQL responses.
+    /// Where available, prefer using one of the other builders:
+    /// - [Self::execution_builder]
+    /// - [Self::request_error_builder]
+    /// - [Self::data_builder]
+    ///
+    /// Some other use cases do not yet have a safe builder path.
+    #[builder(visibility = "pub")]
+    fn unchecked_new(
         label: Option<String>,
         data: Option<Value>,
         path: Option<Path>,
@@ -199,8 +291,10 @@ impl Response {
     }
 }
 
-/// A graphql incremental response.
-/// Used with `@defer`
+/// A GraphQL incremental response for `@defer` or `@stream`.
+///
+/// This is based on a spec draft:
+/// <https://github.com/robrichard/graphql-spec/blob/c630301560d9819d33255d3ba00f548e8abbcdc6/spec/Section%207%20--%20Response.md#incremental>
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -228,27 +322,38 @@ pub struct IncrementalResponse {
 
 #[buildstructor::buildstructor]
 impl IncrementalResponse {
-    /// Constructor
-    #[builder(visibility = "pub")]
-    fn new(
+    /// Returns a builder for a [Defer Payload], following the 2022-08-24 state of the spec draft.
+    ///
+    /// > A defer payload is a map that may appear as an item in the `incremental` entry of a response.
+    /// > A defer payload is the result of an associated `@defer` directive in the operation.
+    /// > A defer payload must contain `data` and `path` entries and may contain `label`, `errors`, and `extensions` entries.
+    ///
+    /// ## Errors
+    /// This builder returns an error if any of the `.error()` or `.errors()` calls
+    /// contain [Request Error]s. A defer payload must only contain [Execution Error]s.
+    ///
+    /// [Defer Payload]: https://github.com/robrichard/graphql-spec/blob/c630301560d9819d33255d3ba00f548e8abbcdc6/spec/Section%207%20--%20Response.md#defer-payload
+    /// [Request Error]: https://spec.graphql.org/September2025/#sec-Errors.Request-Errors
+    /// [Execution Error]: https://spec.graphql.org/September2025/#sec-Errors.Execution-Errors
+    #[builder(visibility = "pub(crate)")]
+    fn defer_payload_new(
         label: Option<String>,
         data: Option<Value>,
         path: Option<Path>,
         errors: Vec<Error>,
         extensions: Map<ByteString, Value>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, BoxError> {
+        if errors.iter().any(|error| !error.is_execution_error()) {
+            return Err("IncrementalResponse::defer_payload_builder() received a request error, but only execution errors are allowed".into());
+        }
+
+        Ok(Self {
             label,
             data,
             path,
             errors,
             extensions,
-        }
-    }
-
-    /// append_errors default the errors `path` with the one provided.
-    pub fn append_errors(&mut self, errors: &mut Vec<Error>) {
-        self.errors.append(errors)
+        })
     }
 }
 
@@ -312,30 +417,30 @@ mod tests {
         let uuid1 = Uuid::new_v4();
         let uuid2 = Uuid::new_v4();
         let expected_errors = vec![
-            Error::builder()
+            Error::unchecked_builder()
                 .message("Something terrible happened!")
                 .path(Path::from("here"))
                 .apollo_id(uuid1)
                 .build(),
-            Error::builder()
+            Error::unchecked_builder()
                 .message("I mean for real")
                 .apollo_id(uuid2)
                 .build(),
         ];
 
         let mut errors_to_append = vec![
-            Error::builder()
+            Error::unchecked_builder()
                 .message("Something terrible happened!")
                 .path(Path::from("here"))
                 .apollo_id(uuid1)
                 .build(),
-            Error::builder()
+            Error::unchecked_builder()
                 .message("I mean for real")
                 .apollo_id(uuid2)
                 .build(),
         ];
 
-        let mut response = Response::builder().build();
+        let mut response = Response::unchecked_builder().build();
         response.append_errors(&mut errors_to_append);
         assert_eq!(response.errors, expected_errors);
     }
@@ -384,7 +489,7 @@ mod tests {
         let response = result.unwrap();
         assert_response_eq_ignoring_error_id!(
             response,
-            Response::builder()
+            Response::execution_builder()
                 .data(json!({
                   "hero": {
                     "name": "R2-D2",
@@ -405,7 +510,7 @@ mod tests {
                   }
                 }))
                 .errors(vec![
-                    Error::builder()
+                    Error::execution_error_builder()
                         .message("Name for character with ID 1002 could not be fetched.")
                         .locations(vec!(Location { line: 6, column: 7 }))
                         .path(Path::from("hero/heroFriends/1/name"))
@@ -426,6 +531,7 @@ mod tests {
                     .unwrap()
                 )
                 .build()
+                .expect("errors are all execution errors")
         );
     }
 
@@ -476,7 +582,7 @@ mod tests {
         let response = result.unwrap();
         assert_response_eq_ignoring_error_id!(
             response,
-            Response::builder()
+            Response::unchecked_builder()
                 .label("part".to_owned())
                 .data(json!({
                   "hero": {
@@ -499,7 +605,7 @@ mod tests {
                 }))
                 .path(Path::from("hero/heroFriends/1/name"))
                 .errors(vec![
-                    Error::builder()
+                    Error::execution_error_builder()
                         .message("Name for character with ID 1002 could not be fetched.")
                         .locations(vec!(Location { line: 6, column: 7 }))
                         .path(Path::from("hero/heroFriends/1/name"))
@@ -540,7 +646,7 @@ mod tests {
         let response = Response::from_bytes("{\"data\":null}".into()).unwrap();
         assert_eq!(
             response,
-            Response::builder().data(Some(Value::Null)).build(),
+            Response::data_builder().data(Some(Value::Null)).build(),
         );
     }
 

@@ -210,7 +210,7 @@ impl Response {
         }
         context.insert_json_value(CHUNK_CONTAINS_GRAPHQL_ERROR, Value::Bool(has_errors));
         // Build a response
-        let b = graphql::Response::builder()
+        let b = graphql::Response::unchecked_builder()
             .and_label(label)
             .and_path(path)
             .errors(errors)
@@ -337,7 +337,7 @@ impl Response {
         }
         context.insert_json_value(CHUNK_CONTAINS_GRAPHQL_ERROR, Value::Bool(has_errors));
         // Build a response
-        let b = graphql::Response::builder()
+        let b = graphql::Response::unchecked_builder()
             .and_label(label)
             .and_path(path)
             .errors(errors)
@@ -548,7 +548,7 @@ mod test {
             .clone();
         assert_eq!(
             response.next_response().await.unwrap(),
-            graphql::Response::builder()
+            graphql::Response::data_builder()
                 .extensions(extensions)
                 .data(json!({}))
                 .build()

@@ -603,13 +603,9 @@ where
             Ok(response) => response,
             Err(e) => {
                 tracing::error!("coprocessor error handling deferred execution response: {e}");
-                graphql::Response::builder()
-                    .error(
-                        Error::builder()
-                            .message("Internal error handling deferred response")
-                            .extension_code("INTERNAL_ERROR")
-                            .build(),
-                    )
+                graphql::Response::request_error_builder()
+                    .message("Internal error handling deferred response")
+                    .extension_code("INTERNAL_ERROR")
                     .build()
             }
         });
@@ -1026,19 +1022,19 @@ mod tests {
             responder.send_response(
                 execution::Response::fake_stream_builder()
                     .response(
-                        graphql::Response::builder()
+                        graphql::Response::unchecked_builder()
                             .data(json!({ "test": 1 }))
                             .has_next(true)
                             .build(),
                     )
                     .response(
-                        graphql::Response::builder()
+                        graphql::Response::unchecked_builder()
                             .data(json!({ "test": 2 }))
                             .has_next(true)
                             .build(),
                     )
                     .response(
-                        graphql::Response::builder()
+                        graphql::Response::unchecked_builder()
                             .data(json!({ "test": 3 }))
                             .has_next(false)
                             .build(),
@@ -1141,13 +1137,13 @@ mod tests {
                 responder.send_response(
                     execution::Response::fake_stream_builder()
                         .response(
-                            graphql::Response::builder()
+                            graphql::Response::unchecked_builder()
                                 .data(json!({ "test": 1 }))
                                 .has_next(true)
                                 .build(),
                         )
                         .response(
-                            graphql::Response::builder()
+                            graphql::Response::unchecked_builder()
                                 .data(json!({ "test": 2 }))
                                 .has_next(false)
                                 .build(),

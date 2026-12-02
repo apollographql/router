@@ -350,7 +350,7 @@ fn insert_entity_at_paths(value: &mut Value, paths: &[Path], entity: Value) {
 }
 
 fn remap_entity_error(error: &Error, values_path: &Path, entity_error_path: &Path) -> Error {
-    let mut new_error = Error::builder()
+    let mut new_error = Error::unchecked_builder()
         .locations(error.locations.clone())
         // Append to the entity's path the error's path without `_entities` (or aliased
         // `_entities_<context>`) and the entity index.
@@ -685,7 +685,7 @@ impl FetchNode {
                         })
                         .unwrap_or_else(|| current_dir.clone());
 
-                    let mut new_error = Error::builder()
+                    let mut new_error = Error::unchecked_builder()
                         .locations(error.locations.clone())
                         .path(path)
                         .message(error.message.clone())
@@ -862,8 +862,13 @@ mod tests {
 
     fn make_error(path: Option<Path>) -> graphql::Error {
         match path {
-            Some(p) => graphql::Error::builder().message("err").path(p).build(),
-            None => graphql::Error::builder().message("err").build(),
+            Some(p) => graphql::Error::execution_error_builder()
+                .message("err")
+                .path(p)
+                .build(),
+            None => graphql::Error::request_error_builder()
+                .message("err")
+                .build(),
         }
     }
 
@@ -946,7 +951,7 @@ mod tests {
         let schema = test_schema();
         let node = make_fetch_node(vec![]);
         let current_dir = Path(dir_elements);
-        let response = graphql::Response::builder()
+        let response = graphql::Response::unchecked_builder()
             .error(make_error(error_path))
             .build();
 
@@ -962,20 +967,26 @@ mod tests {
         let schema = test_schema();
         let node = make_fetch_node(vec![]);
         let current_dir = Path(vec![key("root")]);
-        let response = graphql::Response::builder()
+        // XXX(@goto-bus-stop): we have a mix of execution errors and request errors here, is
+        // that correct?
+        let response = graphql::Response::unchecked_builder()
             .error(
-                graphql::Error::builder()
+                graphql::Error::execution_error_builder()
                     .message("error 1")
                     .path(Path(vec![key("a")]))
                     .build(),
             )
             .error(
-                graphql::Error::builder()
+                graphql::Error::execution_error_builder()
                     .message("error 2")
                     .path(Path(vec![key("b")]))
                     .build(),
             )
-            .error(graphql::Error::builder().message("error 3").build())
+            .error(
+                graphql::Error::unchecked_builder()
+                    .message("error 3")
+                    .build(),
+            )
             .build();
 
         let (_, errors) =
@@ -998,15 +1009,17 @@ mod tests {
         let schema = test_schema();
         let node = make_fetch_node(vec![]);
         let current_dir = Path(vec![key("root")]);
-        let response = graphql::Response::builder()
+        let response = graphql::Response::execution_builder()
+            .data(json!(null))
             .error(
-                graphql::Error::builder()
+                graphql::Error::execution_error_builder()
                     .message("auth error")
                     .extension_code("UNAUTHORIZED")
                     .path(Path(vec![key("field")]))
                     .build(),
             )
-            .build();
+            .build()
+            .expect("errors are execution errors");
 
         let (_, errors) =
             node.response_at_path(&schema, &current_dir, vec![], None, response, false);
@@ -1054,7 +1067,9 @@ mod tests {
         let schema = test_schema();
         let node = make_fetch_node(make_requires());
         let current_dir = Path(dir_elements);
-        let response = graphql::Response::builder()
+        // XXX@(goto-bus-stop): we can have data + a request error here when `error_path` is None,
+        // this is incorrect
+        let response = graphql::Response::unchecked_builder()
             .data(json!({"_entities": []}))
             .error(make_error(error_path))
             .build();
@@ -1090,7 +1105,9 @@ mod tests {
         let schema = test_schema();
         let node = make_fetch_node(make_requires());
         let current_dir = Path(dir_elements);
-        let response = graphql::Response::builder()
+        // XXX@(goto-bus-stop): we can have data + a request error here when `error_path` is None,
+        // this is incorrect
+        let response = graphql::Response::unchecked_builder()
             .data(json!({"_entities": []}))
             .error(make_error(error_path))
             .build();
@@ -1111,7 +1128,7 @@ mod tests {
             vec![Path(vec![key("topField"), index(0)])],
             vec![Path(vec![key("topField"), index(1)])],
         ];
-        let response = graphql::Response::builder()
+        let response = graphql::Response::data_builder()
             .data(json!({
                 "_entities": [
                     {"name": "Alice"},
@@ -1139,7 +1156,7 @@ mod tests {
             Path(vec![key("field"), index(0)]),
             Path(vec![key("field"), index(2)]),
         ]];
-        let response = graphql::Response::builder()
+        let response = graphql::Response::data_builder()
             .data(json!({
                 "_entities": [{"name": "Alice"}]
             }))
@@ -1179,17 +1196,18 @@ mod tests {
             Path(vec![key("accounts"), index(0)]),
             Path(vec![key("accounts"), index(2)]),
         ]];
-        let response = graphql::Response::builder()
+        let response = graphql::Response::execution_builder()
             .data(json!({ "_entities": [{ "balance": 0 }] }))
             .error(
-                graphql::Error::builder()
+                graphql::Error::execution_error_builder()
                     .message("balance unavailable")
                     .path(Path::from("_entities/0/balance"))
                     .extension_code("CONNECTORS_MAPPING_ERROR")
                     .extension(DECLARED_ERROR_MARKER, Value::Bool(true))
                     .build(),
             )
-            .build();
+            .build()
+            .expect("errors are all execution errors");
 
         let (_value, mut errors) =
             node.response_at_path(&schema, &current_dir, inverted_paths, None, response, false);
@@ -1226,7 +1244,7 @@ mod tests {
         let schema = test_schema();
         let node = make_fetch_node(make_requires());
         let current_dir = Path(vec![key("field")]);
-        let response = graphql::Response::builder()
+        let response = graphql::Response::data_builder()
             .data(json!({"_entities": []}))
             .build();
 
@@ -1243,7 +1261,7 @@ mod tests {
         let node = make_fetch_node(make_requires());
         let current_dir = Path(vec![key("f"), flatten()]);
         let inverted_paths = vec![vec![Path(vec![key("f"), index(0)])]];
-        let response = graphql::Response::builder()
+        let response = graphql::Response::data_builder()
             .data(json!({
                 "_entities": [
                     {"name": "Alice"},
@@ -1279,7 +1297,7 @@ mod tests {
         ];
         let inverted_contexts = vec![vec![0], vec![1], vec![2]];
         // Each context's representations array is a singleton.
-        let response = graphql::Response::builder()
+        let response = graphql::Response::data_builder()
             .data(json!({
                 "_entities_0": [{"name": "Alice-0"}],
                 "_entities_1": [{"name": "Bob-1"}],
@@ -1328,7 +1346,7 @@ mod tests {
             ],
         ];
         let inverted_contexts = vec![vec![0], vec![1], vec![2, 3]];
-        let response = graphql::Response::builder()
+        let response = graphql::Response::data_builder()
             .data(json!({
                 "_entities_0": [{"name": "Alice-0"}],
                 "_entities_1": [{"name": "Bob-1"}],
@@ -1371,18 +1389,19 @@ mod tests {
         ];
         let inverted_contexts = vec![vec![0], vec![1]];
         // With singleton representations, error indices are always 0.
-        let response = graphql::Response::builder()
+        let response = graphql::Response::execution_builder()
             .data(json!({
                 "_entities_0": [null],
                 "_entities_1": [null]
             }))
             .error(
-                graphql::Error::builder()
+                graphql::Error::execution_error_builder()
                     .message("error on context 1")
                     .path(Path(vec![key("_entities_1"), index(0), key("name")]))
                     .build(),
             )
-            .build();
+            .build()
+            .expect("errors are all execution errors");
 
         let (_, errors) = node.response_at_path(
             &schema,
@@ -1410,15 +1429,16 @@ mod tests {
             vec![Path(vec![key("users"), index(0)])],
             vec![Path(vec![key("users"), index(1)])],
         ];
-        let response = graphql::Response::builder()
+        let response = graphql::Response::execution_builder()
             .data(json!({"_entities": [null, null]}))
             .error(
-                graphql::Error::builder()
+                graphql::Error::execution_error_builder()
                     .message("entity error")
                     .path(Path(vec![key("_entities"), index(1), key("name")]))
                     .build(),
             )
-            .build();
+            .build()
+            .expect("errors are execution errors");
 
         let (_, errors) =
             node.response_at_path(&schema, &current_dir, inverted_paths, None, response, false);
@@ -1436,16 +1456,17 @@ mod tests {
         let schema = test_schema();
         let node = make_fetch_node(make_requires());
         let current_dir = Path(vec![key("data")]);
-        let response = graphql::Response::builder()
+        let response = graphql::Response::execution_builder()
             .data(json!({"_entities": [null]}))
             .error(
-                graphql::Error::builder()
+                graphql::Error::execution_error_builder()
                     .message("err")
                     .locations(vec![graphql::Location { line: 1, column: 5 }])
                     .path(Path(vec![key("_entities"), index(0), key("x")]))
                     .build(),
             )
-            .build();
+            .build()
+            .expect("errors are execution errors");
 
         let (_, errors) = node.response_at_path(
             &schema,
@@ -1469,15 +1490,16 @@ mod tests {
             Path(vec![key("items"), index(0)]),
             Path(vec![key("items"), index(3)]),
         ]];
-        let response = graphql::Response::builder()
+        let response = graphql::Response::execution_builder()
             .data(json!({"_entities": [null]}))
             .error(
-                graphql::Error::builder()
+                graphql::Error::execution_error_builder()
                     .message("err")
                     .path(Path(vec![key("_entities"), index(0), key("name")]))
                     .build(),
             )
-            .build();
+            .build()
+            .expect("errors are execution errors");
 
         let (_, errors) =
             node.response_at_path(&schema, &current_dir, inverted_paths, None, response, false);
@@ -1498,15 +1520,16 @@ mod tests {
         let schema = test_schema();
         let node = make_fetch_node(make_requires());
         let current_dir = Path(vec![key("x")]);
-        let response = graphql::Response::builder()
+        let response = graphql::Response::execution_builder()
             .data(json!({"_entities": []}))
             .error(
-                graphql::Error::builder()
+                graphql::Error::execution_error_builder()
                     .message("oob")
                     .path(Path(vec![key("_entities"), index(5), key("f")]))
                     .build(),
             )
-            .build();
+            .build()
+            .expect("errors are execution errors");
 
         let (_, errors) =
             node.response_at_path(&schema, &current_dir, vec![], None, response, false);
@@ -1520,16 +1543,17 @@ mod tests {
         let node = make_fetch_node(make_requires());
         let current_dir = Path(vec![key("users"), flatten()]);
         let inverted_paths = vec![vec![Path(vec![key("users"), index(0)])]];
-        let response = graphql::Response::builder()
+        let response = graphql::Response::execution_builder()
             .data(json!({"_entities": [null]}))
             .error(
-                graphql::Error::builder()
+                graphql::Error::execution_error_builder()
                     .message("forbidden")
                     .extension_code("FORBIDDEN")
                     .path(Path(vec![key("_entities"), index(0)]))
                     .build(),
             )
-            .build();
+            .build()
+            .expect("errors are execution errors");
 
         let (_, errors) =
             node.response_at_path(&schema, &current_dir, inverted_paths, None, response, false);
@@ -1548,10 +1572,10 @@ mod tests {
         let node = make_fetch_node(make_requires());
         let current_dir = Path(vec![key("data"), flatten()]);
         let inverted_paths = vec![vec![Path(vec![key("data"), index(0)])]];
-        let response = graphql::Response::builder()
+        let response = graphql::Response::execution_builder()
             .data(json!({"_entities": [null]}))
             .error(
-                graphql::Error::builder()
+                graphql::Error::execution_error_builder()
                     .message("nested err")
                     .path(Path(vec![
                         key("_entities"),
@@ -1561,7 +1585,8 @@ mod tests {
                     ]))
                     .build(),
             )
-            .build();
+            .build()
+            .expect("errors are execution errors");
 
         let (_, errors) =
             node.response_at_path(&schema, &current_dir, inverted_paths, None, response, false);
@@ -1578,10 +1603,11 @@ mod tests {
         let schema = test_schema();
         let node = make_fetch_node(make_requires());
         let current_dir = Path(vec![key("users"), flatten()]);
-        let response = graphql::Response::builder()
+        // XXX(@goto-bus-stop): we use data + a request error here, this is incorrect
+        let response = graphql::Response::unchecked_builder()
             .data(json!({"something": "else"}))
             .error(
-                graphql::Error::builder()
+                graphql::Error::request_error_builder()
                     .message("permission denied")
                     .build(),
             )
@@ -1600,7 +1626,7 @@ mod tests {
         let schema = test_schema();
         let node = make_fetch_node(make_requires());
         let current_dir = Path(vec![key("users")]);
-        let response = graphql::Response::builder()
+        let response = graphql::Response::data_builder()
             .data(json!({"something": "else"}))
             .build();
 
@@ -1616,8 +1642,8 @@ mod tests {
         let schema = test_schema();
         let node = make_fetch_node(make_requires());
         let current_dir = Path(vec![key("field")]);
-        let response = graphql::Response::builder()
-            .error(graphql::Error::builder().message("subgraph error").build())
+        let response = graphql::Response::request_error_builder()
+            .message("subgraph error")
             .build();
 
         let (value, errors) =
@@ -1633,16 +1659,22 @@ mod tests {
         let node = make_fetch_node(make_requires());
         let current_dir = Path(vec![key("users"), flatten(), key("reviews")]);
         let expected_fallback = Path(vec![key("users")]);
-        let response = graphql::Response::builder()
-            .error(graphql::Error::builder().message("pathless error").build())
+        let response = graphql::Response::unchecked_builder()
+            // XXX(@goto-bus-stop): we have a mix of execution errors and request errors here, is
+            // that correct?
             .error(
-                graphql::Error::builder()
+                graphql::Error::unchecked_builder()
+                    .message("pathless error")
+                    .build(),
+            )
+            .error(
+                graphql::Error::execution_error_builder()
                     .message("non-entities path")
                     .path(Path(vec![key("something")]))
                     .build(),
             )
             .error(
-                graphql::Error::builder()
+                graphql::Error::execution_error_builder()
                     .message("entities no index")
                     .path(Path(vec![key("_entities")]))
                     .build(),
@@ -1670,15 +1702,17 @@ mod tests {
         let node = make_fetch_node(make_requires());
         let current_dir = Path(vec![key("items"), flatten()]);
         let expected_fallback = Path(vec![key("items")]);
-        let response = graphql::Response::builder()
+        let response = graphql::Response::unchecked_builder()
             .data(json!({"something": "else"}))
+            // XXX(@goto-bus-stop): we have a mix of execution errors and request errors here, is
+            // that correct?
             .error(
-                graphql::Error::builder()
+                graphql::Error::unchecked_builder()
                     .message("permission denied")
                     .build(),
             )
             .error(
-                graphql::Error::builder()
+                graphql::Error::execution_error_builder()
                     .message("other error")
                     .path(Path(vec![key("unrelated")]))
                     .build(),
@@ -1705,7 +1739,7 @@ mod tests {
         let schema = test_schema();
         let node = make_fetch_node(make_requires());
         let current_dir = Path(vec![key("field")]);
-        let response = graphql::Response::builder()
+        let response = graphql::Response::data_builder()
             .data(json!({"_entities": "not_an_array"}))
             .build();
 
@@ -1722,9 +1756,15 @@ mod tests {
         let node = make_fetch_node(make_requires());
         let current_dir = Path(vec![key("products"), flatten()]);
         let expected_fallback = Path(vec![key("products")]);
-        let response = graphql::Response::builder()
+        // XXX(@goto-bus-stop): we have partial data + a request error here, which is invalid by
+        // graphql spec. Should this use an execution error instead?
+        let response = graphql::Response::unchecked_builder()
             .data(json!({"_entities": 42}))
-            .error(graphql::Error::builder().message("bad entities").build())
+            .error(
+                graphql::Error::unchecked_builder()
+                    .message("bad entities")
+                    .build(),
+            )
             .build();
 
         let (value, errors) =
@@ -1741,9 +1781,15 @@ mod tests {
         let node = make_fetch_node(make_requires());
         let current_dir = Path(vec![key("orders"), flatten(), key("items")]);
         let expected_fallback = Path(vec![key("orders")]);
+        // XXX(@goto-bus-stop): we have partial data + a request error here, which is invalid by
+        // graphql spec. Should this use an execution error instead?
         let response = graphql::Response {
             data: Some(Value::Null),
-            errors: vec![graphql::Error::builder().message("null data error").build()],
+            errors: vec![
+                graphql::Error::unchecked_builder()
+                    .message("null data error")
+                    .build(),
+            ],
             ..Default::default()
         };
 
@@ -1764,21 +1810,27 @@ mod tests {
             vec![Path(vec![key("users"), index(0)])],
             vec![Path(vec![key("users"), index(1)])],
         ];
-        let response = graphql::Response::builder()
+        let response = graphql::Response::unchecked_builder()
             .data(json!({"_entities": [{"name": "Alice"}, null]}))
             .error(
-                graphql::Error::builder()
+                graphql::Error::execution_error_builder()
                     .message("entity 1 error")
                     .path(Path(vec![key("_entities"), index(1), key("field")]))
                     .build(),
             )
             .error(
-                graphql::Error::builder()
+                graphql::Error::execution_error_builder()
                     .message("general error")
                     .path(Path(vec![key("other")]))
                     .build(),
             )
-            .error(graphql::Error::builder().message("pathless").build())
+            // XXX(@goto-bus-stop): we have a mix of execution errors and request errors here, is
+            // that correct?
+            .error(
+                graphql::Error::unchecked_builder()
+                    .message("pathless")
+                    .build(),
+            )
             .build();
 
         let (_, errors) =

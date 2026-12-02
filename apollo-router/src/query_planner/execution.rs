@@ -105,7 +105,11 @@ impl QueryPlan {
             );
         }
 
-        Response::builder().data(value).errors(errors).build()
+        Response::execution_builder()
+            .data(value)
+            .errors(errors)
+            .build()
+            .expect("errors are all execution errors")
     }
 
     pub fn contains_mutations(&self) -> bool {
@@ -215,7 +219,7 @@ impl PlanNode {
                     let Some((path, fetch_node)) = flatten.single() else {
                         value = Value::default();
                         errors = vec![
-                            Error::builder()
+                            Error::request_error_builder()
                                 .message("query plan sends fetches together, which this router cannot execute")
                                 .extension_code("UNSUPPORTED_QUERY_PLAN")
                                 .build(),
@@ -242,7 +246,7 @@ impl PlanNode {
                         tracing::error!("No subscription handle provided for a subscription");
                         value = Value::default();
                         errors = vec![
-                            Error::builder()
+                            Error::request_error_builder()
                                 .message("no subscription handle provided for a subscription")
                                 .extension_code("NO_SUBSCRIPTION_HANDLE")
                                 .build(),
@@ -654,7 +658,7 @@ impl DeferredNode {
 
                 if let Err(e) = tx
                     .send(
-                        Response::builder()
+                        Response::unchecked_builder()
                             .data(v)
                             .errors(err)
                             .and_path(Some(deferred_path.clone()))
@@ -676,7 +680,7 @@ impl DeferredNode {
 
                 if let Err(e) = tx
                     .send(
-                        Response::builder()
+                        Response::unchecked_builder()
                             .data(value)
                             .errors(errors)
                             .and_path(Some(deferred_path.clone()))
