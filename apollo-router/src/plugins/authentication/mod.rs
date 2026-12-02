@@ -279,7 +279,7 @@ impl PluginPrivate for AuthenticationPlugin {
         }
 
         let jwks_manager = router_config.jwks_manager.clone();
-        let configuration = router_config.configuration.clone();
+        let configuration = Arc::new(router_config.configuration.clone());
 
         ServiceBuilder::new()
             .instrument(authentication_service_span())
