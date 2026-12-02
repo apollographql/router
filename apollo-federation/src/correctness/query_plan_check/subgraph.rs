@@ -43,6 +43,14 @@ pub(super) struct ContextArgument {
     pub(super) selection: String,
 }
 
+/// One `@override` on a field of an object type (the model's `OverrideDirective`).
+pub(super) struct OverrideDirective {
+    pub(super) type_name: Name,
+    pub(super) field_name: Name,
+    pub(super) from: String,
+    pub(super) label: Option<String>,
+}
+
 /// A subgraph's federation metadata.
 pub(super) struct Subgraph<'a> {
     schema: &'a ValidFederationSchema,
@@ -141,6 +149,48 @@ impl<'a> Subgraph<'a> {
                 },
             ))
         })
+    }
+
+    /// Whether the subgraph declares a field of an object type.
+    pub(super) fn declares_object_field(&self, type_name: &Name, field_name: &Name) -> bool {
+        matches!(
+            self.schema.schema().types.get(type_name),
+            Some(ExtendedType::Object(ty)) if ty.fields.contains_key(field_name)
+        )
+    }
+
+    /// Every `@override` on a field of an object type: the type, the field, the subgraph it names
+    /// as `from`, and its `label`.
+    pub(super) fn overrides(&self) -> Result<Vec<OverrideDirective>, ComparisonError> {
+        let Ok(definition) = self.federation.override_directive_definition(self.schema) else {
+            return Ok(Vec::new());
+        };
+        let mut overrides = Vec::new();
+        for (type_name, ty) in &self.schema.schema().types {
+            let ExtendedType::Object(ty) = ty else {
+                continue;
+            };
+            for (field_name, field) in &ty.fields {
+                let Some(directive) = field.directives.get(&definition.name) else {
+                    continue;
+                };
+                let arguments = self
+                    .federation
+                    .override_directive_arguments(directive)
+                    .map_err(|e| {
+                        ComparisonError::new(format!(
+                            "malformed @override on {type_name}.{field_name}: {e}"
+                        ))
+                    })?;
+                overrides.push(OverrideDirective {
+                    type_name: type_name.clone(),
+                    field_name: field_name.clone(),
+                    from: arguments.from.to_string(),
+                    label: arguments.label.map(str::to_string),
+                });
+            }
+        }
+        Ok(overrides)
     }
 
     /// The `@provides` field set of a field of an object type, as written.

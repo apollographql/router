@@ -85,6 +85,10 @@
 //! - **`@context` data availability.** Every contextual value a fetch reads must already be
 //!   fetched wherever the fetch runs. The legacy checker does not check this at all: at run time
 //!   a rewrite path that reaches nothing simply drops the argument, so nothing notices.
+//! - **`@override` is settled here.** The model's per-plan statements take subgraphs already
+//!   settled under the plan's labels (`Supergraph.settleOverrides`). The checker takes them as
+//!   extracted, with a progressive `@override` left in place, and the labels the plan was planned
+//!   with ([`PlanInputs::override_labels`]), and settles them itself (`overrides`).
 //! - **Validity** and **condition variables** — the two sections below.
 //!
 //! # Validity of the operations the walk builds
@@ -141,6 +145,7 @@
 
 mod clobber;
 mod context;
+mod overrides;
 mod representation;
 mod requires;
 mod resolvable;
@@ -176,6 +181,8 @@ use self::context::context_uses;
 use self::context::context_variables;
 use self::context::display_path;
 use self::context::remove_context_arguments;
+use self::overrides::OverriddenFields;
+use self::overrides::overridden_fields_under_labels;
 use self::representation::ReadableKeyIndex;
 use self::representation::SchemaTypeLookup;
 use self::representation::entry_configurations;
@@ -213,6 +220,7 @@ use super::query_compare::conditions::BooleanLiteral;
 use super::response_shape_compare::ComparisonError;
 use crate::compat::coerce_executable_values_for_comparison;
 use crate::correctness::CheckerOptions;
+use crate::correctness::PlanInputs;
 use crate::query_plan::DeferredDependency;
 use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::FetchNode;
@@ -304,6 +312,8 @@ pub(crate) struct Checker<'a> {
     root_type: Name,
     /// The checks that are off unless the caller asks for them.
     options: CheckerOptions,
+    /// The fields each subgraph has overridden under the plan's labels.
+    overridden: OverriddenFields,
 }
 
 /// One buffer of what a fetch can read, viewed as the operation every requirement is compared with
@@ -342,6 +352,7 @@ impl<'a> Checker<'a> {
         operation: &'a executable::Operation,
         plan: &QueryPlan,
         root_type: Name,
+        inputs: &PlanInputs,
         options: CheckerOptions,
     ) -> Result<Self, ComparisonError> {
         Ok(Checker {
@@ -356,6 +367,7 @@ impl<'a> Checker<'a> {
             condition_variables: condition_variables(plan),
             root_type,
             options,
+            overridden: overridden_fields_under_labels(subgraphs_by_name, &inputs.override_labels)?,
         })
     }
 }
@@ -713,7 +725,13 @@ impl<'a> Checker<'a> {
         // resolve what the fetch selects.
         let subgraph_schema = self.subgraph_schema(fetch)?;
         let (root_type, body) = self.fetch_body(fetch, subgraph_schema)?;
-        check_fetch_selects_resolvable(&fetch.subgraph_name, subgraph_schema, &root_type, &body)?;
+        check_fetch_selects_resolvable(
+            &fetch.subgraph_name,
+            subgraph_schema,
+            self.overridden.get(fetch.subgraph_name.as_ref()),
+            &root_type,
+            &body,
+        )?;
         // What the fetch can return under a fragment is what its subgraph admits there, which can
         // be less than the supergraph does. The entity cases are read off the operation as
         // written; what it contributes, off the narrowed one.
@@ -2012,17 +2030,20 @@ pub fn check_plan(
         subgraphs_by_name,
         operation_doc,
         plan,
+        &PlanInputs::default(),
         CheckerOptions::default(),
     )
 }
 
-/// [`check_plan`], with the optional checks in [`CheckerOptions`] turned on or off.
+/// [`check_plan`], for a plan planned with `inputs`, with the optional checks in
+/// [`CheckerOptions`] turned on or off.
 pub fn check_plan_with_options(
     api_schema: &ValidFederationSchema,
     supergraph_schema: &ValidFederationSchema,
     subgraphs_by_name: &IndexMap<Arc<str>, ValidFederationSchema>,
     operation_doc: &Valid<ExecutableDocument>,
     plan: &QueryPlan,
+    inputs: &PlanInputs,
     options: CheckerOptions,
 ) -> Result<(), ComparisonError> {
     let operation_doc = &coerced_for_comparison(supergraph_schema, operation_doc);
@@ -2049,6 +2070,7 @@ pub fn check_plan_with_options(
         operation,
         plan,
         root_type.clone(),
+        inputs,
         options,
     )?;
     let Some(node) = &plan.node else {

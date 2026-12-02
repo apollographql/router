@@ -1419,20 +1419,31 @@ fn overriding_list_producer_owes_every_member_it_returns_is_rejected() {
     );
 }
 
-// Under a progressive override both subgraphs keep resolving `sections`; asked of `promos`, an
-// element can be a `Promo`, served only when its `blurb` is fetched. Upstream's
+// Under a progressive override both subgraphs keep resolving `sections`, through the one or the
+// other as the label decides; with the label on, asked of `promos`, an element can be a `Promo`,
+// served only when its `blurb` is fetched. Upstream's
 // `a_progressive_overrides_two_declarations_do_not_constrain_each_other`.
 #[test]
 fn progressive_override_producer_owes_every_member_it_returns() {
     let fixture = Fixture::new(include_str!(
         "../testdata/shared_field_progressive_override.graphql"
     ));
+    let label_on = crate::correctness::PlanInputs {
+        override_labels: ["percent(50)".to_string()].into_iter().collect(),
+    };
+    let check_on = |plan: Value| {
+        fixture.check_planned_with(
+            &fixture.written_plan(&plan.to_string()),
+            SECTIONS,
+            &label_on,
+        )
+    };
     expect_rejected(
-        check(&fixture, sections_from_promos(false), SECTIONS),
+        check_on(sections_from_promos(false)),
         INCOMPLETE,
         "does not select `blurb` on Promo",
     );
-    check(&fixture, sections_from_promos(true), SECTIONS).unwrap();
+    check_on(sections_from_promos(true)).unwrap();
 }
 
 //==================================================================================================

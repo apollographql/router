@@ -344,6 +344,7 @@ fn check_featured_blurb_with(
         &fixture.subgraphs,
         &fixture.operation(FEATURED_BLURB),
         &plan,
+        &Default::default(),
         options,
     )
 }
@@ -369,6 +370,7 @@ fn check_items_blurb_with(
         &fixture.subgraphs,
         &fixture.operation(ITEMS_BLURB),
         &plan,
+        &Default::default(),
         options,
     )
 }
@@ -520,6 +522,7 @@ fn check_live_and_dead_blurb(options: CheckerOptions) -> Result<(), CorrectnessE
         &fixture.subgraphs,
         &fixture.operation(ITEMS_BLURB),
         &plan,
+        &Default::default(),
         options,
     )
 }

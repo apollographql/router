@@ -1028,6 +1028,7 @@ fn summary_under_checked(condition: Value) -> Result<(), CorrectnessError> {
         &fixture.subgraphs,
         &fixture.operation("{ item { ... on Product { title } } }"),
         &fixture.written_plan(&plan.to_string()),
+        &Default::default(),
         crate::correctness::CheckerOptions {
             check_empty_flatten_path_type_condition: false,
             ..Default::default()

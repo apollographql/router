@@ -70,6 +70,24 @@ impl Fixture {
         )
     }
 
+    /// [`Self::check`], for a plan planned with `inputs`.
+    fn check_planned_with(
+        &self,
+        plan: &QueryPlan,
+        operation: &str,
+        inputs: &crate::correctness::PlanInputs,
+    ) -> Result<(), CorrectnessError> {
+        crate::correctness::check_plan_with_options(
+            &self.api_schema,
+            &self.supergraph_schema,
+            &self.subgraphs,
+            &self.operation(operation),
+            plan,
+            inputs,
+            Default::default(),
+        )
+    }
+
     /// [`Self::check`], with the optional checks in `options` turned on or off.
     fn check_with(
         &self,
@@ -83,6 +101,7 @@ impl Fixture {
             &self.subgraphs,
             &self.operation(operation),
             plan,
+            &Default::default(),
             options,
         )
     }
@@ -764,6 +783,7 @@ mod inaccessible_types;
 mod input_renamers;
 mod input_rewrites;
 mod output_renames;
+mod override_labels;
 mod path_conditions;
 mod resolvable;
 mod response_keys;

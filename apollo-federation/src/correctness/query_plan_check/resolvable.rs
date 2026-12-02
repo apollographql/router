@@ -16,6 +16,9 @@
 //! included, so a window opened above an entity fetch's position is not open in it: the subgraph
 //! reaches the entity through `_entities`, not through the field that declared the window.
 //!
+//! A field the subgraph has overridden under the plan's labels is read as `@external` with no
+//! `@provides`, as `Supergraph.settleOverrides` leaves it ([`super::overrides`]).
+//!
 //! `ExternalMetadata::provided_fields` is no substitute for the windows, being one set for the whole
 //! subgraph; a window is followed down the fetch's operation as the walk descends.
 
@@ -139,9 +142,18 @@ struct Walk<'a> {
     type_lookup: SchemaTypeLookup<'a>,
     /// The window each field's own `@provides` opens below it, read once per fetch.
     provided: RefCell<IndexMap<(Name, Name), ProvidesWindow>>,
+    /// The fields the subgraph has overridden under the plan's labels.
+    overridden: Option<&'a IndexSet<(Name, Name)>>,
 }
 
 impl Walk<'_> {
+    /// Whether the subgraph has overridden a field of an object type under the plan's labels.
+    fn is_overridden(&self, object_type: &Name, field_name: &Name) -> bool {
+        self.overridden.is_some_and(|overridden| {
+            overridden.contains(&(object_type.clone(), field_name.clone()))
+        })
+    }
+
     /// The window open below a field selected at a runtime type: what the window open at the field
     /// grants below it, and what the field's own `@provides` opens.
     fn window_below(
@@ -167,7 +179,8 @@ impl Walk<'_> {
             return Ok(window.clone());
         }
         let mut below = ProvidesWindow::new();
-        if let Some(fields) = self.subgraph.provides(object_type, field_name)?
+        if !self.is_overridden(object_type, field_name)
+            && let Some(fields) = self.subgraph.provides(object_type, field_name)?
             && let Some(child_type) = field_type(self.schema, object_type, field_name)
         {
             let parsed = FieldSet::parse_and_validate(
@@ -201,12 +214,18 @@ impl Walk<'_> {
                     // Introspection is the router's and the subgraph's alike, never external.
                     if !field.name.starts_with("__") {
                         for (object_type, window) in states {
-                            if self.subgraph.is_external(object_type, &field.name)
+                            let overridden = self.is_overridden(object_type, &field.name);
+                            if (overridden || self.subgraph.is_external(object_type, &field.name))
                                 && grant(&self.type_lookup, object_type, &field.name, window)
                                     .is_none()
                             {
+                                let reason = if overridden {
+                                    "overridden there under the plan's labels"
+                                } else {
+                                    "`@external` there"
+                                };
                                 return Ok(Some(format!(
-                                    "`{object_type}.{}` is `@external` there, \
+                                    "`{object_type}.{}` is {reason}, \
                                      and no `@provides` window open at it grants it",
                                     field.name
                                 )));
@@ -255,10 +274,12 @@ impl Walk<'_> {
 }
 
 /// Whether a fetch's operation, its spreads inlined, selects only what its subgraph resolves, read
-/// from `root_type` in the subgraph's schema with no window open there.
+/// from `root_type` in the subgraph's schema with no window open there. `overridden` is what the
+/// subgraph has overridden under the plan's labels.
 pub(super) fn check_fetch_selects_resolvable(
     subgraph_name: &str,
     subgraph_schema: &ValidFederationSchema,
+    overridden: Option<&IndexSet<(Name, Name)>>,
     root_type: &Name,
     selections: &[Selection],
 ) -> Result<(), ComparisonError> {
@@ -267,6 +288,7 @@ pub(super) fn check_fetch_selects_resolvable(
         schema: subgraph_schema,
         type_lookup: SchemaTypeLookup::new(subgraph_schema),
         provided: RefCell::default(),
+        overridden,
     };
     match walk.selections_resolvable(&[(root_type.clone(), ProvidesWindow::new())], selections)? {
         None => Ok(()),

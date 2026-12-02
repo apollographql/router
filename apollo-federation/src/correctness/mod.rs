@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use apollo_compiler::ExecutableDocument;
 use apollo_compiler::collections::IndexMap;
+use apollo_compiler::collections::IndexSet;
 use apollo_compiler::validation::Valid;
 use query_plan_analysis::AnalysisContext;
 
@@ -179,6 +180,16 @@ impl Default for CheckerOptions {
     }
 }
 
+/// What a plan was planned with besides the schemas and the client operation, which the checker
+/// reads the plan under.
+#[derive(Debug, Clone, Default)]
+pub struct PlanInputs {
+    /// The progressive `@override` labels turned on for the plan, as the planner was given them
+    /// (`QueryPlanOptions::override_conditions`). Every other label is off, `percent(…)` labels
+    /// included, which is also the planner's default.
+    pub override_labels: IndexSet<String>,
+}
+
 /// Check that a query plan is correct for a client operation.
 ///
 /// This is [`query_plan_check`], the port of the Lean `checkQueryPlan` model. It decides the same
@@ -200,17 +211,20 @@ pub fn check_plan(
         subgraphs_by_name,
         operation_doc,
         plan,
+        &PlanInputs::default(),
         CheckerOptions::default(),
     )
 }
 
-/// [`check_plan`], with the optional checks in [`CheckerOptions`] turned on or off.
+/// [`check_plan`], for a plan planned with `inputs`, with the optional checks in
+/// [`CheckerOptions`] turned on or off.
 pub fn check_plan_with_options(
     api_schema: &ValidFederationSchema,
     supergraph_schema: &ValidFederationSchema,
     subgraphs_by_name: &IndexMap<Arc<str>, ValidFederationSchema>,
     operation_doc: &Valid<ExecutableDocument>,
     plan: &QueryPlan,
+    inputs: &PlanInputs,
     options: CheckerOptions,
 ) -> Result<(), CorrectnessError> {
     let operation_doc = coerce_input_operation(api_schema, operation_doc)?;
@@ -220,6 +234,7 @@ pub fn check_plan_with_options(
         subgraphs_by_name,
         &operation_doc,
         plan,
+        inputs,
         options,
     )?;
     Ok(())

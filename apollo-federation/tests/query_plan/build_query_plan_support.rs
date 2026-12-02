@@ -75,7 +75,7 @@ macro_rules! assert_plan {
         insta::assert_snapshot!(plan, @$expected);
         // temporary workaround for correctness errors such as FED-515
         if $validate_correctness {
-            apollo_federation::correctness::check_plan($planner.api_schema(), $planner.supergraph_schema(), $planner.subgraph_schemas(), &document, &plan).expect("generated correct plan");
+            $crate::query_plan::build_query_plan_support::check_planned(&$planner, &document, &plan, &options).expect("generated correct plan");
             use $crate::query_plan::build_query_plan_support::CheckBulbTwin as _;
             $planner.check_bulb_twin(&document, options);
         }
@@ -154,18 +154,33 @@ impl CheckBulbTwin for BulbTwinPlanner {
     ) {
         let plan = self
             .bulb
-            .build_query_plan(document, None, options)
+            .build_query_plan(document, None, options.clone())
             .expect("BULB query plan generated");
-        if let Err(err) = apollo_federation::correctness::check_plan(
-            self.bulb.api_schema(),
-            self.bulb.supergraph_schema(),
-            self.bulb.subgraph_schemas(),
-            document,
-            &plan,
-        ) {
+        if let Err(err) = check_planned(&self.bulb, document, &plan, &options) {
             panic!("BULB plan failed check_plan: {err}\n{plan}");
         }
     }
+}
+
+/// Checks a plan `planner` made for `document` with `options`, under the same labels.
+pub(crate) fn check_planned(
+    planner: &QueryPlanner,
+    document: &apollo_compiler::validation::Valid<apollo_compiler::ExecutableDocument>,
+    plan: &apollo_federation::query_plan::QueryPlan,
+    options: &QueryPlanOptions,
+) -> Result<(), apollo_federation::correctness::CorrectnessError> {
+    let inputs = apollo_federation::correctness::PlanInputs {
+        override_labels: options.override_conditions.iter().cloned().collect(),
+    };
+    apollo_federation::correctness::check_plan_with_options(
+        planner.api_schema(),
+        planner.supergraph_schema(),
+        planner.subgraph_schemas(),
+        document,
+        plan,
+        &inputs,
+        Default::default(),
+    )
 }
 
 #[track_caller]
