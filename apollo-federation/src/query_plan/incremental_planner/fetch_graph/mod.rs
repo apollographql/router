@@ -9,10 +9,13 @@ mod steps;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::sync::Arc;
 
 use apollo_compiler::Name;
 use apollo_compiler::Node;
+use hashbrown::Equivalent;
 use indexmap::IndexMap;
 use petgraph::Direction;
 use petgraph::stable_graph::EdgeIndex;
@@ -20,6 +23,8 @@ use petgraph::stable_graph::NodeIndex;
 use petgraph::stable_graph::StableDiGraph;
 use petgraph::visit::EdgeRef;
 use petgraph::visit::NodeIndexable;
+use petgraph::visit::VisitMap;
+use petgraph::visit::Visitable;
 use selection_builder::SelectionBuilder;
 use selection_builder::SelectionCheckpoint;
 use selection_builder::SelectionEntry;
@@ -252,7 +257,7 @@ enum FetchGraphOp {
     /// A node claimed the reuse slot for its group key. Logged directly
     /// after the claiming node's AddNode, so LIFO undo releases the slot
     /// before removing the node. Undo: remove the entry.
-    RegisterGroup { key: GroupKey },
+    RegisterGroup { node_index: NodeIndex },
     /// An edge was added. Undo: remove_edge.
     AddEdge(EdgeIndex),
     /// An input was appended to an edge. Undo: pop last input.
@@ -278,22 +283,81 @@ enum FetchGraphOp {
 }
 
 /// Reuse-slot key for a fetch group, derived from the node itself by
-/// `group_key`. Root groups are shared per (subgraph, defer_ref): a
+/// `group_key_ref`. Root groups are shared per (subgraph, defer_ref): a
 /// deferred root fetch is a separate group from the primary root in the
 /// same subgraph, and one search plans one root kind, so the kind is not
 /// part of the key. Entity and root-hop groups are shared per (subgraph,
 /// merge_at, defer_ref). One key type and one map keep registration,
 /// undo, and lookup on a single mechanism for all three kinds.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum GroupKey {
     Root(Arc<str>, Option<String>),
-    Entity(Arc<str>, Vec<FetchDataPathElement>, Option<String>),
+    Entity(Arc<str>, Arc<[FetchDataPathElement]>, Option<String>),
     RootHop(
         Arc<str>,
         SchemaRootDefinitionKind,
-        Vec<FetchDataPathElement>,
+        Arc<[FetchDataPathElement]>,
         Option<String>,
     ),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum GroupKeyRef<'a> {
+    Root(&'a Arc<str>, Option<&'a str>),
+    Entity(&'a Arc<str>, &'a [FetchDataPathElement], Option<&'a str>),
+    RootHop(
+        &'a Arc<str>,
+        SchemaRootDefinitionKind,
+        &'a [FetchDataPathElement],
+        Option<&'a str>,
+    ),
+}
+
+impl GroupKey {
+    fn as_ref(&self) -> GroupKeyRef<'_> {
+        match self {
+            Self::Root(subgraph, defer_ref) => GroupKeyRef::Root(subgraph, defer_ref.as_deref()),
+            Self::Entity(subgraph, merge_at, defer_ref) => {
+                GroupKeyRef::Entity(subgraph, merge_at, defer_ref.as_deref())
+            }
+            Self::RootHop(subgraph, root_kind, merge_at, defer_ref) => {
+                GroupKeyRef::RootHop(subgraph, *root_kind, merge_at, defer_ref.as_deref())
+            }
+        }
+    }
+}
+
+impl Hash for GroupKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_ref().hash(state);
+    }
+}
+
+impl Equivalent<GroupKey> for GroupKeyRef<'_> {
+    fn equivalent(&self, key: &GroupKey) -> bool {
+        *self == key.as_ref()
+    }
+}
+
+impl From<&GroupKeyRef<'_>> for GroupKey {
+    fn from(key: &GroupKeyRef<'_>) -> Self {
+        match *key {
+            GroupKeyRef::Root(subgraph, defer_ref) => {
+                Self::Root(Arc::clone(subgraph), defer_ref.map(str::to_owned))
+            }
+            GroupKeyRef::Entity(subgraph, merge_at, defer_ref) => Self::Entity(
+                Arc::clone(subgraph),
+                Arc::from(merge_at),
+                defer_ref.map(str::to_owned),
+            ),
+            GroupKeyRef::RootHop(subgraph, root_kind, merge_at, defer_ref) => Self::RootHop(
+                Arc::clone(subgraph),
+                root_kind,
+                Arc::from(merge_at),
+                defer_ref.map(str::to_owned),
+            ),
+        }
+    }
 }
 
 /// Whether an entity-level connector `shape` returns everything a fetch
@@ -330,28 +394,24 @@ fn shape_covers_entry(shape: &Shape, entry: &SelectionEntry) -> bool {
 /// The reuse-slot key for a node. Connector-backed nodes have no key:
 /// each connector resolution is its own fetch and must never claim or be
 /// found in a reuse slot.
-fn group_key(node: &FetchNode) -> Option<GroupKey> {
+fn group_key_ref(node: &FetchNode) -> Option<GroupKeyRef<'_>> {
     if node.connector.is_some() {
         return None;
     }
     Some(match &node.kind {
-        FetchGroupKind::Root { .. } => {
-            GroupKey::Root(node.subgraph.clone(), node.defer_ref.clone())
+        FetchGroupKind::Root { .. } => GroupKeyRef::Root(&node.subgraph, node.defer_ref.as_deref()),
+        FetchGroupKind::Entity { merge_at } => {
+            GroupKeyRef::Entity(&node.subgraph, merge_at, node.defer_ref.as_deref())
         }
-        FetchGroupKind::Entity { merge_at } => GroupKey::Entity(
-            node.subgraph.clone(),
-            merge_at.clone(),
-            node.defer_ref.clone(),
-        ),
         FetchGroupKind::RootHop {
             root_kind,
             merge_at,
             ..
-        } => GroupKey::RootHop(
-            node.subgraph.clone(),
+        } => GroupKeyRef::RootHop(
+            &node.subgraph,
             *root_kind,
-            merge_at.clone(),
-            node.defer_ref.clone(),
+            merge_at,
+            node.defer_ref.as_deref(),
         ),
     })
 }
@@ -369,20 +429,22 @@ pub(crate) struct FetchGraph {
     /// First-created group per reuse-slot key, so group reuse is a lookup
     /// instead of a node scan. The first node with a key owns the slot;
     /// LIFO undo releases it with that node.
-    groups: HashMap<GroupKey, NodeIndex>,
+    groups: hashbrown::HashMap<GroupKey, NodeIndex>,
     undo_log: Vec<FetchGraphOp>,
     /// Sum of FETCH_COST * pipelining_factor(depth) over all nodes,
     /// maintained incrementally as nodes and edges are added or rolled back.
     running_cost: QueryPlanCost,
+    depths_valid: bool,
 }
 
 impl FetchGraph {
     pub(crate) fn new() -> Self {
         Self {
             graph: StableDiGraph::new(),
-            groups: HashMap::new(),
+            groups: hashbrown::HashMap::new(),
             undo_log: Vec::new(),
             running_cost: 0.0,
+            depths_valid: true,
         }
     }
 
@@ -405,8 +467,15 @@ impl FetchGraph {
                     self.running_cost -= FETCH_COST * pipelining_factor(depth);
                     self.graph.remove_node(node_index);
                 }
-                FetchGraphOp::RegisterGroup { key } => {
-                    self.groups.remove(&key);
+                FetchGraphOp::RegisterGroup { node_index } => {
+                    if let Some(key) = group_key_ref(&self.graph[node_index]) {
+                        let removed = self.groups.remove(&key);
+                        debug_assert_eq!(
+                            removed,
+                            Some(node_index),
+                            "RegisterGroup undo removed wrong or missing slot",
+                        );
+                    }
                 }
                 FetchGraphOp::AddEdge(idx) => {
                     self.graph.remove_edge(idx);
@@ -451,22 +520,22 @@ impl FetchGraph {
     fn insert_node(&mut self, mut node: FetchNode) -> NodeIndex {
         node.pipeline_depth = 0;
         self.running_cost += FETCH_COST * pipelining_factor(0);
-        let key = group_key(&node);
         let id = self.graph.add_node(node);
         self.undo_log.push(FetchGraphOp::AddNode { node_index: id });
-        if let Some(key) = key
-            && let std::collections::hash_map::Entry::Vacant(slot) = self.groups.entry(key.clone())
+        if let Some(key_ref) = group_key_ref(&self.graph[id])
+            && let hashbrown::hash_map::EntryRef::Vacant(slot) = self.groups.entry_ref(&key_ref)
         {
-            slot.insert(id);
-            self.undo_log.push(FetchGraphOp::RegisterGroup { key });
+            slot.insert_with_key(GroupKey::from(&key_ref), id);
+            self.undo_log
+                .push(FetchGraphOp::RegisterGroup { node_index: id });
         }
         id
     }
 
     /// The registered group for a key, if any. Registrations are released
     /// in lock-step with node removal, so a live entry is a live node.
-    fn registered_group(&self, key: &GroupKey) -> Option<NodeIndex> {
-        let id = *self.groups.get(key)?;
+    fn registered_group(&self, key: GroupKeyRef<'_>) -> Option<NodeIndex> {
+        let id = *self.groups.get(&key)?;
         debug_assert!(
             self.graph.contains_node(id),
             "groups slot points at a removed node; rollback cleanup is broken",
@@ -490,9 +559,7 @@ impl FetchGraph {
         root_type: CompositeTypeDefinitionPosition,
         defer_ref: Option<String>,
     ) -> NodeIndex {
-        if let Some(id) =
-            self.registered_group(&GroupKey::Root(subgraph.clone(), defer_ref.clone()))
-        {
+        if let Some(id) = self.registered_group(GroupKeyRef::Root(subgraph, defer_ref.as_deref())) {
             return id;
         }
         self.insert_node(
@@ -547,8 +614,21 @@ impl FetchGraph {
         )
     }
 
+    pub(crate) fn find_root_hop_group(
+        &self,
+        subgraph: &Arc<str>,
+        root_kind: SchemaRootDefinitionKind,
+        merge_at: &[FetchDataPathElement],
+        defer_ref: Option<&str>,
+    ) -> Option<NodeIndex> {
+        self.registered_group(GroupKeyRef::RootHop(
+            subgraph, root_kind, merge_at, defer_ref,
+        ))
+    }
+
     /// Get or create the root hop group for
     /// (subgraph, root_kind, merge_at, defer_ref).
+    #[cfg(test)]
     pub(crate) fn get_or_create_root_hop_group(
         &mut self,
         subgraph: &Arc<str>,
@@ -557,13 +637,9 @@ impl FetchGraph {
         merge_at: Vec<FetchDataPathElement>,
         defer_ref: Option<String>,
     ) -> NodeIndex {
-        let key = GroupKey::RootHop(
-            subgraph.clone(),
-            root_kind,
-            merge_at.clone(),
-            defer_ref.clone(),
-        );
-        if let Some(id) = self.registered_group(&key) {
+        if let Some(id) =
+            self.find_root_hop_group(subgraph, root_kind, &merge_at, defer_ref.as_deref())
+        {
             return id;
         }
         self.add_root_hop_group(subgraph, root_type, root_kind, merge_at, defer_ref)
@@ -600,15 +676,24 @@ impl FetchGraph {
         )
     }
 
+    pub(crate) fn find_entity_group(
+        &self,
+        subgraph: &Arc<str>,
+        merge_at: &[FetchDataPathElement],
+        defer_ref: Option<&str>,
+    ) -> Option<NodeIndex> {
+        self.registered_group(GroupKeyRef::Entity(subgraph, merge_at, defer_ref))
+    }
+
     /// Get or create the entity fetch group for (subgraph, merge_at, defer_ref).
+    #[cfg(test)]
     pub(crate) fn get_or_create_entity_group_with_defer(
         &mut self,
         subgraph: &Arc<str>,
         merge_at: Vec<FetchDataPathElement>,
         defer_ref: Option<String>,
     ) -> NodeIndex {
-        let key = GroupKey::Entity(subgraph.clone(), merge_at.clone(), defer_ref.clone());
-        if let Some(id) = self.registered_group(&key) {
+        if let Some(id) = self.find_entity_group(subgraph, &merge_at, defer_ref.as_deref()) {
             return id;
         }
         self.add_entity_group_with_defer(subgraph, merge_at, defer_ref)
@@ -622,8 +707,8 @@ impl FetchGraph {
         merge_at: &[FetchDataPathElement],
         defer_ref: Option<&String>,
     ) -> bool {
-        let key = GroupKey::Entity(subgraph.clone(), merge_at.to_vec(), defer_ref.cloned());
-        self.registered_group(&key).is_some()
+        self.find_entity_group(subgraph, merge_at, defer_ref.map(String::as_str))
+            .is_some()
     }
 
     /// Whether a directed edge from `parent` to `child` exists.
@@ -911,7 +996,65 @@ impl FetchGraph {
     pub(crate) fn is_reachable(&self, from: NodeIndex, to: NodeIndex) -> bool {
         #[cfg(test)]
         tests::REACHABILITY_CHECKS.with(|checks| checks.set(checks.get() + 1));
-        petgraph::algo::has_path_connecting(&self.graph, from, to, None)
+
+        if from == to {
+            return true;
+        }
+        let depth_bounds = if self.depths_valid {
+            let (Some(from_node), Some(to_node)) =
+                (self.graph.node_weight(from), self.graph.node_weight(to))
+            else {
+                return false;
+            };
+            if from_node.pipeline_depth >= to_node.pipeline_depth {
+                return false;
+            }
+            Some((from_node.pipeline_depth, to_node.pipeline_depth))
+        } else {
+            None
+        };
+        if self
+            .graph
+            .neighbors_directed(from, Direction::Outgoing)
+            .next()
+            .is_none()
+            || self
+                .graph
+                .neighbors_directed(to, Direction::Incoming)
+                .next()
+                .is_none()
+        {
+            return false;
+        }
+        if let Some((from_depth, to_depth)) = depth_bounds
+            && from_depth + 1 == to_depth
+        {
+            return self
+                .graph
+                .neighbors_directed(from, Direction::Outgoing)
+                .any(|n| n == to);
+        }
+
+        let max_intermediate_depth = depth_bounds.map(|(_, to_depth)| to_depth);
+        let mut visited = self.graph.visit_map();
+        visited.visit(from);
+        let mut stack = vec![from];
+        while let Some(node) = stack.pop() {
+            for next in self.graph.neighbors_directed(node, Direction::Outgoing) {
+                if next == to {
+                    return true;
+                }
+                if let Some(limit) = max_intermediate_depth
+                    && self.graph[next].pipeline_depth >= limit
+                {
+                    continue;
+                }
+                if visited.visit(next) {
+                    stack.push(next);
+                }
+            }
+        }
+        false
     }
 
     /// Move sibling connector entity fetches onto one connector when its
@@ -1380,6 +1523,9 @@ impl FetchGraph {
     fn merge_nodes_into(&mut self, survivor: NodeIndex, to_merge: &[NodeIndex]) {
         // Merging runs once, post-search, so removals and edge relocations
         // bypass the undo log.
+        if !to_merge.is_empty() {
+            self.depths_valid = false;
+        }
         for &merged in to_merge {
             // Absorb selections from the merged node.
             let merged_builder = self.graph[merged].selection_builder.clone();
@@ -2372,5 +2518,192 @@ mod tests {
         assert_eq!(g.node_count(), 1);
         g.rollback(cp);
         assert_eq!(g.node_count(), 0);
+    }
+
+    #[test]
+    fn is_reachable_fast_paths_match_petgraph_for_all_pairs() {
+        let mut g = FetchGraph::new();
+        let sg_a: Arc<str> = Arc::from("A");
+        let sg_b: Arc<str> = Arc::from("B");
+        // Build two disconnected components, a diamond, a deeper branch, and an isolated node:
+        //   r0(0) -> a1(1) -> a2(2) -> a3(3)
+        //         \-> b1(1) -> a2(2)
+        //   r1(0) -> c1(1) -> c2(2) -> c3(3) -> c4(4)
+        //   isolated(0)
+        let r0 = g.get_or_create_root_group(&sg_a, dummy_root_type());
+        let a1 = g.add_entity_group(&sg_a, vec![]);
+        let b1 = g.add_entity_group(&sg_b, vec![]);
+        let a2 = g.add_entity_group(&sg_a, user_path(None));
+        let a3 = g.add_entity_group(&sg_b, user_path(None));
+        let r1 = g.get_or_create_root_group(&sg_b, dummy_root_type());
+        let c1 = g.add_entity_group(&sg_a, vec![]);
+        let c2 = g.add_entity_group(&sg_a, vec![]);
+        let c3 = g.add_entity_group(&sg_a, vec![]);
+        let c4 = g.add_entity_group(&sg_a, vec![]);
+        let isolated = g.add_entity_group(&sg_a, vec![]);
+
+        g.add_dependency(r0, a1, vec![]);
+        g.add_dependency(r0, b1, vec![]);
+        g.add_dependency(a1, a2, vec![]);
+        g.add_dependency(b1, a2, vec![]);
+        g.add_dependency(a2, a3, vec![]);
+        g.add_dependency(r1, c1, vec![]);
+        g.add_dependency(c1, c2, vec![]);
+        g.add_dependency(c2, c3, vec![]);
+        g.add_dependency(c3, c4, vec![]);
+
+        let nodes = [r0, a1, b1, a2, a3, r1, c1, c2, c3, c4, isolated];
+        for &from in &nodes {
+            for &to in &nodes {
+                let expected = petgraph::algo::has_path_connecting(&g.graph, from, to, None);
+                assert_eq!(
+                    g.is_reachable(from, to),
+                    expected,
+                    "mismatch for {from:?} (depth {}) -> {to:?} (depth {})",
+                    g.node(from).pipeline_depth,
+                    g.node(to).pipeline_depth,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn is_reachable_stays_exact_across_depth_raising_and_rollback() {
+        let mut g = FetchGraph::new();
+        let sg_a: Arc<str> = Arc::from("A");
+        let sg_b: Arc<str> = Arc::from("B");
+        let r = g.get_or_create_root_group(&sg_a, dummy_root_type());
+        let a = g.add_entity_group(&sg_a, vec![]);
+        g.add_dependency(r, a, vec![]);
+
+        let c = g.add_entity_group(&sg_b, vec![]);
+        let d = g.add_entity_group(&sg_b, user_path(None));
+        g.add_dependency(c, d, vec![]);
+
+        let nodes = [r, a, c, d];
+        let cp = g.checkpoint();
+        g.add_dependency(a, c, vec![]);
+
+        assert_eq!(g.node(d).pipeline_depth, 3);
+        for &from in &nodes {
+            for &to in &nodes {
+                assert_eq!(
+                    g.is_reachable(from, to),
+                    petgraph::algo::has_path_connecting(&g.graph, from, to, None),
+                );
+            }
+        }
+
+        g.rollback(cp);
+        assert_eq!(g.node(c).pipeline_depth, 0);
+        assert_eq!(g.node(d).pipeline_depth, 1);
+        for &from in &nodes {
+            for &to in &nodes {
+                assert_eq!(
+                    g.is_reachable(from, to),
+                    petgraph::algo::has_path_connecting(&g.graph, from, to, None),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn is_reachable_remains_sound_after_merge_nodes_into_stales_depths() {
+        let mut g = FetchGraph::new();
+        let sg_a: Arc<str> = Arc::from("A");
+        let sg_b: Arc<str> = Arc::from("B");
+        let sg_c: Arc<str> = Arc::from("C");
+        let root = g.get_or_create_root_group(&sg_a, dummy_root_type());
+
+        // Chain 1 (shallow): root(0) -> a1(1) -> x1(2) -> b1(3)
+        // Chain 2 (deep):    root(0) -> p1(1) -> p2(2) -> p3(3) -> a2(4) -> x2(5) -> b2(6)
+        // Merging b2 into a1 creates a2 -> x2 -> a1 -> x1 -> b1 even though
+        // a2's stale pipeline_depth (4) > b1's stale pipeline_depth (3).
+        let a1 = g.add_entity_group(&sg_b, user_path(None));
+        let b2 = g.add_entity_group(&sg_b, user_path(None));
+        let a2 = g.add_entity_group(&sg_b, user_path(None));
+        let b1 = g.add_entity_group(&sg_b, user_path(None));
+        let x1 = g.add_entity_group(&sg_c, vec![]);
+        let x2 = g.add_entity_group(&sg_c, vec![]);
+        let p1 = g.add_entity_group(&sg_c, vec![]);
+        let p2 = g.add_entity_group(&sg_c, vec![]);
+        let p3 = g.add_entity_group(&sg_c, vec![]);
+
+        g.add_dependency(root, a1, vec![]);
+        g.add_dependency(a1, x1, vec![]);
+        g.add_dependency(x1, b1, vec![]);
+
+        g.add_dependency(root, p1, vec![]);
+        g.add_dependency(p1, p2, vec![]);
+        g.add_dependency(p2, p3, vec![]);
+        g.add_dependency(p3, a2, vec![]);
+        g.add_dependency(a2, x2, vec![]);
+        g.add_dependency(x2, b2, vec![]);
+
+        let mut merged_directly = g.clone();
+        merged_directly.merge_nodes_into(a1, &[b2]);
+        assert!(
+            merged_directly.node(a2).pipeline_depth > merged_directly.node(b1).pipeline_depth,
+            "test setup requires stale depths where from_depth > to_depth",
+        );
+        assert!(merged_directly.is_reachable(a2, b1));
+        assert!(!merged_directly.is_reachable(b1, a2));
+
+        g.merge_sibling_entities();
+        g.pipeline_depths()
+            .expect("sibling merging must not create a cycle when depths become stale");
+    }
+
+    #[test]
+    fn borrowed_group_lookups_and_rollback_preserve_slots() {
+        let mut g = FetchGraph::new();
+        let sg: Arc<str> = Arc::from("sg");
+        let path = user_path(None);
+        let kind = SchemaRootDefinitionKind::Query;
+
+        assert_eq!(g.find_entity_group(&sg, &path, None), None);
+        assert!(!g.has_entity_group(&sg, &path, None));
+        assert_eq!(g.find_root_hop_group(&sg, kind, &path, None), None);
+
+        let cp1 = g.checkpoint();
+        let entity_owner = g.add_entity_group_with_defer(&sg, path.clone(), None);
+        let entity_deferred =
+            g.add_entity_group_with_defer(&sg, path.clone(), Some("d1".to_string()));
+        let root_hop_owner = g.add_root_hop_group(&sg, dummy_root_type(), kind, path.clone(), None);
+
+        assert_eq!(g.find_entity_group(&sg, &path, None), Some(entity_owner));
+        assert!(g.has_entity_group(&sg, &path, None));
+        assert_eq!(
+            g.find_entity_group(&sg, &path, Some("d1")),
+            Some(entity_deferred)
+        );
+        assert!(g.has_entity_group(&sg, &path, Some(&"d1".to_string())));
+        assert_eq!(
+            g.find_root_hop_group(&sg, kind, &path, None),
+            Some(root_hop_owner)
+        );
+
+        let cp2 = g.checkpoint();
+        let dup_entity = g.add_entity_group_with_defer(&sg, path.clone(), None);
+        let dup_root_hop = g.add_root_hop_group(&sg, dummy_root_type(), kind, path.clone(), None);
+        assert_ne!(dup_entity, entity_owner);
+        assert_ne!(dup_root_hop, root_hop_owner);
+        assert_eq!(g.find_entity_group(&sg, &path, None), Some(entity_owner));
+        assert_eq!(
+            g.find_root_hop_group(&sg, kind, &path, None),
+            Some(root_hop_owner)
+        );
+
+        g.rollback(cp2);
+        assert_eq!(g.find_entity_group(&sg, &path, None), Some(entity_owner));
+        assert_eq!(
+            g.find_root_hop_group(&sg, kind, &path, None),
+            Some(root_hop_owner)
+        );
+
+        g.rollback(cp1);
+        assert_eq!(g.find_entity_group(&sg, &path, None), None);
+        assert_eq!(g.find_entity_group(&sg, &path, Some("d1")), None);
+        assert_eq!(g.find_root_hop_group(&sg, kind, &path, None), None);
     }
 }

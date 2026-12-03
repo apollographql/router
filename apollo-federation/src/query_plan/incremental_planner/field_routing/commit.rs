@@ -235,7 +235,7 @@ impl FieldRoutingSearchSpace {
             merge_at,
             pending.fetch_node,
             pending.ordering_dependent(),
-            pending.defer_ref.clone(),
+            pending.defer_ref.as_deref(),
         );
 
         let edge = self.wire_key_edge(state, pending.fetch_node, new_group, None);
@@ -333,24 +333,28 @@ impl FieldRoutingSearchSpace {
             None => (choice.target_subgraph(), None),
         };
 
-        let new_group = if intermediate_hops.is_empty() {
-            self.entity_group_avoiding_cycles(
-                state,
-                first_subgraph,
-                merge_at.clone(),
-                pending.fetch_node,
-                pending.ordering_dependent(),
-                pending.defer_ref.clone(),
+        let (new_group, chain_merge_at) = if intermediate_hops.is_empty() {
+            (
+                self.entity_group_avoiding_cycles(
+                    state,
+                    first_subgraph,
+                    merge_at,
+                    pending.fetch_node,
+                    pending.ordering_dependent(),
+                    pending.defer_ref.as_deref(),
+                ),
+                None,
             )
         } else {
-            self.chain_hop_group(
+            let group = self.chain_hop_group(
                 state,
                 pending,
                 choice,
                 0,
                 merge_at.clone(),
                 pending.fetch_node,
-            )?
+            )?;
+            (group, Some(merge_at))
         };
 
         let key_input = if let Some(key_conditions) = first_key {
@@ -405,7 +409,7 @@ impl FieldRoutingSearchSpace {
 
         // Multi-hop key chain: walk through intermediate subgraphs,
         // creating an entity group for each hop that feeds the next.
-        if !intermediate_hops.is_empty() {
+        if let Some(merge_at) = chain_merge_at {
             return self.commit_intermediate_hops(state, pending, choice, new_group, merge_at);
         }
 
@@ -527,7 +531,7 @@ impl FieldRoutingSearchSpace {
                     merge_at.clone(),
                     prev_group,
                     pending.ordering_dependent(),
-                    pending.defer_ref.clone(),
+                    pending.defer_ref.as_deref(),
                 )
             };
 
@@ -609,7 +613,7 @@ impl FieldRoutingSearchSpace {
                 merge_at,
                 anchor_fetch,
                 pending.ordering_dependent(),
-                pending.defer_ref.clone(),
+                pending.defer_ref.as_deref(),
             ));
         }
         let exit_key = match hops.get(index + 1) {
@@ -637,19 +641,18 @@ impl FieldRoutingSearchSpace {
         merge_at: Vec<FetchDataPathElement>,
         anchor_fetch: NodeIndex,
         ordering_dependent: Option<NodeIndex>,
-        defer_ref: Option<String>,
+        defer_ref: Option<&str>,
     ) -> NodeIndex {
-        let group = state.graph.get_or_create_entity_group_with_defer(
-            subgraph,
-            merge_at.clone(),
-            defer_ref.clone(),
-        );
-        if Self::group_reusable(state, group, anchor_fetch, ordering_dependent) {
+        if let Some(group) = state
+            .graph
+            .find_entity_group(subgraph, &merge_at, defer_ref)
+            && Self::group_reusable(state, group, anchor_fetch, ordering_dependent)
+        {
             return group;
         }
         state
             .graph
-            .add_entity_group_with_defer(subgraph, merge_at, defer_ref)
+            .add_entity_group_with_defer(subgraph, merge_at, defer_ref.map(str::to_owned))
     }
 
     /// Get or create the root hop group for (subgraph, root_kind, merge_at),
@@ -665,21 +668,22 @@ impl FieldRoutingSearchSpace {
         merge_at: Vec<FetchDataPathElement>,
         anchor_fetch: NodeIndex,
         ordering_dependent: Option<NodeIndex>,
-        defer_ref: Option<String>,
+        defer_ref: Option<&str>,
     ) -> NodeIndex {
-        let group = state.graph.get_or_create_root_hop_group(
-            subgraph,
-            root_type.clone(),
-            root_kind,
-            merge_at.clone(),
-            defer_ref.clone(),
-        );
-        if Self::group_reusable(state, group, anchor_fetch, ordering_dependent) {
+        if let Some(group) = state
+            .graph
+            .find_root_hop_group(subgraph, root_kind, &merge_at, defer_ref)
+            && Self::group_reusable(state, group, anchor_fetch, ordering_dependent)
+        {
             return group;
         }
-        state
-            .graph
-            .add_root_hop_group(subgraph, root_type, root_kind, merge_at, defer_ref)
+        state.graph.add_root_hop_group(
+            subgraph,
+            root_type,
+            root_kind,
+            merge_at,
+            defer_ref.map(str::to_owned),
+        )
     }
 
     /// Whether an existing group can take a dependency edge from
@@ -1010,7 +1014,7 @@ impl FieldRoutingSearchSpace {
             merge_at,
             pending.fetch_node,
             pending.ordering_dependent(),
-            pending.defer_ref.clone(),
+            pending.defer_ref.as_deref(),
         );
 
         let (field_source, _) =
@@ -1052,7 +1056,7 @@ impl FieldRoutingSearchSpace {
             merge_at,
             pending.fetch_node,
             pending.ordering_dependent(),
-            pending.defer_ref.clone(),
+            pending.defer_ref.as_deref(),
         );
         let edge = self.wire_key_edge(state, pending.fetch_node, new_group, None);
         (new_group, edge)
@@ -1136,8 +1140,24 @@ impl FieldRoutingSearchSpace {
         state: &PlanState,
         pending: &PendingSelection,
     ) -> Vec<FetchDataPathElement> {
-        let mut merge_at = state.graph.merge_at(pending.fetch_node).to_vec();
-        merge_at.extend(self.conditioned_path_in_fetch(pending).iter().cloned());
+        let parent = state.graph.merge_at(pending.fetch_node);
+        let mut merge_at = Vec::with_capacity(parent.len() + pending.path_in_fetch.len());
+        merge_at.extend_from_slice(parent);
+        merge_at.extend(pending.path_in_fetch.iter().cloned());
+        if let (Some(possible), Some(after_field)) = (
+            &pending.narrowing.possible_types,
+            &pending.narrowing.possible_types_after_last_field,
+        ) && possible.len() != after_field.len()
+            && !pending.path_in_fetch.is_empty()
+            && let Some(last) = merge_at.last_mut()
+        {
+            match last {
+                FetchDataPathElement::Key(_, conds) | FetchDataPathElement::AnyIndex(conds) => {
+                    *conds = Some(possible.as_ref().clone());
+                }
+                _ => {}
+            }
+        }
         merge_at
     }
 
