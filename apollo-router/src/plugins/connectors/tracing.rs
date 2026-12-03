@@ -237,13 +237,13 @@ mod tests {
     async fn test_connect_stream_mode_instrument() {
         async {
             let config = Arc::default();
-            // Six connectors with `stream: "array"`, five on fields and one on a type
+            // Seven connectors with `stream: "array"`, six on fields and one on a type
             let schema = Schema::parse(include_str!("./testdata/stream.graphql"), &config).unwrap();
             let _services = ConnectorServices::empty(Arc::from(schema));
 
             assert_gauge!(
                 "apollo.router.schema.connectors.stream",
-                6,
+                7,
                 connect.stream.mode = "array"
             );
         }
