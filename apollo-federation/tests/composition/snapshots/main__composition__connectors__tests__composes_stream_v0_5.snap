@@ -2,7 +2,7 @@
 source: apollo-federation/tests/composition/connectors.rs
 expression: supergraph.schema().schema().to_string()
 ---
-schema @link(url: "https://specs.apollo.dev/link/v1.0") @link(url: "https://specs.apollo.dev/join/v0.6", for: EXECUTION) @link(url: "https://specs.apollo.dev/connect/v0.5", for: EXECUTION) @join__directive(name: "link", graphs: [STREAMS], args: {url: "https://specs.apollo.dev/connect/v0.5", import: ["@connect", "@source"]}) @join__directive(name: "source", graphs: [STREAMS], args: {name: "mcp", http: {baseURL: "http://localhost:4001"}}) {
+schema @link(url: "https://specs.apollo.dev/link/v1.0") @link(url: "https://specs.apollo.dev/join/v0.6", for: EXECUTION) @link(url: "https://specs.apollo.dev/connect/v0.5", for: EXECUTION) @join__directive(name: "link", graphs: [STREAMS], args: {url: "https://specs.apollo.dev/connect/v0.5", import: ["@connect", "@source"]}) @join__directive(name: "source", graphs: [STREAMS], args: {name: "mcp", http: {baseURL: "http://localhost:4001"}}) @join__directive(name: "source", graphs: [STREAMS], args: {name: "rest", http: {baseURL: "http://localhost:4001"}, isSuccess: "$($.error ?? null)->eq(null)", errors: {message: "$.error.message", extensions: "code: $.error.kind"}}) {
   query: Query
 }
 
@@ -53,11 +53,16 @@ input join__ContextArgument {
 }
 
 type Query @join__type(graph: STREAMS) {
+  status(id: ID!): Status @join__directive(name: "connect", graphs: [STREAMS], args: {source: "rest", http: {GET: "/status/{$args.id}", stream: "array"}, selection: "$->last { id }", isSuccess: "$($->last.error ?? null)->eq(null)", errors: {message: "$->last.error.message", extensions: "$->last { code: error.kind }"}})
   weather(city: String!): Weather @join__directive(name: "connect", graphs: [STREAMS], args: {source: "mcp", http: {POST: "/mcp", body: "method: $('tools/call') params: { name: $('weather') arguments: { city: $args.city } }", stream: "array"}, selection: "$->last.result { temp }", isSuccess: "$($->last.error ?? null)->eq(null)", errors: {message: "$->last.error.message"}})
   progress: [Progress] @join__directive(name: "connect", graphs: [STREAMS], args: {source: "mcp", http: {GET: "/progress", stream: "array"}, selection: "percent: params.progress"})
   featured: Product @join__directive(name: "connect", graphs: [STREAMS], args: {source: "mcp", http: {GET: "/featured", stream: "array"}, selection: "$->last { id }"})
   product(id: ID!): Product @join__directive(name: "connect", graphs: [STREAMS], args: {source: "mcp", http: {GET: "/products/{$args.id}", stream: "array"}, selection: "$->last { id name }", entity: true})
   featuredStore: Store @join__directive(name: "connect", graphs: [STREAMS], args: {source: "mcp", http: {GET: "/featured-store", stream: "array"}, selection: "$->last { id }"})
+}
+
+type Status @join__type(graph: STREAMS) {
+  id: ID
 }
 
 type Weather @join__type(graph: STREAMS) {

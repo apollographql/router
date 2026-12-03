@@ -23,7 +23,8 @@ async fn execute(mock_server: &MockServer, query: &str) -> serde_json::Value {
         Some(json!({
             "connectors": {
                 "sources": {
-                    "streams.mcp": { "override_url": mock_server.uri() }
+                    "streams.mcp": { "override_url": mock_server.uri() },
+                    "streams.rest": { "override_url": mock_server.uri() }
                 }
             }
         })),
@@ -158,6 +159,61 @@ async fn an_error_status_with_a_plain_json_body_is_mapped_as_a_list_of_one() {
 
     assert_eq!(response["data"]["weather"], serde_json::Value::Null);
     assert_eq!(response["errors"][0]["message"], "Bad request");
+}
+
+/// Mounts `GET /status/1`, on the `rest` source, whose `isSuccess` and `errors` are written for a
+/// plain JSON body. The `status` connector streams, so it sets its own, picking an event.
+async fn mount_status(mock_server: &MockServer, response: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path("/status/1"))
+        .respond_with(response)
+        .expect(1)
+        .mount(mock_server)
+        .await;
+}
+
+#[tokio::test]
+async fn a_streaming_connector_overrides_its_sources_errors() {
+    let mock_server = MockServer::start().await;
+    mount_status(
+        &mock_server,
+        ResponseTemplate::new(500).set_body_raw(
+            r#"{"error":{"message":"boom","kind":"E_BOOM"}}"#,
+            "application/json",
+        ),
+    )
+    .await;
+
+    let response = execute(&mock_server, r#"query { status(id: "1") { id } }"#).await;
+
+    // The source's `errors` would read `$.error` from the list and give an empty message and the
+    // default code
+    assert_eq!(response["data"]["status"], serde_json::Value::Null);
+    assert_eq!(response["errors"][0]["message"], "boom");
+    assert_eq!(response["errors"][0]["extensions"]["code"], "E_BOOM");
+}
+
+#[tokio::test]
+async fn a_streaming_connector_overrides_its_sources_is_success() {
+    let mock_server = MockServer::start().await;
+    mount_status(
+        &mock_server,
+        ResponseTemplate::new(200).set_body_raw(r#"{"id":"1"}"#, "application/json"),
+    )
+    .await;
+
+    let response = execute(&mock_server, r#"query { status(id: "1") { id } }"#).await;
+
+    // The source's `isSuccess` would read `$.error` from the list and fail this response
+    insta::assert_json_snapshot!(response, @r#"
+    {
+      "data": {
+        "status": {
+          "id": "1"
+        }
+      }
+    }
+    "#);
 }
 
 #[tokio::test]
