@@ -39,8 +39,10 @@ use super::EntityBatchNode;
 use super::EntityBatchPart;
 use super::FetchDataPathElement;
 use super::FetchNode;
+use super::NodeId;
 use super::ParallelNode;
 use super::PlanNode;
+use super::fetch_dependency_graph::FetchIdGenerator;
 use crate::error::FederationError;
 use crate::query_plan::serializable_document::SerializableDocument;
 use crate::schema::ValidFederationSchema;
@@ -53,40 +55,46 @@ const REPRESENTATIONS: &str = "representations";
 pub(crate) fn batch_entity_fetches(
     node: &mut PlanNode,
     subgraph_schemas: &IndexMap<Arc<str>, ValidFederationSchema>,
+    ids: &FetchIdGenerator,
 ) -> Result<(), FederationError> {
     match node {
         PlanNode::Fetch(_) | PlanNode::Flatten(_) | PlanNode::EntityBatch(_) => {}
         PlanNode::Sequence(sequence) => {
             for child in &mut sequence.nodes {
-                batch_entity_fetches(child, subgraph_schemas)?;
+                batch_entity_fetches(child, subgraph_schemas, ids)?;
             }
         }
         PlanNode::Parallel(parallel) => {
             for child in &mut parallel.nodes {
-                batch_entity_fetches(child, subgraph_schemas)?;
+                batch_entity_fetches(child, subgraph_schemas, ids)?;
             }
-            batch_siblings(&mut parallel.nodes, subgraph_schemas)?;
+            batch_siblings(&mut parallel.nodes, subgraph_schemas, ids)?;
             if let [only] = parallel.nodes.as_mut_slice() {
-                *node =
-                    std::mem::replace(only, PlanNode::Parallel(ParallelNode { nodes: Vec::new() }));
+                *node = std::mem::replace(
+                    only,
+                    PlanNode::Parallel(ParallelNode {
+                        nodes: Vec::new(),
+                        node_id: NodeId::default(),
+                    }),
+                );
             }
         }
         PlanNode::Defer(defer) => {
             if let Some(primary) = defer.primary.node.as_deref_mut() {
-                batch_entity_fetches(primary, subgraph_schemas)?;
+                batch_entity_fetches(primary, subgraph_schemas, ids)?;
             }
             for block in &mut defer.deferred {
                 if let Some(deferred) = block.node.as_deref_mut() {
-                    batch_entity_fetches(deferred, subgraph_schemas)?;
+                    batch_entity_fetches(deferred, subgraph_schemas, ids)?;
                 }
             }
         }
         PlanNode::Condition(condition) => {
             if let Some(clause) = condition.if_clause.as_deref_mut() {
-                batch_entity_fetches(clause, subgraph_schemas)?;
+                batch_entity_fetches(clause, subgraph_schemas, ids)?;
             }
             if let Some(clause) = condition.else_clause.as_deref_mut() {
-                batch_entity_fetches(clause, subgraph_schemas)?;
+                batch_entity_fetches(clause, subgraph_schemas, ids)?;
             }
         }
     }
@@ -150,6 +158,7 @@ fn batchable(node: &PlanNode) -> Option<Batchable<'_>> {
 fn batch_siblings(
     nodes: &mut Vec<PlanNode>,
     subgraph_schemas: &IndexMap<Arc<str>, ValidFederationSchema>,
+    ids: &FetchIdGenerator,
 ) -> Result<(), FederationError> {
     let mut by_subgraph: IndexMap<Arc<str>, Vec<usize>> = Default::default();
     for (index, node) in nodes.iter().enumerate() {
@@ -172,6 +181,7 @@ fn batch_siblings(
             subgraph,
             members.iter().filter_map(|index| batchable(&nodes[*index])),
             schema,
+            ids,
         )?;
         replaced.insert(members[0], Some(PlanNode::EntityBatch(Box::new(batch))));
         for member in &members[1..] {
@@ -196,6 +206,7 @@ fn build_batch<'a>(
     subgraph: Arc<str>,
     members: impl Iterator<Item = Batchable<'a>>,
     schema: &ValidFederationSchema,
+    ids: &FetchIdGenerator,
 ) -> Result<EntityBatchNode, FederationError> {
     let mut parts = Vec::new();
     let mut document = ExecutableDocument::new();
@@ -333,6 +344,7 @@ fn build_batch<'a>(
         operation_name,
         variable_usages,
         parts,
+        node_id: NodeId(ids.next_id()),
     })
 }
 

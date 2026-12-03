@@ -4,6 +4,8 @@ use std::sync::atomic::Ordering;
 
 use apollo_compiler::collections::HashSet;
 use apollo_compiler::validation::Valid;
+pub(crate) use apollo_federation::query_plan::NodeId;
+use apollo_federation::schema::AccessControlDirectiveNames;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -99,12 +101,16 @@ pub(crate) enum PlanNode {
     Sequence {
         /// The plan nodes that make up the sequence execution.
         nodes: Vec<PlanNode>,
+        #[serde(default, rename = "nodeId")]
+        node_id: NodeId,
     },
 
     /// These nodes may be executed in parallel.
     Parallel {
         /// The plan nodes that make up the parallel execution.
         nodes: Vec<PlanNode>,
+        #[serde(default, rename = "nodeId")]
+        node_id: NodeId,
     },
 
     /// Fetch some data from a subgraph.
@@ -116,11 +122,15 @@ pub(crate) enum PlanNode {
     Defer {
         primary: Primary,
         deferred: Vec<DeferredNode>,
+        #[serde(default, rename = "nodeId")]
+        node_id: NodeId,
     },
 
     Subscription {
         primary: SubscriptionNode,
         rest: Option<Box<PlanNode>>,
+        #[serde(default, rename = "nodeId")]
+        node_id: NodeId,
     },
 
     #[serde(rename_all = "camelCase")]
@@ -128,6 +138,8 @@ pub(crate) enum PlanNode {
         condition: String,
         if_clause: Option<Box<PlanNode>>,
         else_clause: Option<Box<PlanNode>>,
+        #[serde(default)]
+        node_id: NodeId,
     },
 
     /// Several entity fetches to one subgraph sent as a single request.
@@ -145,6 +157,8 @@ pub(crate) struct EntityBatchNode {
     /// part's `_entities` field under the part's alias.
     pub(crate) fetch: fetch::FetchNode,
     pub(crate) parts: Vec<EntityBatchPart>,
+    #[serde(default)]
+    pub(crate) node_id: NodeId,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -174,10 +188,66 @@ pub(crate) struct EntityBatchCondition {
 }
 
 impl PlanNode {
+    /// The largest id of this node or any node under it.
+    pub(crate) fn max_node_id(&self) -> NodeId {
+        let own = match self {
+            Self::Sequence { node_id, .. }
+            | Self::Parallel { node_id, .. }
+            | Self::Defer { node_id, .. }
+            | Self::Subscription { node_id, .. }
+            | Self::Condition { node_id, .. } => *node_id,
+            Self::Fetch(fetch) => fetch.node_id,
+            Self::Flatten(flatten) => flatten
+                .members
+                .iter()
+                .map(|member| member.fetch.node_id)
+                .fold(flatten.node_id, Ord::max),
+            Self::EntityBatch(batch) => batch
+                .parts
+                .iter()
+                .map(|part| part.fetch.node_id)
+                .fold(batch.node_id.max(batch.fetch.node_id), Ord::max),
+        };
+        let primary = match self {
+            Self::Subscription { primary, .. } => primary.node_id,
+            _ => own,
+        };
+        let children: Vec<&PlanNode> = match self {
+            Self::Sequence { nodes, .. } | Self::Parallel { nodes, .. } => nodes.iter().collect(),
+            Self::Defer {
+                primary, deferred, ..
+            } => primary
+                .node
+                .as_deref()
+                .into_iter()
+                .chain(
+                    deferred
+                        .iter()
+                        .filter_map(|deferred| deferred.node.as_deref()),
+                )
+                .collect(),
+            Self::Subscription { rest, .. } => rest.as_deref().into_iter().collect(),
+            Self::Condition {
+                if_clause,
+                else_clause,
+                ..
+            } => [if_clause, else_clause]
+                .into_iter()
+                .flatten()
+                .map(|node| &**node)
+                .collect(),
+            Self::Fetch(_) | Self::Flatten(_) | Self::EntityBatch(_) => Vec::new(),
+        };
+        children
+            .into_iter()
+            .map(PlanNode::max_node_id)
+            .fold(own.max(primary), Ord::max)
+    }
+
     pub(crate) fn contains_mutations(&self) -> bool {
         match self {
-            Self::Sequence { nodes } => nodes.iter().any(|n| n.contains_mutations()),
-            Self::Parallel { nodes } => nodes.iter().any(|n| n.contains_mutations()),
+            Self::Sequence { nodes, .. } => nodes.iter().any(|n| n.contains_mutations()),
+            Self::Parallel { nodes, .. } => nodes.iter().any(|n| n.contains_mutations()),
             Self::Fetch(fetch_node) => fetch_node.operation_kind() == &OperationKind::Mutation,
             Self::Defer { primary, .. } => primary
                 .node
@@ -209,8 +279,8 @@ impl PlanNode {
 
     pub(crate) fn is_deferred(&self, variables: &Object, query: &Query) -> bool {
         match self {
-            Self::Sequence { nodes } => nodes.iter().any(|n| n.is_deferred(variables, query)),
-            Self::Parallel { nodes } => nodes.iter().any(|n| n.is_deferred(variables, query)),
+            Self::Sequence { nodes, .. } => nodes.iter().any(|n| n.is_deferred(variables, query)),
+            Self::Parallel { nodes, .. } => nodes.iter().any(|n| n.is_deferred(variables, query)),
             Self::Flatten(_) | Self::Fetch(..) | Self::EntityBatch(_) => false,
             Self::Defer { .. } => true,
             Self::Subscription { .. } => false,
@@ -218,6 +288,7 @@ impl PlanNode {
                 if_clause,
                 else_clause,
                 condition,
+                ..
             } => {
                 if query
                     .variable_value(condition.as_str(), variables)
@@ -244,11 +315,13 @@ impl PlanNode {
 
     pub(crate) fn subgraph_fetches(&self) -> usize {
         match self {
-            PlanNode::Sequence { nodes } => nodes.iter().map(|n| n.subgraph_fetches()).sum(),
-            PlanNode::Parallel { nodes } => nodes.iter().map(|n| n.subgraph_fetches()).sum(),
+            PlanNode::Sequence { nodes, .. } => nodes.iter().map(|n| n.subgraph_fetches()).sum(),
+            PlanNode::Parallel { nodes, .. } => nodes.iter().map(|n| n.subgraph_fetches()).sum(),
             PlanNode::Fetch(_) | PlanNode::EntityBatch(_) => 1,
             PlanNode::Flatten(_) => 1,
-            PlanNode::Defer { primary, deferred } => {
+            PlanNode::Defer {
+                primary, deferred, ..
+            } => {
                 primary.node.as_ref().map_or(0, |n| n.subgraph_fetches())
                     + deferred
                         .iter()
@@ -292,12 +365,12 @@ impl PlanNode {
                 }
             }
 
-            PlanNode::Sequence { nodes } => {
+            PlanNode::Sequence { nodes, .. } => {
                 for node in nodes {
                     node.init_parsed_operations(subgraph_schemas)?;
                 }
             }
-            PlanNode::Parallel { nodes } => {
+            PlanNode::Parallel { nodes, .. } => {
                 for node in nodes {
                     node.init_parsed_operations(subgraph_schemas)?;
                 }
@@ -307,7 +380,9 @@ impl PlanNode {
                     member.fetch.init_parsed_operation(subgraph_schemas)?;
                 }
             }
-            PlanNode::Defer { primary, deferred } => {
+            PlanNode::Defer {
+                primary, deferred, ..
+            } => {
                 if let Some(node) = primary.node.as_mut() {
                     node.init_parsed_operations(subgraph_schemas)?;
                 }
@@ -317,7 +392,7 @@ impl PlanNode {
                     }
                 }
             }
-            PlanNode::Subscription { primary, rest } => {
+            PlanNode::Subscription { primary, rest, .. } => {
                 primary.init_parsed_operation(subgraph_schemas)?;
                 if let Some(node) = rest.as_mut() {
                     node.init_parsed_operations(subgraph_schemas)?;
@@ -327,6 +402,7 @@ impl PlanNode {
                 condition: _,
                 if_clause,
                 else_clause,
+                ..
             } => {
                 if let Some(node) = if_clause.as_mut() {
                     node.init_parsed_operations(subgraph_schemas)?;
@@ -357,12 +433,12 @@ impl PlanNode {
                 }
             }
 
-            PlanNode::Sequence { nodes } => {
+            PlanNode::Sequence { nodes, .. } => {
                 for node in nodes {
                     node.init_parsed_operations_and_hash_subqueries(subgraph_schemas)?;
                 }
             }
-            PlanNode::Parallel { nodes } => {
+            PlanNode::Parallel { nodes, .. } => {
                 for node in nodes {
                     node.init_parsed_operations_and_hash_subqueries(subgraph_schemas)?;
                 }
@@ -374,7 +450,9 @@ impl PlanNode {
                         .init_parsed_operation_and_hash_subquery(subgraph_schemas)?;
                 }
             }
-            PlanNode::Defer { primary, deferred } => {
+            PlanNode::Defer {
+                primary, deferred, ..
+            } => {
                 if let Some(node) = primary.node.as_mut() {
                     node.init_parsed_operations_and_hash_subqueries(subgraph_schemas)?;
                 }
@@ -385,7 +463,9 @@ impl PlanNode {
                     }
                 }
             }
-            PlanNode::Subscription { primary: _, rest } => {
+            PlanNode::Subscription {
+                primary: _, rest, ..
+            } => {
                 if let Some(node) = rest.as_mut() {
                     node.init_parsed_operations_and_hash_subqueries(subgraph_schemas)?;
                 }
@@ -394,6 +474,7 @@ impl PlanNode {
                 condition: _,
                 if_clause,
                 else_clause,
+                ..
             } => {
                 if let Some(node) = if_clause.as_mut() {
                     node.init_parsed_operations_and_hash_subqueries(subgraph_schemas)?;
@@ -412,12 +493,12 @@ impl PlanNode {
     /// Note that duplicates are not filtered.
     pub(crate) fn service_usage<'a>(&'a self) -> Box<dyn Iterator<Item = &'a str> + 'a> {
         match self {
-            Self::Sequence { nodes } | Self::Parallel { nodes } => {
+            Self::Sequence { nodes, .. } | Self::Parallel { nodes, .. } => {
                 Box::new(nodes.iter().flat_map(|x| x.service_usage()))
             }
             Self::Fetch(fetch) => Box::new(Some(fetch.service_name()).into_iter()),
             Self::EntityBatch(batch) => Box::new(Some(batch.fetch.service_name()).into_iter()),
-            Self::Subscription { primary, rest } => match rest {
+            Self::Subscription { primary, rest, .. } => match rest {
                 Some(rest) => Box::new(
                     rest.service_usage()
                         .chain(Some(primary.service_name.as_ref())),
@@ -430,7 +511,9 @@ impl PlanNode {
                     .iter()
                     .map(|member| member.fetch.service_name()),
             ),
-            Self::Defer { primary, deferred } => primary
+            Self::Defer {
+                primary, deferred, ..
+            } => primary
                 .node
                 .as_ref()
                 .map(|n| {
@@ -468,7 +551,7 @@ impl PlanNode {
         let mut stack = vec![self];
         while let Some(node) = stack.pop() {
             match node {
-                Self::Sequence { nodes } | Self::Parallel { nodes } => {
+                Self::Sequence { nodes, .. } | Self::Parallel { nodes, .. } => {
                     stack.extend(nodes.iter());
                 }
                 Self::Fetch(fetch) => {
@@ -477,7 +560,7 @@ impl PlanNode {
                 Self::EntityBatch(batch) => {
                     services.insert(batch.fetch.service_name.as_ref());
                 }
-                Self::Subscription { primary, rest } => {
+                Self::Subscription { primary, rest, .. } => {
                     services.insert(primary.service_name.as_ref());
                     if let Some(rest) = rest {
                         stack.push(rest);
@@ -488,7 +571,9 @@ impl PlanNode {
                         services.insert(member.fetch.service_name.as_ref());
                     }
                 }
-                Self::Defer { primary, deferred } => {
+                Self::Defer {
+                    primary, deferred, ..
+                } => {
                     if let Some(primary) = primary.node.as_ref() {
                         stack.push(primary);
                     }
@@ -514,58 +599,68 @@ impl PlanNode {
     pub(crate) fn extract_authorization_metadata(
         &mut self,
         schema: &Valid<apollo_compiler::Schema>,
+        directives: &AccessControlDirectiveNames,
         key: &CacheKeyMetadata,
     ) {
         match self {
             PlanNode::Fetch(fetch_node) => {
-                fetch_node.extract_authorization_metadata(schema, key);
+                fetch_node.extract_authorization_metadata(schema, directives, key);
             }
             PlanNode::EntityBatch(batch) => {
-                batch.fetch.extract_authorization_metadata(schema, key);
+                batch
+                    .fetch
+                    .extract_authorization_metadata(schema, directives, key);
             }
 
-            PlanNode::Sequence { nodes } => {
+            PlanNode::Sequence { nodes, .. } => {
                 for node in nodes {
-                    node.extract_authorization_metadata(schema, key);
+                    node.extract_authorization_metadata(schema, directives, key);
                 }
             }
-            PlanNode::Parallel { nodes } => {
+            PlanNode::Parallel { nodes, .. } => {
                 for node in nodes {
-                    node.extract_authorization_metadata(schema, key);
+                    node.extract_authorization_metadata(schema, directives, key);
                 }
             }
             PlanNode::Flatten(flatten) => {
                 for member in &mut flatten.members {
-                    member.fetch.extract_authorization_metadata(schema, key);
+                    member
+                        .fetch
+                        .extract_authorization_metadata(schema, directives, key);
                 }
             }
-            PlanNode::Defer { primary, deferred } => {
+            PlanNode::Defer {
+                primary, deferred, ..
+            } => {
                 if let Some(node) = primary.node.as_mut() {
-                    node.extract_authorization_metadata(schema, key);
+                    node.extract_authorization_metadata(schema, directives, key);
                 }
                 for deferred_node in deferred {
                     if let Some(node) = deferred_node.node.take() {
                         let mut new_node = (*node).clone();
-                        new_node.extract_authorization_metadata(schema, key);
+                        new_node.extract_authorization_metadata(schema, directives, key);
                         deferred_node.node = Some(Arc::new(new_node));
                     }
                 }
             }
-            PlanNode::Subscription { primary: _, rest } => {
+            PlanNode::Subscription {
+                primary: _, rest, ..
+            } => {
                 if let Some(node) = rest.as_mut() {
-                    node.extract_authorization_metadata(schema, key);
+                    node.extract_authorization_metadata(schema, directives, key);
                 }
             }
             PlanNode::Condition {
                 condition: _,
                 if_clause,
                 else_clause,
+                ..
             } => {
                 if let Some(node) = if_clause.as_mut() {
-                    node.extract_authorization_metadata(schema, key);
+                    node.extract_authorization_metadata(schema, directives, key);
                 }
                 if let Some(node) = else_clause.as_mut() {
-                    node.extract_authorization_metadata(schema, key);
+                    node.extract_authorization_metadata(schema, directives, key);
                 }
             }
         }
@@ -578,6 +673,8 @@ impl PlanNode {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FlattenNode {
     pub(crate) members: Vec<FlattenMember>,
+    #[serde(default)]
+    pub(crate) node_id: NodeId,
 }
 
 /// One fetch of a `FlattenNode`, with the paths its response merges at.
@@ -597,6 +694,7 @@ impl FlattenNode {
                 paths: vec![path],
                 fetch,
             }],
+            node_id: Default::default(),
         }
     }
 

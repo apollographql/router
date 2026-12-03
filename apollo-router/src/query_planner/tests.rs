@@ -391,6 +391,7 @@ async fn defer() {
                     output_rewrites: None,
                     schema_aware_hash: Default::default(),
                     authorization: Default::default(),
+                    node_id: Default::default(),
                 }))),
             },
             deferred: vec![DeferredNode {
@@ -440,9 +441,11 @@ async fn defer() {
                         output_rewrites: None,
                         schema_aware_hash: Default::default(),
                         authorization: Default::default(),
+                        node_id: Default::default(),
                     },
                 )))),
             }],
+            node_id: Default::default(),
         })),
         usage_reporting: UsageReporting::Error("this is a test report key".to_string()).into(),
         query: Arc::new(Query::empty_for_tests()),
@@ -1993,6 +1996,7 @@ fn broken_plan_does_not_panic() {
             output_rewrites: None,
             schema_aware_hash: Default::default(),
             authorization: Default::default(),
+            node_id: Default::default(),
         }))),
         formatted_query_plan: Default::default(),
         usage_reporting: UsageReporting::Error("this is a test report key".to_string()).into(),
@@ -2003,7 +2007,9 @@ fn broken_plan_does_not_panic() {
     let mut subgraph_schemas = HashMap::default();
     subgraph_schemas.insert(
         "X".to_owned(),
-        query_planner::HashedSubgraphSchema::new(subgraph_schema),
+        query_planner::HashedSubgraphSchema::new(
+            apollo_federation::schema::ValidFederationSchema::new(subgraph_schema).unwrap(),
+        ),
     );
     // Run the plan initialization code to make sure it doesn't panic.
     let root_node = plan.root.as_mut().expect("non-empty query plan");
@@ -2062,6 +2068,7 @@ async fn defer_depends_skips_fetch_when_typename_missing() {
                             output_rewrites: None,
                             schema_aware_hash: Default::default(),
                             authorization: Default::default(),
+                            node_id: Default::default(),
                         }),
                         // Dependency fetch: gets sub.data (the deferred node depends on this)
                         PlanNode::Flatten(FlattenNode::at_path(
@@ -2108,9 +2115,11 @@ async fn defer_depends_skips_fetch_when_typename_missing() {
                                 output_rewrites: None,
                                 schema_aware_hash: Default::default(),
                                 authorization: Default::default(),
+                                node_id: Default::default(),
                             },
                         )),
                     ],
+                    node_id: Default::default(),
                 })),
             },
             deferred: vec![DeferredNode {
@@ -2193,9 +2202,11 @@ async fn defer_depends_skips_fetch_when_typename_missing() {
                         output_rewrites: None,
                         schema_aware_hash: Default::default(),
                         authorization: Default::default(),
+                        node_id: Default::default(),
                     },
                 )))),
             }],
+            node_id: Default::default(),
         })),
         usage_reporting: UsageReporting::Error("this is a test report key".to_string()).into(),
         query: Arc::new(Query::empty_for_tests()),
@@ -3964,7 +3975,7 @@ fn entity_batch_survives_the_plan_cache() {
         .build_query_plan(&document, None, Default::default())
         .unwrap();
     let node = super::convert::convert_root_query_plan_node(&plan).unwrap();
-    let PlanNode::Sequence { nodes } = &node else {
+    let PlanNode::Sequence { nodes, .. } = &node else {
         panic!("expected a sequence: {node:?}");
     };
     let PlanNode::EntityBatch(batch) = &nodes[1] else {

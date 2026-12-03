@@ -299,18 +299,19 @@ mod federation_directives {
         );
         let subgraph_b = generate_subgraph("subgraphB", "", "", "", "");
 
+        // The join spec link itself is rejected before `@composeDirective` is considered.
         let result = compose(vec![subgraph_a, subgraph_b]).unwrap_err().errors;
         assert_eq!(result.len(), 1);
         let error = result.first().unwrap();
         assert_eq!(
             error.code().definition().code().to_string(),
-            "DIRECTIVE_COMPOSITION_ERROR"
+            "SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH"
         );
         assert_eq!(
             error.to_string(),
-            format!(
-                "Composing federation directive \"{directive}\" in subgraph \"subgraphA\" is not supported"
-            )
+            "[subgraphA] The \"https://specs.apollo.dev/join/v0.2\" spec cannot be linked in a \
+             subgraph. Subgraphs should only link the federation, link and connect specs, and \
+             import supported directives through the federation spec."
         );
     }
 }
