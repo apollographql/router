@@ -178,23 +178,27 @@ pub(super) fn http_response_to_graphql_response(
     }
 
     // Add an error for response codes that are not 2xx
-    if !parts.status.is_success() {
-        let status = parts.status;
-        graphql_response.errors.insert(
-            0,
-            FetchError::SubrequestHttpError {
-                service: service_name.to_string(),
-                status_code: Some(status.as_u16()),
-                reason: format!(
-                    "{}: {}",
-                    status.as_str(),
-                    status.canonical_reason().unwrap_or("Unknown")
-                ),
-            }
-            .to_graphql_error(None),
-        )
+    if let Some(error) = http_status_error(service_name, parts) {
+        graphql_response.errors.insert(0, error)
     }
     graphql_response
+}
+
+/// The error for a response status that is not 2xx.
+pub(super) fn http_status_error(service_name: &str, parts: &Parts) -> Option<graphql::Error> {
+    let status = parts.status;
+    (!status.is_success()).then(|| {
+        FetchError::SubrequestHttpError {
+            service: service_name.to_string(),
+            status_code: Some(status.as_u16()),
+            reason: format!(
+                "{}: {}",
+                status.as_str(),
+                status.canonical_reason().unwrap_or("Unknown")
+            ),
+        }
+        .to_graphql_error(None)
+    })
 }
 
 #[cfg(test)]

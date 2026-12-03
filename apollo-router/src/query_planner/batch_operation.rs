@@ -29,11 +29,19 @@ use apollo_compiler::executable::SelectionSet;
 use apollo_compiler::validation::Valid;
 use indexmap::IndexMap;
 use indexmap::IndexSet;
+use serde_json_bytes::Value;
 
 use super::fetch::FetchNode;
 use super::plan::FlattenMember;
 use super::rewrites::DataRewrite;
+use crate::graphql;
+use crate::graphql::Error;
 use crate::json_ext::Object;
+use crate::json_ext::PathElement;
+
+/// The error extension that names the member an error without a path belongs to, by the member's
+/// first key in the shared operation. Splitting the response removes it.
+pub(crate) const MEMBER_EXTENSION: &str = "apolloRouterBatchMember";
 
 /// A name in a fetch's own operation, and the name it has in the shared operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +165,17 @@ impl BatchMember {
         Some(&variable.shared)
     }
 
+    /// The member's variables out of the shared operation's, under their own names.
+    pub(crate) fn own_variables(&self, shared: &Object) -> Object {
+        self.variables
+            .iter()
+            .filter_map(|name| {
+                let value = shared.get(name.shared.as_ref())?;
+                Some((name.own.as_ref().into(), value.clone()))
+            })
+            .collect()
+    }
+
     pub(crate) fn take_own_data(&self, shared: &mut Object) -> Object {
         let mut own = Object::new();
         for key in &self.keys {
@@ -170,6 +189,61 @@ impl BatchMember {
     pub(crate) fn own_key(&self, shared: &str) -> Option<&Arc<str>> {
         let key = self.keys.iter().find(|key| key.shared.as_ref() == shared)?;
         Some(&key.own)
+    }
+
+    /// Adds the member's own response to the shared operation's `data` and `errors`, under its
+    /// names there, and returns the response's extensions.
+    pub(crate) fn merge_into(
+        &self,
+        mut response: graphql::Response,
+        data: &mut Object,
+        errors: &mut Vec<Error>,
+    ) -> Object {
+        self.to_shared(&mut response);
+        if let Some(Value::Object(own)) = response.data {
+            data.extend(own);
+        }
+        errors.extend(response.errors);
+        response.extensions
+    }
+
+    /// Moves the member's own response under its names in the shared operation: its data's
+    /// top-level keys, and the first key of its errors' paths. An error naming no field is
+    /// claimed for the member, since one without a path would be given to every member.
+    fn to_shared(&self, response: &mut graphql::Response) {
+        let shared_key = |own: &str| {
+            let key = self.keys.iter().find(|key| key.own.as_ref() == own)?;
+            Some(key.shared.to_string())
+        };
+        if let Some(Value::Object(object)) = &mut response.data {
+            *object = std::mem::take(object)
+                .into_iter()
+                .map(|(key, value)| match shared_key(key.as_str()) {
+                    Some(shared) => (shared.into(), value),
+                    None => (key, value),
+                })
+                .collect();
+        }
+        for error in &mut response.errors {
+            match error.path.as_mut().and_then(|path| path.0.first_mut()) {
+                Some(PathElement::Key(head, _)) => {
+                    if let Some(shared) = shared_key(head) {
+                        *head = shared;
+                    }
+                }
+                Some(_) => {}
+                None => self.claim(error),
+            }
+        }
+    }
+
+    /// Marks `error` as the member's, by the member's first key in the shared operation.
+    pub(crate) fn claim(&self, error: &mut Error) {
+        if let Some(key) = self.keys.first() {
+            error
+                .extensions
+                .insert(MEMBER_EXTENSION, Value::from(key.shared.as_ref()));
+        }
     }
 }
 

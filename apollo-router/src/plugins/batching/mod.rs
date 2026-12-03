@@ -66,6 +66,12 @@ impl BatchingPlugin {
         )
     }
 
+    /// Whether `subgraph_name` takes batches of requests, which the fetches of a query plan sent
+    /// together then go out as.
+    pub(crate) fn takes_request_batches(&self, subgraph_name: &str) -> bool {
+        self.config.enabled && self.config.batch_include(subgraph_name)
+    }
+
     /// Analyze the query plan for a batch query.
     /// Reject the request if it contains any subscription or defer nodes, which is not
     /// supported in batch requests.

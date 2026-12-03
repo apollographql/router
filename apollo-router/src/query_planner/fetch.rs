@@ -17,6 +17,7 @@ use tracing::Instrument;
 use tracing::instrument;
 
 use super::batch_operation::BatchMember;
+use super::batch_operation::MEMBER_EXTENSION;
 use super::log::SubfetchTrace;
 use super::plan::NodeId;
 use super::rewrites;
@@ -418,6 +419,14 @@ fn errors_by_member<'a>(
 ) -> Vec<Vec<Error>> {
     let mut by_member: Vec<Vec<Error>> = vec![Vec::new(); members.clone().count()];
     for mut error in errors {
+        if let Some(Value::String(member)) = error.extensions.remove(MEMBER_EXTENSION)
+            && let Some(position) = members
+                .clone()
+                .position(|this| this.is_some_and(|this| this.own_key(member.as_str()).is_some()))
+        {
+            by_member[position].push(error);
+            continue;
+        }
         let head = match error.path.as_mut().and_then(|path| path.0.first_mut()) {
             Some(PathElement::Key(head, _)) => Some(head),
             _ => None,
