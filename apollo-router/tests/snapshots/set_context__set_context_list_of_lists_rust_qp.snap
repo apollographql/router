@@ -16,6 +16,7 @@ expression: response
       {
         "id": "2",
         "uList": [
+          null,
           {
             "field": 222
           }

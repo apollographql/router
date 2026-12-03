@@ -5,6 +5,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use futures::future::join_all;
 use futures::prelude::*;
+use indexmap::IndexMap;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::BroadcastStream;
@@ -242,7 +243,6 @@ impl PlanNode {
                             parameters.query,
                             parameters.schema,
                             &subscription_node.input_rewrites,
-                            &None,
                         ) {
                             Some(variables) => {
                                 let service = parameters.service.clone();
@@ -679,10 +679,12 @@ async fn send_fetches(
     // Where an error from the fetch service itself, or a deferred block it could not reach, is
     // reported.
     let error_path = first.paths.first().cloned().unwrap_or_default();
-    let ids: Vec<String> = fetches
+    let mut ids: Vec<String> = fetches
         .iter()
         .filter_map(|fetch| fetch.fetch_node.id.clone())
         .collect();
+    // A fetch's context groups go out next to each other, and a deferred block hears from it once.
+    ids.dedup();
     let request = fetch::Request::Fetch(FetchRequest {
         context: parameters.context.clone(),
         supergraph_request: parameters.supergraph_request.clone(),
@@ -725,11 +727,9 @@ impl FetchWithVariables {
         {
             return Vec::new();
         }
-        let mut variables: Option<Variables> = None;
-        let mut sent_paths = Vec::with_capacity(paths.len());
-        let mut entity_ranges = Vec::with_capacity(paths.len());
+        let mut groups: IndexMap<Value, Vec<(Path, Variables)>> = IndexMap::default();
         for path in paths {
-            let Some(path_variables) = Variables::new(
+            let by_context = Variables::by_context(
                 fetch.kind.requires(),
                 &fetch.variable_usages,
                 parent_value,
@@ -739,9 +739,41 @@ impl FetchWithVariables {
                 parameters.schema.as_ref(),
                 fetch.kind.input_rewrites(),
                 fetch.kind.context_rewrites(),
-            ) else {
-                continue;
-            };
+            );
+            for (arguments, variables) in by_context {
+                groups
+                    .entry(arguments)
+                    .or_default()
+                    .push((path.clone(), variables));
+            }
+        }
+        let grouped = groups.len() > 1;
+        groups
+            .into_values()
+            .enumerate()
+            .filter_map(|(group, variables_by_path)| {
+                let batch_member = batch_member.as_ref().map(|member| {
+                    if grouped {
+                        Arc::new(member.for_group(group))
+                    } else {
+                        member.clone()
+                    }
+                });
+                Self::appended(fetch, variables_by_path, batch_member)
+            })
+            .collect()
+    }
+
+    /// `fetch` sending the representations of all of `variables_by_path` in one list.
+    fn appended(
+        fetch: &FetchNode,
+        variables_by_path: Vec<(Path, Variables)>,
+        batch_member: Option<Arc<BatchMember>>,
+    ) -> Option<FetchWithVariables> {
+        let mut variables: Option<Variables> = None;
+        let mut paths = Vec::with_capacity(variables_by_path.len());
+        let mut entity_ranges = Vec::with_capacity(variables_by_path.len());
+        for (path, path_variables) in variables_by_path {
             let variables = match &mut variables {
                 Some(variables) => {
                     variables.append_representations(path_variables);
@@ -754,17 +786,14 @@ impl FetchWithVariables {
                 .last()
                 .map_or(0, |range: &Range<usize>| range.end);
             entity_ranges.push(start..end);
-            sent_paths.push(path);
+            paths.push(path);
         }
-        let Some(variables) = variables else {
-            return Vec::new();
-        };
-        vec![FetchWithVariables {
+        Some(FetchWithVariables {
             fetch_node: fetch.clone(),
-            variables,
-            paths: sent_paths,
+            variables: variables?,
+            paths,
             entity_ranges,
             batch_member,
-        }]
+        })
     }
 }

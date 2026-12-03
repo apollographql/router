@@ -7,7 +7,12 @@
 //!
 //! - aliases `_entities` as `_entities{i}` and other top-level fields as `_r{i}_{field}`,
 //! - renames `$representations` to `$representations{i}`,
-//! - renames each fragment to `{fragment}__{i}`.
+//! - renames each fragment to `{fragment}__{i}`,
+//! - renames each `@fromContext` variable `$c` to `$c__{i}`.
+//!
+//! A member whose entities read different context values goes out once per group of entities
+//! that read the same values. Group `g` is tagged `{i}g{g}` in place of `i`, so each group reads
+//! its own representations and context variables.
 //!
 //! The rewrite runs once per plan and is kept on the flatten node. Each request only merges the
 //! rewritten operations of the members it sends, with [`join`], so nothing is parsed per request.
@@ -27,6 +32,7 @@ use indexmap::IndexSet;
 
 use super::fetch::FetchNode;
 use super::plan::FlattenMember;
+use super::rewrites::DataRewrite;
 use crate::json_ext::Object;
 
 /// A name in a fetch's own operation, and the name it has in the shared operation.
@@ -46,7 +52,10 @@ pub(crate) struct BatchOperation {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BatchMember {
     pub(crate) fetch: Arc<FetchNode>,
+    /// What a group of the member's entities is tagged from.
     own: Arc<OwnOperation>,
+    tag: Arc<str>,
+    prefix: Arc<str>,
     /// The keys at the top of the fetch's response.
     pub(crate) keys: Vec<Renamed>,
     /// The fetch's variables, and their definitions in the shared operation.
@@ -59,30 +68,26 @@ pub(crate) struct BatchMember {
 impl BatchOperation {
     /// Rewrites each member's operation so any of them can be merged. The planner only puts
     /// fetches to one subgraph with one operation type in a flatten together. None when a
-    /// member's operation was not parsed, or when a member reads context.
+    /// member's operation was not parsed.
     pub(crate) fn new(members: &[FlattenMember]) -> Option<Self> {
-        // A contextual argument is named after the context, not the fetch, so two members reading
-        // it would share one variable while needing different values.
-        if members
-            .iter()
-            .any(|member| member.fetch.kind.context_rewrites().is_some())
-        {
-            return None;
-        }
         // A deferred block reads every error of the fetch it waits on, so the planner sends that
         // fetch without batch-mates.
         debug_assert!(
             members.len() == 1 || members.iter().all(|member| member.fetch.id.is_none()),
             "a fetch a deferred block waits on is batched"
         );
-        let prefix = renamed_variable_prefix(members)?;
+        let prefix: Arc<str> = renamed_variable_prefix(members)?.into();
         let members = members
             .iter()
             .enumerate()
             .map(|(index, member)| {
                 let fetch = Arc::new(member.fetch.clone());
                 let own = Arc::new(OwnOperation::parse(&fetch)?);
-                Some(Arc::new(own.tagged(fetch, &index.to_string(), &prefix)))
+                Some(Arc::new(own.tagged(
+                    fetch,
+                    index.to_string().into(),
+                    &prefix,
+                )))
             })
             .collect::<Option<_>>()?;
         Some(Self { members })
@@ -132,6 +137,18 @@ pub(crate) fn join<'a>(
 }
 
 impl BatchMember {
+    /// The member's part for group `group` of its entities, which read their own context values.
+    pub(crate) fn for_group(&self, group: usize) -> BatchMember {
+        let tag = format!("{}g{group}", self.tag);
+        self.own
+            .tagged(self.fetch.clone(), tag.into(), &self.prefix)
+    }
+
+    /// Whether `other` is a part of the same member, such as another group of its entities.
+    pub(crate) fn same_member(&self, other: &BatchMember) -> bool {
+        Arc::ptr_eq(&self.fetch, &other.fetch)
+    }
+
     pub(crate) fn shared_variable(&self, own: &str) -> Option<&Arc<str>> {
         let variable = self
             .variables
@@ -161,6 +178,7 @@ impl BatchMember {
 #[derive(Debug, Clone, PartialEq)]
 struct OwnOperation {
     is_entities: bool,
+    context_variables: IndexSet<Name>,
     operation_type: executable::OperationType,
     name: Option<Name>,
     directives: executable::DirectiveList,
@@ -181,6 +199,7 @@ impl OwnOperation {
             .collect::<Option<_>>()?;
         Some(Self {
             is_entities: fetch.kind.is_entities(),
+            context_variables: context_variables(fetch),
             operation_type: operation.operation_type,
             name: operation.name.clone(),
             directives: operation.directives.clone(),
@@ -192,8 +211,13 @@ impl OwnOperation {
 
     /// The member's part of the shared operation, with its names tagged with `tag`. Renamed
     /// variables start with `prefix`.
-    fn tagged(self: &Arc<Self>, fetch: Arc<FetchNode>, tag: &str, prefix: &str) -> BatchMember {
-        let renames = Renames::new(self, tag, prefix);
+    fn tagged(
+        self: &Arc<Self>,
+        fetch: Arc<FetchNode>,
+        tag: Arc<str>,
+        prefix: &Arc<str>,
+    ) -> BatchMember {
+        let renames = Renames::new(self, &tag, prefix);
         let mut selection_set = self.selection_set.clone();
         let keys = alias_top_level_fields(&mut selection_set, |field| {
             if self.is_entities {
@@ -232,6 +256,8 @@ impl OwnOperation {
         BatchMember {
             fetch,
             own: self.clone(),
+            tag,
+            prefix: prefix.clone(),
             keys,
             variables,
             definitions,
@@ -241,31 +267,49 @@ impl OwnOperation {
     }
 }
 
+fn context_variables(fetch: &FetchNode) -> IndexSet<Name> {
+    if !fetch.kind.is_entities() {
+        return IndexSet::default();
+    }
+    fetch
+        .kind
+        .context_rewrites()
+        .iter()
+        .flatten()
+        .filter_map(|rewrite| match rewrite {
+            DataRewrite::KeyRenamer(renamer) => Some(renamer.rename_key_to.clone()),
+            DataRewrite::ValueSetter(_) => None,
+        })
+        .collect()
+}
+
 /// A prefix for renamed variables. A client can name its variables anything, including
 /// `representations1`, so renamed variables take enough underscores to never meet one of
 /// them.
 fn renamed_variable_prefix(members: &[FlattenMember]) -> Option<String> {
     let mut client_variables = Vec::new();
+    let mut renamed = vec![Name::new_unchecked("representations")];
     for member in members {
-        let operation = member
-            .fetch
-            .operation
-            .as_parsed()
-            .ok()?
-            .operations
-            .iter()
-            .next()?;
+        let document = member.fetch.operation.as_parsed().ok()?;
+        let operation = document.operations.iter().next()?;
+        let context_variables = context_variables(&member.fetch);
         for definition in &operation.variables {
-            if !(member.fetch.kind.is_entities() && definition.name == "representations") {
+            if member.fetch.kind.is_entities() && definition.name == "representations" {
+                continue;
+            }
+            if context_variables.contains(&definition.name) {
+                renamed.push(definition.name.clone());
+            } else {
                 client_variables.push(definition.name.clone());
             }
         }
     }
     let mut prefix = String::new();
-    while client_variables
-        .iter()
-        .any(|variable| variable.starts_with(&format!("{prefix}representations")))
-    {
+    while client_variables.iter().any(|variable| {
+        renamed
+            .iter()
+            .any(|renamed| variable.starts_with(&format!("{prefix}{renamed}")))
+    }) {
         prefix.push('_');
     }
     Some(prefix)
@@ -274,25 +318,28 @@ fn renamed_variable_prefix(members: &[FlattenMember]) -> Option<String> {
 /// The names a member's part of the shared operation gives its variables and fragments.
 struct Renames<'a> {
     tag: &'a str,
-    representations: Option<Name>,
+    variables: IndexMap<Name, Name>,
 }
 
 impl<'a> Renames<'a> {
     fn new(operation: &OwnOperation, tag: &'a str, prefix: &str) -> Self {
-        let representations = operation
-            .is_entities
-            .then(|| Name::new_unchecked(&format!("{prefix}representations{tag}")));
-        Self {
-            tag,
-            representations,
+        let mut variables = IndexMap::default();
+        for definition in &operation.definitions {
+            let own = &definition.name;
+            let shared = if operation.is_entities && own == "representations" {
+                format!("{prefix}representations{tag}")
+            } else if operation.context_variables.contains(own) {
+                format!("{prefix}{own}__{tag}")
+            } else {
+                continue;
+            };
+            variables.insert(own.clone(), Name::new_unchecked(&shared));
         }
+        Self { tag, variables }
     }
 
     fn variable(&self, name: &Name) -> Name {
-        match &self.representations {
-            Some(renamed) if name == "representations" => renamed.clone(),
-            _ => name.clone(),
-        }
+        self.variables.get(name).unwrap_or(name).clone()
     }
 
     fn fragment(&self, name: &Name) -> Name {
@@ -447,6 +494,7 @@ mod tests {
     use crate::query_planner::OperationKind;
     use crate::query_planner::fetch::EntitySelection;
     use crate::query_planner::fetch::FetchKind;
+    use crate::query_planner::rewrites::DataKeyRenamer;
 
     const SCHEMA: &str = r#"
         scalar _Any
@@ -612,24 +660,47 @@ mod tests {
         );
     }
 
-    #[test]
-    fn members_that_read_context_are_not_prepared() {
-        let op = "query($representations: [_Any!]!, $contextualArgument_1_0: Int) {
-              _entities(representations: $representations) { ... on Item { pages(first: $contextualArgument_1_0) } }
-            }";
-        let reads_context = || {
-            let mut member = member(op);
-            member.fetch.kind = FetchKind::Entities(EntitySelection {
-                requires: Vec::new(),
-                input_rewrites: None,
-                context_rewrites: Some(Vec::new()),
-            });
-            member
-        };
+    /// A member reading `$first` from context, the way the planner names context variables.
+    fn reads_context(mut member: FlattenMember) -> FlattenMember {
+        member.fetch.kind = FetchKind::Entities(EntitySelection {
+            requires: Vec::new(),
+            input_rewrites: None,
+            context_rewrites: Some(vec![DataRewrite::KeyRenamer(DataKeyRenamer {
+                path: Path::from("../size"),
+                rename_key_to: apollo_compiler::name!("first"),
+            })]),
+        });
+        member
+    }
 
+    #[test]
+    fn a_key_shaped_like_a_groups_key_does_not_collide() {
+        let members = [
+            member("{ _entities1g0: stock(warehouse: \"a\") }"),
+            reads_context(member(ITEM_PAGES)),
+        ];
+        let members = BatchOperation::new(&members).expect("one subgraph").members;
+        let group_0 = Arc::new(members[1].for_group(0));
+        let document = join([&*members[0], &*group_0]).expect("members to join");
+        let query = document.serialize().no_indent().to_string();
+        ExecutableDocument::parse_and_validate(&schema(), query, "joined.graphql")
+            .expect("valid fetches make a valid shared operation");
+    }
+
+    #[test]
+    fn renamed_context_variables_avoid_a_client_variable_with_their_name() {
+        let members = [
+            reads_context(member(ITEM_PAGES)),
+            member("query($first__0g0: String) { stock(warehouse: $first__0g0) }"),
+        ];
+        let members = BatchOperation::new(&members).expect("one subgraph").members;
+        let group_0 = members[0].for_group(0);
+
+        let variables =
+            defined_variables(&join([&group_0, &*members[1]]).expect("members to join"));
         assert_eq!(
-            BatchOperation::new(&[reads_context(), reads_context()]),
-            None
+            variables,
+            ["_representations0g0", "_first__0g0", "first__0g0"]
         );
     }
 }

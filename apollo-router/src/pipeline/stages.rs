@@ -588,7 +588,6 @@ fn build_execution_service(
 
     let fetch_service = FetchService::new(
         schema.clone(),
-        subgraph_schemas.clone(),
         Arc::new(subgraph_services),
         Arc::new(connector_services),
         subscription_plugin_conf.clone(),

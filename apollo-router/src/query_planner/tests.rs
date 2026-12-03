@@ -240,7 +240,6 @@ async fn fetch_includes_operation_name() {
     )]);
     let sf = FetchService::new(
         schema.clone(),
-        Default::default(),
         Arc::new(ssf),
         Arc::new(ConnectorServices::empty(schema.clone())),
         None,
@@ -298,7 +297,6 @@ async fn fetch_makes_post_requests() {
     )]);
     let sf = FetchService::new(
         schema.clone(),
-        Default::default(),
         Arc::new(ssf),
         Arc::new(ConnectorServices::empty(schema.clone())),
         None,
@@ -498,7 +496,6 @@ async fn defer() {
     ]);
     let sf = FetchService::new(
         schema.clone(),
-        Default::default(),
         Arc::new(ssf),
         Arc::new(ConnectorServices::empty(schema.clone())),
         None,
@@ -600,7 +597,6 @@ async fn defer_if_condition() {
     let ssf = subgraph_services(vec![("accounts".into(), mocked_accounts.boxed_clone())]);
     let fetch_service = FetchService::new(
         schema.clone(),
-        Default::default(),
         Arc::new(ssf),
         Arc::new(ConnectorServices::empty(schema.clone())),
         None,
@@ -760,7 +756,6 @@ async fn dependent_mutations() {
     ]);
     let sf = FetchService::new(
         schema.clone(),
-        Default::default(),
         Arc::new(ssf),
         Arc::new(ConnectorServices::empty(schema.clone())),
         None,
@@ -2229,7 +2224,6 @@ async fn defer_depends_skips_fetch_when_typename_missing() {
     ]);
     let sf = FetchService::new(
         schema.clone(),
-        Default::default(),
         Arc::new(ssf),
         Arc::new(ConnectorServices::empty(schema.clone())),
         None,
