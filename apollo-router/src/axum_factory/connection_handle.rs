@@ -57,7 +57,8 @@ impl ConnectionHandle {
             ConnectionState::Terminating => "terminating",
         };
 
-        let mut attributes = listener_attributes(address);
+        let mut attributes = Vec::with_capacity(6);
+        listener_attributes(address, &mut attributes);
         attributes.push(KeyValue::new("schema.id", pipeline_ref.schema_id.clone()));
         attributes.push(KeyValue::new(
             "launch.id",
@@ -79,17 +80,17 @@ impl ConnectionHandle {
     }
 }
 
-/// Returns the `server.address` and `server.port` attributes that identify the listener a
+/// Appends the `server.address` and `server.port` attributes that identify the listener a
 /// connection arrived on.
 ///
 /// A Unix socket has no port, so it gets `server.address` only, set to the socket path.
-pub(crate) fn listener_attributes(address: &ListenAddr) -> Vec<KeyValue> {
+pub(crate) fn listener_attributes(address: &ListenAddr, attributes: &mut Vec<KeyValue>) {
     match address.ip_and_port() {
-        Some((ip, port)) => vec![
-            KeyValue::new("server.address", ip.to_string()),
-            KeyValue::new("server.port", port.to_string()),
-        ],
-        None => vec![KeyValue::new("server.address", address.to_string())],
+        Some((ip, port)) => {
+            attributes.push(KeyValue::new("server.address", ip.to_string()));
+            attributes.push(KeyValue::new("server.port", port.to_string()));
+        }
+        None => attributes.push(KeyValue::new("server.address", address.to_string())),
     }
 }
 
