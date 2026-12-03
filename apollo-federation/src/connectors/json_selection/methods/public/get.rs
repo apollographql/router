@@ -128,7 +128,7 @@ fn handle_string_method(
                         format!(
                             "Method ->{} index {index_value} out of bounds in string of length {}",
                             method_name.as_ref(),
-                            input_value.as_str().len()
+                            input_value.as_str().chars().count()
                         ),
                         input_path.to_vec(),
                         method_name.range(),
@@ -162,9 +162,11 @@ fn handle_string_method(
     }
 }
 
+/// Returns the char at `index` (counting chars, not bytes), with negative
+/// indices counting from the end.
 fn get_string(index: i64, value: &str) -> Option<&str> {
     let index_value = if index < 0 {
-        value.len() as i64 + index
+        value.chars().count() as i64 + index
     } else {
         index
     };
@@ -173,8 +175,8 @@ fn get_string(index: i64, value: &str) -> Option<&str> {
         return None;
     }
 
-    let index_value = index_value as usize;
-    value.get(index_value..=index_value)
+    let (start, c) = value.char_indices().nth(index_value as usize)?;
+    Some(&value[start..start + c.len_utf8()])
 }
 
 fn handle_array_method(
@@ -351,9 +353,9 @@ fn get_shape(
 
     if Shape::string([]).accepts(&input_shape) {
         handle_string_shape(method_name, &input_shape, &index_shape, context.source_id())
-    } else if Shape::tuple([], []).accepts(&input_shape) {
+    } else if input_shape.is_array() {
         handle_array_shape(method_name, &input_shape, &index_shape, context.source_id())
-    } else if Shape::empty_object([]).accepts(&input_shape) {
+    } else if input_shape.is_object() {
         handle_object_shape(method_name, &input_shape, &index_shape, context.source_id())
     } else if input_shape.accepts(&Shape::unknown([])) {
         handle_unknown_shape(method_name, &index_shape, context.source_id())
@@ -403,7 +405,7 @@ fn handle_string_shape(
             format!(
                 "Method ->{} index {index_value} out of bounds in string of length {}",
                 method_name.as_ref(),
-                input_value.len()
+                input_value.chars().count()
             )
             .as_str(),
             method_name.shape_location(source_id),
@@ -653,6 +655,29 @@ mod tests {
     }
 
     #[test]
+    fn get_should_index_string_by_char_not_byte() {
+        assert_eq!(
+            selection!("$->get(1)").apply_to(&json!("é🙂x")),
+            (Some(json!("🙂")), vec![]),
+        );
+        assert_eq!(
+            selection!("$->get(-3)").apply_to(&json!("é🙂x")),
+            (Some(json!("é")), vec![]),
+        );
+        assert_eq!(
+            selection!("$->get(3)").apply_to(&json!("é🙂x")),
+            (
+                None,
+                vec![ApplyToError::from_json(&json!({
+                    "message": "Method ->get index 3 out of bounds in string of length 3",
+                    "path": ["->get"],
+                    "range": [3, 6],
+                }))]
+            ),
+        );
+    }
+
+    #[test]
     fn get_should_return_error_when_specified_string_index_does_not_exist() {
         assert_eq!(
             selection!("$->get(4)").apply_to(&json!("oyez")),
@@ -771,6 +796,7 @@ mod tests {
     #[case::v0_2(ConnectSpec::V0_2)]
     #[case::v0_3(ConnectSpec::V0_3)]
     #[case::v0_4(ConnectSpec::V0_4)]
+    #[case::v0_5(ConnectSpec::V0_5)]
     fn get_should_return_none_when_argument_evaluates_to_none(#[case] spec: ConnectSpec) {
         assert_eq!(
             selection!("$.arr->get($.missing)", spec).apply_to(&json!({
@@ -829,11 +855,9 @@ mod shape_tests {
                 None,
                 Shape::string([]),
                 Shape::none(),
-            ),
-            Shape::error(
-                "Method ->get requires one argument".to_string(),
-                [get_location()]
             )
+            .pretty_print(),
+            r#"Unknown (err "Method ->get requires one argument")"#,
         );
     }
 
@@ -846,11 +870,9 @@ mod shape_tests {
                     WithRange::new(LitExpr::Number(Number::from(1)), None)
                 ],
                 Shape::string([])
-            ),
-            Shape::error(
-                "Method ->get requires only one argument, but 2 were provided".to_string(),
-                []
             )
+            .pretty_print(),
+            r#"Unknown (err "Method ->get requires only one argument, but 2 were provided")"#,
         );
     }
 
@@ -877,6 +899,24 @@ mod shape_tests {
     }
 
     #[test]
+    fn get_shape_should_index_string_by_char_not_byte() {
+        assert_eq!(
+            get_test_shape(
+                vec![WithRange::new(LitExpr::Number(Number::from(1)), None)],
+                Shape::string_value("é🙂x", [])
+            ),
+            Shape::string_value("🙂", [get_location()])
+        );
+        assert_eq!(
+            get_test_shape(
+                vec![WithRange::new(LitExpr::Number(Number::from(-3)), None)],
+                Shape::string_value("é🙂x", [])
+            ),
+            Shape::string_value("é", [get_location()])
+        );
+    }
+
+    #[test]
     fn get_shape_should_return_string_for_string_without_known_value() {
         assert_eq!(
             get_test_shape(
@@ -893,11 +933,9 @@ mod shape_tests {
             get_test_shape(
                 vec![WithRange::new(LitExpr::Number(Number::from(10)), None)],
                 Shape::string_value("hello", [])
-            ),
-            Shape::error(
-                "Method ->get index 10 out of bounds in string of length 5".to_string(),
-                [get_location()]
             )
+            .pretty_print(),
+            r#"Unknown (err "Method ->get index 10 out of bounds in string of length 5")"#,
         );
     }
 
@@ -907,11 +945,9 @@ mod shape_tests {
             get_test_shape(
                 vec![WithRange::new(LitExpr::Number(Number::from(-10)), None)],
                 Shape::string_value("hello", [])
-            ),
-            Shape::error(
-                "Method ->get index -10 out of bounds in string of length 5".to_string(),
-                [get_location()]
             )
+            .pretty_print(),
+            r#"Unknown (err "Method ->get index -10 out of bounds in string of length 5")"#,
         );
     }
 
@@ -921,11 +957,9 @@ mod shape_tests {
             get_test_shape(
                 vec![WithRange::new(LitExpr::Number(Number::from(0)), None)],
                 Shape::string_value("", [])
-            ),
-            Shape::error(
-                "Method ->get index 0 out of bounds in string of length 0".to_string(),
-                [get_location()]
             )
+            .pretty_print(),
+            r#"Unknown (err "Method ->get index 0 out of bounds in string of length 0")"#,
         );
     }
 
@@ -935,12 +969,9 @@ mod shape_tests {
             get_test_shape(
                 vec![WithRange::new(LitExpr::String("invalid".to_string()), None)],
                 Shape::string([])
-            ),
-            Shape::error(
-                "Method ->get must be provided an integer argument when applied to a string"
-                    .to_string(),
-                [get_location()]
             )
+            .pretty_print(),
+            r#"Unknown (err "Method ->get must be provided an integer argument when applied to a string")"#,
         );
     }
 
@@ -1012,11 +1043,9 @@ mod shape_tests {
             get_test_shape(
                 vec![WithRange::new(LitExpr::Number(Number::from(5)), None)],
                 Shape::array([Shape::int([]), Shape::string([])], Shape::none(), [])
-            ),
-            Shape::error(
-                "Method ->get index 5 out of bounds in array of length 2".to_string(),
-                [get_location()]
             )
+            .pretty_print(),
+            r#"Unknown (err "Method ->get index 5 out of bounds in array of length 2")"#,
         );
     }
 
@@ -1026,11 +1055,9 @@ mod shape_tests {
             get_test_shape(
                 vec![WithRange::new(LitExpr::Number(Number::from(-5)), None)],
                 Shape::array([Shape::int([]), Shape::string([])], Shape::none(), [])
-            ),
-            Shape::error(
-                "Method ->get index -5 out of bounds in array of length 2".to_string(),
-                [get_location()]
             )
+            .pretty_print(),
+            r#"Unknown (err "Method ->get index -5 out of bounds in array of length 2")"#,
         );
     }
 
@@ -1040,11 +1067,9 @@ mod shape_tests {
             get_test_shape(
                 vec![WithRange::new(LitExpr::Number(Number::from(0)), None)],
                 Shape::array([], Shape::none(), [])
-            ),
-            Shape::error(
-                "Method ->get index 0 out of bounds in array of length 0".to_string(),
-                [get_location()]
             )
+            .pretty_print(),
+            r#"Unknown (err "Method ->get index 0 out of bounds in array of length 0")"#,
         );
     }
 
@@ -1054,12 +1079,9 @@ mod shape_tests {
             get_test_shape(
                 vec![WithRange::new(LitExpr::String("invalid".to_string()), None)],
                 Shape::array([Shape::int([])], Shape::none(), [])
-            ),
-            Shape::error(
-                "Method ->get must be provided an integer argument when applied to an array"
-                    .to_string(),
-                [get_location()]
             )
+            .pretty_print(),
+            r#"Unknown (err "Method ->get must be provided an integer argument when applied to an array")"#,
         );
     }
 
@@ -1120,11 +1142,9 @@ mod shape_tests {
             get_test_shape(
                 vec![WithRange::new(LitExpr::String("missing".to_string()), None)],
                 Shape::object(fields, Shape::none(), [])
-            ),
-            Shape::error(
-                "Method ->get property missing not found in object".to_string(),
-                [get_location()]
             )
+            .pretty_print(),
+            r#"Unknown (err "Method ->get property missing not found in object")"#,
         );
     }
 
@@ -1136,12 +1156,9 @@ mod shape_tests {
             get_test_shape(
                 vec![WithRange::new(LitExpr::Number(Number::from(42)), None)],
                 Shape::object(fields, Shape::none(), [])
-            ),
-            Shape::error(
-                "Method ->get must be provided an string argument when applied to an object"
-                    .to_string(),
-                [get_location()]
             )
+            .pretty_print(),
+            r#"Unknown (err "Method ->get must be provided an string argument when applied to an object")"#,
         );
     }
 
@@ -1153,12 +1170,9 @@ mod shape_tests {
             get_test_shape(
                 vec![WithRange::new(LitExpr::Bool(false), None)],
                 Shape::object(fields, Shape::none(), [])
-            ),
-            Shape::error(
-                "Method ->get must be provided an string argument when applied to an object"
-                    .to_string(),
-                [get_location()]
             )
+            .pretty_print(),
+            r#"Unknown (err "Method ->get must be provided an string argument when applied to an object")"#,
         );
     }
 
@@ -1170,12 +1184,9 @@ mod shape_tests {
             get_test_shape(
                 vec![WithRange::new(LitExpr::Null, None)],
                 Shape::object(fields, Shape::none(), [])
-            ),
-            Shape::error(
-                "Method ->get must be provided an string argument when applied to an object"
-                    .to_string(),
-                [get_location()]
             )
+            .pretty_print(),
+            r#"Unknown (err "Method ->get must be provided an string argument when applied to an object")"#,
         );
     }
 
@@ -1231,11 +1242,9 @@ mod shape_tests {
             get_test_shape(
                 vec![WithRange::new(LitExpr::Bool(true), None)],
                 Shape::unknown([])
-            ),
-            Shape::error(
-                "Method ->get must be provided an integer or string argument".to_string(),
-                [get_location()]
             )
+            .pretty_print(),
+            r#"Unknown (err "Method ->get must be provided an integer or string argument")"#,
         );
     }
 
@@ -1265,11 +1274,9 @@ mod shape_tests {
             get_test_shape(
                 vec![WithRange::new(LitExpr::Number(Number::from(0)), None)],
                 Shape::bool([])
-            ),
-            Shape::error(
-                "Method ->get must be applied to a string, array, or object".to_string(),
-                [get_location()]
             )
+            .pretty_print(),
+            r#"Unknown (err "Method ->get must be applied to a string, array, or object")"#,
         );
     }
 
@@ -1279,11 +1286,9 @@ mod shape_tests {
             get_test_shape(
                 vec![WithRange::new(LitExpr::Number(Number::from(0)), None)],
                 Shape::null([])
-            ),
-            Shape::error(
-                "Method ->get must be applied to a string, array, or object".to_string(),
-                [get_location()]
             )
+            .pretty_print(),
+            r#"Unknown (err "Method ->get must be applied to a string, array, or object")"#,
         );
     }
 
@@ -1293,11 +1298,9 @@ mod shape_tests {
             get_test_shape(
                 vec![WithRange::new(LitExpr::Number(Number::from(0)), None)],
                 Shape::int([])
-            ),
-            Shape::error(
-                "Method ->get must be applied to a string, array, or object".to_string(),
-                [get_location()]
             )
+            .pretty_print(),
+            r#"Unknown (err "Method ->get must be applied to a string, array, or object")"#,
         );
     }
 }

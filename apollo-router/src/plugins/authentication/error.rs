@@ -1,4 +1,3 @@
-use displaydoc::Display;
 use jsonwebtoken::Algorithm;
 use jsonwebtoken::errors::Error as JWTError;
 use jsonwebtoken::errors::ErrorKind;
@@ -8,46 +7,60 @@ use serde::Serialize;
 use thiserror::Error;
 use tower::BoxError;
 
-#[derive(Debug, Display, Error)]
+#[derive(Debug, Error)]
 pub(crate) enum AuthenticationError {
-    /// Configured header is not convertible to a string
+    #[error("Configured header is not convertible to a string")]
     CannotConvertToString,
 
-    /// Value of '{0}' JWT header should be prefixed with '{1}'
+    #[error("Value of '{0}' JWT header should be prefixed with '{1}'")]
     InvalidJWTPrefix(String, String),
 
-    /// Value of '{0}' JWT header has only '{1}' prefix but no JWT token
+    #[error("Value of '{0}' JWT header has only '{1}' prefix but no JWT token")]
     MissingJWTToken(String, String),
 
-    /// '{0}' is not a valid JWT header: {1}
+    #[error("'{}' is not a valid JWT header: {}", .0, JWTErrorText(.1))]
     InvalidHeader(String, JWTError),
 
-    /// Cannot create decoding key: {0}
+    #[error("Cannot create decoding key: {}", JWTErrorText(.0))]
     CannotCreateDecodingKey(JWTError),
 
-    /// JWK does not contain an algorithm
+    #[error("JWK does not contain an algorithm")]
     JWKHasNoAlgorithm,
 
-    /// Cannot decode JWT: {0}
+    #[error("Cannot decode JWT: {}", JWTErrorText(.0))]
     CannotDecodeJWT(JWTError),
 
-    /// Cannot insert claims into context: {0}
+    #[error("Cannot insert claims into context: {0}")]
     CannotInsertClaimsIntoContext(BoxError),
 
-    /// Cannot find kid: '{0:?}' in JWKS list
+    #[error("Cannot find kid: '{0:?}' in JWKS list")]
     CannotFindKID(String),
 
-    /// Cannot find a suitable key for: alg: '{0:?}', kid: '{1:?}' in JWKS list
+    #[error("Cannot find a suitable key for: alg: '{0:?}', kid: '{1:?}' in JWKS list")]
     CannotFindSuitableKey(Algorithm, Option<String>),
 
-    /// Invalid issuer: the token's `iss` was '{token}', but signed with a key from JWKS configured to only accept from '{expected}'
+    #[error(
+        "Invalid issuer: the token's `iss` was '{token}', but signed with a key from JWKS configured to only accept from '{expected}'"
+    )]
     InvalidIssuer { expected: String, token: String },
 
-    /// Invalid audience: the token's `aud` was '{actual}', but '{expected}' was expected
+    #[error("Invalid audience: the token's `aud` was '{actual}', but '{expected}' was expected")]
     InvalidAudience { actual: String, expected: String },
 
-    /// Unsupported key algorithm: {0}
+    #[error("Unsupported key algorithm: {0}")]
     UnsupportedKeyAlgorithm(KeyAlgorithm),
+}
+
+/// Display helper for [JWTError] that omits unnecessary information.
+struct JWTErrorText<'a>(&'a JWTError);
+impl std::fmt::Display for JWTErrorText<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.kind() {
+            // Omit exact offset, mostly to simplify test assertions
+            ErrorKind::Base64(_) => f.write_str("Invalid Base64"),
+            _ => self.0.fmt(f),
+        }
+    }
 }
 
 fn jwt_error_to_reason(jwt_err: &JWTError) -> &'static str {
@@ -77,37 +90,46 @@ fn jwt_error_to_reason(jwt_err: &JWTError) -> &'static str {
 }
 
 impl AuthenticationError {
-    pub(super) fn as_context_object(&self) -> ErrorContext {
-        let (code, reason) = match self {
-            AuthenticationError::CannotConvertToString => ("CANNOT_CONVERT_TO_STRING", None),
-            AuthenticationError::InvalidJWTPrefix(_, _) => ("INVALID_PREFIX", None),
-            AuthenticationError::MissingJWTToken(_, _) => ("MISSING_JWT", None),
-            AuthenticationError::InvalidHeader(_, jwt_err) => {
-                ("INVALID_HEADER", Some(jwt_error_to_reason(jwt_err).into()))
-            }
-            AuthenticationError::CannotCreateDecodingKey(jwt_err) => (
-                "CANNOT_CREATE_DECODING_KEY",
-                Some(jwt_error_to_reason(jwt_err).into()),
-            ),
-            AuthenticationError::JWKHasNoAlgorithm => ("JWK_HAS_NO_ALGORITHM", None),
-            AuthenticationError::CannotDecodeJWT(jwt_err) => (
-                "CANNOT_DECODE_JWT",
-                Some(jwt_error_to_reason(jwt_err).into()),
-            ),
+    /// A stable, machine-readable code for this failure. Unlike [`Self::to_string`], this never
+    /// contains details of the token or of the router's configuration, so it is safe to report
+    /// even when the client-facing message is redacted.
+    pub(super) fn code(&self) -> &'static str {
+        match self {
+            AuthenticationError::CannotConvertToString => "CANNOT_CONVERT_TO_STRING",
+            AuthenticationError::InvalidJWTPrefix(_, _) => "INVALID_PREFIX",
+            AuthenticationError::MissingJWTToken(_, _) => "MISSING_JWT",
+            AuthenticationError::InvalidHeader(_, _) => "INVALID_HEADER",
+            AuthenticationError::CannotCreateDecodingKey(_) => "CANNOT_CREATE_DECODING_KEY",
+            AuthenticationError::JWKHasNoAlgorithm => "JWK_HAS_NO_ALGORITHM",
+            AuthenticationError::CannotDecodeJWT(_) => "CANNOT_DECODE_JWT",
             AuthenticationError::CannotInsertClaimsIntoContext(_) => {
-                ("CANNOT_INSERT_CLAIMS_INTO_CONTEXT", None)
+                "CANNOT_INSERT_CLAIMS_INTO_CONTEXT"
             }
-            AuthenticationError::CannotFindKID(_) => ("CANNOT_FIND_KID", None),
-            AuthenticationError::CannotFindSuitableKey(_, _) => ("CANNOT_FIND_SUITABLE_KEY", None),
-            AuthenticationError::InvalidIssuer { .. } => ("INVALID_ISSUER", None),
-            AuthenticationError::InvalidAudience { .. } => ("INVALID_AUDIENCE", None),
-            AuthenticationError::UnsupportedKeyAlgorithm(_) => ("UNSUPPORTED_KEY_ALGORITHM", None),
-        };
+            AuthenticationError::CannotFindKID(_) => "CANNOT_FIND_KID",
+            AuthenticationError::CannotFindSuitableKey(_, _) => "CANNOT_FIND_SUITABLE_KEY",
+            AuthenticationError::InvalidIssuer { .. } => "INVALID_ISSUER",
+            AuthenticationError::InvalidAudience { .. } => "INVALID_AUDIENCE",
+            AuthenticationError::UnsupportedKeyAlgorithm(_) => "UNSUPPORTED_KEY_ALGORITHM",
+        }
+    }
 
+    /// The underlying `jsonwebtoken` failure kind, for the variants that wrap one.
+    fn reason(&self) -> Option<String> {
+        match self {
+            AuthenticationError::InvalidHeader(_, jwt_err)
+            | AuthenticationError::CannotCreateDecodingKey(jwt_err)
+            | AuthenticationError::CannotDecodeJWT(jwt_err) => {
+                Some(jwt_error_to_reason(jwt_err).into())
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_context_object(&self) -> ErrorContext {
         ErrorContext {
             message: self.to_string(),
-            code: code.into(),
-            reason,
+            code: self.code().into(),
+            reason: self.reason(),
         }
     }
 }

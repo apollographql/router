@@ -422,7 +422,18 @@ impl transform::Visitor for AuthenticatedVisitor<'_> {
             .map(|fragment| fragment.fragment.type_condition.clone())
         {
             Some(condition) => condition,
-            None => return Ok(None),
+            None => {
+                // fragment_definition dropped this fragment as unauthorized. The spread is
+                // removed with it, and the query has to be marked so the filtered document is
+                // used instead of the original.
+                if self
+                    .fragments_unauthorized_paths
+                    .contains_key(node.fragment_name.as_str())
+                {
+                    self.query_requires_authentication = true;
+                }
+                return Ok(None);
+            }
         };
 
         let fragment_requires_authentication = self
@@ -506,6 +517,9 @@ impl transform::Visitor for AuthenticatedVisitor<'_> {
 mod tests {
     use apollo_compiler::Schema;
     use apollo_compiler::ast;
+    use apollo_federation::composition::CompositionOptions;
+    use apollo_federation::composition::compose;
+    use apollo_federation::subgraph::typestate::Subgraph;
     use multimap::MultiMap;
     use serde_json_bytes::json;
     use tower::ServiceExt;
@@ -517,7 +531,7 @@ mod tests {
     use crate::http_ext::TryIntoHeaderValue;
     use crate::json_ext::Path;
     use crate::plugin::test::MockSubgraph;
-    use crate::plugins::authorization::APOLLO_AUTHENTICATION_JWT_CLAIMS;
+    use crate::plugins::authentication::APOLLO_AUTHENTICATION_JWT_CLAIMS;
     use crate::plugins::authorization::authenticated::AuthenticatedVisitor;
     use crate::services::router::ClientRequestAccepts;
     use crate::services::supergraph;
@@ -619,6 +633,61 @@ mod tests {
                 self.paths.iter().map(|p| p.to_string()).collect::<Vec<_>>()
             )
         }
+    }
+
+    // Authorization directives take precedence over `@include`/`@skip`: `internal` requires
+    // authentication the request doesn't have, so it is reported as unauthorized even though
+    // the operation excludes it from the response. Whether a client may request a field is a
+    // separate question from whether the field is ultimately fetched. This precedence is
+    // documented in `docs/source/routing/security/authorization.mdx`; if it is ever changed
+    // deliberately, that documentation needs to change with it.
+    #[test]
+    fn include_skip_does_not_bypass_authentication_requirements() {
+        static INCLUDE_FALSE: &str = r#"
+        query {
+            topProducts {
+                type
+                internal @include(if: false)
+            }
+        }
+        "#;
+
+        let (_doc, paths) = filter(BASIC_SCHEMA, INCLUDE_FALSE);
+        assert_eq!(
+            paths.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+            vec!["/topProducts/internal"]
+        );
+
+        static SKIP_TRUE: &str = r#"
+        query {
+            topProducts {
+                type
+                internal @skip(if: true)
+            }
+        }
+        "#;
+
+        let (_doc, paths) = filter(BASIC_SCHEMA, SKIP_TRUE);
+        assert_eq!(
+            paths.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+            vec!["/topProducts/internal"]
+        );
+
+        // The same holds when the condition is a variable rather than a literal.
+        static INCLUDE_VARIABLE: &str = r#"
+        query($shouldInclude: Boolean!) {
+            topProducts {
+                type
+                internal @include(if: $shouldInclude)
+            }
+        }
+        "#;
+
+        let (_doc, paths) = filter(BASIC_SCHEMA, INCLUDE_VARIABLE);
+        assert_eq!(
+            paths.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+            vec!["/topProducts/internal"]
+        );
     }
 
     #[test]
@@ -1099,6 +1168,36 @@ mod tests {
             result: doc,
             paths
         });
+    }
+
+    #[test]
+    fn union_member_named_fragment_requires_authentication() {
+        let subgraph = Subgraph::parse(
+            "subgraph",
+            "http://subgraph/graphql",
+            r#"
+            extend schema
+              @link(url: "https://specs.apollo.dev/federation/v2.5", import: ["@authenticated"])
+            type Query { uni: I! }
+            union I = A | B
+            type A { id: ID }
+            type B @authenticated { id: ID }
+            "#,
+        )
+        .expect("parse subgraph");
+        let supergraph =
+            compose(vec![subgraph], CompositionOptions::default()).expect("compose supergraph");
+        let schema = supergraph.schema().schema();
+        let map = schema.implementers_map();
+
+        let inline = "{ uni { ... on B { id } } }";
+        let named = "{ uni { ...F } } fragment F on B { id }";
+        for query in [inline, named] {
+            let doc = ast::Document::parse(query, "query.graphql").unwrap();
+            let mut visitor = AuthenticatedVisitor::new(schema, &map, false).unwrap();
+            transform::document(&mut visitor, &doc).unwrap();
+            assert!(visitor.query_requires_authentication, "{query}");
+        }
     }
 
     static RENAMED_SCHEMA: &str = r#"

@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use apollo_compiler::Name;
+use apollo_compiler::Node;
 use apollo_compiler::ast::Directive;
-use apollo_compiler::schema::Component;
 use apollo_compiler::ty;
 
 use crate::bail;
@@ -31,6 +31,7 @@ use crate::schema::FederationSchema;
 use crate::schema::ValidFederationSchema;
 use crate::schema::compute_subgraph_metadata;
 use crate::schema::position::DirectiveDefinitionPosition;
+use crate::schema::validators::access_control::validate_access_control_values_are_strings;
 use crate::schema::validators::access_control::validate_no_access_control_on_interfaces;
 use crate::schema::validators::cache_tag::validate_cache_tag_directives;
 use crate::schema::validators::context::validate_context_directives;
@@ -53,7 +54,7 @@ pub(crate) struct FederationBlueprint {}
 impl FederationBlueprint {
     pub(crate) fn on_missing_directive_definition(
         schema: &mut FederationSchema,
-        directive: &Component<Directive>,
+        directive: &Node<Directive>,
     ) -> Result<Option<DirectiveDefinitionPosition>, FederationError> {
         if directive.name != LINK_DIRECTIVE_NAME_IN_SPEC {
             return Ok(None);
@@ -158,6 +159,7 @@ impl FederationBlueprint {
         validate_tag_directives(schema, &mut error_collector)?;
         validate_cache_tag_directives(schema, &mut error_collector)?;
         validate_no_access_control_on_interfaces(schema, meta, &mut error_collector)?;
+        validate_access_control_values_are_strings(schema, &mut error_collector)?;
 
         error_collector.into_result()
     }
