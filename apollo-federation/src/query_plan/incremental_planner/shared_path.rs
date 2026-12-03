@@ -122,6 +122,16 @@ impl<T> SharedPath<T> {
         nodes.into_iter().map(|node| &node.value)
     }
 
+    pub(crate) fn collect_into<'a>(&'a self, buf: &mut Vec<&'a T>) {
+        buf.clear();
+        let mut current = &self.head;
+        while let Some(node) = current {
+            buf.push(&node.value);
+            current = &node.next;
+        }
+        buf.reverse();
+    }
+
     pub fn from_vec(v: Vec<T>) -> Self {
         let mut path = Self::new();
         for item in v {

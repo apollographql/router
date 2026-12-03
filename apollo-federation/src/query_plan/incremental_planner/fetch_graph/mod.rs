@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use apollo_compiler::Name;
@@ -25,6 +26,7 @@ use petgraph::visit::EdgeRef;
 use petgraph::visit::NodeIndexable;
 use petgraph::visit::VisitMap;
 use petgraph::visit::Visitable;
+use selection_builder::FieldSignatures;
 use selection_builder::SelectionBuilder;
 use selection_builder::SelectionCheckpoint;
 use selection_builder::SelectionEntry;
@@ -1275,14 +1277,16 @@ impl FetchGraph {
     /// type reached from different paths needs identical selections, so no
     /// entity gets another branch's fields.
     fn bucket_by_merge_compatibility(&self, mergeable: Vec<NodeIndex>) -> Vec<Vec<NodeIndex>> {
-        struct Bucket {
-            signatures: HashMap<Vec<String>, String>,
-            merge_at: Option<Vec<FetchDataPathElement>>,
-            input_conditions: HashMap<Name, BTreeSet<String>>,
-            by_source_type: HashMap<Name, SourceTypeMerge>,
+        struct SourceTypeEntry<'a> {
+            conditions: ConditionSet<'a>,
+            merge: SourceTypeMerge<'a>,
+        }
+        struct Bucket<'a> {
+            signatures: Rc<FieldSignatures<'a>>,
+            by_source_type: hashbrown::HashMap<&'a Name, SourceTypeEntry<'a>>,
             nodes: Vec<NodeIndex>,
         }
-        let mut buckets: Vec<Bucket> = Vec::new();
+        let mut buckets: Vec<Bucket<'_>> = Vec::new();
         let mut unmergeable: Vec<Vec<NodeIndex>> = Vec::new();
         for n in mergeable {
             // A conflicted builder (None) must stay alone; treating it as an
@@ -1296,55 +1300,51 @@ impl FetchGraph {
             let FetchGroupKind::Entity { merge_at } = &self.graph[n].kind else {
                 continue;
             };
-            let merge_at = merge_at.clone();
+            let merge_at = merge_at.as_slice();
             match buckets.iter_mut().find(|bucket| {
-                signatures.iter().all(|(path, signature)| {
-                    bucket
-                        .signatures
-                        .get(path)
-                        .is_none_or(|taken| taken == signature)
-                }) && input_conditions.iter().all(|(ty, conditions)| {
-                    bucket
-                        .input_conditions
-                        .get(ty)
-                        .is_none_or(|taken| taken == conditions)
-                        && bucket
-                            .by_source_type
-                            .get(ty)
-                            .is_none_or(|taken| taken.admits(&merge_at, &signatures))
-                })
+                input_conditions.all(|ty, conditions| {
+                    bucket.by_source_type.get(ty).is_none_or(|taken| {
+                        taken.conditions == *conditions && taken.merge.admits(merge_at, &signatures)
+                    })
+                }) && signatures.is_compatible_with(&bucket.signatures)
             }) {
                 Some(bucket) => {
-                    for ty in input_conditions.keys() {
-                        bucket
-                            .by_source_type
-                            .entry(ty.clone())
-                            .and_modify(|merge| merge.absorb(&merge_at, &signatures))
-                            .or_insert_with(|| SourceTypeMerge::new(&merge_at, &signatures));
-                    }
-                    bucket.signatures.extend(signatures);
-                    if bucket.merge_at.as_ref() != Some(&merge_at) {
-                        bucket.merge_at = None;
-                    }
-                    for (ty, conditions) in input_conditions {
-                        bucket
-                            .input_conditions
-                            .entry(ty)
-                            .or_default()
-                            .extend(conditions);
-                    }
+                    let signatures = Rc::new(signatures);
+                    input_conditions.for_each_into(|ty, conditions| {
+                        match bucket.by_source_type.entry(ty) {
+                            hashbrown::hash_map::Entry::Occupied(mut occupied) => {
+                                occupied.get_mut().merge.absorb(merge_at, &signatures);
+                            }
+                            hashbrown::hash_map::Entry::Vacant(vacant) => {
+                                vacant.insert(SourceTypeEntry {
+                                    conditions,
+                                    merge: SourceTypeMerge::new(merge_at, Rc::clone(&signatures)),
+                                });
+                            }
+                        }
+                    });
+                    merge_rc_signatures(&mut bucket.signatures, &signatures);
                     bucket.nodes.push(n);
                 }
-                None => buckets.push(Bucket {
-                    by_source_type: input_conditions
-                        .keys()
-                        .map(|ty| (ty.clone(), SourceTypeMerge::new(&merge_at, &signatures)))
-                        .collect(),
-                    signatures,
-                    merge_at: Some(merge_at),
-                    input_conditions,
-                    nodes: vec![n],
-                }),
+                None => {
+                    let signatures = Rc::new(signatures);
+                    let mut by_source_type =
+                        hashbrown::HashMap::with_capacity(input_conditions.len());
+                    input_conditions.for_each_into(|ty, conditions| {
+                        by_source_type.insert(
+                            ty,
+                            SourceTypeEntry {
+                                conditions,
+                                merge: SourceTypeMerge::new(merge_at, Rc::clone(&signatures)),
+                            },
+                        );
+                    });
+                    buckets.push(Bucket {
+                        signatures,
+                        by_source_type,
+                        nodes: vec![n],
+                    });
+                }
             }
         }
         buckets
@@ -1355,17 +1355,14 @@ impl FetchGraph {
     }
 
     /// Condition selections this node's entity representation receives per
-    /// source type, rendered to strings for cheap set comparison. Two nodes
-    /// disagreeing here would union into a per-type representation neither
-    /// branch's runtime objects satisfy.
-    fn input_condition_fingerprints(&self, node: NodeIndex) -> HashMap<Name, BTreeSet<String>> {
-        let mut fingerprints: HashMap<Name, BTreeSet<String>> = HashMap::new();
+    /// source type, deduplicated structurally with an `Arc::ptr_eq` fast path.
+    /// Two nodes disagreeing here would union into a per-type representation
+    /// neither branch's runtime objects satisfy.
+    fn input_condition_fingerprints(&self, node: NodeIndex) -> InputConditions<'_> {
+        let mut fingerprints = InputConditions::Empty;
         for edge in self.graph.edges_directed(node, Direction::Incoming) {
             for input in &edge.weight().inputs {
-                fingerprints
-                    .entry(input.source_type_name().clone())
-                    .or_default()
-                    .insert(input.conditions().to_string());
+                fingerprints.insert(input.source_type_name(), input.conditions());
             }
         }
         fingerprints
@@ -1574,18 +1571,141 @@ impl FetchGraph {
     }
 }
 
-/// One source type's merged fetches within a bucket.
-struct SourceTypeMerge {
-    /// The single merge path seen for this type, `None` once it spans several.
-    merge_at: Option<Vec<FetchDataPathElement>>,
-    signatures: HashMap<Vec<String>, String>,
+#[inline]
+fn conditions_eq(a: &Arc<SelectionSet>, b: &Arc<SelectionSet>) -> bool {
+    Arc::ptr_eq(a, b) || Arc::ptr_eq(&a.selections, &b.selections) || **a == **b
 }
 
-impl SourceTypeMerge {
-    fn new(merge_at: &[FetchDataPathElement], signatures: &HashMap<Vec<String>, String>) -> Self {
+enum ConditionSet<'a> {
+    One(&'a Arc<SelectionSet>),
+    Many(Vec<&'a Arc<SelectionSet>>),
+}
+
+impl<'a> ConditionSet<'a> {
+    #[inline]
+    fn new(cond: &'a Arc<SelectionSet>) -> Self {
+        Self::One(cond)
+    }
+
+    fn insert(&mut self, cond: &'a Arc<SelectionSet>) {
+        match self {
+            Self::One(existing) => {
+                if !conditions_eq(existing, cond) {
+                    *self = Self::Many(vec![*existing, cond]);
+                }
+            }
+            Self::Many(list) => {
+                if !list.iter().any(|existing| conditions_eq(existing, cond)) {
+                    list.push(cond);
+                }
+            }
+        }
+    }
+}
+
+impl PartialEq for ConditionSet<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::One(a), Self::One(b)) => conditions_eq(a, b),
+            (Self::Many(a), Self::Many(b)) => {
+                a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| conditions_eq(x, y)))
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ConditionSet<'_> {}
+
+enum InputConditions<'a> {
+    Empty,
+    One(&'a Name, ConditionSet<'a>),
+    Many(hashbrown::HashMap<&'a Name, ConditionSet<'a>>),
+}
+
+impl<'a> InputConditions<'a> {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_, _) => 1,
+            Self::Many(map) => map.len(),
+        }
+    }
+
+    fn insert(&mut self, ty: &'a Name, cond: &'a Arc<SelectionSet>) {
+        match self {
+            Self::Empty => *self = Self::One(ty, ConditionSet::new(cond)),
+            Self::One(existing_ty, existing_conds) => {
+                if *existing_ty == ty {
+                    existing_conds.insert(cond);
+                } else {
+                    let Self::One(prev_ty, prev_conds) = std::mem::replace(self, Self::Empty)
+                    else {
+                        unreachable!()
+                    };
+                    let mut map = hashbrown::HashMap::with_capacity(2);
+                    map.insert(prev_ty, prev_conds);
+                    map.insert(ty, ConditionSet::new(cond));
+                    *self = Self::Many(map);
+                }
+            }
+            Self::Many(map) => {
+                map.entry(ty)
+                    .and_modify(|set| set.insert(cond))
+                    .or_insert_with(|| ConditionSet::new(cond));
+            }
+        }
+    }
+
+    fn all(&self, mut f: impl FnMut(&'a Name, &ConditionSet<'a>) -> bool) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(ty, conds) => f(ty, conds),
+            Self::Many(map) => map.iter().all(|(&ty, conds)| f(ty, conds)),
+        }
+    }
+
+    fn for_each_into(self, mut f: impl FnMut(&'a Name, ConditionSet<'a>)) {
+        match self {
+            Self::Empty => {}
+            Self::One(ty, conds) => f(ty, conds),
+            Self::Many(map) => {
+                for (ty, conds) in map {
+                    f(ty, conds);
+                }
+            }
+        }
+    }
+}
+
+fn merge_rc_signatures<'a>(target: &mut Rc<FieldSignatures<'a>>, other: &Rc<FieldSignatures<'a>>) {
+    if Rc::ptr_eq(target, other) || other.is_empty() {
+        return;
+    }
+    if target.is_empty() {
+        *target = Rc::clone(other);
+        return;
+    }
+    if Rc::strong_count(target) > 1 && target.contains_all(other) {
+        return;
+    }
+    Rc::make_mut(target).merge_from(other);
+}
+
+/// One source type's merged fetches within a bucket.
+struct SourceTypeMerge<'a> {
+    /// The single merge path seen for this type, `None` once it spans several.
+    merge_at: Option<&'a [FetchDataPathElement]>,
+    signatures: Rc<FieldSignatures<'a>>,
+}
+
+impl<'a> SourceTypeMerge<'a> {
+    fn new(merge_at: &'a [FetchDataPathElement], signatures: Rc<FieldSignatures<'a>>) -> Self {
         Self {
-            merge_at: Some(merge_at.to_vec()),
-            signatures: signatures.clone(),
+            merge_at: Some(merge_at),
+            signatures,
         }
     }
 
@@ -1593,22 +1713,23 @@ impl SourceTypeMerge {
     /// every path selects the same fields on them.
     fn admits(
         &self,
-        merge_at: &[FetchDataPathElement],
-        signatures: &HashMap<Vec<String>, String>,
+        merge_at: &'a [FetchDataPathElement],
+        signatures: &FieldSignatures<'a>,
     ) -> bool {
-        self.merge_at.as_deref() == Some(merge_at) || self.signatures == *signatures
+        self.merge_at == Some(merge_at) || *self.signatures == *signatures
     }
 
     fn absorb(
         &mut self,
-        merge_at: &[FetchDataPathElement],
-        signatures: &HashMap<Vec<String>, String>,
+        merge_at: &'a [FetchDataPathElement],
+        signatures: &Rc<FieldSignatures<'a>>,
     ) {
-        if self.merge_at.as_deref() != Some(merge_at) {
+        if self.merge_at != Some(merge_at) {
             self.merge_at = None;
+            debug_assert_eq!(*self.signatures, **signatures);
+            return;
         }
-        self.signatures
-            .extend(signatures.iter().map(|(k, v)| (k.clone(), v.clone())));
+        merge_rc_signatures(&mut self.signatures, signatures);
     }
 }
 
@@ -2343,6 +2464,251 @@ mod tests {
             checks <= siblings,
             "{checks} reachability checks for {siblings} independent siblings",
         );
+    }
+
+    #[test]
+    fn merge_sibling_entities_separates_conflicting_field_arguments() {
+        let schema = apollo_compiler::schema::Schema::parse_and_validate(
+            r#"
+            type Query { node: Node }
+            type Node { value(scale: Int): Int }
+            "#,
+            "schema.graphql",
+        )
+        .expect("valid schema");
+        let schema =
+            crate::schema::ValidFederationSchema::new(schema).expect("valid federation schema");
+
+        let build_selection = |query: &str| {
+            let op = crate::operation::Operation::parse(schema.clone(), query, "q.graphql")
+                .expect("valid operation");
+            let Some(crate::operation::Selection::Field(node_sel)) =
+                op.selection_set.selections.values().next()
+            else {
+                panic!("expected node field");
+            };
+            let subs = Arc::new(node_sel.selection_set.clone().expect("has sub-selections"));
+            let path =
+                SharedPath::new().pushed(Arc::new(OpPathElement::Field(node_sel.field.clone())));
+            (path, subs)
+        };
+
+        let (p_plain, s_plain) = build_selection(r#"{ node { value } }"#);
+        let (p_scaled, s_scaled) = build_selection(r#"{ node { value(scale: 100) } }"#);
+
+        let mut g = FetchGraph::new();
+        let root_sg: Arc<str> = Arc::from("A");
+        let sg: Arc<str> = Arc::from("B");
+        let root = g.get_or_create_root_group(&root_sg, dummy_root_type());
+
+        let e1 = g.add_entity_group(&sg, user_path(None));
+        g.append_selection(e1, &p_plain, Some(&s_plain));
+        let e2 = g.add_entity_group(&sg, user_path(None));
+        g.append_selection(e2, &p_scaled, Some(&s_scaled));
+        let e3 = g.add_entity_group(&sg, user_path(None));
+        g.append_selection(e3, &p_plain, Some(&s_plain));
+
+        g.add_dependency(root, e1, vec![]);
+        g.add_dependency(root, e2, vec![]);
+        g.add_dependency(root, e3, vec![]);
+
+        g.merge_sibling_entities();
+
+        // root + merged(e1, e3) + e2 (conflicting nested argument stays separate).
+        assert_eq!(g.node_count(), 3);
+        assert!(g.has_edge(root, e1));
+        assert!(g.has_edge(root, e2));
+    }
+
+    #[test]
+    fn merge_sibling_entities_handles_identical_arc_and_differing_input_conditions() {
+        let schema = apollo_compiler::schema::Schema::parse_and_validate(
+            r#"
+            type Query { id: ID, email: String, extra: String }
+            "#,
+            "schema.graphql",
+        )
+        .expect("valid schema");
+        let schema =
+            crate::schema::ValidFederationSchema::new(schema).expect("valid federation schema");
+
+        let parse_cond = |query: &str| {
+            let op = crate::operation::Operation::parse(schema.clone(), query, "q.graphql")
+                .expect("valid operation");
+            Arc::new(op.selection_set)
+        };
+
+        let cond_id_arc = parse_cond("{ id }");
+        let cond_id_separate_arc = parse_cond("{ id }");
+        assert!(!Arc::ptr_eq(&cond_id_arc, &cond_id_separate_arc));
+        let cond_email = parse_cond("{ email }");
+
+        let make_input = |cond: Arc<SelectionSet>| InputContribution::Requires {
+            source_type_name: apollo_compiler::name!("User"),
+            conditions: cond,
+            condition_alias_rewrites: Vec::new(),
+            needed_under: Default::default(),
+        };
+
+        let mut g = FetchGraph::new();
+        let root_sg: Arc<str> = Arc::from("A");
+        let sg: Arc<str> = Arc::from("B");
+        let root = g.get_or_create_root_group(&root_sg, dummy_root_type());
+
+        let e_arc_1 = g.add_entity_group(&sg, user_path(None));
+        let e_arc_2 = g.add_entity_group(&sg, user_path(None));
+        let e_struct_eq = g.add_entity_group(&sg, user_path(None));
+        let e_diff_cond = g.add_entity_group(&sg, user_path(None));
+
+        g.add_dependency(root, e_arc_1, vec![make_input(Arc::clone(&cond_id_arc))]);
+        g.add_dependency(root, e_arc_2, vec![make_input(Arc::clone(&cond_id_arc))]);
+        g.add_dependency(root, e_struct_eq, vec![make_input(cond_id_separate_arc)]);
+        g.add_dependency(root, e_diff_cond, vec![make_input(cond_email)]);
+
+        g.merge_sibling_entities();
+
+        // root + merged(e_arc_1, e_arc_2, e_struct_eq) + e_diff_cond.
+        assert_eq!(g.node_count(), 3);
+        assert!(g.has_edge(root, e_arc_1));
+        assert!(g.has_edge(root, e_diff_cond));
+    }
+
+    #[test]
+    fn merge_sibling_entities_source_type_merge_checks_selections_across_merge_at() {
+        let schema = apollo_compiler::schema::Schema::parse_and_validate(
+            r#"
+            type Query { a: String, b: String, id: ID }
+            "#,
+            "schema.graphql",
+        )
+        .expect("valid schema");
+        let schema =
+            crate::schema::ValidFederationSchema::new(schema).expect("valid federation schema");
+
+        let parse_field_path = |query: &str| {
+            let op = crate::operation::Operation::parse(schema.clone(), query, "q.graphql")
+                .expect("valid operation");
+            let Some(crate::operation::Selection::Field(sel)) =
+                op.selection_set.selections.values().next()
+            else {
+                panic!("expected field");
+            };
+            SharedPath::new().pushed(Arc::new(OpPathElement::Field(sel.field.clone())))
+        };
+        let cond = Arc::new(
+            crate::operation::Operation::parse(schema.clone(), "{ id }", "c.graphql")
+                .expect("valid operation")
+                .selection_set,
+        );
+        let make_input = || InputContribution::Requires {
+            source_type_name: apollo_compiler::name!("User"),
+            conditions: Arc::clone(&cond),
+            condition_alias_rewrites: Vec::new(),
+            needed_under: Default::default(),
+        };
+
+        let path_a = parse_field_path("{ a }");
+        let path_b = parse_field_path("{ b }");
+
+        let mut g = FetchGraph::new();
+        let root_sg: Arc<str> = Arc::from("A");
+        let sg: Arc<str> = Arc::from("B");
+        let root = g.get_or_create_root_group(&root_sg, dummy_root_type());
+
+        // Same source type at different merge_at paths: identical selections
+        // merge (e1 + e2), whereas a different selection at another merge_at
+        // stays separate (e3).
+        let e1 = g.add_entity_group(&sg, user_path(Some(vec![apollo_compiler::name!("Admin")])));
+        g.append_selection(e1, &path_a, None);
+        let e2 = g.add_entity_group(&sg, user_path(Some(vec![apollo_compiler::name!("Member")])));
+        g.append_selection(e2, &path_a, None);
+        let e3 = g.add_entity_group(&sg, user_path(Some(vec![apollo_compiler::name!("Guest")])));
+        g.append_selection(e3, &path_b, None);
+
+        g.add_dependency(root, e1, vec![make_input()]);
+        g.add_dependency(root, e2, vec![make_input()]);
+        g.add_dependency(root, e3, vec![make_input()]);
+
+        g.merge_sibling_entities();
+
+        // root + merged(e1, e2) + e3.
+        assert_eq!(g.node_count(), 3);
+        assert!(g.has_edge(root, e1));
+        assert!(g.has_edge(root, e3));
+    }
+
+    #[test]
+    fn merge_sibling_entities_handles_multiple_conditions_and_source_types() {
+        let schema = apollo_compiler::schema::Schema::parse_and_validate(
+            r#"
+            type Query { id: ID, email: String, orgId: ID }
+            "#,
+            "schema.graphql",
+        )
+        .expect("valid schema");
+        let schema =
+            crate::schema::ValidFederationSchema::new(schema).expect("valid federation schema");
+
+        let parse_cond = |query: &str| {
+            Arc::new(
+                crate::operation::Operation::parse(schema.clone(), query, "q.graphql")
+                    .expect("valid operation")
+                    .selection_set,
+            )
+        };
+
+        let cond_id = parse_cond("{ id }");
+        let cond_email = parse_cond("{ email }");
+        let cond_org = parse_cond("{ orgId }");
+
+        let make_input = |ty: Name, cond: Arc<SelectionSet>| InputContribution::Requires {
+            source_type_name: ty,
+            conditions: cond,
+            condition_alias_rewrites: Vec::new(),
+            needed_under: Default::default(),
+        };
+
+        let mut g = FetchGraph::new();
+        let root_sg: Arc<str> = Arc::from("A");
+        let sg: Arc<str> = Arc::from("B");
+        let root = g.get_or_create_root_group(&root_sg, dummy_root_type());
+
+        // e1 and e2 both have {id, email} on User (in opposite order) plus {orgId} on Admin -> merge.
+        // e3 has only {id} on User -> must stay separate from e1/e2.
+        let e1 = g.add_entity_group(&sg, user_path(None));
+        let e2 = g.add_entity_group(&sg, user_path(None));
+        let e3 = g.add_entity_group(&sg, user_path(None));
+
+        g.add_dependency(
+            root,
+            e1,
+            vec![
+                make_input(apollo_compiler::name!("User"), Arc::clone(&cond_id)),
+                make_input(apollo_compiler::name!("User"), Arc::clone(&cond_email)),
+                make_input(apollo_compiler::name!("Admin"), Arc::clone(&cond_org)),
+            ],
+        );
+        g.add_dependency(
+            root,
+            e2,
+            vec![
+                make_input(apollo_compiler::name!("Admin"), parse_cond("{ orgId }")),
+                make_input(apollo_compiler::name!("User"), parse_cond("{ email }")),
+                make_input(apollo_compiler::name!("User"), parse_cond("{ id }")),
+            ],
+        );
+        g.add_dependency(
+            root,
+            e3,
+            vec![make_input(apollo_compiler::name!("User"), cond_id)],
+        );
+
+        g.merge_sibling_entities();
+
+        // root + merged(e1, e2) + e3.
+        assert_eq!(g.node_count(), 3);
+        assert!(g.has_edge(root, e1));
+        assert!(g.has_edge(root, e3));
     }
 
     #[test]
