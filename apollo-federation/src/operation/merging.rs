@@ -287,6 +287,46 @@ impl SelectionSet {
         }
     }
 
+    pub(crate) fn add_local_selection_owned(
+        &mut self,
+        selection: Selection,
+    ) -> Result<(), FederationError> {
+        ensure!(
+            self.schema == *selection.schema(),
+            "In order to add selection it needs to point to the same schema"
+        );
+        let target = Arc::make_mut(&mut self.selections);
+        match target.insert_or_conflict(selection) {
+            Ok(()) => Ok(()),
+            Err((existing, selection)) => match (existing, &selection) {
+                (SelectionValue::Field(mut self_field), Selection::Field(other_field)) => {
+                    self_field.merge_into(std::iter::once(other_field.as_ref()))
+                }
+                (SelectionValue::Field(self_field), _) => {
+                    bail!(
+                        "Field selection key for field \"{}\" references non-field selection",
+                        self_field.get().field.field_position,
+                    );
+                }
+                (
+                    SelectionValue::InlineFragment(mut self_inline),
+                    Selection::InlineFragment(other_inline),
+                ) => self_inline.merge_into(std::iter::once(other_inline.as_ref())),
+                (SelectionValue::InlineFragment(self_inline), _) => {
+                    let inline = &self_inline.get().inline_fragment;
+                    bail!(
+                        "Inline fragment selection key under parent type \"{}\" {}references non-field selection",
+                        inline.parent_type_position,
+                        inline
+                            .type_condition_position
+                            .clone()
+                            .map_or_else(String::new, |cond| format!("(type condition: {cond}) ")),
+                    );
+                }
+            },
+        }
+    }
+
     /// Inserts a `SelectionSet` into the inner map. Should any sub selection with the same key already
     /// exist in the map, the existing selection and the given selection are merged, replacing the
     /// existing selection while keeping the same insertion index.
@@ -324,8 +364,15 @@ impl SelectionSet {
         &mut self,
         selection_set: &SelectionSet,
     ) -> Result<(), FederationError> {
-        let rebased = selection_set.rebase_on(&self.type_position, &self.schema)?;
-        self.add_local_selection_set(&rebased)
+        if self.schema == selection_set.schema && self.type_position == selection_set.type_position
+        {
+            return self.add_local_selection_set(selection_set);
+        }
+        for selection in selection_set.selections.values() {
+            let rebased = selection.rebase_on(&self.type_position, &self.schema)?;
+            self.add_local_selection_owned(rebased)?;
+        }
+        Ok(())
     }
 }
 

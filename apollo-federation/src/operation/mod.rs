@@ -1855,7 +1855,7 @@ impl SelectionSet {
             return Ok(());
         }
         let selection = Selection::from_element(element, None)?;
-        self.add_local_selection(&selection)
+        self.add_local_selection_owned(selection)
     }
 
     /// Unwrap unnecessary inline fragments at the junction, rebase each
@@ -1877,7 +1877,7 @@ impl SelectionSet {
                 _ => {
                     let rebased = selection
                         .rebase_on_for_incremental_planner(&self.type_position, &self.schema)?;
-                    self.add_local_selection(&rebased)?;
+                    self.add_local_selection_owned(rebased)?;
                 }
             }
         }

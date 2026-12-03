@@ -7,7 +7,6 @@ use std::sync::Arc;
 use apollo_compiler::Name;
 use hashbrown::DefaultHashBuilder;
 use hashbrown::HashTable;
-use itertools::Itertools;
 use serde::Serialize;
 use serde::ser::SerializeSeq;
 
@@ -201,9 +200,18 @@ impl Eq for SelectionMap {}
 
 impl Hash for SelectionMap {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.values()
-            .sorted()
-            .for_each(|hash_key| hash_key.hash(state));
+        let mut sum: u64 = 0;
+        let mut xor: u64 = 0;
+        for selection in self.values() {
+            let mut hasher = ahash::AHasher::default();
+            selection.hash(&mut hasher);
+            let h = hasher.finish();
+            sum = sum.wrapping_add(h);
+            xor ^= h;
+        }
+        self.len().hash(state);
+        sum.hash(state);
+        xor.hash(state);
     }
 }
 
@@ -389,6 +397,26 @@ impl SelectionMap {
                 key,
             }),
         }
+    }
+
+    /// Insert `value` if its key is not already present; otherwise return the
+    /// existing entry along with `value` so the caller can merge without
+    /// hashing the key twice or cloning on the insert path.
+    pub(super) fn insert_or_conflict(
+        &mut self,
+        value: Selection,
+    ) -> Result<(), (SelectionValue<'_>, Selection)> {
+        let hash = {
+            let key = value.key();
+            let hash = self.hash_key(key);
+            if let Some(bucket) = self.table.find(hash, key_eq(&self.selections, key)) {
+                let index = bucket.index;
+                return Err((SelectionValue::new(&mut self.selections[index]), value));
+            }
+            hash
+        };
+        self.raw_insert(hash, value);
+        Ok(())
     }
 
     /// Look up by `element.key()`; if absent, insert `produce(element)` without

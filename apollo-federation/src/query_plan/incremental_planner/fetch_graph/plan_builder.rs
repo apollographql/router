@@ -5,12 +5,16 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use apollo_compiler::Name;
 use apollo_compiler::Node;
+#[cfg(test)]
 use apollo_compiler::executable;
 use apollo_compiler::executable::VariableDefinition;
+use hashbrown::DefaultHashBuilder;
+use hashbrown::HashTable;
 use indexmap::IndexMap;
 use petgraph::Direction;
 use petgraph::algo::toposort;
@@ -30,11 +34,14 @@ use crate::error::SingleFederationError;
 use crate::operation::DirectiveList;
 use crate::operation::FieldSelection;
 use crate::operation::HasSelectionKey;
+use crate::operation::InlineFragment;
 use crate::operation::InlineFragmentSelection;
-use crate::operation::OwnedSelectionKey;
 use crate::operation::Selection;
+use crate::operation::SelectionId;
+use crate::operation::SelectionKey;
 use crate::operation::SelectionMap;
 use crate::operation::SelectionSet;
+use crate::operation::TYPENAME_FIELD;
 use crate::operation::VariableCollector;
 use crate::query_graph::QueryGraph;
 use crate::query_graph::graph_path::operation::OpGraphPathContext;
@@ -63,6 +70,7 @@ use crate::query_plan::requires_selection;
 use crate::query_plan::serializable_document::SerializableDocument;
 use crate::schema::ValidFederationSchema;
 use crate::schema::position::CompositeTypeDefinitionPosition;
+use crate::schema::position::INTROSPECTION_TYPENAME_FIELD_NAME;
 use crate::schema::position::SchemaRootDefinitionKind;
 
 /// Everything plan generation needs from the surrounding operation.
@@ -97,6 +105,80 @@ struct PlanScope<'a> {
     depth: &'a [u32],
     /// Fetch IDs for defer dependency tracking.
     fetch_ids: Option<&'a HashMap<NodeIndex, u64>>,
+}
+
+#[derive(Default)]
+struct MaterializeCache {
+    rebased_inputs:
+        hashbrown::HashMap<(Name, usize), (CompositeTypeDefinitionPosition, SelectionSet)>,
+    interface_object_types: hashbrown::HashMap<(usize, Name), bool>,
+}
+
+impl MaterializeCache {
+    fn get_or_rebase_input(
+        &mut self,
+        supergraph_schema: &ValidFederationSchema,
+        source_type_name: &Name,
+        conditions: &Arc<SelectionSet>,
+    ) -> Result<&(CompositeTypeDefinitionPosition, SelectionSet), FederationError> {
+        let cond_ptr = Arc::as_ptr(conditions) as usize;
+        let key = (source_type_name.clone(), cond_ptr);
+        if !self.rebased_inputs.contains_key(&key) {
+            let input_type: CompositeTypeDefinitionPosition =
+                supergraph_schema.get_type(source_type_name)?.try_into()?;
+            let mut input_sel =
+                SelectionSet::for_composite_type(supergraph_schema.clone(), input_type.clone());
+            input_sel.add_selection_set(conditions)?;
+            self.rebased_inputs
+                .insert(key.clone(), (input_type, input_sel));
+        }
+        Ok(&self.rebased_inputs[&key])
+    }
+
+    fn is_interface_object_type(
+        &mut self,
+        schema: &ValidFederationSchema,
+        type_pos: &CompositeTypeDefinitionPosition,
+    ) -> Result<bool, FederationError> {
+        let schema_ptr = std::ptr::from_ref(schema) as usize;
+        let key = (schema_ptr, type_pos.type_name().clone());
+        if let Some(&cached) = self.interface_object_types.get(&key) {
+            return Ok(cached);
+        }
+        let is_iface_obj = schema.is_interface_object_type(type_pos.clone().into())?;
+        self.interface_object_types.insert(key, is_iface_obj);
+        Ok(is_iface_obj)
+    }
+}
+
+fn is_plain_typename(selection: &Selection) -> bool {
+    matches!(
+        selection,
+        Selection::Field(field)
+            if field.field.name() == &*INTROSPECTION_TYPENAME_FIELD_NAME
+                && field.field.alias.is_none()
+                && field.field.directives.is_empty()
+    )
+}
+
+fn wrap_supergraph_input_selections(
+    supergraph_schema: &ValidFederationSchema,
+    wrapping_type: &CompositeTypeDefinitionPosition,
+    selections: SelectionSet,
+    context: &OpGraphPathContext,
+) -> SelectionSet {
+    if context.is_empty() {
+        let fragment = InlineFragment {
+            schema: supergraph_schema.clone(),
+            parent_type_position: wrapping_type.clone(),
+            type_condition_position: Some(wrapping_type.clone()),
+            directives: Default::default(),
+            selection_id: SelectionId::new(),
+        };
+        let selection = InlineFragmentSelection::new(fragment, selections);
+        return SelectionSet::from_selection(wrapping_type.clone(), selection.into());
+    }
+    wrap_input_selections(supergraph_schema, wrapping_type, selections, context)
 }
 
 /// Stamp a fetch ID on the innermost FetchNode: bare, Flatten-wrapped, or
@@ -219,9 +301,10 @@ impl FetchGraph {
         // selection whose data rides the primary fetches still needs a
         // data-only block so the router delivers it as a separate chunk.
         let has_defer_blocks = defer_info.is_some_and(|di| !di.blocks.is_empty());
+        let mut cache = MaterializeCache::default();
 
         if !has_defer_blocks {
-            return self.plan_for_nodes(ctx, &sorted, &depth, None);
+            return self.plan_for_nodes(ctx, &sorted, &depth, None, &mut cache);
         }
 
         let defer_info = defer_info.unwrap();
@@ -311,8 +394,13 @@ impl FetchGraph {
         }
 
         // Build primary plan.
-        let (primary_plan, total_cost) =
-            self.plan_for_nodes(ctx, &primary_nodes, &depth, Some(&node_fetch_ids))?;
+        let (primary_plan, total_cost) = self.plan_for_nodes(
+            ctx,
+            &primary_nodes,
+            &depth,
+            Some(&node_fetch_ids),
+            &mut cache,
+        )?;
 
         // Recursively build deferred blocks.
         let deferred_blocks = self.build_deferred_blocks(
@@ -323,6 +411,7 @@ impl FetchGraph {
             &node_fetch_ids,
             &children_of,
             &depth,
+            &mut cache,
         )?;
 
         let primary_sub_selection = defer_info
@@ -352,6 +441,7 @@ impl FetchGraph {
         nodes: &[NodeIndex],
         depth: &[u32],
         fetch_ids: Option<&HashMap<NodeIndex, u64>>,
+        cache: &mut MaterializeCache,
     ) -> Result<(Option<PlanNode>, QueryPlanCost), FederationError> {
         if nodes.is_empty() {
             return Ok((None, 0.0));
@@ -375,7 +465,7 @@ impl FetchGraph {
         let scope = PlanScope { depth, fetch_ids };
         let mut cost: QueryPlanCost = 0.0;
         if let Some(merge) = ctx.steps {
-            let plan = self.plan_by_step(ctx, nodes, merge, &scope, &mut cost)?;
+            let plan = self.plan_by_step(ctx, nodes, merge, &scope, &mut cost, cache)?;
             return Ok((plan, cost));
         }
 
@@ -400,7 +490,7 @@ impl FetchGraph {
             levels.insert(node, level);
         }
 
-        let plan = self.plan_by_level(ctx, nodes, &levels, &scope, &mut cost)?;
+        let plan = self.plan_by_level(ctx, nodes, &levels, &scope, &mut cost, cache)?;
         Ok((plan, cost))
     }
 
@@ -417,6 +507,7 @@ impl FetchGraph {
         node_fetch_ids: &HashMap<NodeIndex, u64>,
         children_of: &HashMap<String, Vec<String>>,
         depth: &[u32],
+        cache: &mut MaterializeCache,
     ) -> Result<Vec<DeferredDeferBlock>, FederationError> {
         let mut blocks: Vec<DeferredDeferBlock> = Vec::new();
 
@@ -470,7 +561,7 @@ impl FetchGraph {
                 && !child_labels.is_empty()
             {
                 let (inner_plan, _cost) =
-                    self.plan_for_nodes(ctx, nodes, depth, Some(node_fetch_ids))?;
+                    self.plan_for_nodes(ctx, nodes, depth, Some(node_fetch_ids), cache)?;
                 let inner_deferred = self.build_deferred_blocks(
                     ctx,
                     child_labels,
@@ -479,6 +570,7 @@ impl FetchGraph {
                     node_fetch_ids,
                     children_of,
                     depth,
+                    cache,
                 )?;
 
                 // The nested DeferNode's primary carries the block's own
@@ -501,7 +593,7 @@ impl FetchGraph {
                 // Leaf blocks still stamp assigned ids: a sibling block can
                 // depend on a fetch planned here.
                 let (deferred_plan, _cost) =
-                    self.plan_for_nodes(ctx, nodes, depth, Some(node_fetch_ids))?;
+                    self.plan_for_nodes(ctx, nodes, depth, Some(node_fetch_ids), cache)?;
                 deferred_plan.map(Box::new)
             };
 
@@ -538,12 +630,13 @@ impl FetchGraph {
         merge: GreedyMerge,
         scope: &PlanScope<'_>,
         cost: &mut QueryPlanCost,
+        cache: &mut MaterializeCache,
     ) -> Result<Option<PlanNode>, FederationError> {
         let node_steps = self.steps(nodes, merge);
         let step_count = node_steps.iter().max().map_or(0, |last| last + 1);
         let mut steps: Vec<Vec<PlanNode>> = (0..step_count).map(|_| Vec::new()).collect();
         for (&node, &step) in nodes.iter().zip(&node_steps) {
-            if let Some(plan_node) = self.materialize(ctx, node, scope, cost)? {
+            if let Some(plan_node) = self.materialize(ctx, node, scope, cost, cache)? {
                 push_into_parallel(&mut steps[step as usize], plan_node);
             }
         }
@@ -567,10 +660,13 @@ impl FetchGraph {
         levels: &HashMap<NodeIndex, u32>,
         scope: &PlanScope<'_>,
         cost: &mut QueryPlanCost,
+        cache: &mut MaterializeCache,
     ) -> Result<Option<PlanNode>, FederationError> {
         let mut parallel = Vec::new();
         for component in self.connected_components(nodes) {
-            if let Some(plan_node) = self.plan_component(ctx, &component, levels, scope, cost)? {
+            if let Some(plan_node) =
+                self.plan_component(ctx, &component, levels, scope, cost, cache)?
+            {
                 push_into_parallel(&mut parallel, plan_node);
             }
         }
@@ -587,6 +683,7 @@ impl FetchGraph {
         levels: &HashMap<NodeIndex, u32>,
         scope: &PlanScope<'_>,
         cost: &mut QueryPlanCost,
+        cache: &mut MaterializeCache,
     ) -> Result<Option<PlanNode>, FederationError> {
         let wavefront_level = component
             .iter()
@@ -601,10 +698,10 @@ impl FetchGraph {
         let mut parallel = Vec::new();
         for (&wavefront_node, branch) in wavefront.iter().zip(&branches) {
             let mut sequence = Vec::new();
-            if let Some(plan_node) = self.materialize(ctx, wavefront_node, scope, cost)? {
+            if let Some(plan_node) = self.materialize(ctx, wavefront_node, scope, cost, cache)? {
                 push_into_sequence(&mut sequence, plan_node);
             }
-            if let Some(plan_node) = self.plan_by_level(ctx, branch, levels, scope, cost)? {
+            if let Some(plan_node) = self.plan_by_level(ctx, branch, levels, scope, cost, cache)? {
                 push_into_sequence(&mut sequence, plan_node);
             }
             if let Some(plan_node) = reduce_sequence(sequence, &ctx.fetch_id_generator) {
@@ -616,7 +713,7 @@ impl FetchGraph {
         if let Some(plan_node) = reduce_parallel(parallel, &ctx.fetch_id_generator) {
             push_into_sequence(&mut sequence, plan_node);
         }
-        if let Some(plan_node) = self.plan_by_level(ctx, &after, levels, scope, cost)? {
+        if let Some(plan_node) = self.plan_by_level(ctx, &after, levels, scope, cost, cache)? {
             push_into_sequence(&mut sequence, plan_node);
         }
         Ok(reduce_sequence(sequence, &ctx.fetch_id_generator))
@@ -715,9 +812,10 @@ impl FetchGraph {
         node_idx: NodeIndex,
         scope: &PlanScope<'_>,
         cost: &mut QueryPlanCost,
+        cache: &mut MaterializeCache,
     ) -> Result<Option<PlanNode>, FederationError> {
         Ok(self
-            .node_to_plan_node(ctx, node_idx)?
+            .node_to_plan_node(ctx, node_idx, cache)?
             .map(|(mut plan_node, node_cost)| {
                 *cost += node_cost * pipelining_factor(scope.depth[node_idx.index()]);
                 // Fetch IDs are used for defer dependency tracking.
@@ -733,6 +831,7 @@ impl FetchGraph {
         &self,
         ctx: &mut PlanBuildContext<'_>,
         node_idx: NodeIndex,
+        cache: &mut MaterializeCache,
     ) -> Result<Option<(PlanNode, QueryPlanCost)>, FederationError> {
         let node = &self.graph[node_idx];
         let is_entity = matches!(node.kind, FetchGroupKind::Entity { .. });
@@ -804,8 +903,14 @@ impl FetchGraph {
 
         // 3. Materialize entity inputs from incoming edges.
         let (requires_selection, input_rewrites) = if is_entity {
-            let (sel, rewrites) =
-                self.materialize_entity_inputs(ctx, node_idx, &parent_type, &group_conditions)?;
+            let (sel, rewrites) = self.materialize_entity_inputs(
+                ctx,
+                node_idx,
+                subgraph_schema,
+                &parent_type,
+                &group_conditions,
+                cache,
+            )?;
             // Without representations the router can fetch nothing; an
             // entity group reachable only through input-less edges is an
             // upstream bug, not a plannable fetch.
@@ -865,9 +970,7 @@ impl FetchGraph {
         // 6. Build requires (trim to the router-expected format).
         let requires = requires_selection
             .as_ref()
-            .map(executable::SelectionSet::try_from)
-            .transpose()?
-            .map(|ss| trim_requires(&ss))
+            .map(trim_requires)
             .unwrap_or_default();
 
         let kind = if is_entity {
@@ -973,30 +1076,47 @@ impl FetchGraph {
             drop_covered_condition_fragments(&stripped)?
         };
         let selection_without_conditions = if is_entity {
-            let mut selections = SelectionMap::new();
-            for selection in stripped.selections.values() {
-                match selection {
+            let mut updated_selections: Option<SelectionMap> = None;
+            for (idx, selection) in stripped.selections.values().enumerate() {
+                let updated = match selection {
                     Selection::InlineFragment(frag_sel) => {
                         let casted = frag_sel.inline_fragment.casted_type();
                         let flattened = frag_sel
                             .selection_set
                             .flatten_unnecessary_fragments(&casted, subgraph_schema)?;
-                        selections.insert(Selection::InlineFragment(Arc::new(
-                            InlineFragmentSelection::new(
-                                frag_sel.inline_fragment.clone(),
-                                flattened,
-                            ),
-                        )));
+                        if Arc::ptr_eq(&flattened.selections, &frag_sel.selection_set.selections) {
+                            None
+                        } else {
+                            Some(Selection::InlineFragment(Arc::new(
+                                InlineFragmentSelection::new(
+                                    frag_sel.inline_fragment.clone(),
+                                    flattened,
+                                ),
+                            )))
+                        }
                     }
-                    other => {
-                        selections.insert(other.clone());
-                    }
+                    _ => None,
+                };
+                if let Some(updated_sel) = updated {
+                    let map = updated_selections.get_or_insert_with(|| {
+                        let mut m = SelectionMap::new();
+                        for prev in stripped.selections.values().take(idx) {
+                            m.insert(prev.clone());
+                        }
+                        m
+                    });
+                    map.insert(updated_sel);
+                } else if let Some(map) = updated_selections.as_mut() {
+                    map.insert(selection.clone());
                 }
             }
-            SelectionSet {
-                schema: stripped.schema.clone(),
-                type_position: stripped.type_position.clone(),
-                selections: Arc::new(selections),
+            match updated_selections {
+                None => stripped,
+                Some(selections) => SelectionSet {
+                    schema: stripped.schema,
+                    type_position: stripped.type_position,
+                    selections: Arc::new(selections),
+                },
             }
         } else {
             stripped.flatten_unnecessary_fragments(parent_type, subgraph_schema)?
@@ -1018,26 +1138,38 @@ impl FetchGraph {
         &self,
         ctx: &PlanBuildContext<'_>,
         node_idx: NodeIndex,
+        subgraph_schema: &ValidFederationSchema,
         parent_type: &CompositeTypeDefinitionPosition,
         group_conditions: &Conditions,
+        cache: &mut MaterializeCache,
     ) -> Result<(SelectionSet, Vec<Arc<FetchDataRewrite>>), FederationError> {
         struct GroupedEntityInput {
             input_type: CompositeTypeDefinitionPosition,
             selection_set: SelectionSet,
-            seen_conditions: Vec<usize>,
+            first_cond_ptr: usize,
+            extra_cond_ptrs: Vec<usize>,
         }
 
+        let node_subgraph = &self.graph[node_idx].subgraph;
         let empty_context = OpGraphPathContext::default();
         let mut grouped: IndexMap<(&Name, &OpGraphPathContext), GroupedEntityInput> =
             IndexMap::default();
         let mut rewrites: Vec<Arc<FetchDataRewrite>> = Vec::new();
 
-        let mut edges: Vec<_> = self
-            .graph
-            .edges_directed(node_idx, Direction::Incoming)
-            .collect();
-        edges.reverse();
-        for edge in edges {
+        let mut edge_iter = self.graph.edges_directed(node_idx, Direction::Incoming);
+        let mut multi_edges = Vec::new();
+        let single_edge = match (edge_iter.next(), edge_iter.next()) {
+            (None, _) => None,
+            (Some(first), None) => Some(first),
+            (Some(first), Some(second)) => {
+                multi_edges.push(first);
+                multi_edges.push(second);
+                multi_edges.extend(edge_iter);
+                multi_edges.reverse();
+                None
+            }
+        };
+        for edge in single_edge.into_iter().chain(multi_edges) {
             for input in &edge.weight().inputs {
                 let source_type_name = input.source_type_name();
                 let needed_under = input.needed_under().unwrap_or(&empty_context);
@@ -1047,41 +1179,62 @@ impl FetchGraph {
                 match grouped.entry((source_type_name, needed_under)) {
                     indexmap::map::Entry::Occupied(mut occupied) => {
                         let group = occupied.get_mut();
-                        if !group.seen_conditions.contains(&cond_ptr) {
-                            group.selection_set.add_selection_set(conditions)?;
-                            group.seen_conditions.push(cond_ptr);
+                        if group.first_cond_ptr != cond_ptr
+                            && !group.extra_cond_ptrs.contains(&cond_ptr)
+                        {
+                            let (_, rebased) = cache.get_or_rebase_input(
+                                ctx.supergraph_schema,
+                                source_type_name,
+                                conditions,
+                            )?;
+                            for sel in rebased.selections.values() {
+                                if !is_plain_typename(sel) {
+                                    group.selection_set.add_local_selection(sel)?;
+                                }
+                            }
+                            group.extra_cond_ptrs.push(cond_ptr);
                         }
                     }
                     indexmap::map::Entry::Vacant(vacant) => {
-                        let input_type: CompositeTypeDefinitionPosition = ctx
-                            .supergraph_schema
-                            .get_type(source_type_name)?
-                            .try_into()?;
-                        let mut input_sel = SelectionSet::for_composite_type(
-                            ctx.supergraph_schema.clone(),
-                            input_type.clone(),
-                        );
-                        input_sel.add_selection_set(conditions)?;
+                        let (input_type, rebased) = cache.get_or_rebase_input(
+                            ctx.supergraph_schema,
+                            source_type_name,
+                            conditions,
+                        )?;
                         vacant.insert(GroupedEntityInput {
-                            input_type,
-                            selection_set: input_sel,
-                            seen_conditions: vec![cond_ptr],
+                            input_type: input_type.clone(),
+                            selection_set: rebased.clone(),
+                            first_cond_ptr: cond_ptr,
+                            extra_cond_ptrs: Vec::new(),
                         });
                     }
                 }
 
                 if let Some(info) = input.rewrite_info() {
-                    let dest_schema = ctx.query_graph.schema_by_source(&info.dest_subgraph)?;
-                    if let Some(r) = compute_input_rewrites_on_key_fetch(
-                        source_type_name,
-                        &info.dest_type,
-                        dest_schema,
-                    )? {
-                        rewrites.extend(r);
+                    let dest_schema = if info.dest_subgraph == *node_subgraph {
+                        subgraph_schema
+                    } else {
+                        ctx.query_graph.schema_by_source(&info.dest_subgraph)?
+                    };
+                    let needs_rewrite = info.dest_type.is_interface_type()
+                        || cache.is_interface_object_type(dest_schema, &info.dest_type)?;
+                    if needs_rewrite
+                        && let Some(r) = compute_input_rewrites_on_key_fetch(
+                            source_type_name,
+                            &info.dest_type,
+                            dest_schema,
+                        )?
+                    {
+                        // An input split between parents carries its rewrites on each part.
+                        for rewrite in r {
+                            if !rewrites.contains(&rewrite) {
+                                rewrites.push(rewrite);
+                            }
+                        }
                     }
                 }
                 for (alias, original_name) in input.condition_alias_rewrites() {
-                    rewrites.push(Arc::new(FetchDataRewrite::KeyRenamer(
+                    let rewrite = Arc::new(FetchDataRewrite::KeyRenamer(
                         crate::query_plan::FetchDataKeyRenamer {
                             path: vec![FetchDataPathElement::Key(
                                 alias.clone(),
@@ -1089,16 +1242,18 @@ impl FetchGraph {
                             )],
                             rename_key_to: original_name.clone(),
                         },
-                    )));
+                    ));
+                    if !rewrites.contains(&rewrite) {
+                        rewrites.push(rewrite);
+                    }
                 }
             }
         }
 
         let strip_conditions = matches!(group_conditions, Conditions::Variables(_));
-        let mut per_type: IndexMap<CompositeTypeDefinitionPosition, SelectionSet> =
-            IndexMap::default();
-        for ((_, needed_under), group) in grouped {
-            let wrapped = wrap_input_selections(
+        let selections = if grouped.len() == 1 {
+            let ((_, needed_under), group) = grouped.into_iter().next().unwrap();
+            let wrapped = wrap_supergraph_input_selections(
                 ctx.supergraph_schema,
                 &group.input_type,
                 group.selection_set,
@@ -1111,47 +1266,63 @@ impl FetchGraph {
             } else {
                 wrapped
             };
-            match per_type.entry(wrapped.type_position.clone()) {
-                indexmap::map::Entry::Vacant(vacant) => {
-                    vacant.insert(wrapped);
-                }
-                indexmap::map::Entry::Occupied(mut occupied) => {
-                    occupied.get_mut().add_local_selection_set(&wrapped)?;
-                }
-            }
-        }
-
-        let selections = if per_type.len() == 1 {
-            let selection_set = per_type.into_values().next().unwrap();
-            let selection_set = drop_covered_condition_fragments_in_casts(&selection_set)?;
+            let selection_set = drop_covered_condition_fragments_in_casts(&wrapped)?;
             if !ctx.skip_validation {
                 selection_set.validate(ctx.variable_definitions)?;
             }
             selection_set.selections
         } else {
-            let mut merged_selections = SelectionMap::new();
-            for selection_set in per_type.values() {
-                let selection_set = drop_covered_condition_fragments_in_casts(selection_set)?;
+            let mut per_type: IndexMap<CompositeTypeDefinitionPosition, SelectionSet> =
+                IndexMap::default();
+            for ((_, needed_under), group) in grouped {
+                let wrapped = wrap_supergraph_input_selections(
+                    ctx.supergraph_schema,
+                    &group.input_type,
+                    group.selection_set,
+                    needed_under,
+                );
+                // The fetch is gated on the conditions all its selections are
+                // under, so the representation needn't check them again.
+                let wrapped = if strip_conditions {
+                    remove_conditions_from_selection_set(&wrapped, group_conditions)?
+                } else {
+                    wrapped
+                };
+                match per_type.entry(wrapped.type_position.clone()) {
+                    indexmap::map::Entry::Vacant(vacant) => {
+                        vacant.insert(wrapped);
+                    }
+                    indexmap::map::Entry::Occupied(mut occupied) => {
+                        occupied.get_mut().add_local_selection_set(&wrapped)?;
+                    }
+                }
+            }
+
+            if per_type.len() == 1 {
+                let selection_set = per_type.into_values().next().unwrap();
+                let selection_set = drop_covered_condition_fragments_in_casts(&selection_set)?;
                 if !ctx.skip_validation {
                     selection_set.validate(ctx.variable_definitions)?;
                 }
-                merged_selections.extend_ref(&selection_set.selections);
+                selection_set.selections
+            } else {
+                let mut merged_selections = SelectionMap::new();
+                for selection_set in per_type.values() {
+                    let selection_set = drop_covered_condition_fragments_in_casts(selection_set)?;
+                    if !ctx.skip_validation {
+                        selection_set.validate(ctx.variable_definitions)?;
+                    }
+                    merged_selections.extend_ref(&selection_set.selections);
+                }
+                Arc::new(merged_selections)
             }
-            Arc::new(merged_selections)
         };
         let result = SelectionSet {
             schema: ctx.supergraph_schema.clone(),
             type_position: parent_type.clone(),
             selections,
         };
-        // An input split between parents carries its rewrites on each part.
-        let mut unique_rewrites: Vec<Arc<FetchDataRewrite>> = Vec::with_capacity(rewrites.len());
-        for rewrite in rewrites {
-            if !unique_rewrites.contains(&rewrite) {
-                unique_rewrites.push(rewrite);
-            }
-        }
-        Ok((result, unique_rewrites))
+        Ok((result, rewrites))
     }
 
     /// Filter the operation's variable definitions to those actually
@@ -1162,34 +1333,33 @@ impl FetchGraph {
         operation_directives: &DirectiveList,
         finalized_selection: &SelectionSet,
     ) -> (Vec<Node<VariableDefinition>>, Vec<Name>) {
-        let context_var_defs: Vec<Node<VariableDefinition>> = context_variables
-            .iter()
-            .map(|(name, ty)| {
-                Node::new(VariableDefinition {
+        if operation_variable_definitions.is_empty() && context_variables.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut collector = VariableCollector::new();
+        collector.visit_directive_list(operation_directives);
+        collector.visit_selection_set(finalized_selection);
+        let used = collector.into_inner();
+        if used.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut variable_definitions = Vec::with_capacity(used.len());
+        for v in operation_variable_definitions {
+            if used.contains(&v.name) {
+                variable_definitions.push(v.clone());
+            }
+        }
+        for (name, ty) in context_variables {
+            if used.contains(name) {
+                variable_definitions.push(Node::new(VariableDefinition {
                     name: name.clone(),
                     ty: ty.clone(),
                     default_value: None,
                     directives: Default::default(),
                     description: None,
-                })
-            })
-            .collect();
-        let all_var_defs: Vec<Node<VariableDefinition>> = operation_variable_definitions
-            .iter()
-            .cloned()
-            .chain(context_var_defs)
-            .collect();
-        let variable_definitions = {
-            let mut collector = VariableCollector::new();
-            collector.visit_directive_list(operation_directives);
-            collector.visit_selection_set(finalized_selection);
-            let used = collector.into_inner();
-            all_var_defs
-                .iter()
-                .filter(|v| used.contains(&v.name))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
+                }));
+            }
+        }
         let mut variable_usages: Vec<Name> = variable_definitions
             .iter()
             .map(|v| v.name.clone())
@@ -1212,11 +1382,64 @@ enum PrefixAction<'a> {
     RootSelectionSet(&'a Arc<SelectionSet>),
 }
 
+struct ChildEntry {
+    parent_idx: usize,
+    child_idx: usize,
+    hash: u64,
+}
+
+fn hash_child(hash_builder: &DefaultHashBuilder, parent_idx: usize, key: SelectionKey<'_>) -> u64 {
+    hash_builder.hash_one((parent_idx, key))
+}
+
+fn can_reuse_prefix_element(
+    parent_type: &CompositeTypeDefinitionPosition,
+    schema: &ValidFederationSchema,
+    ele: &OpPathElement,
+    existing: &OpPathElement,
+) -> Result<bool, FederationError> {
+    match (ele, existing) {
+        (OpPathElement::Field(field), OpPathElement::Field(existing_field)) => {
+            if existing_field.name() != field.name() {
+                return Ok(false);
+            }
+            if field.name() == &TYPENAME_FIELD {
+                return Ok(false);
+            }
+            let field_parent = field.field_position.parent();
+            if field.schema == *schema && field_parent == *parent_type {
+                return Ok(true);
+            }
+            if field_parent.type_name() == parent_type.type_name()
+                || field_parent.is_interface_type()
+            {
+                return Ok(true);
+            }
+            if field.schema.is_interface_object_type(field_parent.into())? {
+                return Ok(true);
+            }
+            schema.is_interface_object_type(parent_type.clone().into())
+        }
+        (OpPathElement::InlineFragment(inline), OpPathElement::InlineFragment(_)) => {
+            if let Some(tc) = &inline.type_condition_position
+                && tc.type_name() == parent_type.type_name()
+                && schema.is_root_type(tc.type_name())
+                && (inline.schema != *schema || inline.parent_type_position != *parent_type)
+            {
+                return Ok(false);
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 struct PrefixTrie<'a> {
     schema: &'a ValidFederationSchema,
     nodes: Vec<PrefixNode<'a>>,
-    shared_node_to_trie: HashMap<usize, usize>,
-    child_by_key: HashMap<(usize, OwnedSelectionKey), usize>,
+    shared_node_to_trie: hashbrown::HashMap<usize, usize>,
+    hash_builder: DefaultHashBuilder,
+    child_table: HashTable<ChildEntry>,
     unseen_scratch: Vec<SharedPathNode<'a, Arc<OpPathElement>>>,
 }
 
@@ -1235,8 +1458,9 @@ impl<'a> PrefixTrie<'a> {
         Self {
             schema,
             nodes,
-            shared_node_to_trie: HashMap::new(),
-            child_by_key: HashMap::new(),
+            shared_node_to_trie: hashbrown::HashMap::new(),
+            hash_builder: Default::default(),
+            child_table: HashTable::new(),
             unseen_scratch: Vec::new(),
         }
     }
@@ -1268,6 +1492,32 @@ impl<'a> PrefixTrie<'a> {
         while let Some(path_node) = self.unseen_scratch.pop() {
             let is_tip = self.unseen_scratch.is_empty();
             let ele = path_node.value();
+            let ele_key = ele.key();
+            let ele_hash = hash_child(&self.hash_builder, current_trie_idx, ele_key);
+
+            if let Some(entry) = self.child_table.find(ele_hash, |e| {
+                e.parent_idx == current_trie_idx
+                    && self.nodes[e.child_idx]
+                        .element
+                        .as_ref()
+                        .is_some_and(|existing| existing.key() == ele_key)
+            }) {
+                let existing_idx = entry.child_idx;
+                if let Some(existing_ele) = self.nodes[existing_idx].element.as_ref()
+                    && can_reuse_prefix_element(
+                        &self.nodes[current_trie_idx].type_position,
+                        self.schema,
+                        ele,
+                        existing_ele,
+                    )?
+                {
+                    self.shared_node_to_trie
+                        .insert(path_node.id(), existing_idx);
+                    current_trie_idx = existing_idx;
+                    continue;
+                }
+            }
+
             let rebased = ele.rebase_on_for_incremental_planner(
                 &self.nodes[current_trie_idx].type_position,
                 self.schema,
@@ -1280,31 +1530,47 @@ impl<'a> PrefixTrie<'a> {
                 };
                 return Err(FederationError::internal(msg));
             };
-            let key = rebased.key().to_owned_key();
-            let child_idx = match self.child_by_key.entry((current_trie_idx, key)) {
-                std::collections::hash_map::Entry::Occupied(occupied) => {
-                    let existing_idx = *occupied.get();
-                    if is_tip && check_tip_field_conflict {
-                        check_rebased_field_conflict(
-                            &rebased,
-                            self.nodes[existing_idx].element.as_ref(),
-                        )?;
-                    }
-                    existing_idx
+            let rebased_key = rebased.key();
+            let rebased_hash = if rebased_key == ele_key {
+                ele_hash
+            } else {
+                hash_child(&self.hash_builder, current_trie_idx, rebased_key)
+            };
+            let child_idx = if let Some(entry) = self.child_table.find(rebased_hash, |e| {
+                e.parent_idx == current_trie_idx
+                    && self.nodes[e.child_idx]
+                        .element
+                        .as_ref()
+                        .is_some_and(|existing| existing.key() == rebased_key)
+            }) {
+                let existing_idx = entry.child_idx;
+                if is_tip && check_tip_field_conflict {
+                    check_rebased_field_conflict(
+                        &rebased,
+                        self.nodes[existing_idx].element.as_ref(),
+                    )?;
                 }
-                std::collections::hash_map::Entry::Vacant(vacant) => {
-                    let new_idx = self.nodes.len();
-                    vacant.insert(new_idx);
-                    self.nodes.push(PrefixNode {
-                        type_position: sub_type,
-                        element: Some(rebased),
-                        actions: Vec::new(),
-                    });
-                    self.nodes[current_trie_idx]
-                        .actions
-                        .push(PrefixAction::Child(new_idx));
-                    new_idx
-                }
+                existing_idx
+            } else {
+                let new_idx = self.nodes.len();
+                self.nodes.push(PrefixNode {
+                    type_position: sub_type,
+                    element: Some(rebased),
+                    actions: Vec::new(),
+                });
+                self.child_table.insert_unique(
+                    rebased_hash,
+                    ChildEntry {
+                        parent_idx: current_trie_idx,
+                        child_idx: new_idx,
+                        hash: rebased_hash,
+                    },
+                    |e| e.hash,
+                );
+                self.nodes[current_trie_idx]
+                    .actions
+                    .push(PrefixAction::Child(new_idx));
+                new_idx
             };
             self.shared_node_to_trie.insert(path_node.id(), child_idx);
             current_trie_idx = child_idx;
@@ -1760,38 +2026,68 @@ fn drop_covered_condition_fragments_in_casts(
     })
 }
 
-/// Trim a `SelectionSet` from `apollo_compiler::executable` down to the
-/// router's `requires_selection` format, discarding fragment spreads.
-fn trim_requires(selection_set: &executable::SelectionSet) -> Vec<requires_selection::Selection> {
-    selection_set
-        .selections
-        .iter()
-        .filter_map(|s| match s {
-            executable::Selection::Field(field) => Some(requires_selection::Selection::Field(
-                requires_selection::Field {
-                    alias: field.alias.clone(),
-                    name: field.name.clone(),
-                    selections: trim_requires(&field.selection_set),
-                },
-            )),
-            executable::Selection::InlineFragment(inline) => Some(
-                requires_selection::Selection::InlineFragment(requires_selection::InlineFragment {
-                    type_condition: inline.type_condition.clone(),
-                    conditions: inline
-                        .directives
-                        .iter()
-                        .filter_map(|directive| {
-                            requires_selection::Condition::from_directive(directive)
-                                .ok()
-                                .flatten()
-                        })
-                        .collect(),
-                    selections: trim_requires(&inline.selection_set),
-                }),
-            ),
-            executable::Selection::FragmentSpread(_) => None,
-        })
-        .collect()
+/// Trim a `SelectionSet` down to the router's `requires_selection` format,
+/// preserving plain `__typename`-first ordering.
+fn trim_requires(selection_set: &SelectionSet) -> Vec<requires_selection::Selection> {
+    let selections = selection_set.selections.values().as_slice();
+    if selections.is_empty() {
+        return vec![requires_selection::Selection::Field(
+            requires_selection::Field {
+                alias: None,
+                name: Name::new_unchecked("..."),
+                selections: Vec::new(),
+            },
+        )];
+    }
+    let mut result = Vec::with_capacity(selections.len());
+    for selection in selections {
+        match selection {
+            Selection::Field(field_sel) => {
+                let is_plain = field_sel.field.name() == &*INTROSPECTION_TYPENAME_FIELD_NAME
+                    && field_sel.field.directives.is_empty()
+                    && field_sel.field.alias.is_none();
+                let trimmed = requires_selection::Selection::Field(requires_selection::Field {
+                    alias: field_sel.field.alias.clone(),
+                    name: field_sel.field.name().clone(),
+                    selections: field_sel
+                        .selection_set
+                        .as_ref()
+                        .map(trim_requires)
+                        .unwrap_or_default(),
+                });
+                if is_plain {
+                    result.insert(0, trimmed);
+                } else {
+                    result.push(trimmed);
+                }
+            }
+            Selection::InlineFragment(inline_sel) => {
+                let type_condition = inline_sel
+                    .inline_fragment
+                    .type_condition_position
+                    .as_ref()
+                    .map(|pos| pos.type_name().clone());
+                let conditions = inline_sel
+                    .inline_fragment
+                    .directives
+                    .iter()
+                    .filter_map(|directive| {
+                        requires_selection::Condition::from_directive(directive)
+                            .ok()
+                            .flatten()
+                    })
+                    .collect();
+                result.push(requires_selection::Selection::InlineFragment(
+                    requires_selection::InlineFragment {
+                        type_condition,
+                        conditions,
+                        selections: trim_requires(&inline_sel.selection_set),
+                    },
+                ));
+            }
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -2278,15 +2574,13 @@ mod tests {
         type_condition: Option<CompositeTypeDefinitionPosition>,
         directives: DirectiveList,
     ) -> Arc<OpPathElement> {
-        Arc::new(OpPathElement::InlineFragment(
-            crate::operation::InlineFragment {
-                schema: schema.clone(),
-                parent_type_position: parent_type,
-                type_condition_position: type_condition,
-                directives,
-                selection_id: crate::operation::SelectionId::new(),
-            },
-        ))
+        Arc::new(OpPathElement::InlineFragment(InlineFragment {
+            schema: schema.clone(),
+            parent_type_position: parent_type,
+            type_condition_position: type_condition,
+            directives,
+            selection_id: SelectionId::new(),
+        }))
     }
 
     fn parse_schema(sdl: &str) -> ValidFederationSchema {
@@ -2790,8 +3084,16 @@ mod tests {
         let directives = DirectiveList::default();
         let ctx = query_ctx(&supergraph.schema, &qg, &mut compression, &directives);
 
+        let mut cache = MaterializeCache::default();
         let (requires_ss, rewrites) = graph
-            .materialize_entity_inputs(&ctx, entity, &entity_parent, &Conditions::Boolean(true))
+            .materialize_entity_inputs(
+                &ctx,
+                entity,
+                &s2_schema,
+                &entity_parent,
+                &Conditions::Boolean(true),
+                &mut cache,
+            )
             .expect("materialize_entity_inputs succeeds");
         assert!(rewrites.is_empty());
         assert_eq!(requires_ss.to_string(), "{ ... on T { __typename k r } }");
@@ -2860,5 +3162,181 @@ mod tests {
                 .is_err(),
             "conflicting alias on scalar leaf must not silently reuse",
         );
+    }
+
+    #[test]
+    fn prefix_trie_reuses_distinct_inline_fragment_spines_without_rebasing_twice() {
+        let super_schema = parse_schema(
+            r#"
+            type Query { entity: Entity }
+            union Entity = Product
+            type Product { id: ID! name: String details: Details }
+            type Details { weight: Int color: String }
+            "#,
+        );
+        let sub_schema = parse_schema(
+            r#"
+            type Query { entity: Entity }
+            union Entity = Product
+            type Product { id: ID! name: String details: Details }
+            type Details { weight: Int color: String }
+            "#,
+        );
+
+        let entity_pos: CompositeTypeDefinitionPosition = super_schema
+            .get_type(&name!("Entity"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let product_pos: CompositeTypeDefinitionPosition = super_schema
+            .get_type(&name!("Product"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let sub_entity_pos: CompositeTypeDefinitionPosition = sub_schema
+            .get_type(&name!("Entity"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+
+        let cast1 = inline_fragment_elem(
+            &super_schema,
+            entity_pos.clone(),
+            Some(product_pos.clone()),
+            DirectiveList::default(),
+        );
+        let cast2 = inline_fragment_elem(
+            &super_schema,
+            entity_pos.clone(),
+            Some(product_pos.clone()),
+            DirectiveList::default(),
+        );
+        let details1 = field_elem(&super_schema, "Product", "details");
+        let details2 = field_elem(&super_schema, "Product", "details");
+        let id = field_elem(&super_schema, "Product", "id");
+        let name_field = field_elem(&super_schema, "Product", "name");
+        let weight = field_elem(&super_schema, "Details", "weight");
+        let color = field_elem(&super_schema, "Details", "color");
+
+        let p1 = super::super::SharedPath::new()
+            .pushed(cast1.clone())
+            .pushed(id);
+        let p2 = super::super::SharedPath::new()
+            .pushed(cast2.clone())
+            .pushed(name_field);
+        let p3 = super::super::SharedPath::new()
+            .pushed(cast1)
+            .pushed(details1)
+            .pushed(weight);
+        let p4 = super::super::SharedPath::new()
+            .pushed(cast2)
+            .pushed(details2)
+            .pushed(color);
+
+        let mut builder = super::super::selection_builder::SelectionBuilder::default();
+        builder.insert(&p1, None);
+        builder.insert(&p2, None);
+        builder.insert(&p3, None);
+        builder.insert(&p4, None);
+
+        let materialized =
+            materialize_selection_entries(&sub_schema, &sub_entity_pos, builder.entries()).unwrap();
+        assert_eq!(
+            materialized.to_string(),
+            "{ ... on Product { id name details { weight color } } }"
+        );
+    }
+
+    #[test]
+    fn materialize_cache_and_direct_trim_requires_match_executable_conversion() {
+        let (supergraph_schema, qg) = setup();
+        let mut graph = FetchGraph::new();
+        let s1: Arc<str> = Arc::from("S1");
+        let s2: Arc<str> = Arc::from("S2");
+        let s1_schema = qg.schema_by_source(&s1).unwrap().clone();
+        let s2_schema = qg.schema_by_source(&s2).unwrap().clone();
+
+        let root = graph.get_or_create_root_group(&s1, query_pos());
+        append_parsed_selection(&mut graph, root, &s1_schema, query_pos(), "t { k }");
+
+        let entity_parent: CompositeTypeDefinitionPosition =
+            s2_schema.entity_type().unwrap().unwrap().into();
+        let t_pos: CompositeTypeDefinitionPosition =
+            s1_schema.get_type(&name!("T")).unwrap().try_into().unwrap();
+        let shared_key = Arc::new(SelectionSet::parse(s1_schema.clone(), t_pos, "k").unwrap());
+
+        let e1 = graph.add_entity_group(
+            &s2,
+            vec![FetchDataPathElement::Key(name!("t"), Default::default())],
+        );
+        let e2 = graph.add_entity_group(
+            &s2,
+            vec![FetchDataPathElement::Key(name!("t2"), Default::default())],
+        );
+        for entity in [e1, e2] {
+            append_parsed_selection(
+                &mut graph,
+                entity,
+                &s2_schema,
+                entity_parent.clone(),
+                "... on T { a }",
+            );
+            graph.add_dependency(
+                root,
+                entity,
+                vec![InputContribution::Requires {
+                    source_type_name: name!("T"),
+                    conditions: shared_key.clone(),
+                    condition_alias_rewrites: Vec::new(),
+                    needed_under: Default::default(),
+                }],
+            );
+        }
+
+        let mut compression = SubgraphOperationCompression::Disabled;
+        let directives = DirectiveList::default();
+        let ctx = query_ctx(&supergraph_schema, &qg, &mut compression, &directives);
+        let mut cache = MaterializeCache::default();
+
+        let (req1, _) = graph
+            .materialize_entity_inputs(
+                &ctx,
+                e1,
+                &s2_schema,
+                &entity_parent,
+                &Conditions::Boolean(true),
+                &mut cache,
+            )
+            .unwrap();
+        let (req2, _) = graph
+            .materialize_entity_inputs(
+                &ctx,
+                e2,
+                &s2_schema,
+                &entity_parent,
+                &Conditions::Boolean(true),
+                &mut cache,
+            )
+            .unwrap();
+
+        assert_eq!(cache.rebased_inputs.len(), 1);
+        assert_eq!(req1.to_string(), "{ ... on T { __typename k } }");
+        assert_eq!(req2.to_string(), "{ ... on T { __typename k } }");
+
+        let trimmed = trim_requires(&req1);
+        assert_eq!(trimmed.len(), 1);
+        let requires_selection::Selection::InlineFragment(frag) = &trimmed[0] else {
+            panic!("expected inline fragment");
+        };
+        assert_eq!(frag.type_condition.as_ref(), Some(&name!("T")));
+        assert_eq!(frag.selections.len(), 2);
+        assert!(matches!(
+            &frag.selections[0],
+            requires_selection::Selection::Field(f) if f.name == "__typename"
+        ));
+        assert!(matches!(
+            &frag.selections[1],
+            requires_selection::Selection::Field(f) if f.name == "k"
+        ));
     }
 }
