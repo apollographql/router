@@ -8,10 +8,9 @@
 //! - renames each fragment to `{fragment}__{i}`.
 //!
 //! A request joins the parts of the members it sends into one document, so nothing is parsed
-//! per request. The parts live beside the plan's nodes, in [`BatchOperations`], so the plan
-//! itself only says which fetches go out together.
+//! per request. The flatten node keeps its parts, prepared when its members' operations are
+//! parsed.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use apollo_compiler::ExecutableDocument;
@@ -25,11 +24,8 @@ use apollo_compiler::validation::Valid;
 use indexmap::IndexMap;
 use indexmap::IndexSet;
 
-use super::PlanNode;
 use super::fetch::FetchNode;
 use super::plan::FlattenMember;
-use super::plan::FlattenNode;
-use super::plan::NodeId;
 
 /// A name in a fetch's own operation, and the name it has in the shared operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,72 +51,6 @@ pub(crate) struct BatchMember {
     definitions: Vec<Node<executable::VariableDefinition>>,
     selection_set: SelectionSet,
     fragments: Vec<Node<executable::Fragment>>,
-}
-
-/// The operations of a plan's flattens whose members go out together, by flatten node id.
-#[allow(dead_code, reason = "sent once flatten members execute")]
-#[derive(Debug, Default)]
-pub(crate) struct BatchOperations(HashMap<NodeId, Arc<BatchOperation>>);
-
-impl BatchOperations {
-    /// Prepares the operation of each flatten under `root`.
-    pub(crate) fn prepare(root: Option<&PlanNode>) -> Self {
-        let mut operations = HashMap::new();
-        if let Some(root) = root {
-            collect(root, &mut operations);
-        }
-        Self(operations)
-    }
-
-    /// The operation `flatten`'s members share, where `flatten` is a node of the plan these were
-    /// prepared from.
-    #[allow(dead_code, reason = "sent once flatten members execute")]
-    pub(crate) fn get(&self, flatten: &FlattenNode) -> Option<&Arc<BatchOperation>> {
-        self.0.get(&flatten.node_id)
-    }
-}
-
-/// Prepares the operation of each flatten under `node` whose members go out together.
-fn collect(node: &PlanNode, operations: &mut HashMap<NodeId, Arc<BatchOperation>>) {
-    match node {
-        PlanNode::Sequence { nodes, .. } | PlanNode::Parallel { nodes, .. } => {
-            nodes.iter().for_each(|node| collect(node, operations));
-        }
-        PlanNode::Fetch(_) => {}
-        PlanNode::Flatten(flatten) => {
-            // A fetch alone at one path goes out on its own until the response cache can look up
-            // a batch's fetches.
-            if flatten.single().is_none()
-                && let Some(operation) = BatchOperation::new(&flatten.members)
-            {
-                operations.insert(flatten.node_id, Arc::new(operation));
-            }
-        }
-        PlanNode::Defer {
-            primary, deferred, ..
-        } => {
-            let deferred = deferred
-                .iter()
-                .filter_map(|deferred| deferred.node.as_deref());
-            for node in primary.node.as_deref().into_iter().chain(deferred) {
-                collect(node, operations);
-            }
-        }
-        PlanNode::Subscription { rest, .. } => {
-            if let Some(rest) = rest.as_deref() {
-                collect(rest, operations);
-            }
-        }
-        PlanNode::Condition {
-            if_clause,
-            else_clause,
-            ..
-        } => {
-            for node in [if_clause, else_clause].into_iter().flatten() {
-                collect(node, operations);
-            }
-        }
-    }
 }
 
 impl BatchOperation {
@@ -748,41 +678,6 @@ mod tests {
             BatchOperation::new(&[reads_context(), reads_context()]),
             None
         );
-    }
-
-    #[test]
-    fn each_flatten_finds_its_own_operation() {
-        let op = "query($representations: [_Any!]!, $contextualArgument_1_0: Int) {
-              _entities(representations: $representations) { ... on Item { pages(first: $contextualArgument_1_0) } }
-            }";
-        let entity_member = |reads_context: bool| {
-            let mut member = member(op);
-            member.fetch.kind = FetchKind::Entities(EntitySelection {
-                requires: Vec::new(),
-                input_rewrites: None,
-                context_rewrites: reads_context.then(Vec::new),
-            });
-            member
-        };
-        // Two flattens with the same operations, of which only the one that doesn't read
-        // context is sent together.
-        let flatten = |node_id, reads_context| FlattenNode {
-            members: vec![entity_member(reads_context), entity_member(reads_context)],
-            node_id: NodeId(node_id),
-        };
-        let sent_together = flatten(1, false);
-        let reads_context = flatten(2, true);
-        let root = PlanNode::Sequence {
-            nodes: vec![
-                PlanNode::Flatten(sent_together.clone()),
-                PlanNode::Flatten(reads_context.clone()),
-            ],
-            node_id: NodeId(0),
-        };
-
-        let operations = BatchOperations::prepare(Some(&root));
-        assert!(operations.get(&sent_together).is_some());
-        assert!(operations.get(&reads_context).is_none());
     }
 
     #[test]
