@@ -227,7 +227,7 @@ impl FieldRoutingSearchSpace {
                 ))
             })?;
 
-        let new_group = self.root_hop_group_avoiding_cycles(
+        let (new_group, reused) = self.root_hop_group_avoiding_cycles(
             state,
             choice.target_subgraph(),
             root_type,
@@ -235,10 +235,10 @@ impl FieldRoutingSearchSpace {
             merge_at,
             pending.fetch_node,
             pending.ordering_dependent(),
-            pending.defer_ref.clone(),
+            pending.defer_ref.as_deref(),
         );
 
-        let edge = self.wire_key_edge(state, pending.fetch_node, new_group, None);
+        let edge = self.wire_key_edge(state, pending.fetch_node, new_group, reused, None);
         Ok((new_group, edge))
     }
 
@@ -333,88 +333,173 @@ impl FieldRoutingSearchSpace {
             None => (choice.target_subgraph(), None),
         };
 
-        let new_group = if intermediate_hops.is_empty() {
-            self.entity_group_avoiding_cycles(
+        let (new_group, reused, chain_merge_at) = if intermediate_hops.is_empty() {
+            let (group, reused) = self.entity_group_avoiding_cycles(
                 state,
                 first_subgraph,
-                merge_at.clone(),
+                merge_at,
                 pending.fetch_node,
                 pending.ordering_dependent(),
-                pending.defer_ref.clone(),
-            )
+                pending.defer_ref.as_deref(),
+            );
+            (group, reused, None)
         } else {
-            self.chain_hop_group(
+            let (group, reused) = self.chain_hop_group(
                 state,
                 pending,
                 choice,
                 0,
                 merge_at.clone(),
                 pending.fetch_node,
-            )?
+            )?;
+            (group, reused, Some(merge_at))
         };
 
-        let key_input = if let Some(key_conditions) = first_key {
-            let dest_node = match first_dest_node {
-                Some(node) => node,
-                None => {
-                    qg.edge_endpoints(choice.edge_index().expect("edge-based choice"))?
-                        .0
-                }
-            };
-            let dest_type: CompositeTypeDefinitionPosition =
-                qg.node_weight(dest_node)?.type_.clone().try_into()?;
-
-            Some(InputContribution::Key {
-                source_type_name: source.type_pos.type_name().clone(),
-                conditions: key_conditions.clone(),
-                rewrite_info: InputRewriteInfo {
-                    dest_type,
-                    dest_subgraph: first_subgraph.clone(),
-                },
-                needed_under,
-            })
-        } else {
-            None
-        };
-
-        // The anchor's edge carries the part of the key it selects; routed
-        // parts reach the group from the fetches that select them.
-        let anchor_key_input = key_input
-            .as_ref()
-            .zip(anchor_key.as_ref())
-            .map(|(input, anchor_key)| input.with_conditions(anchor_key.clone()));
-        let edge = self.wire_key_edge(state, pending.fetch_node, new_group, anchor_key_input);
-        let key_input = key_input.map(Arc::new);
-
-        // Keys the current fetch cannot resolve directly are routed as
-        // pending selections; ordering edges to the new group are wired as
-        // they commit. Statically circular keys are the exception: routing
-        // their conditions would recurse without progress, so the anchor
-        // must resolve the whole key itself or the commit fails.
-        if let Some(routed_key) = &routed_key {
-            if matches!(choice, RoutingChoice::CircularKeyHop { .. }) {
-                // A routed part of a locally resolvable key is what a
-                // connector anchor's selection doesn't map.
-                if key_locally_resolvable {
-                    return Err(FederationError::internal(format!(
-                        "circular key conditions missing from the connector output at {}: {}",
+        let edge = if routed_key.is_none() {
+            // Fast path: when no routed key pendings are needed, avoid building
+            // or cloning InputContribution::Key if the reused edge already
+            // carries a covering key input, and move the key input directly
+            // without allocating an Arc.
+            if reused
+                && let Some(existing_edge) =
+                    self.find_or_cache_key_edge(state, pending.fetch_node, new_group)
+            {
+                let needs_input = first_key.is_some()
+                    && anchor_key.is_some()
+                    && !edge_has_key_for_source(
+                        &state.graph,
+                        existing_edge,
                         source.type_pos.type_name(),
-                        routed_key,
-                    )));
+                        &needed_under,
+                    );
+                if needs_input && let Some(anchor_key) = anchor_key {
+                    let dest_node = match first_dest_node {
+                        Some(node) => node,
+                        None => {
+                            qg.edge_endpoints(choice.edge_index().expect("edge-based choice"))?
+                                .0
+                        }
+                    };
+                    let dest_type: CompositeTypeDefinitionPosition =
+                        qg.node_weight(dest_node)?.type_.clone().try_into()?;
+                    state.graph.add_input_to_edge(
+                        existing_edge,
+                        InputContribution::Key {
+                            source_type_name: source.type_pos.type_name().clone(),
+                            conditions: anchor_key,
+                            rewrite_info: InputRewriteInfo {
+                                dest_type,
+                                dest_subgraph: first_subgraph.clone(),
+                            },
+                            needed_under,
+                        },
+                    );
                 }
-                self.commit_circular_key_conditions(
-                    state, pending, routed_key, &source, &gate_path, new_group, key_input,
-                )?;
+                existing_edge
             } else {
-                self.push_condition_pendings_at(
-                    state, pending, routed_key, new_group, &gate_path, key_input,
-                )?;
+                let anchor_key_input = if first_key.is_some()
+                    && let Some(anchor_key) = anchor_key
+                {
+                    let dest_node = match first_dest_node {
+                        Some(node) => node,
+                        None => {
+                            qg.edge_endpoints(choice.edge_index().expect("edge-based choice"))?
+                                .0
+                        }
+                    };
+                    let dest_type: CompositeTypeDefinitionPosition =
+                        qg.node_weight(dest_node)?.type_.clone().try_into()?;
+                    Some(InputContribution::Key {
+                        source_type_name: source.type_pos.type_name().clone(),
+                        conditions: anchor_key,
+                        rewrite_info: InputRewriteInfo {
+                            dest_type,
+                            dest_subgraph: first_subgraph.clone(),
+                        },
+                        needed_under,
+                    })
+                } else {
+                    None
+                };
+                self.wire_key_edge(
+                    state,
+                    pending.fetch_node,
+                    new_group,
+                    reused,
+                    anchor_key_input,
+                )
             }
-        }
+        } else {
+            let key_input = if let Some(key_conditions) = first_key {
+                let dest_node = match first_dest_node {
+                    Some(node) => node,
+                    None => {
+                        qg.edge_endpoints(choice.edge_index().expect("edge-based choice"))?
+                            .0
+                    }
+                };
+                let dest_type: CompositeTypeDefinitionPosition =
+                    qg.node_weight(dest_node)?.type_.clone().try_into()?;
+
+                Some(InputContribution::Key {
+                    source_type_name: source.type_pos.type_name().clone(),
+                    conditions: key_conditions.clone(),
+                    rewrite_info: InputRewriteInfo {
+                        dest_type,
+                        dest_subgraph: first_subgraph.clone(),
+                    },
+                    needed_under,
+                })
+            } else {
+                None
+            };
+
+            // The anchor's edge carries the part of the key it selects; routed
+            // parts reach the group from the fetches that select them.
+            let anchor_key_input = key_input
+                .as_ref()
+                .zip(anchor_key.as_ref())
+                .map(|(input, anchor_key)| input.with_conditions(anchor_key.clone()));
+            let edge = self.wire_key_edge(
+                state,
+                pending.fetch_node,
+                new_group,
+                reused,
+                anchor_key_input,
+            );
+            let key_input = key_input.map(Arc::new);
+
+            // Keys the current fetch cannot resolve directly are routed as
+            // pending selections; ordering edges to the new group are wired as
+            // they commit. Statically circular keys are the exception: routing
+            // their conditions would recurse without progress, so the anchor
+            // must resolve the whole key itself or the commit fails.
+            if let Some(routed_key) = &routed_key {
+                if matches!(choice, RoutingChoice::CircularKeyHop { .. }) {
+                    // A routed part of a locally resolvable key is what a
+                    // connector anchor's selection doesn't map.
+                    if key_locally_resolvable {
+                        return Err(FederationError::internal(format!(
+                            "circular key conditions missing from the connector output at {}: {}",
+                            source.type_pos.type_name(),
+                            routed_key,
+                        )));
+                    }
+                    self.commit_circular_key_conditions(
+                        state, pending, routed_key, &source, &gate_path, new_group, key_input,
+                    )?;
+                } else {
+                    self.push_condition_pendings_at(
+                        state, pending, routed_key, new_group, &gate_path, key_input,
+                    )?;
+                }
+            }
+            edge
+        };
 
         // Multi-hop key chain: walk through intermediate subgraphs,
         // creating an entity group for each hop that feeds the next.
-        if !intermediate_hops.is_empty() {
+        if let Some(merge_at) = chain_merge_at {
             return self.commit_intermediate_hops(state, pending, choice, new_group, merge_at);
         }
 
@@ -481,7 +566,12 @@ impl FieldRoutingSearchSpace {
         new_group: NodeIndex,
         key_input: Option<Arc<InputContribution>>,
     ) -> Result<(), FederationError> {
-        if !self.can_satisfy(key_conditions, &source.type_pos, &source.schema) {
+        if !self.cached_can_satisfy(
+            key_conditions,
+            &source.type_pos,
+            &source.subgraph,
+            &source.schema,
+        ) {
             return Err(FederationError::internal(format!(
                 "circular key conditions unsatisfiable at {}: {}",
                 source.type_pos.type_name(),
@@ -543,7 +633,7 @@ impl FieldRoutingSearchSpace {
             };
             let next_subgraph = &qg.node_weight(next_dest_node)?.source;
 
-            let next_group = if i + 1 < intermediate_hops.len() {
+            let (next_group, reused) = if i + 1 < intermediate_hops.len() {
                 self.chain_hop_group(state, pending, choice, i + 1, merge_at.clone(), prev_group)?
             } else {
                 self.entity_group_avoiding_cycles(
@@ -552,7 +642,7 @@ impl FieldRoutingSearchSpace {
                     merge_at.clone(),
                     prev_group,
                     pending.ordering_dependent(),
-                    pending.defer_ref.clone(),
+                    pending.defer_ref.as_deref(),
                 )
             };
 
@@ -601,7 +691,7 @@ impl FieldRoutingSearchSpace {
                 }
             }
 
-            let hop_edge = self.wire_key_edge(state, prev_group, next_group, hop_key_input);
+            let hop_edge = self.wire_key_edge(state, prev_group, next_group, reused, hop_key_input);
             last = Some((next_group, hop_edge));
             prev_group = next_group;
         }
@@ -620,7 +710,7 @@ impl FieldRoutingSearchSpace {
         index: usize,
         merge_at: Vec<FetchDataPathElement>,
         anchor_fetch: NodeIndex,
-    ) -> Result<NodeIndex, FederationError> {
+    ) -> Result<(NodeIndex, bool), FederationError> {
         let hops = choice.intermediate_hops();
         let hop = &hops[index];
         let subgraph = &self.qg().node_weight(hop.target_node)?.source;
@@ -631,7 +721,7 @@ impl FieldRoutingSearchSpace {
                 merge_at,
                 anchor_fetch,
                 pending.ordering_dependent(),
-                pending.defer_ref.clone(),
+                pending.defer_ref.as_deref(),
             ));
         }
         let exit_key = match hops.get(index + 1) {
@@ -639,11 +729,14 @@ impl FieldRoutingSearchSpace {
             None => Some(&choice.key()?.key_conditions),
         };
         let resolver = self.chain_hop_resolver(hop, exit_key)?;
-        Ok(state.graph.add_connector_entity_group(
-            subgraph,
-            merge_at,
-            resolver.connector.clone(),
-            pending.defer_ref.clone(),
+        Ok((
+            state.graph.add_connector_entity_group(
+                subgraph,
+                merge_at,
+                resolver.connector.clone(),
+                pending.defer_ref.clone(),
+            ),
+            false,
         ))
     }
 
@@ -659,19 +752,23 @@ impl FieldRoutingSearchSpace {
         merge_at: Vec<FetchDataPathElement>,
         anchor_fetch: NodeIndex,
         ordering_dependent: Option<NodeIndex>,
-        defer_ref: Option<String>,
-    ) -> NodeIndex {
-        let group = state.graph.get_or_create_entity_group_with_defer(
-            subgraph,
-            merge_at.clone(),
-            defer_ref.clone(),
-        );
-        if Self::group_reusable(state, group, anchor_fetch, ordering_dependent) {
-            return group;
-        }
-        state
+        defer_ref: Option<&str>,
+    ) -> (NodeIndex, bool) {
+        if let Some(group) = state
             .graph
-            .add_entity_group_with_defer(subgraph, merge_at, defer_ref)
+            .find_entity_group(subgraph, &merge_at, defer_ref)
+            && Self::group_reusable(state, group, anchor_fetch, ordering_dependent)
+        {
+            return (group, true);
+        }
+        (
+            state.graph.add_entity_group_with_defer(
+                subgraph,
+                merge_at,
+                defer_ref.map(str::to_owned),
+            ),
+            false,
+        )
     }
 
     /// Get or create the root hop group for (subgraph, root_kind, merge_at),
@@ -687,21 +784,25 @@ impl FieldRoutingSearchSpace {
         merge_at: Vec<FetchDataPathElement>,
         anchor_fetch: NodeIndex,
         ordering_dependent: Option<NodeIndex>,
-        defer_ref: Option<String>,
-    ) -> NodeIndex {
-        let group = state.graph.get_or_create_root_hop_group(
-            subgraph,
-            root_type.clone(),
-            root_kind,
-            merge_at.clone(),
-            defer_ref.clone(),
-        );
-        if Self::group_reusable(state, group, anchor_fetch, ordering_dependent) {
-            return group;
-        }
-        state
+        defer_ref: Option<&str>,
+    ) -> (NodeIndex, bool) {
+        if let Some(group) = state
             .graph
-            .add_root_hop_group(subgraph, root_type, root_kind, merge_at, defer_ref)
+            .find_root_hop_group(subgraph, root_kind, &merge_at, defer_ref)
+            && Self::group_reusable(state, group, anchor_fetch, ordering_dependent)
+        {
+            return (group, true);
+        }
+        (
+            state.graph.add_root_hop_group(
+                subgraph,
+                root_type,
+                root_kind,
+                merge_at,
+                defer_ref.map(str::to_owned),
+            ),
+            false,
+        )
     }
 
     /// Whether an existing group can take a dependency edge from
@@ -718,6 +819,21 @@ impl FieldRoutingSearchSpace {
         !conflicts_with_dependent && !state.graph.is_reachable(group, anchor_fetch)
     }
 
+    fn find_or_cache_key_edge(
+        &self,
+        state: &mut PlanState,
+        anchor: NodeIndex,
+        group: NodeIndex,
+    ) -> Option<EdgeIndex> {
+        if let Some(edge) = state.lookup_key_edge(anchor, group) {
+            debug_assert_eq!(state.graph.find_edge(anchor, group), Some(edge));
+            return Some(edge);
+        }
+        let edge = state.graph.find_edge(anchor, group)?;
+        state.record_key_edge(anchor, group, edge);
+        Some(edge)
+    }
+
     /// Find or create the anchor->group dependency edge and attach the key
     /// input. An edge already carrying a key for the input's source type is
     /// left alone.
@@ -726,20 +842,24 @@ impl FieldRoutingSearchSpace {
         state: &mut PlanState,
         anchor: NodeIndex,
         group: NodeIndex,
+        reused: bool,
         key_input: Option<InputContribution>,
     ) -> EdgeIndex {
-        if let Some(existing_edge) = state.graph.find_edge(anchor, group) {
+        if reused && let Some(existing_edge) = self.find_or_cache_key_edge(state, anchor, group) {
             if let Some(input) = key_input
                 && !state.graph.edge_has_key_input(existing_edge, &input)
             {
                 state.graph.add_input_to_edge(existing_edge, input);
             }
-            existing_edge
-        } else {
-            state
-                .graph
-                .add_dependency(anchor, group, key_input.into_iter().collect())
+            return existing_edge;
         }
+        let inputs = match key_input {
+            Some(input) => vec![input],
+            None => Vec::new(),
+        };
+        let edge = state.graph.add_dependency(anchor, group, inputs);
+        state.record_key_edge(anchor, group, edge);
+        edge
     }
 
     /// The fetch group a direct (non-hop) choice lands in: fields may create
@@ -1026,13 +1146,13 @@ impl FieldRoutingSearchSpace {
         );
 
         let merge_at = self.pending_merge_at(state, pending);
-        let new_group = self.entity_group_avoiding_cycles(
+        let (new_group, reused) = self.entity_group_avoiding_cycles(
             state,
             &subgraph,
             merge_at,
             pending.fetch_node,
             pending.ordering_dependent(),
-            pending.defer_ref.clone(),
+            pending.defer_ref.as_deref(),
         );
 
         let (field_source, _) =
@@ -1050,7 +1170,7 @@ impl FieldRoutingSearchSpace {
             needed_under: path_conditions_context(&pending.op_path)?,
         });
 
-        let edge = self.wire_key_edge(state, pending.fetch_node, new_group, key_input);
+        let edge = self.wire_key_edge(state, pending.fetch_node, new_group, reused, key_input);
         Ok((new_group, edge))
     }
 
@@ -1066,7 +1186,7 @@ impl FieldRoutingSearchSpace {
     ) -> (NodeIndex, EdgeIndex) {
         self.append_typename(state, pending.fetch_node, &pending.op_path, source);
         let merge_at = self.pending_merge_at(state, pending);
-        let new_group = self.root_hop_group_avoiding_cycles(
+        let (new_group, reused) = self.root_hop_group_avoiding_cycles(
             state,
             subgraph,
             source.type_pos.clone(),
@@ -1074,9 +1194,9 @@ impl FieldRoutingSearchSpace {
             merge_at,
             pending.fetch_node,
             pending.ordering_dependent(),
-            pending.defer_ref.clone(),
+            pending.defer_ref.as_deref(),
         );
-        let edge = self.wire_key_edge(state, pending.fetch_node, new_group, None);
+        let edge = self.wire_key_edge(state, pending.fetch_node, new_group, reused, None);
         (new_group, edge)
     }
 
@@ -1158,28 +1278,51 @@ impl FieldRoutingSearchSpace {
         state: &PlanState,
         pending: &PendingSelection,
     ) -> Vec<FetchDataPathElement> {
-        let mut merge_at = state.graph.merge_at(pending.fetch_node).to_vec();
-        merge_at.extend(self.conditioned_path_in_fetch(pending).iter().cloned());
+        let parent = state.graph.merge_at(pending.fetch_node);
+        let mut merge_at = Vec::with_capacity(parent.len() + pending.path_in_fetch.len());
+        merge_at.extend_from_slice(parent);
+        merge_at.extend(pending.path_in_fetch.iter().cloned());
+        if let (Some(possible), Some(after_field)) = (
+            &pending.narrowing.possible_types,
+            &pending.narrowing.possible_types_after_last_field,
+        ) && possible.len() != after_field.len()
+            && !pending.path_in_fetch.is_empty()
+            && let Some(last) = merge_at.last_mut()
+        {
+            match last {
+                FetchDataPathElement::Key(_, conds) | FetchDataPathElement::AnyIndex(conds) => {
+                    *conds = Some(possible.as_ref().clone());
+                }
+                _ => {}
+            }
+        }
         merge_at
     }
 
     /// Sorted possible runtime type names of a composite type in the
     /// supergraph schema, cached per session (see
     /// `PlannerCaches::possible_type_names`).
-    fn possible_type_names(
+    pub(super) fn possible_type_names(
         &self,
         ty: &CompositeTypeDefinitionPosition,
     ) -> Result<Arc<Vec<Name>>, FederationError> {
         if let Some(cached) = self.caches.possible_type_names.borrow().get(ty.type_name()) {
             return Ok(cached.clone());
         }
-        let mut names: Vec<Name> = self
-            .supergraph_schema
-            .possible_runtime_types(ty.clone())?
-            .into_iter()
-            .map(|pos| pos.type_name)
-            .collect();
-        names.sort();
+        let names = match ty {
+            CompositeTypeDefinitionPosition::Object(pos) => vec![pos.type_name.clone()],
+            CompositeTypeDefinitionPosition::Interface(_)
+            | CompositeTypeDefinitionPosition::Union(_) => {
+                let mut names: Vec<Name> = self
+                    .supergraph_schema
+                    .possible_runtime_types(ty.clone())?
+                    .into_iter()
+                    .map(|pos| pos.type_name)
+                    .collect();
+                names.sort();
+                names
+            }
+        };
         let names = Arc::new(names);
         self.caches
             .possible_type_names
@@ -1201,13 +1344,18 @@ impl FieldRoutingSearchSpace {
                     .field
                     .field_position
                     .get(field_sel.field.schema.schema())?;
-                let Ok(ty) = self
-                    .supergraph_schema
-                    .get_type(field_def.ty.inner_named_type())
+                let inner_type_name = field_def.ty.inner_named_type();
+                if let Some(names) = self
+                    .caches
+                    .possible_type_names
+                    .borrow()
+                    .get(inner_type_name)
+                {
+                    return Ok((Some(names.clone()), Some(names.clone())));
+                }
+                let Some(pos) =
+                    super::try_get_composite_type(&self.supergraph_schema, inner_type_name)
                 else {
-                    return Ok((None, None));
-                };
-                let Ok(pos) = CompositeTypeDefinitionPosition::try_from(ty) else {
                     return Ok((None, None));
                 };
                 let names = self.possible_type_names(&pos)?;
@@ -1286,12 +1434,11 @@ impl FieldRoutingSearchSpace {
             return Ok(None);
         }
         let target_data = self.qg().node_weight(target_node)?;
-        let Ok(target_pos) = CompositeTypeDefinitionPosition::try_from(target_data.type_.clone())
-        else {
+        let Some(target_type_name) = target_data.type_.composite_type_name() else {
             return Ok(None);
         };
         let target_subgraph = &target_data.source;
-        Ok(self.allowed_inconsistent_members(target_pos.type_name(), target_subgraph))
+        Ok(self.allowed_inconsistent_members(target_type_name, target_subgraph))
     }
 
     /// True when this field has routing options in more than one subgraph
@@ -1321,12 +1468,11 @@ impl FieldRoutingSearchSpace {
         if has_direct && !hops.is_empty() {
             return Ok(true);
         }
-        if hops.len() > 1 {
-            let mut subgraphs = HashSet::new();
-            for hop in hops.iter() {
-                subgraphs.insert(hop.target_subgraph().clone());
-            }
-            return Ok(subgraphs.len() > 1);
+        if let Some((first, rest)) = hops.split_first() {
+            let first_subgraph = first.target_subgraph();
+            return Ok(rest
+                .iter()
+                .any(|hop| hop.target_subgraph() != first_subgraph));
         }
         Ok(false)
     }
@@ -1341,11 +1487,9 @@ impl FieldRoutingSearchSpace {
         source_node: NodeIndex,
     ) -> Result<bool, FederationError> {
         let source_data = self.qg().node_weight(source_node)?;
-        let Ok(source_pos) = CompositeTypeDefinitionPosition::try_from(source_data.type_.clone())
-        else {
+        let Some(parent_type_name) = source_data.type_.composite_type_name() else {
             return Ok(false);
         };
-        let parent_type_name = source_pos.type_name();
         let field_name = field_sel.field.field_position.field_name();
         let key = (parent_type_name.clone(), field_name.clone());
         if let Some(&cached) = self.caches.fields_in_multiple_subgraphs.borrow().get(&key) {
@@ -1353,11 +1497,7 @@ impl FieldRoutingSearchSpace {
         }
         let mut count = 0u32;
         for (_source, schema) in self.qg().subgraph_schemas() {
-            let Ok(parent_type) = schema.get_type(parent_type_name) else {
-                continue;
-            };
-            let Ok(composite): Result<CompositeTypeDefinitionPosition, _> = parent_type.try_into()
-            else {
+            let Some(composite) = super::try_get_composite_type(schema, parent_type_name) else {
                 continue;
             };
             let Ok(field_pos) = composite.field(field_name.clone()) else {
@@ -1524,10 +1664,7 @@ impl FieldRoutingSearchSpace {
     ) -> Result<(), FederationError> {
         if let Selection::Field(_) = &pending.selection {
             let target_data = self.qg().node_weight(target_qg_node)?;
-            if let Ok(target_pos) =
-                CompositeTypeDefinitionPosition::try_from(target_data.type_.clone())
-                && target_pos.is_abstract_type()
-            {
+            if target_data.type_.is_abstract_type() {
                 let target_source = self.node_source(target_qg_node)?;
                 self.append_typename(state, fetch_node, op_path, &target_source);
             }
@@ -1547,8 +1684,6 @@ impl FieldRoutingSearchSpace {
     ) -> Result<(), FederationError> {
         let fetch_node = target.fetch_node;
 
-        let (child_shareable_path, child_intersection_filter) =
-            self.child_shareability(pending, target_qg_node)?;
         self.ensure_abstract_typename(state, pending, target_qg_node, fetch_node, &target.op_path)?;
 
         let Some(sub_ss) = pending
@@ -1590,9 +1725,6 @@ impl FieldRoutingSearchSpace {
             );
         }
 
-        let child_provides_anchor =
-            self.child_provides_anchor(pending, target_qg_node, target.entity_root)?;
-
         let (child_possible, child_after_field) = self.child_possible_types(pending)?;
         // A typed fragment whose runtime-type intersection with its position
         // is empty matches no objects — dead code (e.g. a shared interface
@@ -1603,6 +1735,12 @@ impl FieldRoutingSearchSpace {
         {
             return Ok(());
         }
+
+        let (child_shareable_path, child_intersection_filter) =
+            self.child_shareability(pending, target_qg_node)?;
+        let child_provides_anchor =
+            self.child_provides_anchor(pending, target_qg_node, target.entity_root)?;
+
         let child_narrowing = TypeNarrowing {
             shareable_path: child_shareable_path,
             intersection_filter: child_intersection_filter,
@@ -1618,8 +1756,8 @@ impl FieldRoutingSearchSpace {
 
         // Extend parent_types with the current target type for @fromContext
         // ancestor resolution.
-        let target_node_data = self.qg().node_weight(target_qg_node)?;
-        let child_parent_types = {
+        let child_parent_types = if self.qg().is_context_used() {
+            let target_node_data = self.qg().node_weight(target_qg_node)?;
             let mut types = pending.parent_types.clone();
             // From a FederatedRootType node the root type (e.g. Query) is not
             // in parent_types yet (resolved per-field at commit time); inject
@@ -1631,13 +1769,13 @@ impl FieldRoutingSearchSpace {
             {
                 types = types.pushed(root_type);
             }
-            if let Ok(target_type) =
-                CompositeTypeDefinitionPosition::try_from(target_node_data.type_.clone())
-            {
+            if let Some(target_type) = target_node_data.type_.to_composite_type() {
                 types.pushed(target_type)
             } else {
                 types
             }
+        } else {
+            pending.parent_types.clone()
         };
         // Track the parent fetch for @fromContext across entity boundaries:
         // children of an entity root may need to add context selections to
@@ -1726,6 +1864,25 @@ pub(super) fn field_response_elements(
         }
     }
     Ok(elements)
+}
+
+fn edge_has_key_for_source(
+    graph: &super::super::fetch_graph::FetchGraph,
+    edge: EdgeIndex,
+    source_type: &Name,
+    needed: &crate::query_graph::graph_path::operation::OpGraphPathContext,
+) -> bool {
+    graph.edge_weight_raw(edge).inputs.iter().any(|i| {
+        matches!(
+            i,
+            InputContribution::Key {
+                source_type_name,
+                needed_under,
+                ..
+            } if source_type_name == source_type
+                && (needed_under.is_empty() || needed_under == needed)
+        )
+    })
 }
 
 /// Conditions split into the part the anchor fetch selects and the part routed

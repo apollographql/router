@@ -90,8 +90,7 @@ impl FieldRoutingSearchSpace {
     fn field_edges(&self, node: NodeIndex) -> Vec<(Name, Option<Arc<SelectionSet>>)> {
         let overrides = self.cached_query_graph.override_conditions();
         self.qg()
-            .out_edges(node)
-            .into_iter()
+            .out_edges_unsorted(node)
             .filter_map(|edge| {
                 let weight = edge.weight();
                 let QueryGraphEdgeTransition::FieldCollection {
@@ -130,7 +129,7 @@ impl FieldRoutingSearchSpace {
             });
         }
         let local: Vec<usize> = (0..routes.len()).collect();
-        for exit in self.cached_query_graph.key_exits(node)?.iter() {
+        for exit in self.cached_query_graph.key_exits(node) {
             for (field, requires) in self.field_edges(exit.target) {
                 routes.push(Route {
                     field,
@@ -186,7 +185,7 @@ impl FieldRoutingSearchSpace {
         if choice.is_direct() {
             return Ok(0);
         }
-        let Some(key) = choice.key().ok() else {
+        let Some(key) = choice.key_opt() else {
             // Root hops, connectors and selection restructuring: no key to
             // wait for.
             return Ok(if matches!(choice, RoutingChoice::RootHop(_)) {

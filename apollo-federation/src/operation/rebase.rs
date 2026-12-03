@@ -159,13 +159,18 @@ impl Field {
         }
 
         if self.name() == &TYPENAME_FIELD {
-            let mut updated_field = self.clone();
-            updated_field.schema = schema.clone();
-            updated_field.field_position = parent_type.introspection_typename_field();
-            return Ok(updated_field);
+            return Ok(Field {
+                schema: schema.clone(),
+                field_position: parent_type.introspection_typename_field(),
+                alias: self.alias.clone(),
+                arguments: self.arguments.clone(),
+                directives: self.directives.clone(),
+                sibling_typename: self.sibling_typename.clone(),
+            });
         }
 
-        self.rebase_on_inner(parent_type, schema, false)
+        self.rebase_on_inner_with_def(parent_type, schema, false)
+            .map(|(field, _)| field)
     }
 
     /// Like `rebase_on`, but allows rebasing a concrete type's field onto
@@ -182,28 +187,46 @@ impl Field {
             return Ok(self.clone());
         }
         if self.name() == &TYPENAME_FIELD {
-            let mut updated_field = self.clone();
-            updated_field.schema = schema.clone();
-            updated_field.field_position = parent_type.introspection_typename_field();
-            return Ok(updated_field);
+            return Ok(Field {
+                schema: schema.clone(),
+                field_position: parent_type.introspection_typename_field(),
+                alias: self.alias.clone(),
+                arguments: self.arguments.clone(),
+                directives: self.directives.clone(),
+                sibling_typename: self.sibling_typename.clone(),
+            });
         }
-        self.rebase_on_inner(parent_type, schema, true)
+        self.rebase_on_inner_with_def(parent_type, schema, true)
+            .map(|(field, _)| field)
     }
 
-    fn rebase_on_inner(
+    fn rebase_on_inner_with_def<'s>(
         &self,
         parent_type: &CompositeTypeDefinitionPosition,
-        schema: &ValidFederationSchema,
+        schema: &'s ValidFederationSchema,
         allow_interface_target: bool,
-    ) -> Result<Field, FederationError> {
+    ) -> Result<
+        (
+            Field,
+            &'s apollo_compiler::Node<apollo_compiler::ast::FieldDefinition>,
+        ),
+        FederationError,
+    > {
         let field_from_parent = parent_type.field(self.name().clone())?;
-        if field_from_parent.try_get(schema.schema()).is_some()
+        if let Some(field_def) = field_from_parent.try_get(schema.schema())
             && self.can_rebase_on_inner(parent_type, schema, allow_interface_target)?
         {
-            let mut updated_field = self.clone();
-            updated_field.schema = schema.clone();
-            updated_field.field_position = field_from_parent;
-            Ok(updated_field)
+            Ok((
+                Field {
+                    schema: schema.clone(),
+                    field_position: field_from_parent,
+                    alias: self.alias.clone(),
+                    arguments: self.arguments.clone(),
+                    directives: self.directives.clone(),
+                    sibling_typename: self.sibling_typename.clone(),
+                },
+                field_def,
+            ))
         } else {
             Err(RebaseError::CannotRebase {
                 field_position: self.field_position.clone(),
@@ -341,13 +364,13 @@ impl FieldSelection {
             return Ok(self.clone());
         }
 
-        let rebased = if allow_interface_target {
-            self.field
-                .rebase_on_for_incremental_planner(parent_type, schema)?
-        } else {
-            self.field.rebase_on(parent_type, schema)?
-        };
         let Some(selection_set) = &self.selection_set else {
+            let rebased = if allow_interface_target {
+                self.field
+                    .rebase_on_for_incremental_planner(parent_type, schema)?
+            } else {
+                self.field.rebase_on(parent_type, schema)?
+            };
             // leaf field
             return Ok(FieldSelection {
                 field: rebased,
@@ -355,11 +378,25 @@ impl FieldSelection {
             });
         };
 
-        let rebased_type_name = rebased
-            .field_position
-            .get(schema.schema())?
-            .ty
-            .inner_named_type();
+        let (rebased, rebased_type_name) = if self.field.name() == &TYPENAME_FIELD {
+            let rebased = if allow_interface_target {
+                self.field
+                    .rebase_on_for_incremental_planner(parent_type, schema)?
+            } else {
+                self.field.rebase_on(parent_type, schema)?
+            };
+            let ty_name = rebased
+                .field_position
+                .get(schema.schema())?
+                .ty
+                .inner_named_type();
+            (rebased, ty_name)
+        } else {
+            let (rebased, field_def) =
+                self.field
+                    .rebase_on_inner_with_def(parent_type, schema, allow_interface_target)?;
+            (rebased, field_def.ty.inner_named_type())
+        };
         let rebased_base_type: CompositeTypeDefinitionPosition =
             schema.get_type(rebased_type_name)?.try_into()?;
 
@@ -441,24 +478,25 @@ impl InlineFragment {
             return Ok(self.clone());
         }
 
-        let type_condition = self.type_condition_position.clone();
         // This usually imply that the fragment is not from the same subgraph than the selection. So we need
         // to update the source type of the fragment, but also "rebase" the condition to the selection set
         // schema.
         let (can_rebase, rebased_condition) = self.can_rebase_on(parent_type, schema);
         if !can_rebase {
             Err(RebaseError::NonIntersectingCondition {
-                type_condition,
+                type_condition: self.type_condition_position.clone(),
                 parent_type: parent_type.clone(),
                 schema: schema.clone(),
             }
             .into())
         } else {
-            let mut rebased_fragment = self.clone();
-            rebased_fragment.parent_type_position = parent_type.clone();
-            rebased_fragment.type_condition_position = rebased_condition;
-            rebased_fragment.schema = schema.clone();
-            Ok(rebased_fragment)
+            Ok(InlineFragment {
+                schema: schema.clone(),
+                parent_type_position: parent_type.clone(),
+                type_condition_position: rebased_condition,
+                directives: self.directives.clone(),
+                selection_id: self.selection_id,
+            })
         }
     }
 
@@ -467,20 +505,14 @@ impl InlineFragment {
         parent_type: &CompositeTypeDefinitionPosition,
         parent_schema: &ValidFederationSchema,
     ) -> (bool, Option<CompositeTypeDefinitionPosition>) {
-        if self.type_condition_position.is_none() {
+        let Some(condition_position) = self.type_condition_position.as_ref() else {
             // can_rebase = true, condition = undefined
             return (true, None);
-        }
+        };
 
-        if let Some(Ok(rebased_condition)) = self
-            .type_condition_position
-            .clone()
-            .and_then(|condition_position| {
-                parent_schema.try_get_type(condition_position.type_name())
-            })
-            .map(|rebased_condition_position| {
-                CompositeTypeDefinitionPosition::try_from(rebased_condition_position)
-            })
+        if let Some(Ok(rebased_condition)) = parent_schema
+            .try_get_type(condition_position.type_name())
+            .map(CompositeTypeDefinitionPosition::try_from)
         {
             // Root types can always be rebased and the type condition is unnecessary.
             // Moreover, the actual subgraph might have renamed the root types, but the
@@ -488,10 +520,11 @@ impl InlineFragment {
             // Note: We only handle when the rebased condition is the same as the parent type. They
             //       could be different in rare cases, but that will be fixed after the
             //       source-awareness initiative is complete.
-            if rebased_condition == *parent_type
-                && parent_schema.is_root_type(rebased_condition.type_name())
-            {
-                return (true, None);
+            if rebased_condition == *parent_type {
+                if parent_schema.is_root_type(rebased_condition.type_name()) {
+                    return (true, None);
+                }
+                return (true, Some(rebased_condition));
             }
             // chained if let chains are not yet supported
             // see https://github.com/rust-lang/rust/issues/53667

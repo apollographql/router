@@ -152,7 +152,7 @@ pub(crate) fn build_bulb_plan(
         )),
     };
     run_bulb_and_finalize(
-        &search_space,
+        search_space,
         parameters,
         selection_set,
         initial,
@@ -165,7 +165,7 @@ pub(crate) fn build_bulb_plan(
 /// Run BULB search on the initial state and finalize into a `BulbPlan`.
 #[tracing::instrument(level = "debug", skip_all, name = "run_bulb_and_finalize")]
 fn run_bulb_and_finalize(
-    search_space: &FieldRoutingSearchSpace,
+    search_space: FieldRoutingSearchSpace,
     parameters: &QueryPlanningParameters,
     selection_set: &SelectionSet,
     initial: PlanState,
@@ -198,8 +198,11 @@ fn run_bulb_and_finalize(
             );
             let evaluated = &parameters.statistics.evaluated_plan_count;
             evaluated.set(evaluated.get() + 1);
+            let PlanState { graph, .. } = state;
+            drop(initial);
+            drop(search_space);
             return finalize(
-                state,
+                graph,
                 parameters,
                 selection_set,
                 root_kind,
@@ -210,11 +213,12 @@ fn run_bulb_and_finalize(
         debug!("greedy pass could not plan the operation, falling back to BULB search");
     }
     let (result, stats) = bulb_search(
-        search_space,
+        &search_space,
         initial,
         config,
         parameters.check_for_cooperative_cancellation,
     );
+    drop(search_space);
 
     // Accumulate: mutation planning runs one search per top-level field and
     // the statistics span the whole operation. `evaluated_plan_count` counts
@@ -274,8 +278,9 @@ fn run_bulb_and_finalize(
         )));
     }
 
+    let PlanState { graph, .. } = result;
     finalize(
-        result,
+        graph,
         parameters,
         selection_set,
         root_kind,
@@ -284,19 +289,17 @@ fn run_bulb_and_finalize(
     )
 }
 
-/// Materialize a complete plan state into a `BulbPlan`.
+/// Materialize a complete plan's fetch graph into a `BulbPlan`.
 fn finalize(
-    mut result: PlanState,
+    mut graph: FetchGraph,
     parameters: &QueryPlanningParameters,
     selection_set: &SelectionSet,
     root_kind: SchemaRootDefinitionKind,
     naming: &mut OperationNaming,
     has_defers: bool,
 ) -> Result<BulbPlan, FederationError> {
-    result
-        .graph
-        .absorb_covered_connector_fetches(&parameters.connector_index);
-    result.graph.merge_sibling_entities();
+    graph.absorb_covered_connector_fetches(&parameters.connector_index);
+    graph.merge_sibling_entities();
 
     // Build DeferInfo from the selection set actually being planned (already
     // typename-restored): for mutations that is a single top-level field
@@ -327,9 +330,9 @@ fn finalize(
             == IncrementalPlannerStrategy::Greedy)
             .then_some(parameters.config.incremental_planner.merge),
     };
-    let (mut plan, cost) = result
-        .graph
-        .to_query_plan_with_defer(&mut build_ctx, defer_info.as_ref())?;
+    let (mut plan, cost) = graph.to_query_plan_with_defer(&mut build_ctx, defer_info.as_ref())?;
+    drop(graph);
+    drop(defer_info);
     // The greedy strategy sends entity fetches to the same subgraph that run
     // in parallel as one request.
     if parameters.config.incremental_planner.strategy == IncrementalPlannerStrategy::Greedy

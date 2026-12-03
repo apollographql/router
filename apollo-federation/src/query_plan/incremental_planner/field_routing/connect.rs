@@ -352,12 +352,10 @@ impl FieldRoutingSearchSpace {
                     parent_type = %deferred_selection.parent_type,
                     "re-routing selection the connector's output shape does not provide",
                 );
-                let parent_types = match self
-                    .supergraph_schema
-                    .get_type(&deferred_selection.parent_type)
-                    .ok()
-                    .and_then(|ty| CompositeTypeDefinitionPosition::try_from(ty).ok())
-                {
+                let parent_types = match super::try_get_composite_type(
+                    &self.supergraph_schema,
+                    &deferred_selection.parent_type,
+                ) {
                     Some(type_pos) => pending.parent_types.pushed(type_pos),
                     None => pending.parent_types.clone(),
                 };
@@ -837,7 +835,7 @@ impl FieldRoutingSearchSpace {
         }
         self.connector_landing_node(source, type_name)
             .is_some_and(|node| {
-                self.qg().out_edges(node).into_iter().any(|edge| {
+                self.qg().out_edges_unsorted(node).any(|edge| {
                     matches!(
                         edge.weight().transition,
                         QueryGraphEdgeTransition::KeyResolution
@@ -942,7 +940,7 @@ impl FieldRoutingSearchSpace {
             Selection::InlineFragment(_) => None,
         };
         let qg = self.qg();
-        qg.out_edges(anchor_node).into_iter().any(|edge| {
+        qg.out_edges_unsorted(anchor_node).any(|edge| {
             let weight = edge.weight();
             matches!(weight.transition, QueryGraphEdgeTransition::KeyResolution)
                 && weight.conditions.as_ref().is_some_and(|key| {
