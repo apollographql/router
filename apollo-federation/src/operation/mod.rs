@@ -701,6 +701,9 @@ mod field_selection {
         }
 
         pub(crate) fn is_leaf(&self) -> Result<bool, FederationError> {
+            if *self.name() == TYPENAME_FIELD {
+                return Ok(true);
+            }
             let base_type_position = self.output_base_type()?;
             Ok(matches!(
                 base_type_position,
@@ -940,7 +943,7 @@ mod inline_fragment_selection {
 pub(crate) use inline_fragment_selection::InlineFragment;
 pub(crate) use inline_fragment_selection::InlineFragmentSelection;
 
-use self::selection_map::OwnedSelectionKey;
+pub(crate) use self::selection_map::OwnedSelectionKey;
 use crate::schema::position::INTROSPECTION_TYPENAME_FIELD_NAME;
 
 /// the return type of `lazy_map` function's `mapper` closure argument
@@ -1743,6 +1746,144 @@ impl SelectionSet {
         Ok(())
     }
 
+    /// Whether `ele` can skip rebasing onto `(parent_type, schema)` when an
+    /// entry with `ele.key()` already exists in `self.selections`.
+    fn can_reuse_existing_for_incremental_planner(
+        parent_type: &CompositeTypeDefinitionPosition,
+        schema: &ValidFederationSchema,
+        ele: &OpPathElement,
+        existing: &SelectionValue<'_>,
+    ) -> Result<bool, FederationError> {
+        match (ele, existing) {
+            (OpPathElement::Field(field), SelectionValue::Field(existing_field)) => {
+                if existing_field.get().field.name() != field.name() {
+                    return Ok(false);
+                }
+                if field.name() == &TYPENAME_FIELD {
+                    return Ok(true);
+                }
+                let field_parent = field.field_position.parent();
+                if field_parent.type_name() == parent_type.type_name()
+                    || field_parent.is_interface_type()
+                {
+                    return Ok(true);
+                }
+                if field.schema.is_interface_object_type(field_parent.into())? {
+                    return Ok(true);
+                }
+                schema.is_interface_object_type(parent_type.clone().into())
+            }
+            (
+                OpPathElement::InlineFragment(inline),
+                SelectionValue::InlineFragment(existing_frag),
+            ) => {
+                // If rebasing would strip a root-type condition (changing the key
+                // from `Some(Root)` to `None`), let the normal rebase path run.
+                if let Some(tc) = &inline.type_condition_position
+                    && tc.type_name() == parent_type.type_name()
+                    && schema.is_root_type(tc.type_name())
+                    && (inline.schema != *schema || inline.parent_type_position != *parent_type)
+                {
+                    return Ok(false);
+                }
+                Ok(existing_frag
+                    .get()
+                    .inline_fragment
+                    .type_condition_position
+                    .as_ref()
+                    .map(|p| p.type_name())
+                    == inline
+                        .type_condition_position
+                        .as_ref()
+                        .map(|p| p.type_name()))
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Ensure an already-rebased container `element` (composite field or inline
+    /// fragment) exists in `self.selections` and return a mutable reference to
+    /// its sub-selection set.
+    pub(crate) fn get_or_insert_rebased_container(
+        &mut self,
+        element: OpPathElement,
+        sub_selection_type: CompositeTypeDefinitionPosition,
+    ) -> Result<&mut SelectionSet, FederationError> {
+        let schema = self.schema.clone();
+        let selection = Arc::make_mut(&mut self.selections)
+            .get_or_insert_element(element, |el| {
+                Selection::from_element(el, Some(SelectionSet::empty(schema, sub_selection_type)))
+            })?;
+        match selection {
+            SelectionValue::Field(field) => field.into_selection_set_mut().ok_or_else(|| {
+                FederationError::internal("add_at_path: field without subselection")
+            }),
+            SelectionValue::InlineFragment(fragment) => Ok(fragment.into_selection_set_mut()),
+        }
+    }
+
+    /// Add a terminal path element (no sub-selections) to `self` using
+    /// incremental-planner rebasing rules. Non-terminal elements are still
+    /// validated for rebasing and then ignored, matching `add_at_path`.
+    pub(crate) fn add_leaf_element_for_incremental_planner(
+        &mut self,
+        ele: &OpPathElement,
+    ) -> Result<(), FederationError> {
+        if let OpPathElement::Field(field) = ele
+            && let Some(Selection::Field(existing_field)) = self.selections.get(ele.key())
+            && existing_field.selection_set.is_none()
+            && existing_field.field.name() == field.name()
+        {
+            let can_reuse = if field.name() == &TYPENAME_FIELD {
+                true
+            } else {
+                let field_parent = field.field_position.parent();
+                field_parent.type_name() == self.type_position.type_name()
+                    || field_parent.is_interface_type()
+                    || field.schema.is_interface_object_type(field_parent.into())?
+                    || self
+                        .schema
+                        .is_interface_object_type(self.type_position.clone().into())?
+            };
+            if can_reuse {
+                return Ok(());
+            }
+        }
+
+        let element = ele.rebase_on_for_incremental_planner(&self.type_position, &self.schema)?;
+        if !ele.is_terminal()? {
+            return Ok(());
+        }
+        let selection = Selection::from_element(element, None)?;
+        self.add_local_selection(&selection)
+    }
+
+    /// Unwrap unnecessary inline fragments at the junction, rebase each
+    /// selection onto `self` with incremental-planner rules (allowing
+    /// `@interfaceObject` targets), and merge directly into `self`.
+    pub(crate) fn add_rebased_selections_for_incremental_planner(
+        &mut self,
+        selection_set: &SelectionSet,
+    ) -> Result<(), FederationError> {
+        for selection in selection_set.selections.values() {
+            match selection {
+                Selection::InlineFragment(inline_fragment)
+                    if inline_fragment.is_unnecessary(&self.type_position, &self.schema) =>
+                {
+                    self.add_rebased_selections_for_incremental_planner(
+                        &inline_fragment.selection_set,
+                    )?;
+                }
+                _ => {
+                    let rebased = selection
+                        .rebase_on_for_incremental_planner(&self.type_position, &self.schema)?;
+                    self.add_local_selection(&rebased)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Like `add_at_path`, but uses the incremental planner's broader
     /// rebase rules that allow concrete-to-interface rebasing for
     /// @interfaceObject schemas.
@@ -1753,6 +1894,27 @@ impl SelectionSet {
     ) -> Result<(), FederationError> {
         match path.split_first() {
             Some((ele, path @ &[_, ..])) => {
+                if let Some(selection) = Arc::make_mut(&mut self.selections).get_mut(ele.key())
+                    && Self::can_reuse_existing_for_incremental_planner(
+                        &self.type_position,
+                        &self.schema,
+                        ele,
+                        &selection,
+                    )?
+                {
+                    let sub = match selection {
+                        SelectionValue::Field(field) => {
+                            field.into_selection_set_mut().ok_or_else(|| {
+                                FederationError::internal("add_at_path: field without subselection")
+                            })?
+                        }
+                        SelectionValue::InlineFragment(fragment) => {
+                            fragment.into_selection_set_mut()
+                        }
+                    };
+                    return sub.add_at_path_for_incremental_planner(path, selection_set);
+                }
+
                 let element =
                     ele.rebase_on_for_incremental_planner(&self.type_position, &self.schema)?;
                 let Some(sub_selection_type) = element.sub_selection_type_position()? else {
@@ -1760,71 +1922,57 @@ impl SelectionSet {
                         "add_at_path encountered a non-composite field type",
                     ));
                 };
-                let element_key = element.key().to_owned_key();
-                let mut selection = Arc::make_mut(&mut self.selections)
-                    .entry(element_key.as_borrowed_key())
-                    .or_insert(|| {
-                        Selection::from_element(
-                            element,
-                            Some(SelectionSet::empty(self.schema.clone(), sub_selection_type)),
-                        )
-                    })?;
-                match &mut selection {
-                    SelectionValue::Field(field) => match field.get_selection_set_mut() {
-                        Some(sub) => {
-                            sub.add_at_path_for_incremental_planner(path, selection_set)?
-                        }
-                        None => {
-                            return Err(FederationError::internal(
-                                "add_at_path: field without subselection",
-                            ));
-                        }
-                    },
-                    SelectionValue::InlineFragment(fragment) => fragment
-                        .get_selection_set_mut()
-                        .add_at_path_for_incremental_planner(path, selection_set)?,
-                };
+                let sub = self.get_or_insert_rebased_container(element, sub_selection_type)?;
+                sub.add_at_path_for_incremental_planner(path, selection_set)?;
             }
             Some((ele, &[])) => {
-                let element =
-                    ele.rebase_on_for_incremental_planner(&self.type_position, &self.schema)?;
                 if selection_set.is_none() || selection_set.is_some_and(|s| s.is_empty()) {
-                    if !ele.is_terminal()? {
-                        return Ok(());
-                    } else {
-                        let selection = Selection::from_element(element, None)?;
-                        self.add_local_selection(&selection)?
+                    self.add_leaf_element_for_incremental_planner(ele)?;
+                } else if let Some(sel) = selection_set {
+                    if let Some(selection) = Arc::make_mut(&mut self.selections).get_mut(ele.key())
+                    {
+                        let has_sub = match &selection {
+                            SelectionValue::Field(f) => f.get().selection_set.is_some(),
+                            SelectionValue::InlineFragment(_) => true,
+                        };
+                        if has_sub
+                            && Self::can_reuse_existing_for_incremental_planner(
+                                &self.type_position,
+                                &self.schema,
+                                ele,
+                                &selection,
+                            )?
+                        {
+                            let sub = match selection {
+                                SelectionValue::Field(field) => {
+                                    field.into_selection_set_mut().ok_or_else(|| {
+                                        FederationError::internal(
+                                            "add_at_path: field without subselection",
+                                        )
+                                    })?
+                                }
+                                SelectionValue::InlineFragment(fragment) => {
+                                    fragment.into_selection_set_mut()
+                                }
+                            };
+                            sub.add_rebased_selections_for_incremental_planner(sel)?;
+                            return Ok(());
+                        }
                     }
-                } else {
+
+                    let element =
+                        ele.rebase_on_for_incremental_planner(&self.type_position, &self.schema)?;
                     let sub_selection_type_pos =
                         element.sub_selection_type_position()?.ok_or_else(|| {
                             FederationError::internal(
                                 "Element has a selection set with non-composite base type",
                             )
                         })?;
-                    let selection_set = selection_set
-                        .map(|selection_set| {
-                            let selections = selection_set.without_unnecessary_fragments(
-                                &sub_selection_type_pos,
-                                &self.schema,
-                            );
-                            let mut rebased = SelectionSet::empty(
-                                self.schema.clone(),
-                                sub_selection_type_pos.clone(),
-                            );
-                            for selection in selections.iter() {
-                                rebased.add_local_selection(
-                                    &selection.rebase_on_for_incremental_planner(
-                                        &sub_selection_type_pos,
-                                        &self.schema,
-                                    )?,
-                                )?;
-                            }
-                            Ok::<_, FederationError>(rebased)
-                        })
-                        .transpose()?;
-                    let selection = Selection::from_element(element, selection_set)?;
-                    self.add_local_selection(&selection)?
+                    let mut rebased =
+                        SelectionSet::empty(self.schema.clone(), sub_selection_type_pos);
+                    rebased.add_rebased_selections_for_incremental_planner(sel)?;
+                    let selection = Selection::from_element(element, Some(rebased))?;
+                    self.add_local_selection(&selection)?;
                 }
             }
             None => {

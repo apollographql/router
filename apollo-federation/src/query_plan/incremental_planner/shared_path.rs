@@ -55,6 +55,34 @@ struct Node<T> {
     next: Option<Arc<Node<T>>>,
 }
 
+/// Borrowed cursor into a [`SharedPath`] spine for zero-allocation traversal.
+///
+/// Two cursors with the same [`SharedPathNode::id`] reference the exact same
+/// `Arc` node, so their entire root-to-node prefixes are identical.
+pub(crate) struct SharedPathNode<'a, T>(&'a Arc<Node<T>>);
+
+impl<T> Clone for SharedPathNode<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for SharedPathNode<'_, T> {}
+
+impl<'a, T> SharedPathNode<'a, T> {
+    pub(crate) fn id(self) -> usize {
+        Arc::as_ptr(self.0) as usize
+    }
+
+    pub(crate) fn value(self) -> &'a T {
+        &self.0.value
+    }
+
+    pub(crate) fn parent(self) -> Option<Self> {
+        self.0.next.as_ref().map(Self)
+    }
+}
+
 impl<T> Drop for SharedPath<T> {
     /// Iterative drop to avoid stack overflow on long spines.
     fn drop(&mut self) {
@@ -86,6 +114,11 @@ impl<T> SharedPath<T> {
 
     pub fn last(&self) -> Option<&T> {
         self.head.as_ref().map(|n| &n.value)
+    }
+
+    /// Borrow the tip node of this path for zero-allocation spine traversal.
+    pub(crate) fn head_node(&self) -> Option<SharedPathNode<'_, T>> {
+        self.head.as_ref().map(SharedPathNode)
     }
 
     /// Return a new path with `value` appended. O(1).

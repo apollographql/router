@@ -19,20 +19,26 @@ use petgraph::unionfind::UnionFind;
 use petgraph::visit::EdgeRef;
 
 use super::super::defer::DeferInfo;
+use super::super::shared_path::SharedPathNode;
 use super::FETCH_COST;
 use super::FetchGraph;
 use super::FetchGroupKind;
 use super::pipelining_factor;
+use super::selection_builder::SelectionEntry;
 use crate::error::FederationError;
+use crate::error::SingleFederationError;
 use crate::operation::DirectiveList;
 use crate::operation::FieldSelection;
+use crate::operation::HasSelectionKey;
 use crate::operation::InlineFragmentSelection;
+use crate::operation::OwnedSelectionKey;
 use crate::operation::Selection;
 use crate::operation::SelectionMap;
 use crate::operation::SelectionSet;
 use crate::operation::VariableCollector;
 use crate::query_graph::QueryGraph;
 use crate::query_graph::graph_path::operation::OpGraphPathContext;
+use crate::query_graph::graph_path::operation::OpPathElement;
 use crate::query_plan::DeferNode;
 use crate::query_plan::DeferredDeferBlock;
 use crate::query_plan::DeferredDependency;
@@ -751,11 +757,11 @@ impl FetchGraph {
         };
 
         // 1. Materialize selection from the builder.
-        let mut selection_set = SelectionSet::empty(subgraph_schema.clone(), parent_type.clone());
-        for entry in node.selection_builder.entries() {
-            let path_vec = entry.path().to_vec();
-            selection_set.add_at_path_for_incremental_planner(&path_vec, entry.selections())?;
-        }
+        let selection_set = materialize_selection_entries(
+            subgraph_schema,
+            &parent_type,
+            node.selection_builder.entries(),
+        )?;
 
         if selection_set.selections.is_empty() {
             return Ok(None);
@@ -1004,46 +1010,54 @@ impl FetchGraph {
         parent_type: &CompositeTypeDefinitionPosition,
         group_conditions: &Conditions,
     ) -> Result<(SelectionSet, Vec<Arc<FetchDataRewrite>>), FederationError> {
-        let mut per_type: IndexMap<CompositeTypeDefinitionPosition, SelectionSet> =
+        struct GroupedEntityInput {
+            input_type: CompositeTypeDefinitionPosition,
+            selection_set: SelectionSet,
+            seen_conditions: Vec<usize>,
+        }
+
+        let empty_context = OpGraphPathContext::default();
+        let mut grouped: IndexMap<(&Name, &OpGraphPathContext), GroupedEntityInput> =
             IndexMap::default();
         let mut rewrites: Vec<Arc<FetchDataRewrite>> = Vec::new();
 
         for edge in self.graph.edges_directed(node_idx, Direction::Incoming) {
             for input in &edge.weight().inputs {
-                let input_type: CompositeTypeDefinitionPosition = ctx
-                    .supergraph_schema
-                    .get_type(input.source_type_name())?
-                    .try_into()?;
-                let mut input_sel = SelectionSet::for_composite_type(
-                    ctx.supergraph_schema.clone(),
-                    input_type.clone(),
-                );
-                input_sel.add_selection_set(input.conditions())?;
-                let wrapped = wrap_input_selections(
-                    ctx.supergraph_schema,
-                    &input_type,
-                    input_sel,
-                    input
-                        .needed_under()
-                        .unwrap_or(&OpGraphPathContext::default()),
-                );
-                // The fetch is gated on the conditions all its selections are
-                // under, so the representation needn't check them again.
-                let wrapped = remove_conditions_from_selection_set(&wrapped, group_conditions)?;
-                let entry = per_type
-                    .entry(wrapped.type_position.clone())
-                    .or_insert_with(|| {
-                        SelectionSet::empty(
+                let source_type_name = input.source_type_name();
+                let needed_under = input.needed_under().unwrap_or(&empty_context);
+                let conditions = input.conditions();
+                let cond_ptr = Arc::as_ptr(conditions) as usize;
+
+                match grouped.entry((source_type_name, needed_under)) {
+                    indexmap::map::Entry::Occupied(mut occupied) => {
+                        let group = occupied.get_mut();
+                        if !group.seen_conditions.contains(&cond_ptr) {
+                            group.selection_set.add_selection_set(conditions)?;
+                            group.seen_conditions.push(cond_ptr);
+                        }
+                    }
+                    indexmap::map::Entry::Vacant(vacant) => {
+                        let input_type: CompositeTypeDefinitionPosition = ctx
+                            .supergraph_schema
+                            .get_type(source_type_name)?
+                            .try_into()?;
+                        let mut input_sel = SelectionSet::for_composite_type(
                             ctx.supergraph_schema.clone(),
-                            wrapped.type_position.clone(),
-                        )
-                    });
-                entry.add_local_selection_set(&wrapped)?;
+                            input_type.clone(),
+                        );
+                        input_sel.add_selection_set(conditions)?;
+                        vacant.insert(GroupedEntityInput {
+                            input_type,
+                            selection_set: input_sel,
+                            seen_conditions: vec![cond_ptr],
+                        });
+                    }
+                }
 
                 if let Some(info) = input.rewrite_info() {
                     let dest_schema = ctx.query_graph.schema_by_source(&info.dest_subgraph)?;
                     if let Some(r) = compute_input_rewrites_on_key_fetch(
-                        input.source_type_name(),
+                        source_type_name,
                         &info.dest_type,
                         dest_schema,
                     )? {
@@ -1064,18 +1078,55 @@ impl FetchGraph {
             }
         }
 
-        let mut merged_selections = SelectionMap::new();
-        for selection_set in per_type.values() {
-            let selection_set = drop_covered_condition_fragments_in_casts(selection_set)?;
+        let strip_conditions = matches!(group_conditions, Conditions::Variables(_));
+        let mut per_type: IndexMap<CompositeTypeDefinitionPosition, SelectionSet> =
+            IndexMap::default();
+        for ((_, needed_under), group) in grouped {
+            let wrapped = wrap_input_selections(
+                ctx.supergraph_schema,
+                &group.input_type,
+                group.selection_set,
+                needed_under,
+            );
+            // The fetch is gated on the conditions all its selections are
+            // under, so the representation needn't check them again.
+            let wrapped = if strip_conditions {
+                remove_conditions_from_selection_set(&wrapped, group_conditions)?
+            } else {
+                wrapped
+            };
+            match per_type.entry(wrapped.type_position.clone()) {
+                indexmap::map::Entry::Vacant(vacant) => {
+                    vacant.insert(wrapped);
+                }
+                indexmap::map::Entry::Occupied(mut occupied) => {
+                    occupied.get_mut().add_local_selection_set(&wrapped)?;
+                }
+            }
+        }
+
+        let selections = if per_type.len() == 1 {
+            let selection_set = per_type.into_values().next().unwrap();
+            let selection_set = drop_covered_condition_fragments_in_casts(&selection_set)?;
             if !ctx.skip_validation {
                 selection_set.validate(ctx.variable_definitions)?;
             }
-            merged_selections.extend_ref(&selection_set.selections);
-        }
+            selection_set.selections
+        } else {
+            let mut merged_selections = SelectionMap::new();
+            for selection_set in per_type.values() {
+                let selection_set = drop_covered_condition_fragments_in_casts(selection_set)?;
+                if !ctx.skip_validation {
+                    selection_set.validate(ctx.variable_definitions)?;
+                }
+                merged_selections.extend_ref(&selection_set.selections);
+            }
+            Arc::new(merged_selections)
+        };
         let result = SelectionSet {
             schema: ctx.supergraph_schema.clone(),
             type_position: parent_type.clone(),
-            selections: Arc::new(merged_selections),
+            selections,
         };
         Ok((result, rewrites))
     }
@@ -1125,6 +1176,312 @@ impl FetchGraph {
     }
 }
 
+struct PrefixNode<'a> {
+    type_position: CompositeTypeDefinitionPosition,
+    element: Option<OpPathElement>,
+    actions: Vec<PrefixAction<'a>>,
+}
+
+enum PrefixAction<'a> {
+    Child(usize),
+    Leaf(&'a Arc<OpPathElement>),
+    SubSelections(&'a Arc<SelectionSet>),
+    RootSelectionSet(&'a Arc<SelectionSet>),
+}
+
+struct PrefixTrie<'a> {
+    schema: &'a ValidFederationSchema,
+    nodes: Vec<PrefixNode<'a>>,
+    shared_node_to_trie: HashMap<usize, usize>,
+    child_by_key: HashMap<(usize, OwnedSelectionKey), usize>,
+    unseen_scratch: Vec<SharedPathNode<'a, Arc<OpPathElement>>>,
+}
+
+impl<'a> PrefixTrie<'a> {
+    fn new(
+        schema: &'a ValidFederationSchema,
+        root_type: CompositeTypeDefinitionPosition,
+        entry_count: usize,
+    ) -> Self {
+        let mut nodes = Vec::with_capacity(entry_count.min(32) + 1);
+        nodes.push(PrefixNode {
+            type_position: root_type,
+            element: None,
+            actions: Vec::new(),
+        });
+        Self {
+            schema,
+            nodes,
+            shared_node_to_trie: HashMap::new(),
+            child_by_key: HashMap::new(),
+            unseen_scratch: Vec::new(),
+        }
+    }
+
+    fn ensure_prefix(
+        &mut self,
+        tip: SharedPathNode<'a, Arc<OpPathElement>>,
+        check_tip_field_conflict: bool,
+    ) -> Result<usize, FederationError> {
+        if let Some(&idx) = self.shared_node_to_trie.get(&tip.id()) {
+            if check_tip_field_conflict {
+                self.check_field_position_conflict(tip.value(), idx)?;
+            }
+            return Ok(idx);
+        }
+
+        self.unseen_scratch.clear();
+        let mut cursor = Some(tip);
+        let mut current_trie_idx = 0usize;
+        while let Some(path_node) = cursor {
+            if let Some(&cached_idx) = self.shared_node_to_trie.get(&path_node.id()) {
+                current_trie_idx = cached_idx;
+                break;
+            }
+            self.unseen_scratch.push(path_node);
+            cursor = path_node.parent();
+        }
+
+        while let Some(path_node) = self.unseen_scratch.pop() {
+            let is_tip = self.unseen_scratch.is_empty();
+            let ele = path_node.value();
+            let rebased = ele.rebase_on_for_incremental_planner(
+                &self.nodes[current_trie_idx].type_position,
+                self.schema,
+            )?;
+            let Some(sub_type) = rebased.sub_selection_type_position()? else {
+                let msg = if is_tip && check_tip_field_conflict {
+                    "Element has a selection set with non-composite base type"
+                } else {
+                    "add_at_path encountered a non-composite field type"
+                };
+                return Err(FederationError::internal(msg));
+            };
+            let key = rebased.key().to_owned_key();
+            let child_idx = match self.child_by_key.entry((current_trie_idx, key)) {
+                std::collections::hash_map::Entry::Occupied(occupied) => {
+                    let existing_idx = *occupied.get();
+                    if is_tip && check_tip_field_conflict {
+                        check_rebased_field_conflict(
+                            &rebased,
+                            self.nodes[existing_idx].element.as_ref(),
+                        )?;
+                    }
+                    existing_idx
+                }
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    let new_idx = self.nodes.len();
+                    vacant.insert(new_idx);
+                    self.nodes.push(PrefixNode {
+                        type_position: sub_type,
+                        element: Some(rebased),
+                        actions: Vec::new(),
+                    });
+                    self.nodes[current_trie_idx]
+                        .actions
+                        .push(PrefixAction::Child(new_idx));
+                    new_idx
+                }
+            };
+            self.shared_node_to_trie.insert(path_node.id(), child_idx);
+            current_trie_idx = child_idx;
+        }
+
+        Ok(current_trie_idx)
+    }
+
+    fn check_field_position_conflict(
+        &self,
+        ele: &OpPathElement,
+        existing_idx: usize,
+    ) -> Result<(), FederationError> {
+        if let (OpPathElement::Field(new_field), Some(OpPathElement::Field(existing_field))) =
+            (ele, self.nodes[existing_idx].element.as_ref())
+            && new_field.name() != existing_field.name()
+        {
+            let rebased = new_field.rebase_on_for_incremental_planner(
+                &existing_field.field_position.parent(),
+                self.schema,
+            )?;
+            return check_rebased_field_conflict(
+                &OpPathElement::Field(rebased),
+                self.nodes[existing_idx].element.as_ref(),
+            );
+        }
+        Ok(())
+    }
+
+    fn insert_entry(&mut self, entry: &'a SelectionEntry) -> Result<(), FederationError> {
+        let selections = entry.selections();
+        match entry.path().head_node() {
+            None => {
+                if let Some(sel) = selections {
+                    self.nodes[0]
+                        .actions
+                        .push(PrefixAction::RootSelectionSet(sel));
+                }
+            }
+            Some(tip) => match selections {
+                Some(sel) if !sel.is_empty() => {
+                    let tip_idx = self.ensure_prefix(tip, true)?;
+                    self.nodes[tip_idx]
+                        .actions
+                        .push(PrefixAction::SubSelections(sel));
+                }
+                _ => {
+                    let parent_idx = match tip.parent() {
+                        Some(parent) => self.ensure_prefix(parent, false)?,
+                        None => 0,
+                    };
+                    self.nodes[parent_idx]
+                        .actions
+                        .push(PrefixAction::Leaf(tip.value()));
+                }
+            },
+        }
+        Ok(())
+    }
+}
+
+fn check_rebased_field_conflict(
+    rebased: &OpPathElement,
+    existing: Option<&OpPathElement>,
+) -> Result<(), FederationError> {
+    if let (OpPathElement::Field(other_field), Some(OpPathElement::Field(self_field))) =
+        (rebased, existing)
+        && other_field.field_position != self_field.field_position
+    {
+        return Err(SingleFederationError::InternalUnmergeableFields {
+            message: format!(
+                "Cannot merge field selection for field \"{}\" into a field selection for \
+                field \"{}\".",
+                other_field.field_position, self_field.field_position,
+            ),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn materialize_prefix_node(
+    nodes: &mut [PrefixNode<'_>],
+    node_idx: usize,
+    target: &mut SelectionSet,
+) -> Result<(), FederationError> {
+    let actions = std::mem::take(&mut nodes[node_idx].actions);
+    for action in actions {
+        match action {
+            PrefixAction::Child(child_idx) => {
+                let element = nodes[child_idx]
+                    .element
+                    .take()
+                    .ok_or_else(|| FederationError::internal("prefix node materialized twice"))?;
+                let sub_type = nodes[child_idx].type_position.clone();
+                let sub_target = target.get_or_insert_rebased_container(element, sub_type)?;
+                materialize_prefix_node(nodes, child_idx, sub_target)?;
+            }
+            PrefixAction::Leaf(ele) => {
+                target.add_leaf_element_for_incremental_planner(ele)?;
+            }
+            PrefixAction::SubSelections(sel) => {
+                target.add_rebased_selections_for_incremental_planner(sel)?;
+            }
+            PrefixAction::RootSelectionSet(sel) => {
+                target.add_selection_set(sel)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn descend_single_prefix<'a>(
+    target: &'a mut SelectionSet,
+    node: SharedPathNode<'_, Arc<OpPathElement>>,
+) -> Result<&'a mut SelectionSet, FederationError> {
+    let parent_target = match node.parent() {
+        Some(parent) => descend_single_prefix(target, parent)?,
+        None => target,
+    };
+    let rebased = node
+        .value()
+        .rebase_on_for_incremental_planner(&parent_target.type_position, &parent_target.schema)?;
+    let Some(sub_type) = rebased.sub_selection_type_position()? else {
+        return Err(FederationError::internal(
+            "add_at_path encountered a non-composite field type",
+        ));
+    };
+    parent_target.get_or_insert_rebased_container(rebased, sub_type)
+}
+
+fn materialize_single_entry(
+    subgraph_schema: &ValidFederationSchema,
+    parent_type: &CompositeTypeDefinitionPosition,
+    entry: &SelectionEntry,
+) -> Result<SelectionSet, FederationError> {
+    let mut selection_set = SelectionSet::empty(subgraph_schema.clone(), parent_type.clone());
+    let selections = entry.selections();
+    match entry.path().head_node() {
+        None => {
+            if let Some(sel) = selections {
+                selection_set.add_selection_set(sel)?;
+            }
+        }
+        Some(tip) => {
+            let parent_target = match tip.parent() {
+                Some(parent) => descend_single_prefix(&mut selection_set, parent)?,
+                None => &mut selection_set,
+            };
+            match selections {
+                Some(sel) if !sel.is_empty() => {
+                    let rebased = tip.value().rebase_on_for_incremental_planner(
+                        &parent_target.type_position,
+                        &parent_target.schema,
+                    )?;
+                    let Some(sub_type) = rebased.sub_selection_type_position()? else {
+                        return Err(FederationError::internal(
+                            "Element has a selection set with non-composite base type",
+                        ));
+                    };
+                    let sub_target =
+                        parent_target.get_or_insert_rebased_container(rebased, sub_type)?;
+                    sub_target.add_rebased_selections_for_incremental_planner(sel)?;
+                }
+                _ => {
+                    parent_target.add_leaf_element_for_incremental_planner(tip.value())?;
+                }
+            }
+        }
+    }
+    Ok(selection_set)
+}
+
+/// Materialize all `SelectionEntry` items into a single `SelectionSet` by
+/// collapsing shared `SharedPath` prefixes into a trie so each prefix is
+/// rebased and looked up once instead of once per leaf entry.
+fn materialize_selection_entries(
+    subgraph_schema: &ValidFederationSchema,
+    parent_type: &CompositeTypeDefinitionPosition,
+    entries: &[SelectionEntry],
+) -> Result<SelectionSet, FederationError> {
+    match entries {
+        [] => Ok(SelectionSet::empty(
+            subgraph_schema.clone(),
+            parent_type.clone(),
+        )),
+        [single] => materialize_single_entry(subgraph_schema, parent_type, single),
+        _ => {
+            let mut selection_set =
+                SelectionSet::empty(subgraph_schema.clone(), parent_type.clone());
+            let mut trie = PrefixTrie::new(subgraph_schema, parent_type.clone(), entries.len());
+            for entry in entries {
+                trie.insert_entry(entry)?;
+            }
+            materialize_prefix_node(&mut trie.nodes, 0, &mut selection_set)?;
+            Ok(selection_set)
+        }
+    }
+}
+
 fn common_selection_conditions(
     selection_set: &SelectionSet,
 ) -> Result<Conditions, FederationError> {
@@ -1168,6 +1525,59 @@ fn drop_covered_condition_fragments(
         }
         Selection::Field(_) => false,
     };
+    let has_condition_only = selection_set.selections.values().any(is_condition_only);
+    if !has_condition_only {
+        let mut updated_selections: Option<SelectionMap> = None;
+        for (idx, selection) in selection_set.selections.values().enumerate() {
+            let updated = match selection {
+                Selection::Field(field_sel) => match &field_sel.selection_set {
+                    Some(sub) => {
+                        let new_sub = drop_covered_condition_fragments(sub)?;
+                        if Arc::ptr_eq(&new_sub.selections, &sub.selections) {
+                            None
+                        } else {
+                            Some(Selection::Field(Arc::new(FieldSelection {
+                                field: field_sel.field.clone(),
+                                selection_set: Some(new_sub),
+                            })))
+                        }
+                    }
+                    None => None,
+                },
+                Selection::InlineFragment(frag_sel) => {
+                    let new_sub = drop_covered_condition_fragments(&frag_sel.selection_set)?;
+                    if Arc::ptr_eq(&new_sub.selections, &frag_sel.selection_set.selections) {
+                        None
+                    } else {
+                        Some(Selection::InlineFragment(Arc::new(
+                            InlineFragmentSelection::new(frag_sel.inline_fragment.clone(), new_sub),
+                        )))
+                    }
+                }
+            };
+            if let Some(updated_sel) = updated {
+                let map = updated_selections.get_or_insert_with(|| {
+                    let mut m = SelectionMap::new();
+                    for prev in selection_set.selections.values().take(idx) {
+                        m.insert(prev.clone());
+                    }
+                    m
+                });
+                map.insert(updated_sel);
+            } else if let Some(map) = updated_selections.as_mut() {
+                map.insert(selection.clone());
+            }
+        }
+        return match updated_selections {
+            None => Ok(selection_set.clone()),
+            Some(map) => Ok(SelectionSet {
+                schema: selection_set.schema.clone(),
+                type_position: selection_set.type_position.clone(),
+                selections: Arc::new(map),
+            }),
+        };
+    }
+
     let empty = || {
         SelectionSet::empty(
             selection_set.schema.clone(),
@@ -1225,6 +1635,57 @@ fn drop_covered_condition_fragments(
 fn drop_covered_condition_fragments_in_casts(
     selection_set: &SelectionSet,
 ) -> Result<SelectionSet, FederationError> {
+    let has_gated_cast = selection_set.selections.values().any(|selection| {
+        matches!(
+            selection,
+            Selection::InlineFragment(frag_sel)
+                if !frag_sel.inline_fragment.directives.is_empty()
+                    && frag_sel
+                        .inline_fragment
+                        .directives
+                        .iter()
+                        .all(|d| d.name == "skip" || d.name == "include")
+        )
+    });
+    if !has_gated_cast {
+        let mut updated_selections: Option<SelectionMap> = None;
+        for (idx, selection) in selection_set.selections.values().enumerate() {
+            let updated = match selection {
+                Selection::InlineFragment(frag_sel) => {
+                    let new_sub = drop_covered_condition_fragments(&frag_sel.selection_set)?;
+                    if Arc::ptr_eq(&new_sub.selections, &frag_sel.selection_set.selections) {
+                        None
+                    } else {
+                        Some(Selection::InlineFragment(Arc::new(
+                            InlineFragmentSelection::new(frag_sel.inline_fragment.clone(), new_sub),
+                        )))
+                    }
+                }
+                Selection::Field(_) => None,
+            };
+            if let Some(updated_sel) = updated {
+                let map = updated_selections.get_or_insert_with(|| {
+                    let mut m = SelectionMap::new();
+                    for prev in selection_set.selections.values().take(idx) {
+                        m.insert(prev.clone());
+                    }
+                    m
+                });
+                map.insert(updated_sel);
+            } else if let Some(map) = updated_selections.as_mut() {
+                map.insert(selection.clone());
+            }
+        }
+        return match updated_selections {
+            None => Ok(selection_set.clone()),
+            Some(map) => Ok(SelectionSet {
+                schema: selection_set.schema.clone(),
+                type_position: selection_set.type_position.clone(),
+                selections: Arc::new(map),
+            }),
+        };
+    }
+
     let mut selections = Vec::with_capacity(selection_set.selections.len());
     for selection in selection_set.selections.values() {
         selections.push(match selection {
@@ -1733,6 +2194,644 @@ mod tests {
         assert!(
             matches!(&seq.nodes[1], PlanNode::Flatten(_)),
             "the multi-parent entity fetch runs after both",
+        );
+    }
+
+    fn materialize_via_add_at_path(
+        schema: &ValidFederationSchema,
+        parent_type: &CompositeTypeDefinitionPosition,
+        entries: &[SelectionEntry],
+    ) -> Result<SelectionSet, FederationError> {
+        let mut expected = SelectionSet::empty(schema.clone(), parent_type.clone());
+        for entry in entries {
+            let path_vec = entry.path().to_vec();
+            expected.add_at_path_for_incremental_planner(&path_vec, entry.selections())?;
+        }
+        Ok(expected)
+    }
+
+    fn field_elem(
+        schema: &ValidFederationSchema,
+        type_name: &str,
+        field_name: &str,
+    ) -> Arc<OpPathElement> {
+        let pos = crate::schema::position::ObjectFieldDefinitionPosition {
+            type_name: Name::new(type_name).unwrap(),
+            field_name: Name::new(field_name).unwrap(),
+        };
+        Arc::new(OpPathElement::Field(
+            crate::operation::Field::from_position(
+                schema,
+                crate::schema::position::FieldDefinitionPosition::Object(pos),
+            ),
+        ))
+    }
+
+    fn aliased_field_elem(
+        schema: &ValidFederationSchema,
+        type_name: &str,
+        alias: &str,
+        field_name: &str,
+    ) -> Arc<OpPathElement> {
+        let pos = crate::schema::position::ObjectFieldDefinitionPosition {
+            type_name: Name::new(type_name).unwrap(),
+            field_name: Name::new(field_name).unwrap(),
+        };
+        let mut field = crate::operation::Field::from_position(
+            schema,
+            crate::schema::position::FieldDefinitionPosition::Object(pos),
+        );
+        field.alias = Some(Name::new(alias).unwrap());
+        Arc::new(OpPathElement::Field(field))
+    }
+
+    fn inline_fragment_elem(
+        schema: &ValidFederationSchema,
+        parent_type: CompositeTypeDefinitionPosition,
+        type_condition: Option<CompositeTypeDefinitionPosition>,
+        directives: DirectiveList,
+    ) -> Arc<OpPathElement> {
+        Arc::new(OpPathElement::InlineFragment(
+            crate::operation::InlineFragment {
+                schema: schema.clone(),
+                parent_type_position: parent_type,
+                type_condition_position: type_condition,
+                directives,
+                selection_id: crate::operation::SelectionId::new(),
+            },
+        ))
+    }
+
+    fn parse_schema(sdl: &str) -> ValidFederationSchema {
+        crate::subgraph::test_utils::build_and_validate(sdl)
+            .validated_schema()
+            .clone()
+    }
+
+    #[test]
+    fn materialize_shared_and_distinct_prefixes_preserves_exact_order() {
+        let super_schema = parse_schema(
+            r#"
+            type Query { viewer: Viewer other: String }
+            type Viewer { account: Account name: String }
+            type Account { id: ID! email: String tier: String }
+            "#,
+        );
+        let sub_schema = parse_schema(
+            r#"
+            type Query { viewer: Viewer other: String }
+            type Viewer { account: Account name: String }
+            type Account { id: ID! email: String tier: String }
+            "#,
+        );
+
+        let viewer = field_elem(&super_schema, "Query", "viewer");
+        let account = field_elem(&super_schema, "Viewer", "account");
+        let id = field_elem(&super_schema, "Account", "id");
+        let email = field_elem(&super_schema, "Account", "email");
+        let tier = field_elem(&super_schema, "Account", "tier");
+        let name = field_elem(&super_schema, "Viewer", "name");
+        let other = field_elem(&super_schema, "Query", "other");
+        let typename = Arc::new(OpPathElement::Field(
+            crate::operation::Field::new_introspection_typename(
+                &super_schema,
+                &CompositeTypeDefinitionPosition::Object(ObjectTypeDefinitionPosition {
+                    type_name: name!("Account"),
+                }),
+                None,
+            ),
+        ));
+
+        // Shared spine for viewer -> account
+        let shared_viewer = super::super::SharedPath::new().pushed(viewer.clone());
+        let shared_account = shared_viewer.pushed(account.clone());
+        // Distinct spine (e.g. from SelectionBuilder::merge_from) for the same logical prefix
+        let distinct_account = super::super::SharedPath::from_vec(vec![viewer, account]);
+
+        let mut builder = super::super::selection_builder::SelectionBuilder::default();
+        builder.insert(&shared_account.pushed(id.clone()), None);
+        builder.insert(&super::super::SharedPath::new().pushed(other), None);
+        builder.insert(&distinct_account.pushed(email), None);
+        builder.insert(&shared_account.pushed(tier), None);
+        // Duplicate leaf fields on both shared and distinct spines
+        builder.insert(&shared_account.pushed(id), None);
+        builder.insert(&distinct_account.pushed(typename.clone()), None);
+        builder.insert(&shared_account.pushed(typename), None);
+        builder.insert(&shared_viewer.pushed(name), None);
+
+        let actual = materialize_selection_entries(&sub_schema, &query_pos(), builder.entries())
+            .expect("trie materialization succeeds");
+        let expected = materialize_via_add_at_path(&sub_schema, &query_pos(), builder.entries())
+            .expect("reference materialization succeeds");
+
+        assert_eq!(actual, expected);
+        assert_eq!(actual.to_string(), expected.to_string());
+        assert_eq!(
+            actual.to_string(),
+            "{ viewer { account { __typename id email tier } name } other }",
+        );
+        // Also verify exact underlying insertion order (Display hoists __typename).
+        let account_fields: Vec<&str> = actual
+            .selections
+            .values()
+            .find_map(|s| match s {
+                Selection::Field(f) if f.field.name() == "viewer" => f.selection_set.as_ref(),
+                _ => None,
+            })
+            .unwrap()
+            .selections
+            .values()
+            .find_map(|s| match s {
+                Selection::Field(f) if f.field.name() == "account" => f.selection_set.as_ref(),
+                _ => None,
+            })
+            .unwrap()
+            .selections
+            .values()
+            .map(|s| match s {
+                Selection::Field(f) => f.field.response_name().as_str(),
+                Selection::InlineFragment(_) => panic!("expected field"),
+            })
+            .collect();
+        assert_eq!(account_fields, vec!["id", "email", "tier", "__typename"]);
+    }
+
+    #[test]
+    fn materialize_inline_fragments_and_root_type_condition_stripping() {
+        let super_schema = parse_schema(
+            r#"
+            type Query { node: Node rootField: String otherRoot: String }
+            interface Node { id: ID! }
+            type User implements Node { id: ID! name: String bio: String }
+            type Bot implements Node { id: ID! handle: String }
+            "#,
+        );
+        let sub_schema = parse_schema(
+            r#"
+            type Query { node: Node rootField: String otherRoot: String }
+            interface Node { id: ID! }
+            type User implements Node { id: ID! name: String bio: String }
+            type Bot implements Node { id: ID! handle: String }
+            "#,
+        );
+
+        let node_pos: CompositeTypeDefinitionPosition = super_schema
+            .get_type(&name!("Node"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let user_pos: CompositeTypeDefinitionPosition = super_schema
+            .get_type(&name!("User"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let bot_pos: CompositeTypeDefinitionPosition = super_schema
+            .get_type(&name!("Bot"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+
+        let node = field_elem(&super_schema, "Query", "node");
+        let on_user = inline_fragment_elem(
+            &super_schema,
+            node_pos.clone(),
+            Some(user_pos),
+            Default::default(),
+        );
+        let on_bot =
+            inline_fragment_elem(&super_schema, node_pos, Some(bot_pos), Default::default());
+        let on_query = inline_fragment_elem(
+            &super_schema,
+            query_pos(),
+            Some(query_pos()),
+            Default::default(),
+        );
+        let bare_root_frag =
+            inline_fragment_elem(&super_schema, query_pos(), None, Default::default());
+
+        let node_path = super::super::SharedPath::new().pushed(node);
+        let user_path = node_path.pushed(on_user);
+        let bot_path = node_path.pushed(on_bot);
+
+        let mut builder = super::super::selection_builder::SelectionBuilder::default();
+        builder.insert(
+            &user_path.pushed(field_elem(&super_schema, "User", "name")),
+            None,
+        );
+        builder.insert(
+            &bot_path.pushed(field_elem(&super_schema, "Bot", "handle")),
+            None,
+        );
+        builder.insert(
+            &user_path.pushed(field_elem(&super_schema, "User", "bio")),
+            None,
+        );
+        // `... on Query` rebases onto subgraph `Query` with type_condition stripped to `None`,
+        // so it merges with the bare `...` inline fragment.
+        builder.insert(
+            &super::super::SharedPath::new()
+                .pushed(on_query)
+                .pushed(field_elem(&super_schema, "Query", "rootField")),
+            None,
+        );
+        builder.insert(
+            &super::super::SharedPath::new()
+                .pushed(bare_root_frag)
+                .pushed(field_elem(&super_schema, "Query", "otherRoot")),
+            None,
+        );
+
+        let actual = materialize_selection_entries(&sub_schema, &query_pos(), builder.entries())
+            .expect("trie materialization succeeds");
+        let expected = materialize_via_add_at_path(&sub_schema, &query_pos(), builder.entries())
+            .expect("reference materialization succeeds");
+
+        assert_eq!(actual, expected);
+        assert_eq!(actual.to_string(), expected.to_string());
+    }
+
+    #[test]
+    fn materialize_interface_object_rebasing_preserves_semantics() {
+        let interface_schema = parse_schema(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { i: I }
+            interface I @key(fields: "id") { id: ID! nested: Nested x: Int y: Int }
+            type A implements I @key(fields: "id") { id: ID! nested: Nested x: Int y: Int }
+            type Nested { a: String b: String }
+            "#,
+        );
+        let iface_obj_schema = parse_schema(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key", "@interfaceObject"])
+            type Query { is1: [I] }
+            type I @interfaceObject @key(fields: "id") { id: ID! nested: Nested x: Int y: Int }
+            type Nested { a: String b: String }
+            "#,
+        );
+
+        let iface_obj_target =
+            CompositeTypeDefinitionPosition::Object(ObjectTypeDefinitionPosition {
+                type_name: name!("I"),
+            });
+        let plain_iface_target = CompositeTypeDefinitionPosition::Interface(
+            crate::schema::position::InterfaceTypeDefinitionPosition {
+                type_name: name!("I"),
+            },
+        );
+
+        let concrete_nested = field_elem(&interface_schema, "A", "nested");
+        let concrete_x = field_elem(&interface_schema, "A", "x");
+        let concrete_y = field_elem(&interface_schema, "A", "y");
+        let nested_a = field_elem(&interface_schema, "Nested", "a");
+        let nested_b = field_elem(&interface_schema, "Nested", "b");
+
+        let nested_prefix = super::super::SharedPath::new().pushed(concrete_nested);
+
+        // Multi-entry case: prefix + leaf + duplicate leaf + sub-selections on @interfaceObject
+        let mut builder = super::super::selection_builder::SelectionBuilder::default();
+        builder.insert(&nested_prefix.pushed(nested_a), None);
+        builder.insert(&nested_prefix.pushed(nested_b), None);
+        builder.insert(
+            &super::super::SharedPath::new().pushed(concrete_x.clone()),
+            None,
+        );
+        builder.insert(
+            &super::super::SharedPath::new().pushed(concrete_x.clone()),
+            None,
+        );
+        builder.insert(&super::super::SharedPath::new().pushed(concrete_y), None);
+
+        let actual =
+            materialize_selection_entries(&iface_obj_schema, &iface_obj_target, builder.entries())
+                .expect("concrete-to-@interfaceObject rebasing succeeds");
+        let expected =
+            materialize_via_add_at_path(&iface_obj_schema, &iface_obj_target, builder.entries())
+                .expect("reference @interfaceObject rebasing succeeds");
+        assert_eq!(actual, expected);
+        assert_eq!(actual.to_string(), expected.to_string());
+        assert_eq!(actual.to_string(), "{ nested { a b } x y }");
+
+        // Single-entry fast path also rebases onto @interfaceObject
+        let mut single_builder = super::super::selection_builder::SelectionBuilder::default();
+        single_builder.insert(&super::super::SharedPath::new().pushed(concrete_x), None);
+        let single_actual = materialize_selection_entries(
+            &iface_obj_schema,
+            &iface_obj_target,
+            single_builder.entries(),
+        )
+        .expect("single-entry @interfaceObject rebasing succeeds");
+        assert_eq!(single_actual.to_string(), "{ x }");
+
+        // Plain interface target (without @interfaceObject) must still be rejected
+        assert!(
+            materialize_selection_entries(
+                &interface_schema,
+                &plain_iface_target,
+                builder.entries()
+            )
+            .is_err(),
+            "concrete field must not rebase onto a plain interface",
+        );
+    }
+
+    #[test]
+    fn materialize_empty_and_non_terminal_entries_preserve_order() {
+        let schema = parse_schema(
+            r#"
+            type Query { a: A c: String d: String }
+            type A { b: String }
+            "#,
+        );
+
+        // 1. Completely empty builder
+        let empty_builder = super::super::selection_builder::SelectionBuilder::default();
+        let empty_ss =
+            materialize_selection_entries(&schema, &query_pos(), empty_builder.entries())
+                .expect("empty builder succeeds");
+        assert!(empty_ss.selections.is_empty());
+
+        // 2. Non-terminal entry `[a]` with None before `[c]`, followed later by `[a, b]`
+        //    must NOT insert `a` early: root order must stay `[c, a]`.
+        let a = field_elem(&schema, "Query", "a");
+        let b = field_elem(&schema, "A", "b");
+        let c = field_elem(&schema, "Query", "c");
+        let d = field_elem(&schema, "Query", "d");
+        let empty_sel = Arc::new(SelectionSet::empty(
+            schema.clone(),
+            CompositeTypeDefinitionPosition::Object(ObjectTypeDefinitionPosition {
+                type_name: name!("A"),
+            }),
+        ));
+
+        let mut builder = super::super::selection_builder::SelectionBuilder::default();
+        builder.insert(&super::super::SharedPath::new(), None);
+        builder.insert(&super::super::SharedPath::new().pushed(a.clone()), None);
+        builder.insert(
+            &super::super::SharedPath::new().pushed(a.clone()),
+            Some(&empty_sel),
+        );
+        builder.insert(&super::super::SharedPath::new().pushed(c), None);
+        builder.insert(&super::super::SharedPath::new().pushed(a).pushed(b), None);
+        let root_d = Arc::new(SelectionSet::parse(schema.clone(), query_pos(), "d").unwrap());
+        builder.insert(&super::super::SharedPath::new(), Some(&root_d));
+
+        let actual = materialize_selection_entries(&schema, &query_pos(), builder.entries())
+            .expect("materialization succeeds");
+        let expected = materialize_via_add_at_path(&schema, &query_pos(), builder.entries())
+            .expect("reference materialization succeeds");
+        assert_eq!(actual, expected);
+        assert_eq!(actual.to_string(), expected.to_string());
+        assert_eq!(actual.to_string(), "{ c a { b } d }");
+
+        // 3. Single non-terminal entry with None produces an empty selection set
+        let mut non_term_only = super::super::selection_builder::SelectionBuilder::default();
+        non_term_only.insert(
+            &super::super::SharedPath::new().pushed(field_elem(&schema, "Query", "a")),
+            None,
+        );
+        let non_term_ss =
+            materialize_selection_entries(&schema, &query_pos(), non_term_only.entries())
+                .expect("single non-terminal entry is a no-op");
+        assert!(non_term_ss.selections.is_empty());
+
+        // 4. Single empty-path entry with root selections
+        let mut root_only = super::super::selection_builder::SelectionBuilder::default();
+        root_only.insert(
+            &super::super::SharedPath::new(),
+            Some(&Arc::new(
+                SelectionSet::parse(schema.clone(), query_pos(), "d").unwrap(),
+            )),
+        );
+        let root_ss = materialize_selection_entries(&schema, &query_pos(), root_only.entries())
+            .expect("single root selection succeeds");
+        assert_eq!(root_ss.to_string(), "{ d }");
+        drop(d);
+    }
+
+    #[test]
+    fn materialize_interleaved_sub_selections_and_conflict_detection() {
+        let schema = parse_schema(
+            r#"
+            type Query { a: A alt: A }
+            type A { x: String y: String z: String b: B }
+            type B { p: String q: String }
+            "#,
+        );
+
+        let a_pos = CompositeTypeDefinitionPosition::Object(ObjectTypeDefinitionPosition {
+            type_name: name!("A"),
+        });
+        let a_elem = field_elem(&schema, "Query", "a");
+        let a_path = super::super::SharedPath::new().pushed(a_elem);
+        let b_elem = field_elem(&schema, "A", "b");
+
+        let sub_x =
+            Arc::new(SelectionSet::parse(schema.clone(), a_pos.clone(), "x b { p }").unwrap());
+        let sub_z = Arc::new(SelectionSet::parse(schema.clone(), a_pos, "z").unwrap());
+
+        let mut builder = super::super::selection_builder::SelectionBuilder::default();
+        builder.insert(&a_path, Some(&sub_x));
+        builder.insert(&a_path.pushed(field_elem(&schema, "A", "y")), None);
+        builder.insert(
+            &a_path.pushed(b_elem).pushed(field_elem(&schema, "B", "q")),
+            None,
+        );
+        builder.insert(&a_path, Some(&sub_z));
+
+        let actual = materialize_selection_entries(&schema, &query_pos(), builder.entries())
+            .expect("interleaved materialization succeeds");
+        let expected = materialize_via_add_at_path(&schema, &query_pos(), builder.entries())
+            .expect("reference materialization succeeds");
+        assert_eq!(actual, expected);
+        assert_eq!(actual.to_string(), expected.to_string());
+        assert_eq!(actual.to_string(), "{ a { x b { p q } y z } }");
+
+        // Conflicting alias on SubSelections must still error with InternalUnmergeableFields
+        let mut conflict_builder = super::super::selection_builder::SelectionBuilder::default();
+        conflict_builder.insert(
+            &super::super::SharedPath::new()
+                .pushed(aliased_field_elem(&schema, "Query", "same", "a")),
+            Some(&sub_x),
+        );
+        conflict_builder.insert(
+            &super::super::SharedPath::new()
+                .pushed(aliased_field_elem(&schema, "Query", "same", "alt")),
+            Some(&sub_z),
+        );
+        assert!(
+            materialize_selection_entries(&schema, &query_pos(), conflict_builder.entries())
+                .is_err(),
+            "conflicting aliases on sub-selections must fail to merge",
+        );
+    }
+
+    #[test]
+    fn materialize_entity_inputs_deduplicates_shared_keys_and_merges_requires() {
+        let s1 = Subgraph::parse_and_expand(
+            "S1",
+            "http://s1",
+            r#"
+            type Query { t: T }
+            type T @key(fields: "k") { k: ID r: Int }
+            "#,
+        )
+        .expect("S1 parses");
+        let s2 = Subgraph::parse_and_expand(
+            "S2",
+            "http://s2",
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key", "@requires", "@external"])
+            type Query { q2: Int }
+            type T @key(fields: "k") { k: ID r: Int @external a: Int @requires(fields: "r") }
+            "#,
+        )
+        .expect("S2 parses");
+        let supergraph = Supergraph::compose(vec![&s1, &s2]).expect("composes");
+        let api = supergraph.to_api_schema(Default::default()).expect("api");
+        let qg = Arc::new(
+            build_federated_query_graph(supergraph.schema.clone(), api, None, None)
+                .expect("query graph"),
+        );
+
+        let mut graph = FetchGraph::new();
+        let s1_name: Arc<str> = Arc::from("S1");
+        let s2_name: Arc<str> = Arc::from("S2");
+        let s1_schema = qg.schema_by_source(&s1_name).unwrap().clone();
+        let s2_schema = qg.schema_by_source(&s2_name).unwrap().clone();
+
+        let r1 = graph.get_or_create_root_group(&s1_name, query_pos());
+        let r2 = graph.get_or_create_root_group(&s2_name, query_pos());
+        append_parsed_selection(&mut graph, r1, &s1_schema, query_pos(), "t { k r }");
+        append_parsed_selection(&mut graph, r2, &s2_schema, query_pos(), "q2");
+
+        let entity = graph.add_entity_group(
+            &s2_name,
+            vec![FetchDataPathElement::Key(name!("t"), Default::default())],
+        );
+        let entity_parent: CompositeTypeDefinitionPosition =
+            s2_schema.entity_type().unwrap().unwrap().into();
+        append_parsed_selection(
+            &mut graph,
+            entity,
+            &s2_schema,
+            entity_parent.clone(),
+            "... on T { a }",
+        );
+
+        let t_pos: CompositeTypeDefinitionPosition = supergraph
+            .schema
+            .get_type(&name!("T"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let shared_key =
+            Arc::new(SelectionSet::parse(supergraph.schema.clone(), t_pos.clone(), "k").unwrap());
+        let req_sel = Arc::new(SelectionSet::parse(supergraph.schema.clone(), t_pos, "r").unwrap());
+
+        // Two incoming edges share the exact same key Arc<SelectionSet>, plus a @requires input.
+        graph.add_dependency(
+            r1,
+            entity,
+            vec![
+                InputContribution::Requires {
+                    source_type_name: name!("T"),
+                    conditions: shared_key.clone(),
+                    condition_alias_rewrites: Vec::new(),
+                    needed_under: Default::default(),
+                },
+                InputContribution::Requires {
+                    source_type_name: name!("T"),
+                    conditions: req_sel,
+                    condition_alias_rewrites: Vec::new(),
+                    needed_under: Default::default(),
+                },
+            ],
+        );
+        graph.add_dependency(
+            r2,
+            entity,
+            vec![InputContribution::Requires {
+                source_type_name: name!("T"),
+                conditions: shared_key,
+                condition_alias_rewrites: Vec::new(),
+                needed_under: Default::default(),
+            }],
+        );
+
+        let mut compression = SubgraphOperationCompression::Disabled;
+        let directives = DirectiveList::default();
+        let ctx = query_ctx(&supergraph.schema, &qg, &mut compression, &directives);
+
+        let (requires_ss, rewrites) = graph
+            .materialize_entity_inputs(&ctx, entity, &entity_parent, &Conditions::Boolean(true))
+            .expect("materialize_entity_inputs succeeds");
+        assert!(rewrites.is_empty());
+        assert_eq!(requires_ss.to_string(), "{ ... on T { __typename k r } }");
+    }
+
+    #[test]
+    fn add_at_path_for_incremental_planner_reuses_existing_prefixes_and_detects_conflicts() {
+        let schema = parse_schema(
+            r#"
+            type Query { a: A alt: A leaf: String }
+            type A { x: String y: String z: String }
+            "#,
+        );
+        let a_pos = CompositeTypeDefinitionPosition::Object(ObjectTypeDefinitionPosition {
+            type_name: name!("A"),
+        });
+
+        let a = field_elem(&schema, "Query", "a");
+        let x = field_elem(&schema, "A", "x");
+        let y = field_elem(&schema, "A", "y");
+        let sub_z = Arc::new(SelectionSet::parse(schema.clone(), a_pos, "z").unwrap());
+
+        let mut ss = SelectionSet::empty(schema.clone(), query_pos());
+        ss.add_at_path_for_incremental_planner(&[a.clone(), x.clone()], None)
+            .unwrap();
+        // Hits existing prefix `a` fast path
+        ss.add_at_path_for_incremental_planner(&[a.clone(), y], None)
+            .unwrap();
+        // Hits duplicate leaf `x` fast path
+        ss.add_at_path_for_incremental_planner(&[a.clone(), x], None)
+            .unwrap();
+        // Hits existing container `a` fast path with non-empty sub-selections
+        ss.add_at_path_for_incremental_planner(&[a], Some(&sub_z))
+            .unwrap();
+        assert_eq!(ss.to_string(), "{ a { x y z } }");
+
+        // Conflicting alias on existing container with sub-selections must still fail
+        let same_a = aliased_field_elem(&schema, "Query", "same", "a");
+        let same_alt = aliased_field_elem(&schema, "Query", "same", "alt");
+        let mut conflict_ss = SelectionSet::empty(schema.clone(), query_pos());
+        conflict_ss
+            .add_at_path_for_incremental_planner(&[same_a], Some(&sub_z))
+            .unwrap();
+        assert!(
+            conflict_ss
+                .add_at_path_for_incremental_planner(&[same_alt], Some(&sub_z))
+                .is_err(),
+            "conflicting alias at existing key must not silently reuse",
+        );
+
+        // Conflicting alias on existing scalar leaf must still fail
+        let dup_x = aliased_field_elem(&schema, "A", "dup", "x");
+        let dup_y = aliased_field_elem(&schema, "A", "dup", "y");
+        let mut leaf_conflict = SelectionSet::empty(
+            schema,
+            CompositeTypeDefinitionPosition::Object(ObjectTypeDefinitionPosition {
+                type_name: name!("A"),
+            }),
+        );
+        leaf_conflict
+            .add_at_path_for_incremental_planner(&[dup_x], None)
+            .unwrap();
+        assert!(
+            leaf_conflict
+                .add_at_path_for_incremental_planner(&[dup_y], None)
+                .is_err(),
+            "conflicting alias on scalar leaf must not silently reuse",
         );
     }
 }
