@@ -463,13 +463,6 @@ impl PluginPrivate for TrafficShaping {
                     config.shaping.timeout.unwrap_or(DEFAULT_TIMEOUT),
                 ))
                 .option_layer(rate_limit)
-                .option_layer(
-                    config
-                        .shaping
-                        .deduplicate_query
-                        .unwrap_or_default()
-                        .then(QueryDeduplicationLayer::default),
-                )
                 .map_request(move |mut req: SubgraphRequest| {
                     if let Some(compression) = config.shaping.compression {
                         let compression_header_val = HeaderValue::from_str(&compression.to_string()).expect("compression is manually implemented and already have the right values; qed");
@@ -577,6 +570,19 @@ impl TrafficShaping {
     ) -> Option<T> {
         let merged_subgraph_config = subgraph_config.map(|c| c.merge(all_config));
         merged_subgraph_config.or_else(|| all_config.cloned())
+    }
+
+    /// Returns the deduplication layer for this subgraph, when deduplication is enabled for it.
+    /// It's applied beneath every plugin hook rather than in this plugin's own hook.
+    pub(crate) fn subgraph_deduplication_layer(
+        &self,
+        name: &str,
+    ) -> Option<QueryDeduplicationLayer> {
+        Self::merge_config(self.config.all.as_ref(), self.config.subgraphs.get(name))?
+            .shaping
+            .deduplicate_query
+            .unwrap_or_default()
+            .then(QueryDeduplicationLayer::default)
     }
 
     pub(crate) fn subgraph_client_config(
