@@ -18,63 +18,38 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## 📚 Documentation
 -->
 
-# [2.18.x](unreleased) - Unreleased
+# [2.19.2](unreleased) - Unreleased
 
 ## 🐛 Fixes
 
-### Fix `GROUP_SELECTION_IS_NOT_OBJECT` for union/interface fields in nested `@connect` selections ([PR #9990](https://github.com/apollographql/router/pull/9990))
+### Coerce and validate the values of `@requiresScopes` and `@policy`
 
-Connectors validation rejected `->match` results assigned to union- or
-interface-typed fields nested inside another object (e.g. `Stop.location:
-StopLocation` where `StopLocation` is a union). The top-level validation path
-already expanded abstract types to their concrete members, but the recursive
-`walk_selection_with_shape` did not, causing a spurious
-`GROUP_SELECTION_IS_NOT_OBJECT` error. The recursive path now mirrors the
-top-level expansion for both union and interface types.
+Composition now applies GraphQL list input coercion to the `scopes` argument of `@requiresScopes` and the `policies` argument of `@policy`, and rejects scopes and policies that aren't strings.
 
-By [@tninesling](https://github.com/tninesling) in <https://github.com/apollographql/router/pull/9990>
+Both arguments are lists of lists, and GraphQL accepts a single value in place of a list, so `"a"` and `["a", "b"]` are valid. Composition previously didn't coerce values that aren't lists of lists, with these results:
 
-### Upgrading federation 1 subgraphs no longer clones subgraph metadata once per type ([PR #9946](https://github.com/apollographql/router/pull/9946))
+1. When composition didn't need to merge the value, it was written to the supergraph schema as it was, where the router ignored it.
+2. When composition merged the value with a different one, the merged requirement was wrong. A single value was left out of it. A flat list emptied it, which also removed the requirements it was merged with. Composition merges values when:
+   - A type or field has the directive in several subgraphs.
+   - Implementations of an interface have the directive. The interface gets the merged requirement.
+   - A field of an `@interfaceObject` type and the same field of an implementing type have the directive.
+3. The transitive access control check for `@requires` and `@fromContext` treated the value as no requirement.
 
-Composition constructs a schema upgrader as soon as **one** input subgraph is a
-federation 1 schema. The upgrader indexes the object and interface types of every
-subgraph in the composition — including the federation 2 subgraphs it will never
-upgrade, because the upgrade rules have to look at what those subgraphs define —
-and each index entry carried a full clone of the defining subgraph's
-`SubgraphMetadata`. The index therefore cost the sum, over all subgraphs, of (that
-subgraph's type count) × (that subgraph's own metadata size), and the great majority
-of it was spent on behalf of subgraphs that are passed through untouched.
+Each of these could result in unauthorized access to protected data.
 
-The index now records only where each type is defined. The schema and the metadata a
-lookup needs are read from the subgraph the entry names, which the upgrader already
-holds, so exactly one metadata value exists per subgraph instead of one per (type,
-subgraph) pair. Composition output is unchanged.
+Composition now coerces the value before using it: `"a"` becomes `[["a"]]`, and `["a", "b"]` becomes `[["a"], ["b"]]`, which requires `a` **OR** `b`. Because that's easy to misread, composition reports an `IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT` hint for each value it coerces. To avoid the hint, write the value as a list of lists.
 
-On a generated fixture of 40 federation 2 subgraphs, each declaring 120 entity types
-and 12 interfaces, beside a single 120-byte federation 1 subgraph, peak
-requested-live heap across composition drops from 1.35 GB to 0.14 GB — a 9.3×
-reduction. Composing those same 40 federation 2 subgraphs on their own — no
-federation 1 subgraph, so no upgrader is built — peaks at 0.14 GB, which is the
-measure of what the one small subgraph used to cost: it added 1.21 GB of peak heap
-before this change, and adds 0.15 MB after it. The effect grows with the size and
-number of the federation 2 subgraphs, since they are what the index was being built
-over.
+Composition also now reports a `NON_STRING_AUTH_REQUIREMENT` error for a scope or policy that isn't a string, such as `[[admin]]`, `[[1]]`, or the extra level of lists in `[[["admin"]]]`. The router can only match strings, so such a requirement wasn't enforced as written.
 
-By [@martijnwalraven](https://github.com/martijnwalraven) in <https://github.com/apollographql/router/pull/9946>
+**Schemas that composed before may now fail to compose or report this hint.** Besides `NON_STRING_AUTH_REQUIREMENT`, composition can now report `MISSING_TRANSITIVE_AUTH_REQUIREMENTS` where it previously missed a requirement.
 
-### Reject `@external` fields on nested `@key` paths with cross-subgraph `@requires` ([PR #9832](https://github.com/apollographql/router/pull/9832))
+**Recompose your supergraph to get the fix.** A router release with the matching fix enforces values that were written to the supergraph schema as they were, so it covers the first case above. The other two cases need recomposition.
 
-When a subgraph declared a nested `@key` (e.g., `@key(fields: "id u { x }")`) where
-fields along the key path were marked `@external`, and also had a `@requires` that
-pulled data from a different subgraph, the query planner would fail at planning time
-with an internal error. Composition passed without errors, so there was no warning
-until the query failed at runtime.
+By [@sachindshinde](https://github.com/sachindshinde)
 
-Composition now catches this as a `SATISFIABILITY_ERROR`. To fix affected schemas,
-replace `@external` with `@shareable` on key-path fields, which is the intended
-Federation 2 pattern.
+# [2.19.0](https://crates.io/crates/apollo-federation/2.19.0) - 2026-10-22
 
-By [@tninesling](https://github.com/tninesling) in <https://github.com/apollographql/router/pull/9832>
+## 🐛 Fixes
 
 ### Process renamed root operation types in deterministic order ([PR #10396](https://github.com/apollographql/router/pull/10396))
 
@@ -180,6 +155,64 @@ pipeline and connectors validation cannot be skipped. Diagnostic codes are
 unchanged.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10035>
+
+# [2.18.0](https://crates.io/crates/apollo-federation/2.18.0) - 2026-09-30
+
+## 🐛 Fixes
+
+### Fix `GROUP_SELECTION_IS_NOT_OBJECT` for union/interface fields in nested `@connect` selections ([PR #9990](https://github.com/apollographql/router/pull/9990))
+
+Connectors validation rejected `->match` results assigned to union- or
+interface-typed fields nested inside another object (e.g. `Stop.location:
+StopLocation` where `StopLocation` is a union). The top-level validation path
+already expanded abstract types to their concrete members, but the recursive
+`walk_selection_with_shape` did not, causing a spurious
+`GROUP_SELECTION_IS_NOT_OBJECT` error. The recursive path now mirrors the
+top-level expansion for both union and interface types.
+
+By [@tninesling](https://github.com/tninesling) in <https://github.com/apollographql/router/pull/9990>
+
+### Upgrading federation 1 subgraphs no longer clones subgraph metadata once per type ([PR #9946](https://github.com/apollographql/router/pull/9946))
+
+Composition constructs a schema upgrader as soon as **one** input subgraph is a
+federation 1 schema. The upgrader indexes the object and interface types of every
+subgraph in the composition — including the federation 2 subgraphs it will never
+upgrade, because the upgrade rules have to look at what those subgraphs define —
+and each index entry carried a full clone of the defining subgraph's
+`SubgraphMetadata`. The index therefore cost the sum, over all subgraphs, of (that
+subgraph's type count) × (that subgraph's own metadata size), and the great majority
+of it was spent on behalf of subgraphs that are passed through untouched.
+
+The index now records only where each type is defined. The schema and the metadata a
+lookup needs are read from the subgraph the entry names, which the upgrader already
+holds, so exactly one metadata value exists per subgraph instead of one per (type,
+subgraph) pair. Composition output is unchanged.
+
+On a generated fixture of 40 federation 2 subgraphs, each declaring 120 entity types
+and 12 interfaces, beside a single 120-byte federation 1 subgraph, peak
+requested-live heap across composition drops from 1.35 GB to 0.14 GB — a 9.3×
+reduction. Composing those same 40 federation 2 subgraphs on their own — no
+federation 1 subgraph, so no upgrader is built — peaks at 0.14 GB, which is the
+measure of what the one small subgraph used to cost: it added 1.21 GB of peak heap
+before this change, and adds 0.15 MB after it. The effect grows with the size and
+number of the federation 2 subgraphs, since they are what the index was being built
+over.
+
+By [@martijnwalraven](https://github.com/martijnwalraven) in <https://github.com/apollographql/router/pull/9946>
+
+### Reject `@external` fields on nested `@key` paths with cross-subgraph `@requires` ([PR #9832](https://github.com/apollographql/router/pull/9832))
+
+When a subgraph declared a nested `@key` (e.g., `@key(fields: "id u { x }")`) where
+fields along the key path were marked `@external`, and also had a `@requires` that
+pulled data from a different subgraph, the query planner would fail at planning time
+with an internal error. Composition passed without errors, so there was no warning
+until the query failed at runtime.
+
+Composition now catches this as a `SATISFIABILITY_ERROR`. To fix affected schemas,
+replace `@external` with `@shareable` on key-path fields, which is the intended
+Federation 2 pattern.
+
+By [@tninesling](https://github.com/tninesling) in <https://github.com/apollographql/router/pull/9832>
 
 # [2.16.4](https://crates.io/crates/apollo-federation/2.16.4) - 2026-09-24
 
