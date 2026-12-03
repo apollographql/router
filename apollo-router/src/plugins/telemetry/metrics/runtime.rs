@@ -7,17 +7,28 @@
 //!
 //! [`BlockingSafeTokioRuntime`] runs the metrics readers' background tasks on
 //! `tokio::task::spawn_blocking`'s thread pool, so a flush on a worker thread cannot starve them.
-//! The span processors' background tasks run on the worker threads with `tokio::spawn`: they wake
-//! for every finished span, and the router calls `force_flush` and `shutdown` on tracer providers
-//! only from blocking contexts.
+//! The span processors' background tasks run on the worker threads with `tokio::spawn`, because
+//! they wake for every finished span. [`NonBlockingBatchSpanProcessor`] keeps their `force_flush`
+//! and `shutdown` off the worker threads.
 use std::fmt::Debug;
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::LazyLock;
 use std::time::Duration;
 
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::runtime::Runtime;
 use opentelemetry_sdk::runtime::RuntimeChannel;
 use opentelemetry_sdk::runtime::TrySend;
 use opentelemetry_sdk::runtime::TrySendError;
+use opentelemetry_sdk::trace::BatchConfig;
+use opentelemetry_sdk::trace::Span;
+use opentelemetry_sdk::trace::SpanData;
+use opentelemetry_sdk::trace::SpanExporter;
+use opentelemetry_sdk::trace::SpanProcessor;
+use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
+use parking_lot::Mutex;
 
 /// Tokio runtime for OpenTelemetry SDK background tasks.
 ///
@@ -25,8 +36,8 @@ use opentelemetry_sdk::runtime::TrySendError;
 ///
 /// Use [`new_for_tracing`][Self::new_for_tracing] for `BatchSpanProcessor`. Its background task
 /// runs on the worker threads, and the processor's channel emits
-/// `apollo.router.telemetry.batch_processor.errors` metrics when spans are dropped. Callers must
-/// flush or shut down such a processor from a blocking context, never from a worker thread.
+/// `apollo.router.telemetry.batch_processor.errors` metrics when spans are dropped. Build span
+/// processors with [`batch_span_processor`], which never flushes or shuts down on a worker thread.
 ///
 /// Use [`new_for_metrics`][Self::new_for_metrics] for `PeriodicReader`. Its background task runs
 /// on `spawn_blocking`'s thread pool, so `force_flush` is safe from a worker thread. No channel
@@ -139,6 +150,108 @@ impl<T: Send> TrySend for BatchSender<T> {
                 TrySendError::Other(format!("batch processor channel {error}").into())
             }
         })
+    }
+}
+
+/// Shutdowns started by [`NonBlockingBatchSpanProcessor`] that process exit must wait for.
+static PENDING_SPAN_SHUTDOWNS: LazyLock<Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+    LazyLock::new(Default::default);
+
+/// Builds the batch span processor for a tracing exporter.
+///
+/// `name` labels `apollo.router.telemetry.batch_processor.errors` when spans are dropped.
+pub(crate) fn batch_span_processor<E>(
+    exporter: E,
+    name: &'static str,
+    config: BatchConfig,
+) -> NonBlockingBatchSpanProcessor
+where
+    E: SpanExporter + 'static,
+{
+    NonBlockingBatchSpanProcessor {
+        inner: Arc::new(
+            BatchSpanProcessor::builder(exporter, BlockingSafeTokioRuntime::new_for_tracing(name))
+                .with_batch_config(config)
+                .build(),
+        ),
+    }
+}
+
+/// A batch span processor whose `force_flush` and `shutdown` never block an async worker thread.
+///
+/// The SDK's processor answers both by blocking until its export loop replies, and that loop runs
+/// on the worker threads. Inside a Tokio runtime this processor hands the blocking call to
+/// `spawn_blocking` and returns `Ok(())` straight away, so the result only reports that the flush
+/// or shutdown was started. Outside a runtime it calls the SDK directly.
+///
+/// [`wait_for_span_shutdowns`] waits for every shutdown started this way; process exit calls it
+/// so that the last batch is exported.
+#[derive(Debug)]
+pub(crate) struct NonBlockingBatchSpanProcessor {
+    inner: Arc<BatchSpanProcessor<BlockingSafeTokioRuntime>>,
+}
+
+impl NonBlockingBatchSpanProcessor {
+    fn detach<F>(&self, call: F) -> Option<tokio::task::JoinHandle<()>>
+    where
+        F: FnOnce(&BatchSpanProcessor<BlockingSafeTokioRuntime>) -> OTelSdkResult + Send + 'static,
+    {
+        tokio::runtime::Handle::try_current().ok()?;
+        let inner = self.inner.clone();
+        Some(tokio::task::spawn_blocking(move || {
+            if let Err(error) = call(&inner) {
+                tracing::error!(%error, "Failed to flush or shut down a span processor");
+            }
+        }))
+    }
+}
+
+impl SpanProcessor for NonBlockingBatchSpanProcessor {
+    fn on_start(&self, span: &mut Span, cx: &opentelemetry::Context) {
+        self.inner.on_start(span, cx);
+    }
+
+    fn on_end(&self, span: SpanData) {
+        self.inner.on_end(span);
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        match self.detach(|inner| inner.force_flush()) {
+            Some(_) => Ok(()),
+            None => self.inner.force_flush(),
+        }
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        match self.detach(move |inner| inner.shutdown_with_timeout(timeout)) {
+            Some(handle) => {
+                let mut pending = PENDING_SPAN_SHUTDOWNS.lock();
+                pending.retain(|handle| !handle.is_finished());
+                pending.push(handle);
+                Ok(())
+            }
+            None => self.inner.shutdown_with_timeout(timeout),
+        }
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        // The provider builder sets the resource before anything else holds the processor.
+        match Arc::get_mut(&mut self.inner) {
+            Some(inner) => inner.set_resource(resource),
+            None => tracing::warn!("span processor resource not set: a flush is in progress"),
+        }
+    }
+}
+
+/// Blocks until every span processor shutdown started so far has finished exporting.
+///
+/// Call it from a blocking thread while the Tokio runtime is still alive.
+pub(crate) fn wait_for_span_shutdowns() {
+    let pending = std::mem::take(&mut *PENDING_SPAN_SHUTDOWNS.lock());
+    for handle in pending {
+        if let Err(error) = futures::executor::block_on(handle) {
+            tracing::error!(%error, "span processor shutdown task failed");
+        }
     }
 }
 
@@ -508,6 +621,131 @@ mod tests {
             ),
             "a completing BatchSpanProcessor::force_flush should pass the deadlock probe \
              despite a startup delay longer than the probe budget"
+        );
+    }
+
+    // ── NonBlockingBatchSpanProcessor ────────────────────────────────────────
+
+    /// Runs `concurrent_processors` processors built by `make`, each calling `force_flush` from a
+    /// worker task, and reports whether they all complete within `bound`.
+    fn worker_force_flush_completes_within<P>(
+        make: fn() -> P,
+        worker_threads: usize,
+        concurrent_processors: usize,
+        bound: Duration,
+    ) -> bool
+    where
+        P: SpanProcessor + 'static,
+    {
+        flushes_complete_within(
+            worker_threads,
+            concurrent_processors,
+            Duration::ZERO,
+            bound,
+            move |reached| async move {
+                let mut flushes = Vec::with_capacity(concurrent_processors);
+                for _ in 0..concurrent_processors {
+                    let processor = make();
+                    let reached = reached.clone();
+                    flushes.push(tokio::spawn(async move {
+                        let _ = reached.send(());
+                        processor.force_flush()
+                    }));
+                }
+                for flush in flushes {
+                    let _ = flush.await;
+                }
+            },
+        )
+    }
+
+    fn unwrapped_processor() -> BatchSpanProcessor<BlockingSafeTokioRuntime> {
+        let exporter = opentelemetry_sdk::trace::InMemorySpanExporterBuilder::new().build();
+        BatchSpanProcessor::builder(exporter, BlockingSafeTokioRuntime::new_for_tracing("test"))
+            .build()
+    }
+
+    fn wrapped_processor() -> NonBlockingBatchSpanProcessor {
+        let exporter = opentelemetry_sdk::trace::InMemorySpanExporterBuilder::new().build();
+        batch_span_processor(exporter, "test", BatchConfig::default())
+    }
+
+    /// With its export loop on the worker threads, the SDK's processor hangs a single flush on a
+    /// single worker, which is the hazard [`NonBlockingBatchSpanProcessor`] removes.
+    #[test]
+    fn worker_loop_deadlocks_unwrapped_force_flush_on_a_single_worker_thread() {
+        assert!(
+            !worker_force_flush_completes_within(unwrapped_processor, 1, 1, DEADLOCK_PROBE_BOUND),
+            "expected the unwrapped BatchSpanProcessor to deadlock force_flush called from the \
+             only worker thread"
+        );
+    }
+
+    #[test]
+    fn non_blocking_processor_force_flush_completes_on_a_single_worker_thread() {
+        assert!(
+            worker_force_flush_completes_within(wrapped_processor, 1, 1, FLUSH_COMPLETION_BOUND),
+            "force_flush from a worker thread should not wait on the export loop"
+        );
+    }
+
+    #[test]
+    fn non_blocking_processor_force_flush_completes_when_demand_exceeds_a_larger_pool() {
+        assert!(
+            worker_force_flush_completes_within(wrapped_processor, 4, 8, FLUSH_COMPLETION_BOUND),
+            "8 concurrent force_flush calls from worker threads should not wait on the export loop"
+        );
+    }
+
+    /// Process exit shuts the installed provider down and must still export the last batch, even
+    /// though the processor's shutdown runs in the background.
+    #[test]
+    fn shutdown_installed_tracer_provider_exports_the_last_span() {
+        use opentelemetry::trace::Span as _;
+        use opentelemetry::trace::Tracer as _;
+        use opentelemetry::trace::TracerProvider as _;
+
+        use crate::plugins::telemetry::reload::otel::set_installed_tracer_provider;
+        use crate::plugins::telemetry::reload::otel::shutdown_installed_tracer_provider;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("failed to build tokio runtime");
+        // The in-memory exporter clears its spans on shutdown, so record names here instead.
+        #[derive(Debug, Clone, Default)]
+        struct Recording(Arc<Mutex<Vec<String>>>);
+        impl SpanExporter for Recording {
+            async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+                let names = batch.into_iter().map(|span| span.name.into_owned());
+                self.0.lock().extend(names);
+                Ok(())
+            }
+        }
+        let exporter = Recording::default();
+        let exported = exporter.clone();
+
+        rt.block_on(async move {
+            let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+                .with_span_processor(batch_span_processor(
+                    exporter,
+                    "test",
+                    BatchConfig::default(),
+                ))
+                .build();
+            provider.tracer("test").start("last").end();
+            let _ = set_installed_tracer_provider(provider);
+
+            tokio::task::spawn_blocking(shutdown_installed_tracer_provider)
+                .await
+                .expect("shutdown task panicked");
+        });
+
+        assert_eq!(
+            *exported.0.lock(),
+            ["last"],
+            "the span that ended just before exit must be exported"
         );
     }
 

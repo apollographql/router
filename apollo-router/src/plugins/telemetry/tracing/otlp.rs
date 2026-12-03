@@ -5,12 +5,11 @@ use http::Uri;
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_otlp::WithHttpConfig;
 use opentelemetry_otlp::WithTonicConfig;
-use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
 use tonic::metadata::MetadataMap;
 use tower::BoxError;
 
 use crate::plugins::telemetry::config::Conf;
-use crate::plugins::telemetry::metrics::BlockingSafeTokioRuntime;
+use crate::plugins::telemetry::metrics::batch_span_processor;
 use crate::plugins::telemetry::otlp::Config;
 use crate::plugins::telemetry::otlp::Protocol;
 use crate::plugins::telemetry::otlp::TelemetryDataKind;
@@ -36,12 +35,11 @@ impl TracingConfigurator for super::super::otlp::Config {
 
         let exporter = config.build_span_exporter()?;
         let named_exporter = NamedSpanExporter::new(exporter, "otlp");
-        let batch_span_processor = BatchSpanProcessor::builder(
+        let batch_span_processor = batch_span_processor(
             named_exporter,
-            BlockingSafeTokioRuntime::new_for_tracing("otlp-tracing"),
+            "otlp-tracing",
+            config.batch_processor.clone().with_env_overrides()?.into(),
         )
-        .with_batch_config(config.batch_processor.clone().with_env_overrides()?.into())
-        .build()
         .filtered();
 
         let common = builder.tracing_common();

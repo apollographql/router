@@ -20,7 +20,6 @@ use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::trace::SpanData;
 use opentelemetry_sdk::trace::SpanExporter;
-use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
 use opentelemetry_semantic_conventions::resource::SERVICE_NAME;
 use opentelemetry_semantic_conventions::resource::SERVICE_VERSION;
 pub(crate) use span_processor::DatadogSpanProcessor;
@@ -39,7 +38,7 @@ use crate::plugins::telemetry::consts::SUBGRAPH_REQUEST_SPAN_NAME;
 use crate::plugins::telemetry::consts::SUBGRAPH_SPAN_NAME;
 use crate::plugins::telemetry::consts::SUPERGRAPH_SPAN_NAME;
 use crate::plugins::telemetry::endpoint::UriEndpoint;
-use crate::plugins::telemetry::metrics::BlockingSafeTokioRuntime;
+use crate::plugins::telemetry::metrics::batch_span_processor;
 use crate::plugins::telemetry::reload::tracing::TracingBuilder;
 use crate::plugins::telemetry::reload::tracing::TracingConfigurator;
 use crate::plugins::telemetry::resource::ConfigResource;
@@ -266,12 +265,11 @@ impl TracingConfigurator for Config {
         };
         let named_exporter = NamedSpanExporter::new(wrapper, "datadog");
 
-        let batch_processor = BatchSpanProcessor::builder(
+        let batch_processor = batch_span_processor(
             named_exporter,
-            BlockingSafeTokioRuntime::new_for_tracing("datadog-tracing"),
+            "datadog-tracing",
+            self.batch_processor.clone().with_env_overrides()?.into(),
         )
-        .with_batch_config(self.batch_processor.clone().with_env_overrides()?.into())
-        .build()
         .filtered();
 
         let common = builder.tracing_common();

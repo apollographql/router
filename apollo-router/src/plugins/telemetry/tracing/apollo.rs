@@ -1,10 +1,9 @@
 //! Tracing configuration for apollo telemetry.
-use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
 use tower::BoxError;
 
 use crate::plugins::telemetry::apollo::Config;
 use crate::plugins::telemetry::config::Conf;
-use crate::plugins::telemetry::metrics::BlockingSafeTokioRuntime;
+use crate::plugins::telemetry::metrics::batch_span_processor;
 use crate::plugins::telemetry::reload::tracing::TracingBuilder;
 use crate::plugins::telemetry::reload::tracing::TracingConfigurator;
 use crate::plugins::telemetry::tracing::NamedSpanExporter;
@@ -43,12 +42,11 @@ impl TracingConfigurator for Config {
             .trace_throttle(ApolloTraceThrottle::new(self.tracing.throttle))
             .build()?;
         let named_exporter = NamedSpanExporter::new(exporter, "apollo");
-        let batch_span_processor = BatchSpanProcessor::builder(
+        let batch_span_processor = batch_span_processor(
             named_exporter,
-            BlockingSafeTokioRuntime::new_for_tracing("apollo-tracing"),
-        )
-        .with_batch_config(self.tracing.batch_processor.clone().into())
-        .build();
+            "apollo-tracing",
+            self.tracing.batch_processor.clone().into(),
+        );
 
         if let Some(sampler) = &self.sampler {
             // Note that after sampling, traces can be throttled further via ApolloTraceThrottle

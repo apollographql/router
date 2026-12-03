@@ -220,6 +220,8 @@ pub(crate) fn shutdown_installed_tracer_provider() {
     // must not re-enter this lock.
     let provider = INSTALLED_TRACER_PROVIDER.lock().take();
     shutdown_tracer_provider(provider);
+    // Span processors shut down in the background; wait so the last batch is exported.
+    crate::plugins::telemetry::metrics::runtime::wait_for_span_shutdowns();
 }
 
 /// Shuts `provider` down, if there is one, and reports failures.
