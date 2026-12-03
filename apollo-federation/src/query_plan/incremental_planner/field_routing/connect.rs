@@ -824,7 +824,7 @@ impl FieldRoutingSearchSpace {
         }
         self.connector_landing_node(source, type_name)
             .is_some_and(|node| {
-                self.qg().out_edges(node).into_iter().any(|edge| {
+                self.qg().out_edges_unsorted(node).any(|edge| {
                     matches!(
                         edge.weight().transition,
                         QueryGraphEdgeTransition::KeyResolution
@@ -929,7 +929,7 @@ impl FieldRoutingSearchSpace {
             Selection::InlineFragment(_) => None,
         };
         let qg = self.qg();
-        qg.out_edges(anchor_node).into_iter().any(|edge| {
+        qg.out_edges_unsorted(anchor_node).any(|edge| {
             let weight = edge.weight();
             matches!(weight.transition, QueryGraphEdgeTransition::KeyResolution)
                 && weight.conditions.as_ref().is_some_and(|key| {

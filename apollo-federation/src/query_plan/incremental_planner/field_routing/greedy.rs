@@ -90,8 +90,7 @@ impl FieldRoutingSearchSpace {
     fn field_edges(&self, node: NodeIndex) -> Vec<(Name, Option<Arc<SelectionSet>>)> {
         let overrides = self.cached_query_graph.override_conditions();
         self.qg()
-            .out_edges(node)
-            .into_iter()
+            .out_edges_unsorted(node)
             .filter_map(|edge| {
                 let weight = edge.weight();
                 let QueryGraphEdgeTransition::FieldCollection {

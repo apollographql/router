@@ -24,6 +24,7 @@ use crate::operation::Selection;
 use crate::operation::SelectionSet;
 use crate::operation::merge_selection_sets;
 use crate::query_graph::ContextCondition;
+use crate::query_graph::EdgeLookupIndex;
 use crate::query_graph::OverrideCondition;
 use crate::query_graph::QueryGraph;
 use crate::query_graph::QueryGraphEdge;
@@ -79,6 +80,7 @@ pub fn build_federated_query_graph(
         arguments_to_context_ids_by_source: Default::default(),
         override_condition_labels: Default::default(),
         non_local_selection_metadata: Default::default(),
+        edge_index: Default::default(),
     };
     let query_graph =
         extract_subgraphs_from_supergraph(&supergraph_schema, validate_extracted_subgraphs)?
@@ -159,6 +161,7 @@ pub(crate) fn build_query_graph(
         arguments_to_context_ids_by_source: Default::default(),
         override_condition_labels: Default::default(),
         non_local_selection_metadata: Default::default(),
+        edge_index: Default::default(),
     };
     let builder = SchemaQueryGraphBuilder::new(
         query_graph,
@@ -391,6 +394,10 @@ impl BaseQueryGraphBuilder {
         self.query_graph.non_trivial_followup_edges = non_trivial_followup_edges;
         Ok(())
     }
+
+    fn precompute_edge_index(&mut self) {
+        self.query_graph.edge_index = EdgeLookupIndex::build(&self.query_graph.graph);
+    }
 }
 
 struct SchemaQueryGraphBuilder {
@@ -459,6 +466,7 @@ impl SchemaQueryGraphBuilder {
         // care of it), so we accordingly skip precomputation in that case.
         if self.subgraph.is_none() {
             self.base.precompute_non_trivial_followup_edges()?;
+            self.base.precompute_edge_index();
         }
         Ok(self.base.build())
     }
@@ -1190,6 +1198,7 @@ impl FederatedQueryGraphBuilder {
         self.handle_interface_object()?;
         // This method adds no nodes/edges, but just precomputes followup edge information.
         self.base.precompute_non_trivial_followup_edges()?;
+        self.base.precompute_edge_index();
         // This method adds no nodes/edges, but just precomputes metadata for estimating the count
         // of non_local_selections.
         self.base.query_graph.non_local_selection_metadata =

@@ -1,12 +1,12 @@
 //! Memoizing wrapper around a QueryGraph. The caches here cover the
-//! hot-path lookups (edge_for_field, edge_for_inline_fragment)
-//! that depend only on the immutable query graph, so they are valid for the
-//! entire planning session and never need checkpoint/rollback.
+//! per-node exit-edge lookups (`key_exits`, `hop_edges`) that depend only on
+//! the immutable query graph, so they are valid for the entire planning
+//! session and never need checkpoint/rollback. Field and downcast lookups
+//! delegate directly to `QueryGraph`'s precomputed edge index.
 
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use apollo_compiler::Name;
 use hashbrown::HashMap;
 use petgraph::graph::EdgeIndex;
 use petgraph::graph::NodeIndex;
@@ -20,9 +20,8 @@ use crate::query_graph::OverrideConditions;
 use crate::query_graph::QueryGraph;
 use crate::query_graph::QueryGraphEdgeTransition;
 
-type EdgeForFieldCache = RefCell<HashMap<(NodeIndex, Name), Option<EdgeIndex>>>;
-type EdgeForFragmentCache = RefCell<HashMap<(NodeIndex, Option<Name>), Option<EdgeIndex>>>;
 type KeyExitsCache = RefCell<HashMap<NodeIndex, Arc<[KeyExit]>>>;
+type HopEdgesCache = RefCell<HashMap<NodeIndex, Arc<[EdgeIndex]>>>;
 
 /// A key-resolution edge leaving a node for another subgraph.
 pub(crate) struct KeyExit {
@@ -40,9 +39,8 @@ pub(crate) struct KeyExit {
 pub(crate) struct CachedQueryGraph {
     pub(crate) query_graph: Arc<QueryGraph>,
     override_conditions: OverrideConditions,
-    edge_for_field: EdgeForFieldCache,
-    edge_for_fragment: EdgeForFragmentCache,
     key_exits: KeyExitsCache,
+    hop_edges: HopEdgesCache,
 }
 
 impl CachedQueryGraph {
@@ -53,9 +51,8 @@ impl CachedQueryGraph {
         Self {
             query_graph,
             override_conditions,
-            edge_for_field: RefCell::new(HashMap::new()),
-            edge_for_fragment: RefCell::new(HashMap::new()),
             key_exits: RefCell::new(HashMap::new()),
+            hop_edges: RefCell::new(HashMap::new()),
         }
     }
 
@@ -83,16 +80,19 @@ impl CachedQueryGraph {
         if let Some(cached) = self.key_exits.borrow().get(&node) {
             return Ok(cached.clone());
         }
-        let exits: Arc<[KeyExit]> = self
+        let mut key_edges: Vec<_> = self
             .query_graph
-            .out_edges(node)
-            .into_iter()
+            .out_edges_unsorted(node)
             .filter(|edge| {
                 matches!(
                     edge.weight().transition,
                     QueryGraphEdgeTransition::KeyResolution
                 )
             })
+            .collect();
+        key_edges.sort_by_key(|edge| edge.id());
+        let exits: Arc<[KeyExit]> = key_edges
+            .into_iter()
             .map(|edge| {
                 let target = edge.target();
                 let source = &self.query_graph.node_weight(target)?.source;
@@ -108,41 +108,39 @@ impl CachedQueryGraph {
         Ok(exits)
     }
 
-    /// Cached lookup: which edge from `node` resolves `field`?
-    pub(super) fn edge_for_field(&self, node: NodeIndex, field: &Field) -> Option<EdgeIndex> {
-        let field_name = field.field_position.field_name().clone();
-        let cache_key = (node, field_name);
-        if let Some(cached) = self.edge_for_field.borrow().get(&cache_key) {
-            return *cached;
+    pub(super) fn hop_edges(&self, node: NodeIndex) -> Arc<[EdgeIndex]> {
+        if let Some(cached) = self.hop_edges.borrow().get(&node) {
+            return cached.clone();
         }
-        let result = self
+        let mut edges: Vec<EdgeIndex> = self
             .query_graph
-            .edge_for_field(node, field, &self.override_conditions);
-        self.edge_for_field.borrow_mut().insert(cache_key, result);
-        result
+            .out_edges_unsorted(node)
+            .filter(|edge| {
+                matches!(
+                    edge.weight().transition,
+                    QueryGraphEdgeTransition::KeyResolution
+                        | QueryGraphEdgeTransition::RootTypeResolution { .. }
+                )
+            })
+            .map(|edge| edge.id())
+            .collect();
+        edges.sort_unstable();
+        let edges: Arc<[EdgeIndex]> = edges.into();
+        self.hop_edges.borrow_mut().insert(node, edges.clone());
+        edges
     }
 
-    /// Cached lookup: which Downcast edge from `node` matches the inline
-    /// fragment's type condition?
+    pub(super) fn edge_for_field(&self, node: NodeIndex, field: &Field) -> Option<EdgeIndex> {
+        self.query_graph
+            .edge_for_field(node, field, &self.override_conditions)
+    }
+
     pub(super) fn edge_for_inline_fragment(
         &self,
         node: NodeIndex,
         inline_fragment: &InlineFragment,
     ) -> Option<EdgeIndex> {
-        let cond_name = inline_fragment
-            .type_condition_position
-            .as_ref()
-            .map(|pos| pos.type_name().clone());
-        let cache_key = (node, cond_name);
-        if let Some(cached) = self.edge_for_fragment.borrow().get(&cache_key) {
-            return *cached;
-        }
-        let result = self
-            .query_graph
-            .edge_for_inline_fragment(node, inline_fragment);
-        self.edge_for_fragment
-            .borrow_mut()
-            .insert(cache_key, result);
-        result
+        self.query_graph
+            .edge_for_inline_fragment(node, inline_fragment)
     }
 }

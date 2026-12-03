@@ -402,20 +402,8 @@ impl FieldRoutingSearchSpace {
         let mut candidates: Vec<KeyHopCandidate> = Vec::new();
         let mut need_chain: Vec<(NodeIndex, EdgeIndex)> = Vec::new();
 
-        for key_edge_idx in self
-            .qg()
-            .out_edges(pending_node)
-            .into_iter()
-            .map(|e| e.id())
-        {
+        for &key_edge_idx in self.cached_query_graph.hop_edges(pending_node).iter() {
             let key_edge = self.qg().edge_weight(key_edge_idx)?;
-            if !matches!(
-                key_edge.transition,
-                QueryGraphEdgeTransition::KeyResolution
-                    | QueryGraphEdgeTransition::RootTypeResolution { .. }
-            ) {
-                continue;
-            }
             let (_, key_target) = self.qg().edge_endpoints(key_edge_idx)?;
             let key_target_node = self.qg().node_weight(key_target)?;
             if key_target_node.source == current_source
@@ -1055,53 +1043,43 @@ impl FieldRoutingSearchSpace {
 
         // @interfaceObject fake downcast: the concrete type doesn't exist in
         // this subgraph.
-        for edge_idx in self
-            .qg()
-            .out_edges(pending.query_graph_node)
-            .into_iter()
-            .map(|e| e.id())
-        {
-            let edge_weight = self.qg().edge_weight(edge_idx)?;
-            if let QueryGraphEdgeTransition::InterfaceObjectFakeDownCast { to_type_name, .. } =
-                &edge_weight.transition
-                && type_cond.type_name() == to_type_name
+        if let Some(edge_idx) = self.qg().edge_for_interface_object_fake_downcast(
+            pending.query_graph_node,
+            type_cond.type_name(),
+        ) {
+            let (_, target) = self.qg().edge_endpoints(edge_idx)?;
+            let target_node = self.qg().node_weight(target)?;
+            // Only offer the fake downcast when the target subgraph can
+            // resolve at least one non-__typename field under it. A
+            // downcast to a subgraph that owns none of the requested
+            // fields would produce an empty fetch.
+            //
+            // Every child must also be local: the downcast drops the type
+            // condition, so a child that hops elsewhere would land under
+            // the interface without it. Such fragments take a key hop to
+            // a subgraph that defines the concrete type instead.
+            let all_children_local =
+                fragment_selection
+                    .selection_set
+                    .selections
+                    .values()
+                    .all(|sel| match sel {
+                        Selection::Field(f) => {
+                            *f.field.name() == TYPENAME_FIELD
+                                || self
+                                    .cached_query_graph
+                                    .edge_for_field(target, &f.field)
+                                    .is_some()
+                        }
+                        Selection::InlineFragment(_) => false,
+                    });
+            if all_children_local
+                && self.count_local_sub_selections(target, &fragment_selection.selection_set) > 0
             {
-                let (_, target) = self.qg().edge_endpoints(edge_idx)?;
-                let target_node = self.qg().node_weight(target)?;
-                // Only offer the fake downcast when the target subgraph can
-                // resolve at least one non-__typename field under it. A
-                // downcast to a subgraph that owns none of the requested
-                // fields would produce an empty fetch.
-                //
-                // Every child must also be local: the downcast drops the type
-                // condition, so a child that hops elsewhere would land under
-                // the interface without it. Such fragments take a key hop to
-                // a subgraph that defines the concrete type instead.
-                let all_children_local =
-                    fragment_selection
-                        .selection_set
-                        .selections
-                        .values()
-                        .all(|sel| match sel {
-                            Selection::Field(f) => {
-                                *f.field.name() == TYPENAME_FIELD
-                                    || self
-                                        .cached_query_graph
-                                        .edge_for_field(target, &f.field)
-                                        .is_some()
-                            }
-                            Selection::InlineFragment(_) => false,
-                        });
-                if all_children_local
-                    && self.count_local_sub_selections(target, &fragment_selection.selection_set)
-                        > 0
-                {
-                    options.push(RoutingChoice::Local(EdgeInfo {
-                        edge_index: edge_idx,
-                        target_subgraph: target_node.source.clone(),
-                    }));
-                }
-                break;
+                options.push(RoutingChoice::Local(EdgeInfo {
+                    edge_index: edge_idx,
+                    target_subgraph: target_node.source.clone(),
+                }));
             }
         }
 
