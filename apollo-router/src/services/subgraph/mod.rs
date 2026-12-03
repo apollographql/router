@@ -12,6 +12,7 @@ mod types;
 
 pub use self::types::BoxCloneService;
 pub(crate) use self::types::BoxGqlStream;
+pub(crate) use self::types::FetchBatch;
 pub use self::types::Request;
 pub use self::types::Response;
 pub use self::types::ServiceResult;
