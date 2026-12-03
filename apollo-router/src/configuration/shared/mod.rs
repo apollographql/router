@@ -52,6 +52,7 @@ pub(crate) struct Client {
     pub(crate) experimental_http2_keep_alive_timeout: Option<Duration>,
 }
 
+#[cfg(any(test, feature = "snapshot"))]
 #[buildstructor::buildstructor]
 impl Client {
     /// An omitted or `None` `pool_idle_timeout` gets the 15s default, including through
