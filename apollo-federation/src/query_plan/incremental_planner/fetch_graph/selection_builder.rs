@@ -503,8 +503,12 @@ impl SelectionBuilder {
     ///
     /// Do not restore checkpoints issued before a merge, as the truncation
     /// would discard merged entries.
-    pub(super) fn merge_from(&mut self, other: &SelectionBuilder) {
-        self.entries.extend(other.entries.iter().cloned());
+    pub(super) fn merge_from(&mut self, mut other: SelectionBuilder) {
+        if self.entries.is_empty() {
+            self.entries = other.entries;
+        } else {
+            self.entries.append(&mut other.entries);
+        }
     }
 
     /// Save the current length for later undo.
@@ -817,9 +821,8 @@ mod tests {
         other.insert(&empty, None);
         other.insert(&empty, None);
 
-        builder.merge_from(&other);
+        builder.merge_from(other);
         assert_eq!(builder.entries.len(), 3);
-        assert_eq!(other.entries.len(), 2);
     }
 
     #[test]
