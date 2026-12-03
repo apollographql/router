@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use apollo_compiler::Name;
+use petgraph::graph::EdgeIndex;
 use petgraph::graph::NodeIndex;
 
 use super::super::fetch_graph::FetchGraph;
@@ -358,12 +359,18 @@ pub(crate) struct PlanState {
     /// their selections under it. Append-only; not restored on rollback
     /// (aliases only need to be stable, not predictable).
     pub(crate) condition_alias_ids: Vec<super::response_keys::AliasIdentity>,
+    /// Rollback-safe cache of `(anchor, group) -> EdgeIndex` for edges wired
+    /// by `wire_key_edge`, avoiding O(out_degree) `StableDiGraph::find_edge`
+    /// scans when multiple fields reuse the same entity group.
+    key_edges: hashbrown::HashMap<(NodeIndex, NodeIndex), EdgeIndex>,
+    key_edges_undo: Vec<(NodeIndex, NodeIndex)>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct PlanCheckpoint {
     graph_cp: FetchGraphCheckpoint,
     pending_cp: usize,
+    key_edges_cp: usize,
     dropped_fields: usize,
     type_explosions: usize,
 }
@@ -383,6 +390,19 @@ impl PlanState {
             effort: 0,
             forced_backtracks: 0,
             condition_alias_ids: Vec::new(),
+            key_edges: hashbrown::HashMap::new(),
+            key_edges_undo: Vec::new(),
+        }
+    }
+
+    pub(super) fn lookup_key_edge(&self, anchor: NodeIndex, group: NodeIndex) -> Option<EdgeIndex> {
+        self.key_edges.get(&(anchor, group)).copied()
+    }
+
+    pub(super) fn record_key_edge(&mut self, anchor: NodeIndex, group: NodeIndex, edge: EdgeIndex) {
+        if let hashbrown::hash_map::Entry::Vacant(slot) = self.key_edges.entry((anchor, group)) {
+            slot.insert(edge);
+            self.key_edges_undo.push((anchor, group));
         }
     }
 
@@ -422,6 +442,8 @@ impl PlanState {
             effort: self.effort,
             forced_backtracks: self.forced_backtracks,
             type_explosions: self.type_explosions,
+            key_edges: self.key_edges.clone(),
+            key_edges_undo: Vec::new(),
         }
     }
 
@@ -430,6 +452,7 @@ impl PlanState {
         PlanCheckpoint {
             graph_cp: self.graph.checkpoint(),
             pending_cp: self.pending_undo.len(),
+            key_edges_cp: self.key_edges_undo.len(),
             dropped_fields: self.dropped_fields,
             type_explosions: self.type_explosions,
         }
@@ -438,6 +461,10 @@ impl PlanState {
     /// Restore to a previously saved checkpoint, undoing all mutations since.
     pub(crate) fn rollback(&mut self, cp: PlanCheckpoint) {
         self.graph.rollback(cp.graph_cp);
+        while self.key_edges_undo.len() > cp.key_edges_cp {
+            let pair = self.key_edges_undo.pop().unwrap();
+            self.key_edges.remove(&pair);
+        }
         while self.pending_undo.len() > cp.pending_cp {
             match self.pending_undo.pop().unwrap() {
                 PendingOp::Pushed => {
@@ -512,5 +539,33 @@ mod tests {
         assert_eq!(ids(&state), vec![0, 2, 3, 1]);
         state.rollback(outer);
         assert_eq!(ids(&state), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn key_edges_cache_rolls_back_across_nested_checkpoints() {
+        let mut state = PlanState::new(vec![]);
+        let a = NodeIndex::new(0);
+        let b = NodeIndex::new(1);
+        let c = NodeIndex::new(2);
+        let e1 = EdgeIndex::new(10);
+        let e2 = EdgeIndex::new(11);
+
+        state.record_key_edge(a, b, e1);
+        assert_eq!(state.lookup_key_edge(a, b), Some(e1));
+
+        let cp1 = state.checkpoint();
+        state.record_key_edge(a, c, e2);
+        // Re-recording an existing pair is a no-op and must not affect rollback.
+        state.record_key_edge(a, b, e2);
+        assert_eq!(state.lookup_key_edge(a, b), Some(e1));
+        assert_eq!(state.lookup_key_edge(a, c), Some(e2));
+
+        let snap = state.snapshot();
+        assert_eq!(snap.lookup_key_edge(a, b), Some(e1));
+        assert_eq!(snap.lookup_key_edge(a, c), Some(e2));
+
+        state.rollback(cp1);
+        assert_eq!(state.lookup_key_edge(a, b), Some(e1));
+        assert_eq!(state.lookup_key_edge(a, c), None);
     }
 }

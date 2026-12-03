@@ -7,6 +7,7 @@ use apollo_compiler::collections::IndexSet;
 use apollo_compiler::schema::DirectiveList;
 use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::validation::Valid;
+use hashbrown::HashMap;
 use itertools::Itertools;
 use petgraph::Direction;
 use petgraph::graph::EdgeIndex;
@@ -31,6 +32,8 @@ use crate::query_graph::QueryGraphEdge;
 use crate::query_graph::QueryGraphEdgeTransition;
 use crate::query_graph::QueryGraphNode;
 use crate::query_graph::QueryGraphNodeType;
+use crate::query_graph::SourceTypeKey;
+use crate::query_graph::SourceTypeRef;
 use crate::query_plan::query_planning_traversal::non_local_selections_estimation::precompute_non_local_selection_metadata;
 use crate::schema::ValidFederationSchema;
 use crate::schema::field_set::parse_field_set;
@@ -81,6 +84,7 @@ pub fn build_federated_query_graph(
         override_condition_labels: Default::default(),
         non_local_selection_metadata: Default::default(),
         edge_index: Default::default(),
+        locally_satisfiable_keys: None,
     };
     let query_graph =
         extract_subgraphs_from_supergraph(&supergraph_schema, validate_extracted_subgraphs)?
@@ -162,6 +166,7 @@ pub(crate) fn build_query_graph(
         override_condition_labels: Default::default(),
         non_local_selection_metadata: Default::default(),
         edge_index: Default::default(),
+        locally_satisfiable_keys: None,
     };
     let builder = SchemaQueryGraphBuilder::new(
         query_graph,
@@ -396,7 +401,8 @@ impl BaseQueryGraphBuilder {
     }
 
     fn precompute_edge_index(&mut self) {
-        self.query_graph.edge_index = EdgeLookupIndex::build(&self.query_graph.graph);
+        self.query_graph.edge_index =
+            EdgeLookupIndex::build(&self.query_graph.graph, &self.query_graph.subgraphs_by_name);
     }
 }
 
@@ -1299,6 +1305,8 @@ impl FederatedQueryGraphBuilder {
 
     /// Handle @key by adding the appropriate key-resolution edges.
     fn handle_key(&mut self) -> Result<(), FederationError> {
+        let mut locally_satisfiable_keys: HashMap<SourceTypeKey, Arc<SelectionSet>> =
+            HashMap::new();
         // We'll look at adding edges from "other subgraphs" to the current type. So the tail of
         // all the edges we'll build here is always going to be the same.
         for tail in self.base.query_graph.graph.node_indices() {
@@ -1358,6 +1366,25 @@ impl FederatedQueryGraphBuilder {
                     application.fields,
                     true,
                 )?);
+                if let Some(metadata) = schema.subgraph_metadata() {
+                    let key_ref = SourceTypeRef {
+                        source: source.as_ref(),
+                        type_name: type_pos.type_name(),
+                    };
+                    if !locally_satisfiable_keys.contains_key(&key_ref)
+                        && !metadata
+                            .external_metadata()
+                            .selects_any_external_field(&conditions)
+                    {
+                        locally_satisfiable_keys.insert(
+                            SourceTypeKey {
+                                source: source.clone(),
+                                type_name: type_pos.type_name().clone(),
+                            },
+                            conditions.clone(),
+                        );
+                    }
+                }
 
                 // Note that each subgraph has a key edge to itself (when head == tail below).
                 // We usually ignore these edges, but they exist for the special case of @defer,
@@ -1491,6 +1518,7 @@ impl FederatedQueryGraphBuilder {
                 new_edge.add_to(&mut self.base)?;
             }
         }
+        self.base.query_graph.locally_satisfiable_keys = Some(locally_satisfiable_keys);
         Ok(())
     }
 

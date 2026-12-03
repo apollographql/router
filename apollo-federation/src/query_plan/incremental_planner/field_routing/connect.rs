@@ -352,12 +352,10 @@ impl FieldRoutingSearchSpace {
                     parent_type = %deferred_selection.parent_type,
                     "re-routing selection the connector's output shape does not provide",
                 );
-                let parent_types = match self
-                    .supergraph_schema
-                    .get_type(&deferred_selection.parent_type)
-                    .ok()
-                    .and_then(|ty| CompositeTypeDefinitionPosition::try_from(ty).ok())
-                {
+                let parent_types = match super::try_get_composite_type(
+                    &self.supergraph_schema,
+                    &deferred_selection.parent_type,
+                ) {
                     Some(type_pos) => pending.parent_types.pushed(type_pos),
                     None => pending.parent_types.clone(),
                 };

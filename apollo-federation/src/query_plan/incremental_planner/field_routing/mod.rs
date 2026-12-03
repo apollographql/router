@@ -29,6 +29,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use apollo_compiler::Name;
+use apollo_compiler::schema::ExtendedType;
 use cached_query_graph::CachedQueryGraph;
 use hashbrown::HashMap;
 use hashbrown::HashSet;
@@ -55,6 +56,37 @@ use crate::query_plan::QueryPlanCost;
 use crate::schema::ValidFederationSchema;
 use crate::schema::position::CompositeTypeDefinitionPosition;
 
+pub(super) fn try_get_composite_type(
+    schema: &ValidFederationSchema,
+    type_name: &Name,
+) -> Option<CompositeTypeDefinitionPosition> {
+    use crate::schema::position::InterfaceTypeDefinitionPosition;
+    use crate::schema::position::ObjectTypeDefinitionPosition;
+    use crate::schema::position::UnionTypeDefinitionPosition;
+
+    match schema.schema().types.get(type_name)? {
+        ExtendedType::Object(_) => Some(
+            ObjectTypeDefinitionPosition {
+                type_name: type_name.clone(),
+            }
+            .into(),
+        ),
+        ExtendedType::Interface(_) => Some(
+            InterfaceTypeDefinitionPosition {
+                type_name: type_name.clone(),
+            }
+            .into(),
+        ),
+        ExtendedType::Union(_) => Some(
+            UnionTypeDefinitionPosition {
+                type_name: type_name.clone(),
+            }
+            .into(),
+        ),
+        ExtendedType::Scalar(_) | ExtendedType::Enum(_) | ExtendedType::InputObject(_) => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Cache key types
 // ---------------------------------------------------------------------------
@@ -62,7 +94,7 @@ use crate::schema::position::CompositeTypeDefinitionPosition;
 /// Cache key comparing/hashing by `Arc` pointer identity while owning the
 /// `Arc`: ownership keeps the allocation alive for the cache's lifetime, so
 /// the address can't be reused after a drop.
-pub(super) struct ArcKey<T>(Arc<T>);
+pub(super) struct ArcKey<T>(pub(super) Arc<T>);
 
 impl<T> ArcKey<T> {
     pub(super) fn new(value: &Arc<T>) -> Self {
@@ -326,8 +358,7 @@ impl FieldRoutingSearchSpace {
             return None;
         }
         let schema = self.qg().schema_by_source(subgraph).ok()?;
-        let ty = schema.get_type(type_name).ok()?;
-        let pos = CompositeTypeDefinitionPosition::try_from(ty).ok()?;
+        let pos = try_get_composite_type(schema, type_name)?;
         let types = schema.possible_runtime_types(pos).ok()?;
         Some(Arc::new(types.into_iter().map(|t| t.type_name).collect()))
     }
