@@ -35,8 +35,8 @@ use crate::graphql;
 use crate::graphql::IntoGraphQLErrors;
 use crate::json_ext::Object;
 use crate::layers::ServiceBuilderExt;
-use crate::plugin::Plugin;
 use crate::plugin::PluginInit;
+use crate::plugin::PluginPrivate;
 use crate::plugins::demand_control::cost_calculator::CostBySubgraph;
 use crate::plugins::demand_control::cost_calculator::schema::DemandControlledSchema;
 use crate::plugins::demand_control::strategy::Strategy;
@@ -44,6 +44,8 @@ use crate::plugins::demand_control::strategy::StrategyFactory;
 use crate::plugins::telemetry::tracing::apollo_telemetry::emit_error_event;
 use crate::services::execution;
 use crate::services::subgraph;
+use crate::uplink::license_enforcement::AllowedFeature;
+use crate::uplink::license_enforcement::LicensedSetting;
 
 pub(crate) mod cost_calculator;
 pub(crate) mod strategy;
@@ -496,8 +498,22 @@ impl DemandControl {
 }
 
 #[async_trait::async_trait]
-impl Plugin for DemandControl {
+impl PluginPrivate for DemandControl {
     type Config = DemandControlConfig;
+
+    fn licensed_features(
+        config: &Self::Config,
+        _supergraph: &apollo_federation::Supergraph,
+    ) -> Vec<LicensedSetting> {
+        if config.enabled {
+            vec![LicensedSetting {
+                feature: AllowedFeature::DemandControl,
+                path: "demand_control.enabled",
+            }]
+        } else {
+            Vec::new()
+        }
+    }
 
     async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
         if !init.config.enabled {
@@ -505,8 +521,8 @@ impl Plugin for DemandControl {
                 strategy_factory: StrategyFactory::new(
                     init.config.clone(),
                     Arc::new(DemandControlledSchema::empty(
-                        init.supergraph_schema.clone(),
-                    )?),
+                        init.supergraph.schema.clone(),
+                    )),
                     Arc::new(HashMap::new()),
                 ),
                 config: init.config,
@@ -514,7 +530,7 @@ impl Plugin for DemandControl {
         }
 
         let demand_controlled_supergraph_schema =
-            DemandControlledSchema::new(init.supergraph_schema.clone())?;
+            DemandControlledSchema::new(init.supergraph.schema.clone())?;
         let mut demand_controlled_subgraph_schemas = HashMap::new();
         for (subgraph_name, subgraph_schema) in init.subgraph_schemas.iter() {
             let demand_controlled_subgraph_schema =
@@ -542,46 +558,42 @@ impl Plugin for DemandControl {
         } else {
             let strategy = self.strategy_factory.create();
             ServiceBuilder::new()
-                .checkpoint_async(move |req: execution::Request| {
-                    let strategy = strategy.clone();
-                    async move {
-                        req.context
-                            .insert_demand_control_context(DemandControlContext {
-                                strategy: strategy.clone(),
-                                variables: req.supergraph_request.body().variables.clone(),
-                            });
+                .checkpoint(move |req: execution::Request| {
+                    req.context
+                        .insert_demand_control_context(DemandControlContext {
+                            strategy: strategy.clone(),
+                            variables: req.supergraph_request.body().variables.clone(),
+                        });
 
-                        // On the request path we need to check for estimates, checkpoint is used to do this, short-circuiting the request if it's too expensive.
-                        Ok(match strategy.on_execution_request(&req) {
-                            Ok(_) => ControlFlow::Continue(req),
-                            Err(err) => {
-                                let mut graphql_errors = err
-                                    .into_graphql_errors()
-                                    .expect("must be able to convert to graphql error");
-                                graphql_errors.iter_mut().for_each(|mapped_error| {
-                                    if let Some(Value::String(error_code)) =
-                                        mapped_error.extensions.get("code")
-                                    {
-                                        // Emit here so the event attaches to the demand_control
-                                        // checkpoint span; mark so the centralized emit skips it.
-                                        emit_error_event(
-                                            error_code.as_str(),
-                                            &mapped_error.message,
-                                            mapped_error.path.clone(),
-                                        );
-                                        mapped_error.set_span_event_emitted(true);
-                                    }
-                                });
-                                ControlFlow::Break(
-                                    execution::Response::builder()
-                                        .errors(graphql_errors)
-                                        .context(req.context.clone())
-                                        .build()
-                                        .expect("Must be able to build response"),
-                                )
-                            }
-                        })
-                    }
+                    Ok(match strategy.on_execution_request(&req) {
+                        Ok(_) => ControlFlow::Continue(req),
+                        Err(err) => {
+                            let mut graphql_errors = err
+                                .into_graphql_errors()
+                                .expect("must be able to convert to graphql error");
+                            graphql_errors.iter_mut().for_each(|mapped_error| {
+                                if let Some(Value::String(error_code)) =
+                                    mapped_error.extensions.get("code")
+                                {
+                                    // Emit here so the event attaches to the demand_control
+                                    // checkpoint span; mark so the centralized emit skips it.
+                                    emit_error_event(
+                                        error_code.as_str(),
+                                        &mapped_error.message,
+                                        mapped_error.path.clone(),
+                                    );
+                                    mapped_error.set_span_event_emitted(true);
+                                }
+                            });
+                            ControlFlow::Break(
+                                execution::Response::builder()
+                                    .errors(graphql_errors)
+                                    .context(req.context.clone())
+                                    .build()
+                                    .expect("Must be able to build response"),
+                            )
+                        }
+                    })
                 })
                 .map_response(|mut resp: execution::Response| {
                     let req = resp
@@ -652,29 +664,25 @@ impl Plugin for DemandControl {
             let subgraph_name = subgraph_name.to_owned();
             let subgraph_name_map_fut = subgraph_name.to_owned();
             ServiceBuilder::new()
-                .checkpoint_async(move |req: subgraph::Request| {
-                    let subgraph_name = subgraph_name.clone();
-                    async move {
-                        let strategy = req.context.get_demand_control_context().map(|c| c.strategy).expect("must have strategy");
+                .checkpoint(move |req: subgraph::Request| {
+                    let strategy = req.context.get_demand_control_context().map(|c| c.strategy).expect("must have strategy");
 
-                        // On the request path we need to check for estimates, checkpoint is used to do this, short-circuiting the request if it's too expensive.
-                        Ok(match strategy.on_subgraph_request(&req) {
-                            Ok(_) => ControlFlow::Continue(req),
-                            Err(err) => ControlFlow::Break(
-                                subgraph::Response::builder()
-                                    .errors(
-                                        err.into_graphql_errors()
-                                            .expect("must be able to convert to graphql error"),
-                                    )
-                                    .id(req.id)
-                                    .context(req.context.clone())
-                                    .extensions(crate::json_ext::Object::new())
-                                    .subgraph_name(subgraph_name.clone())
-                                    .build()
-                                    .answered_by_router(),
-                            ),
-                        })
-                    }
+                    Ok(match strategy.on_subgraph_request(&req) {
+                        Ok(_) => ControlFlow::Continue(req),
+                        Err(err) => ControlFlow::Break(
+                            subgraph::Response::builder()
+                                .errors(
+                                    err.into_graphql_errors()
+                                        .expect("must be able to convert to graphql error"),
+                                )
+                                .id(req.id)
+                                .context(req.context.clone())
+                                .extensions(crate::json_ext::Object::new())
+                                .subgraph_name(subgraph_name.clone())
+                                .build()
+                                .answered_by_router(),
+                        ),
+                    })
                 })
                 .map_future_with_request_data(
                     move |req: &subgraph::Request| {
@@ -710,7 +718,7 @@ impl Plugin for DemandControl {
     }
 }
 
-register_plugin!("apollo", "demand_control", DemandControl);
+register_private_plugin!("apollo", "demand_control", DemandControl);
 
 #[cfg(test)]
 mod test {
@@ -1074,7 +1082,7 @@ mod test {
 
         assert_router_answers_record_nothing(
             async |subgraph| {
-                crate::plugin::Plugin::subgraph_service(&*rejecting, "products", subgraph)
+                crate::plugin::PluginPrivate::subgraph_service(&*rejecting, "products", subgraph)
             },
             || measured_by(&accepting),
             || measured_by(&rejecting),

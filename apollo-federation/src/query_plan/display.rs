@@ -51,7 +51,11 @@ impl PlanNode {
 
 impl SubscriptionNode {
     fn write_indented(&self, state: &mut State<'_, '_>) -> fmt::Result {
-        let Self { primary, rest } = self;
+        let Self {
+            primary,
+            rest,
+            node_id: _,
+        } = self;
         state.write("Subscription {")?;
         state.indent()?;
 
@@ -82,13 +86,12 @@ impl FetchNode {
             protocol: _,
             id,
             variable_usages: _,
-            requires,
+            kind,
             operation_document,
             operation_name: _,
             operation_kind: _,
-            input_rewrites: _,
             output_rewrites: _,
-            context_rewrites: _,
+            node_id: _,
         } = self;
         state.write(format_args!("Fetch(service: {subgraph_name:?}"))?;
         if let Some(id) = id {
@@ -97,7 +100,7 @@ impl FetchNode {
         state.write(") {")?;
         state.indent()?;
 
-        if !requires.is_empty() {
+        if let FetchKind::Entities(EntitySelection { requires, .. }) = kind {
             write_requires_selections(state, requires)?;
             state.write(" =>")?;
             state.new_line()?;
@@ -114,7 +117,7 @@ impl FetchNode {
 
 impl SequenceNode {
     fn write_indented(&self, state: &mut State<'_, '_>) -> fmt::Result {
-        let Self { nodes } = self;
+        let Self { nodes, node_id: _ } = self;
         state.write("Sequence {")?;
 
         write_indented_lines(state, nodes, |state, node| node.write_indented(state))?;
@@ -125,7 +128,7 @@ impl SequenceNode {
 
 impl ParallelNode {
     fn write_indented(&self, state: &mut State<'_, '_>) -> fmt::Result {
-        let Self { nodes } = self;
+        let Self { nodes, node_id: _ } = self;
         state.write("Parallel {")?;
 
         write_indented_lines(state, nodes, |state, node| node.write_indented(state))?;
@@ -136,23 +139,49 @@ impl ParallelNode {
 
 impl FlattenNode {
     fn write_indented(&self, state: &mut State<'_, '_>) -> fmt::Result {
-        let Self { path, node } = self;
-        state.write("Flatten(path: \"")?;
-        if let Some((first, rest)) = path.split_first() {
-            state.write(first)?;
-            for element in rest {
-                state.write(".")?;
-                state.write(element)?;
-            }
+        if let Some((path, fetch)) = self.single() {
+            state.write("Flatten(path: \"")?;
+            write_path(state, path)?;
+            state.write("\") {")?;
+            state.indent()?;
+            fetch.write_indented(state)?;
+            state.dedent()?;
+            return state.write("},");
         }
-        state.write("\") {")?;
-        state.indent()?;
-
-        node.write_indented(state)?;
-
-        state.dedent()?;
+        state.write("Flatten {")?;
+        write_indented_lines(state, &self.members, |state, member| {
+            member.write_indented(state)
+        })?;
         state.write("},")
     }
+}
+
+impl FlattenMember {
+    /// Each of the member's paths, then its fetch.
+    fn write_indented(&self, state: &mut State<'_, '_>) -> fmt::Result {
+        let Self { paths, fetch } = self;
+        for (index, path) in paths.iter().enumerate() {
+            if index > 0 {
+                state.write(", ")?;
+            }
+            state.write("\"")?;
+            write_path(state, path)?;
+            state.write("\"")?;
+        }
+        state.write(" => ")?;
+        fetch.write_indented(state)
+    }
+}
+
+fn write_path(state: &mut State<'_, '_>, path: &[FetchDataPathElement]) -> fmt::Result {
+    if let Some((first, rest)) = path.split_first() {
+        state.write(first)?;
+        for element in rest {
+            state.write(".")?;
+            state.write(element)?;
+        }
+    }
+    Ok(())
 }
 
 impl ConditionNode {
@@ -161,6 +190,7 @@ impl ConditionNode {
             condition_variable,
             if_clause,
             else_clause,
+            node_id: _,
         } = self;
         match (if_clause, else_clause) {
             (Some(if_clause), Some(else_clause)) => {
@@ -211,7 +241,11 @@ impl ConditionNode {
 
 impl DeferNode {
     fn write_indented(&self, state: &mut State<'_, '_>) -> fmt::Result {
-        let Self { primary, deferred } = self;
+        let Self {
+            primary,
+            deferred,
+            node_id: _,
+        } = self;
         state.write("Defer {")?;
         state.indent()?;
 

@@ -1,0 +1,27 @@
+---
+source: apollo-router/src/plugins/batching/state.rs
+expression: response
+---
+[
+  {
+    "data": {
+      "entryA": {
+        "index": 0
+      }
+    }
+  },
+  {
+    "data": {
+      "entryA": {
+        "index": 1
+      }
+    }
+  },
+  {
+    "data": {
+      "entryA": {
+        "index": 2
+      }
+    }
+  }
+]

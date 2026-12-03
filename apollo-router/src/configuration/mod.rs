@@ -99,7 +99,6 @@ mod test_discovery;
 #[cfg(test)]
 mod tests;
 mod upgrade;
-mod yaml;
 
 // TODO: Talk it through with the teams
 static HEARTBEAT_TIMEOUT_DURATION_SECONDS: u64 = 15;
@@ -259,10 +258,6 @@ pub struct Configuration {
     #[serde(default, skip_serializing, skip_deserializing)]
     pub(crate) notify: Notify<String, graphql::Response>,
 
-    /// Batching configuration.
-    #[serde(default)]
-    pub(crate) batching: Batching,
-
     /// Type conditioned fetching configuration.
     #[serde(default)]
     pub(crate) experimental_type_conditioned_fetching: bool,
@@ -320,7 +315,6 @@ impl Configuration {
         resolved_registry: Option<ResolvedRegistry>,
         experimental_type_conditioned_fetching: Option<bool>,
         experimental_hoist_orphan_errors: Option<SubgraphConfiguration<HoistOrphanErrors>>,
-        batching: Option<Batching>,
         server: Option<Server>,
     ) -> Result<Self, ConfigurationError> {
         let (apollo_plugins, plugins) = Self::plugin_sections(apollo_plugins, plugins)?;
@@ -345,7 +339,6 @@ impl Configuration {
             uplink,
             registry: Default::default(),
             resolved_registry: resolved_registry.unwrap_or_default(),
-            batching: batching.unwrap_or_default(),
             experimental_type_conditioned_fetching: experimental_type_conditioned_fetching
                 .unwrap_or_default(),
             experimental_hoist_orphan_errors: experimental_hoist_orphan_errors.unwrap_or_default(),
@@ -363,7 +356,7 @@ impl Configuration {
         let defaulted_raw = self
             .validated_yaml
             .as_ref()
-            .map(|s| serde_yaml::to_string(s).expect("config was not serializable"))
+            .map(|s| yaml_serde::to_string(s).expect("config was not serializable"))
             .unwrap_or_default();
         hasher.update(defaulted_raw);
         let hash: String = hex::encode(hasher.finalize());
@@ -403,7 +396,6 @@ impl Configuration {
             // Replaced once the document's subscription section, if any, has been read.
             notify: Self::notify(&ApolloPlugins::default())
                 .expect("without a subscription section there is no config to read"),
-            batching: Default::default(),
             experimental_type_conditioned_fetching: Default::default(),
             experimental_hoist_orphan_errors: Default::default(),
         }
@@ -587,7 +579,6 @@ impl Configuration {
         operation_limits: Option<limits::Config>,
         uplink: Option<UplinkConfig>,
         resolved_registry: Option<ResolvedRegistry>,
-        batching: Option<Batching>,
         experimental_type_conditioned_fetching: Option<bool>,
         server: Option<Server>,
     ) -> Result<Self, ConfigurationError> {
@@ -614,7 +605,6 @@ impl Configuration {
             experimental_type_conditioned_fetching: experimental_type_conditioned_fetching
                 .unwrap_or_default(),
             experimental_hoist_orphan_errors: Default::default(),
-            batching: batching.unwrap_or_default(),
             raw_yaml: None,
         };
 
@@ -1758,74 +1748,6 @@ fn default_connection_shutdown_timeout() -> Duration {
 
 fn default_strict_variable_validation() -> Mode {
     Mode::Enforce
-}
-
-#[derive(Clone, Debug, Default, Error, Display, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, rename_all = "snake_case")]
-pub(crate) enum BatchingMode {
-    /// batch_http_link
-    #[default]
-    BatchHttpLink,
-}
-
-/// Configuration for Batching
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields, default)]
-pub(crate) struct Batching {
-    /// Activates Batching (disabled by default)
-    pub(crate) enabled: bool,
-
-    /// Batching mode
-    pub(crate) mode: BatchingMode,
-
-    /// Subgraph options for batching
-    pub(crate) subgraph: Option<SubgraphConfiguration<CommonBatchingConfig>>,
-
-    /// Maximum size for a batch
-    pub(crate) maximum_size: Option<usize>,
-}
-
-/// Common options for configuring subgraph batching
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields, default)]
-pub(crate) struct CommonBatchingConfig {
-    /// Whether this batching config should be enabled
-    pub(crate) enabled: bool,
-}
-
-impl Batching {
-    // Check if we should enable batching for a particular subgraph (service_name)
-    pub(crate) fn batch_include(&self, service_name: &str) -> bool {
-        match &self.subgraph {
-            Some(subgraph_batching_config) => {
-                // Override by checking if all is enabled
-                if subgraph_batching_config.all.enabled {
-                    // If it is, require:
-                    // - no subgraph entry OR
-                    // - an enabled subgraph entry
-                    subgraph_batching_config
-                        .subgraphs
-                        .get(service_name)
-                        .is_none_or(|x| x.enabled)
-                } else {
-                    // If it isn't, require:
-                    // - an enabled subgraph entry
-                    subgraph_batching_config
-                        .subgraphs
-                        .get(service_name)
-                        .is_some_and(|x| x.enabled)
-                }
-            }
-            None => false,
-        }
-    }
-
-    pub(crate) fn exceeds_batch_size<T>(&self, batch: &[T]) -> bool {
-        match self.maximum_size {
-            Some(maximum_size) => batch.len() > maximum_size,
-            None => false,
-        }
-    }
 }
 
 /// Per-subgraph configuration for hoisting orphan errors.
