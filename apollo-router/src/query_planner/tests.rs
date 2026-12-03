@@ -895,9 +895,12 @@ fn a_plan_prepares_the_operation_its_flattens_share() {
         .batch_operations()
         .get(flatten)
         .expect("the members share an operation");
-    let (operation, _) =
-        query_planner::batch_operation::join(operation.pieces.iter().map(|piece| &**piece));
-    assert_eq!(operation.serialize().no_indent().to_string(), "{ a b }");
+    let operation =
+        query_planner::batch_operation::join(operation.members.iter().map(|member| &**member));
+    assert_eq!(
+        operation.serialize().no_indent().to_string(),
+        "{ _r0_a: a _r1_b: b }"
+    );
 
     // A copy of the flatten, such as one in a plan cloned node by node, finds the same operation.
     let copy = flatten.clone();
