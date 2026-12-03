@@ -182,7 +182,7 @@ pub(crate) async fn test_http_client_service_with_limits(
         name,
         &Configuration::default(),
         &rustls::RootCertStore::empty(),
-        crate::configuration::shared::Client::default(),
+        crate::configuration::shared::HttpClientConfig::default(),
         &mut crate::services::http::service::DnsResolverCache::default(),
     )
     .unwrap();
