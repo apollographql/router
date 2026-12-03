@@ -1,13 +1,4 @@
-//! Blocking-safe Tokio runtime for OpenTelemetry SDK background tasks.
-//!
-//! Both `PeriodicReader` (metrics) and `BatchSpanProcessor` (tracing) drive their background
-//! tasks via `futures_executor::block_on` — a real synchronous block, not just an await.
-//! Running that on a shared async worker thread can starve other work on the same thread;
-//! under high concurrency it can even deadlock (every thread occupied by a blocked caller,
-//! none left to run the background task they are waiting on).
-//!
-//! [`BlockingSafeTokioRuntime`] spawns onto `tokio::task::spawn_blocking`'s dedicated thread
-//! pool instead, where blocking is expected and safe.
+//! Tokio scheduling for OpenTelemetry span processors and periodic metrics readers.
 use std::fmt::Debug;
 use std::future::Future;
 use std::time::Duration;
@@ -17,21 +8,18 @@ use opentelemetry_sdk::runtime::RuntimeChannel;
 use opentelemetry_sdk::runtime::TrySend;
 use opentelemetry_sdk::runtime::TrySendError;
 
-/// Blocking-safe Tokio runtime for OpenTelemetry SDK background tasks.
+/// Schedules OpenTelemetry SDK export loops according to their role.
 ///
-/// Both `PeriodicReader` (metrics) and `BatchSpanProcessor` (tracing) drive their background
-/// tasks via `futures_executor::block_on` — a real synchronous block, not just an await.
-/// This runtime spawns those tasks onto `tokio::task::spawn_blocking`'s dedicated thread pool,
-/// where blocking is expected and safe.
+/// The [`tracing`][Self::new_for_tracing] loop runs on async workers so enqueuing a span wakes
+/// a Tokio task directly. Synchronous tracer provider flush and shutdown must run in a blocking
+/// context while the runtime can still poll that loop.
 ///
-/// Use [`new_for_tracing`][Self::new_for_tracing] for `BatchSpanProcessor` (emits
-/// `apollo.router.telemetry.batch_processor.errors` metrics when spans are dropped) and
-/// [`new_for_metrics`][Self::new_for_metrics] for `PeriodicReader` (no channel name needed,
-/// as `PeriodicReader` does not use the `RuntimeChannel` interface).
+/// The [`metrics`][Self::new_for_metrics] loop uses the blocking pool to keep synchronous collection off
+/// async workers and to make progress while its caller waits for a flush.
 #[derive(Debug, Clone)]
-pub(crate) struct BlockingSafeTokioRuntime {
-    /// Exporter name used in error metrics; `None` for the metrics-reader variant.
-    name: Option<&'static str>,
+pub(crate) enum BlockingSafeTokioRuntime {
+    Tracing(&'static str),
+    Metrics,
 }
 
 impl BlockingSafeTokioRuntime {
@@ -40,7 +28,7 @@ impl BlockingSafeTokioRuntime {
     /// `name` is attached to `apollo.router.telemetry.batch_processor.errors` metrics
     /// when spans are dropped because the channel is full or closed.
     pub(crate) fn new_for_tracing(name: &'static str) -> Self {
-        Self { name: Some(name) }
+        Self::Tracing(name)
     }
 
     /// Creates a runtime for a `PeriodicReader`.
@@ -48,7 +36,7 @@ impl BlockingSafeTokioRuntime {
     /// No name is required: `PeriodicReader` only calls [`Runtime::spawn`] and
     /// [`Runtime::delay`] — it never calls [`RuntimeChannel::batch_message_channel`].
     pub(crate) fn new_for_metrics() -> Self {
-        Self { name: None }
+        Self::Metrics
     }
 }
 
@@ -57,10 +45,17 @@ impl Runtime for BlockingSafeTokioRuntime {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let handle = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
-            handle.block_on(future);
-        });
+        match self {
+            Self::Tracing(_) => {
+                tokio::spawn(future);
+            }
+            Self::Metrics => {
+                let handle = tokio::runtime::Handle::current();
+                tokio::task::spawn_blocking(move || {
+                    handle.block_on(future);
+                });
+            }
+        }
     }
 
     fn delay(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static {
@@ -77,8 +72,12 @@ impl RuntimeChannel for BlockingSafeTokioRuntime {
         capacity: usize,
     ) -> (Self::Sender<T>, Self::Receiver<T>) {
         let (sender, receiver) = tokio::sync::mpsc::channel(capacity);
+        let name = match self {
+            Self::Tracing(name) => Some(*name),
+            Self::Metrics => None,
+        };
         (
-            BatchSender::new(self.name, sender),
+            BatchSender::new(name, sender),
             tokio_stream::wrappers::ReceiverStream::new(receiver),
         )
     }
@@ -137,12 +136,19 @@ impl<T: Send> TrySend for BatchSender<T> {
 mod tests {
     use std::time::Duration;
 
+    use opentelemetry::trace::Span as _;
+    use opentelemetry::trace::Tracer as _;
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::error::OTelSdkError;
+    use opentelemetry_sdk::error::OTelSdkResult;
     use opentelemetry_sdk::runtime::Tokio;
+    use opentelemetry_sdk::trace::SpanData;
+    use opentelemetry_sdk::trace::SpanExporter;
 
     use super::*;
     use crate::metrics::FutureMetricsExt;
 
-    /// How long the `blocking_safe_*` tests allow for every flush to complete.
+    /// How long the positive tests allow for a flush to complete.
     const FLUSH_COMPLETION_BOUND: Duration = Duration::from_secs(2);
 
     /// How long the `regular_tokio_runtime_deadlocks_*` tests wait before concluding the
@@ -194,7 +200,13 @@ mod tests {
                 .recv_timeout(FLUSH_STARTUP_BOUND)
                 .expect("flushes did not reach force_flush");
         }
-        done_rx.recv_timeout(bound).is_ok()
+        let completion = done_rx.recv_timeout(bound);
+        assert_ne!(
+            completion,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+            "flush harness exited before reporting completion"
+        );
+        completion.is_ok()
     }
 
     // ── PeriodicReader tests (Runtime only) ─────────────────────────────────
@@ -202,27 +214,22 @@ mod tests {
     /// Use a single worker thread to prove that `new_for_metrics` doesn't prevent other
     /// work from going through.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn spawn_does_not_block_other_tasks_on_the_same_worker() {
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    async fn spawn_does_not_block_other_tasks_on_the_same_worker()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (started, start) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let (completed, completion) = tokio::sync::oneshot::channel();
 
-        BlockingSafeTokioRuntime::new_for_metrics().spawn(async {
-            // Mirrors `PeriodicReader`'s real, synchronous block inside its background
-            // loop - not just an await.
-            std::thread::sleep(Duration::from_millis(300));
+        BlockingSafeTokioRuntime::new_for_metrics().spawn(async move {
+            let _ = started.send(());
+            // Simulate a synchronous collection that needs work from the async worker.
+            let _ = completed.send(wait.recv_timeout(FLUSH_COMPLETION_BOUND));
         });
 
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            let _ = tx.send(());
-        });
-
-        tokio::time::timeout(Duration::from_millis(100), rx)
-            .await
-            .expect(
-                "lightweight task did not complete within 100 ms: \
-                 the blocking spawn may have starved the worker thread",
-            )
-            .expect("oneshot sender dropped before sending");
+        tokio::time::timeout(FLUSH_STARTUP_BOUND, start).await??;
+        tokio::spawn(async move { resume.send(()) }).await??;
+        completion.await??;
+        Ok(())
     }
 
     /// Shared helper: spawns `concurrent_readers` `PeriodicReader`s all calling
@@ -270,7 +277,11 @@ mod tests {
                     }));
                 }
                 for flush in flushes {
-                    let _ = flush.await;
+                    let result = flush.await;
+                    assert!(
+                        matches!(result, Ok(Ok(()))),
+                        "metrics reader flush failed: {result:?}"
+                    );
                 }
             },
         )
@@ -363,16 +374,10 @@ mod tests {
     /// Shared helper: spawns `concurrent_processors` `BatchSpanProcessor`s all calling
     /// `force_flush` concurrently on a runtime capped to `worker_threads` threads, then
     /// checks whether they all complete within `bound`.
-    fn tracing_force_flush_completes_within<R>(
-        runtime: R,
+    fn tracing_force_flush_completes_within(
         worker_threads: usize,
         concurrent_processors: usize,
-        startup_delay: Duration,
-        bound: Duration,
-    ) -> bool
-    where
-        R: RuntimeChannel + Clone,
-    {
+    ) -> bool {
         use opentelemetry_sdk::trace::InMemorySpanExporterBuilder;
         use opentelemetry_sdk::trace::SpanProcessor;
         use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
@@ -380,13 +385,13 @@ mod tests {
         flushes_complete_within(
             worker_threads,
             concurrent_processors,
-            startup_delay,
-            bound,
+            Duration::ZERO,
+            DEADLOCK_PROBE_BOUND,
             move |reached| async move {
                 let mut flushes = Vec::with_capacity(concurrent_processors);
                 for _ in 0..concurrent_processors {
                     let exporter = InMemorySpanExporterBuilder::new().build();
-                    let processor = BatchSpanProcessor::builder(exporter, runtime.clone()).build();
+                    let processor = BatchSpanProcessor::builder(exporter, Tokio).build();
                     let reached = reached.clone();
                     flushes.push(tokio::spawn(async move {
                         let _ = reached.send(());
@@ -394,7 +399,11 @@ mod tests {
                     }));
                 }
                 for flush in flushes {
-                    let _ = flush.await;
+                    let result = flush.await;
+                    assert!(
+                        matches!(result, Ok(Ok(()))),
+                        "span processor flush failed: {result:?}"
+                    );
                 }
             },
         )
@@ -403,13 +412,7 @@ mod tests {
     #[test]
     fn regular_tokio_runtime_deadlocks_tracing_force_flush_on_a_single_worker_thread() {
         assert!(
-            !tracing_force_flush_completes_within(
-                Tokio,
-                1,
-                1,
-                Duration::ZERO,
-                DEADLOCK_PROBE_BOUND
-            ),
+            !tracing_force_flush_completes_within(1, 1),
             "expected the plain opentelemetry_sdk::runtime::Tokio to deadlock force_flush \
              on a single-worker-thread runtime - if this fails, either the upstream SDK \
              changed its blocking behavior, or this test is unreliable"
@@ -417,87 +420,152 @@ mod tests {
     }
 
     #[test]
-    fn blocking_safe_tokio_runtime_does_not_deadlock_tracing_force_flush_on_a_single_worker_thread()
-    {
-        assert!(
-            tracing_force_flush_completes_within(
-                BlockingSafeTokioRuntime::new_for_tracing("test"),
-                1,
-                1,
-                Duration::ZERO,
-                FLUSH_COMPLETION_BOUND
-            ),
-            "BlockingSafeTokioRuntime should not deadlock BatchSpanProcessor::force_flush \
-             on a single-worker-thread runtime"
-        );
-    }
-
-    #[test]
     fn regular_tokio_runtime_deadlocks_tracing_force_flush_when_demand_exceeds_a_larger_pool() {
         assert!(
-            !tracing_force_flush_completes_within(
-                Tokio,
-                4,
-                8,
-                Duration::ZERO,
-                DEADLOCK_PROBE_BOUND
-            ),
+            !tracing_force_flush_completes_within(4, 8),
             "expected the plain opentelemetry_sdk::runtime::Tokio to deadlock force_flush \
              when 8 processors concurrently flush on a 4-worker-thread runtime - if this \
              fails, either the upstream SDK changed, or this test itself is unreliable"
         );
     }
 
-    #[test]
-    fn blocking_safe_tokio_runtime_does_not_deadlock_tracing_force_flush_when_demand_exceeds_a_larger_pool()
-     {
-        assert!(
-            tracing_force_flush_completes_within(
-                BlockingSafeTokioRuntime::new_for_tracing("test"),
-                4,
-                8,
-                Duration::ZERO,
-                FLUSH_COMPLETION_BOUND
-            ),
-            "BlockingSafeTokioRuntime should not deadlock BatchSpanProcessor::force_flush \
-             even when 8 processors concurrently flush on a 4-worker-thread runtime"
-        );
+    #[derive(Debug)]
+    struct ObservedSpanExporter(std::sync::mpsc::Sender<(std::thread::ThreadId, Vec<SpanData>)>);
+
+    impl SpanExporter for ObservedSpanExporter {
+        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+            self.0
+                .send((std::thread::current().id(), batch))
+                .map_err(|error| OTelSdkError::InternalFailure(error.to_string()))
+        }
     }
 
-    /// Negative control for the `regular_tokio_runtime_deadlocks_tracing_*` verdicts: a flush
-    /// that completes must pass the deadlock probe even when its thread starts later than the
-    /// probe budget.
     #[test]
-    fn deadlock_probe_budget_excludes_a_slow_start_for_tracing_force_flush() {
-        assert!(
-            tracing_force_flush_completes_within(
-                BlockingSafeTokioRuntime::new_for_tracing("test"),
-                4,
-                8,
-                DEADLOCK_PROBE_BOUND + Duration::from_millis(100),
-                DEADLOCK_PROBE_BOUND
-            ),
-            "a completing BatchSpanProcessor::force_flush should pass the deadlock probe \
-             despite a startup delay longer than the probe budget"
-        );
+    fn tracing_provider_flush_and_shutdown_complete_from_blocking_context()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use opentelemetry_sdk::trace::BatchConfigBuilder;
+        use opentelemetry_sdk::trace::Sampler;
+        use opentelemetry_sdk::trace::SdkTracerProvider;
+        use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let result = runtime.block_on(async {
+            let worker = tokio::spawn(async { std::thread::current().id() }).await?;
+            let (started, start) = tokio::sync::oneshot::channel();
+            let lifecycle = tokio::task::spawn_blocking(move || {
+                let (observed, exports) = std::sync::mpsc::channel();
+                let processor = BatchSpanProcessor::builder(
+                    ObservedSpanExporter(observed),
+                    BlockingSafeTokioRuntime::new_for_tracing("test"),
+                )
+                .with_batch_config(
+                    BatchConfigBuilder::default()
+                        .with_scheduled_delay(Duration::from_secs(3600))
+                        .with_max_queue_size(4)
+                        .with_max_export_batch_size(2)
+                        .build(),
+                )
+                .build();
+                let provider = SdkTracerProvider::builder()
+                    .with_sampler(Sampler::AlwaysOn)
+                    .with_span_processor(processor)
+                    .build();
+                let tracer = provider.tracer("test");
+
+                tracer.start("pending flush").end();
+                assert!(matches!(
+                    exports.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ));
+                let _ = started.send(());
+                provider.force_flush()?;
+                let (flush_worker, flushed) = exports.try_recv()?;
+
+                tracer.start("pending shutdown").end();
+                assert!(matches!(
+                    exports.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ));
+                provider.shutdown()?;
+                let (shutdown_worker, drained) = exports.try_recv()?;
+
+                assert_eq!(
+                    flush_worker, worker,
+                    "trace export ran outside the async worker"
+                );
+                assert_eq!(shutdown_worker, worker);
+                assert_eq!(
+                    flushed
+                        .iter()
+                        .map(|span| span.name.as_ref())
+                        .collect::<Vec<_>>(),
+                    ["pending flush"]
+                );
+                assert_eq!(
+                    drained
+                        .iter()
+                        .map(|span| span.name.as_ref())
+                        .collect::<Vec<_>>(),
+                    ["pending shutdown"]
+                );
+                assert!(matches!(
+                    provider.shutdown(),
+                    Err(OTelSdkError::AlreadyShutdown)
+                ));
+                assert!(matches!(
+                    exports.recv_timeout(FLUSH_COMPLETION_BOUND),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                ));
+                assert!(matches!(
+                    provider.force_flush(),
+                    Err(OTelSdkError::InternalFailure(_))
+                ));
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            });
+            tokio::time::timeout(FLUSH_STARTUP_BOUND, start).await??;
+            tokio::time::timeout(FLUSH_COMPLETION_BOUND, lifecycle).await??
+        });
+        runtime.shutdown_background();
+        result
     }
 
     // ── BatchSender channel error metrics ────────────────────────────────────
 
+    #[rstest::rstest]
+    #[case("otlp-tracing", &["first"])]
+    #[case("apollo-tracing", &["first", "second"])]
     #[tokio::test]
-    async fn batch_sender_channel_full_emits_metric() {
-        async {
-            let runtime = BlockingSafeTokioRuntime::new_for_tracing("test_processor");
-            let (sender, _receiver) = runtime.batch_message_channel::<&str>(1);
+    async fn batch_sender_channel_full_emits_metric(
+        #[case] name: &'static str,
+        #[case] admitted: &'static [&'static str],
+    ) {
+        async move {
+            let runtime = BlockingSafeTokioRuntime::new_for_tracing(name);
+            let (sender, receiver) = runtime.batch_message_channel(admitted.len());
+            let mut receiver = receiver.into_inner();
 
-            sender.try_send("first").expect("should send first message");
-            let result = sender.try_send("second");
-            assert!(result.is_err());
+            for &message in admitted {
+                assert!(sender.try_send(message).is_ok(), "enqueue {message}");
+            }
+            let result = sender.try_send("discarded");
+            assert!(matches!(result, Err(TrySendError::Other(_))));
+            for &message in admitted {
+                assert_eq!(receiver.try_recv(), Ok(message));
+            }
+            assert_eq!(
+                receiver.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            );
+            assert!(sender.try_send("after drain").is_ok());
+            assert_eq!(receiver.try_recv(), Ok("after drain"));
 
             assert_counter!(
                 "apollo.router.telemetry.batch_processor.errors",
                 1,
-                "name" = "test_processor",
+                "name" = name,
                 "error" = "channel full"
             );
         }
@@ -508,17 +576,17 @@ mod tests {
     #[tokio::test]
     async fn batch_sender_channel_closed_emits_metric() {
         async {
-            let runtime = BlockingSafeTokioRuntime::new_for_tracing("test_processor");
+            let runtime = BlockingSafeTokioRuntime::new_for_tracing("datadog-tracing");
             let (sender, receiver) = runtime.batch_message_channel::<&str>(1);
 
             drop(receiver);
             let result = sender.try_send("message");
-            assert!(result.is_err());
+            assert!(matches!(result, Err(TrySendError::Other(_))));
 
             assert_counter!(
                 "apollo.router.telemetry.batch_processor.errors",
                 1,
-                "name" = "test_processor",
+                "name" = "datadog-tracing",
                 "error" = "channel closed"
             );
         }
@@ -551,9 +619,14 @@ mod tests {
             let runtime = BlockingSafeTokioRuntime::new_for_metrics();
             let (sender, receiver) = runtime.batch_message_channel::<&str>(1);
 
+            assert!(sender.try_send("first").is_ok());
+            assert!(matches!(
+                sender.try_send("discarded"),
+                Err(TrySendError::Other(_))
+            ));
             drop(receiver);
             let result = sender.try_send("message");
-            assert!(result.is_err());
+            assert!(matches!(result, Err(TrySendError::Other(_))));
 
             // No metrics for the nameless metrics-reader variant.
             let metrics = crate::metrics::collect_metrics();

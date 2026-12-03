@@ -258,15 +258,15 @@ impl Activation {
 /// Swaps `tracer_provider` in as the process-wide OpenTelemetry tracer provider and disposes of
 /// the `previous` one.
 ///
-/// `block_in_place` is used so that no task after this point uses the old tracer provider, and
-/// because disposing of it blocks while its span processors flush.
+/// `block_in_place` lets Tokio run the old provider's export loops while shutdown waits for
+/// them to flush.
 ///
 /// The replaced provider is shut down rather than dropped. Dropping only reaches the span
 /// processors if it is the last clone, and under traffic it is not: every span still in flight
 /// holds a strong clone of the provider it started under (`SdkSpan` -> `SdkTracer` ->
 /// `SdkTracerProvider`). Left to drop, the old provider's batch processor would keep running
-/// until the last such span closed, and the blocking flush and export would then run wherever
-/// that happened to be — an async runtime worker, or never, if a span leaks. Spans straddling
+/// until the last such span closed, and the shutdown wait would happen on the thread closing it.
+/// That can occupy an async worker needed by the export loop. Spans straddling
 /// the reload are discarded as a result, which is the cost of the old provider being reliably
 /// done as of this point.
 fn swap_global_tracer_provider(
@@ -281,9 +281,8 @@ fn swap_global_tracer_provider(
 
 /// Safely drops OpenTelemetry providers using blocking tasks (Phase 3 of reload lifecycle).
 ///
-/// OpenTelemetry providers perform blocking I/O during shutdown (flushing buffers, closing connections).
-/// If dropped on an async runtime thread, this can deadlock the runtime. This Drop implementation ensures
-/// all providers are moved to blocking tasks for safe cleanup.
+/// OpenTelemetry provider shutdown waits synchronously for background loops to flush.
+/// Cleanup uses a blocking context so those loops can make progress.
 ///
 /// This runs in two scenarios:
 /// 1. **After commit**: Drops the old providers that were replaced
@@ -293,14 +292,8 @@ impl Drop for Activation {
         let meter_providers = std::mem::take(&mut self.new_meter_providers);
         let tracer_provider = self.new_trace_provider.take();
 
-        // In tests, drop providers synchronously via block_in_place. This avoids a race
-        // condition between spawn_blocking and Runtime::drop: when the tokio test runtime
-        // shuts down, it cancels async tasks (including PeriodicReader background tasks)
-        // and then waits indefinitely for blocking tasks. A race in
-        // futures_channel::mpsc::Receiver::drop can cause the PeriodicReader's shutdown
-        // message to be lost, leaving the blocking task's futures_executor::block_on call
-        // stuck forever. By using block_in_place, we shut down providers while the runtime
-        // is still fully alive, so background tasks process shutdown messages normally.
+        // Complete test cleanup while the runtime can still poll the tracing loop and
+        // drive the metrics reader's timers and I/O.
         #[cfg(test)]
         {
             block_in_place(|| {
