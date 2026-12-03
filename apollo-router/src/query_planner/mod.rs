@@ -163,4 +163,6 @@ pub(crate) mod log {
 }
 
 #[cfg(test)]
+pub(crate) mod batch_test_support;
+#[cfg(test)]
 mod tests;

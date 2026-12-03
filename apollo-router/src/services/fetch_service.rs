@@ -17,8 +17,12 @@ use super::connector_service::ConnectorServices;
 use super::fetch::AddSubgraphNameExt;
 use crate::configuration::HoistOrphanErrors;
 use crate::configuration::subgraph::SubgraphConfiguration;
+use crate::error::FetchError;
 use crate::graphql::Request as GraphQLRequest;
 use crate::http_ext;
+use crate::json_ext::Object;
+use crate::json_ext::Path;
+use crate::json_ext::ValueExt;
 use crate::plugins::connectors::declared_errors::ConnectorDeclaredErrors;
 use crate::plugins::subscription::SubscriptionConfig;
 use crate::plugins::subscription::fetch_service_handle_subscription;
@@ -26,10 +30,14 @@ use crate::query_planner::FETCH_SPAN_NAME;
 use crate::query_planner::SubgraphSchemas;
 use crate::query_planner::build_operation_with_aliasing;
 use crate::query_planner::fetch::FetchNode;
+use crate::query_planner::fetch::expand_flattened_errors;
+use crate::query_planner::fetch::send_to_subgraph;
+use crate::query_planner::fetch::split_response;
 use crate::query_planner::log::SubfetchTrace;
 use crate::services::FetchResponse;
 use crate::services::SubgraphServices;
 use crate::services::fetch::ErrorMapping;
+use crate::services::fetch::FetchWithVariables;
 use crate::services::fetch::Request;
 use crate::spec::Schema;
 
@@ -91,15 +99,8 @@ impl FetchService {
         &mut self,
         request: FetchRequest,
     ) -> <FetchService as tower::Service<Request>>::Future {
-        let FetchRequest {
-            ref context,
-            fetch_node: FetchNode {
-                ref service_name, ..
-            },
-            ..
-        } = request;
-        let service_name = service_name.clone();
-        let fetch_time_offset = context.created_at.elapsed().as_nanos() as i64;
+        let service_name = request.fetches[0].fetch_node.service_name.clone();
+        let fetch_time_offset = request.context.created_at.elapsed().as_nanos() as i64;
         let hoist_orphan_errors = self.hoist_orphan_errors.get(&service_name).enabled;
 
         if let Some(connector) = self
@@ -145,46 +146,61 @@ impl FetchService {
         hoist_orphan_errors: bool,
     ) -> BoxFuture<'static, Result<FetchResponse, BoxError>> {
         let FetchRequest {
-            fetch_node,
+            fetches,
             supergraph_request,
-            variables,
             context,
-            current_dir,
             ..
         } = request;
+        let Ok([fetch]) = <[FetchWithVariables; 1]>::try_from(fetches) else {
+            return Box::pin(std::future::ready(Err(
+                "a connector's fetches are never sent together".into(),
+            )));
+        };
+        let FetchWithVariables {
+            fetch_node,
+            variables,
+            mut paths,
+            ..
+        } = fetch;
+        let current_dir = paths.swap_remove(0);
 
         let paths = variables.inverted_paths.clone();
         let operation = fetch_node.operation.as_parsed().cloned();
         let declared_errors_context = context.clone();
 
         Box::pin(async move {
-            let connector = schema
-                .connectors
-                .as_ref()
-                .and_then(|c| c.by_service_name.get(&fetch_node.service_name))
-                .ok_or("no connector found for service")?;
-
-            let keys = connector.resolvable_key(schema.supergraph_schema())?;
-
-            let (_parts, response) = match connector_services
-                .get(&fetch_node.service_name)
-                .expect("we already checked that the connector exists for this service name; qed")
-                .oneshot(
-                    ConnectRequest::builder()
-                        .service_name(fetch_node.service_name.clone())
-                        .context(context)
-                        .operation(operation?)
-                        .supergraph_request(supergraph_request)
-                        .variables(variables)
-                        .and_keys(keys)
-                        .build(),
-                )
-                .await
-                .map_to_graphql_error(subgraph_name.clone(), &current_dir.to_owned())
-                .with_subgraph_name(subgraph_name.as_str())
-            {
+            // A connector that can't be called is reported like one that failed, at each of the
+            // fetch's paths.
+            let response = async {
+                let connector = schema
+                    .connectors
+                    .as_ref()
+                    .and_then(|c| c.by_service_name.get(&fetch_node.service_name))
+                    .ok_or("no connector found for service")?;
+                let keys = connector.resolvable_key(schema.supergraph_schema())?;
+                connector_services
+                    .get(&fetch_node.service_name)
+                    .expect(
+                        "we already checked that the connector exists for this service name; qed",
+                    )
+                    .oneshot(
+                        ConnectRequest::builder()
+                            .service_name(fetch_node.service_name.clone())
+                            .context(context)
+                            .operation(operation?)
+                            .supergraph_request(supergraph_request)
+                            .variables(variables)
+                            .and_keys(keys)
+                            .build(),
+                    )
+                    .await
+            }
+            .await
+            .map_to_graphql_error(subgraph_name.clone(), &current_dir)
+            .with_subgraph_name(subgraph_name.as_str());
+            let (_parts, response) = match response {
                 Err(e) => {
-                    return Ok((Value::default(), vec![e]));
+                    return Ok((Value::default(), expand_flattened_errors(vec![e], &paths)));
                 }
                 Ok(res) => res.response.into_parts(),
             };
@@ -205,7 +221,7 @@ impl FetchService {
             // `response_at_path` has just given them client-resolvable paths.
             ConnectorDeclaredErrors::take_marked(&declared_errors_context, &mut errors);
 
-            Ok((value, errors))
+            Ok((value, expand_flattened_errors(errors, &paths)))
         })
     }
 
@@ -217,105 +233,165 @@ impl FetchService {
         hoist_orphan_errors: bool,
     ) -> BoxFuture<'static, Result<FetchResponse, BoxError>> {
         let FetchRequest {
-            fetch_node,
+            mut fetches,
             supergraph_request,
-            variables,
-            current_dir,
             context,
             is_deferred,
         } = request;
 
-        let FetchNode {
-            ref service_name,
-            ref operation,
-            ref operation_kind,
-            ref operation_name,
-            ..
-        } = fetch_node;
-
+        let first = &fetches[0].fetch_node;
+        let service_name = first.service_name.clone();
         let uri = schema
             .subgraph_url(service_name.as_ref())
             .unwrap_or_else(|| {
                 panic!("schema uri for subgraph '{service_name}' should already have been checked")
             })
             .clone();
-
-        let alias_query_string; // this exists outside the if block to allow the as_str() to be longer lived
-        let aliased_operation = if let Some(ctx_arg) = &variables.contextual_arguments {
-            // The entities in this fetch have different `@fromContext` values, so the operation
-            // must be rewritten into one aliased `_entities` copy per context. The variables map
-            // only holds the per-context (`_<i>`-suffixed) names at this point, so there is no
-            // operation we could fall back to if the rewrite fails: fail the fetch instead.
-            let Some(subgraph_schema) = subgraph_schemas.get(&service_name.to_string()) else {
-                let reason = format!("no schema found for subgraph '{service_name}'");
-                tracing::error!("cannot build aliased operation: {reason}");
-                return Box::pin(std::future::ready(Err(reason.into())));
-            };
-            match build_operation_with_aliasing(operation, ctx_arg, subgraph_schema.schema()) {
-                Ok(op) => {
-                    alias_query_string = op.serialize().no_indent().to_string();
-                    alias_query_string.as_str()
-                }
-                Err(err) => {
-                    let reason = format!(
-                        "failed to build aliased operation for subgraph '{service_name}': {err:?}"
-                    );
-                    tracing::error!("cannot build aliased operation: {reason}");
-                    return Box::pin(std::future::ready(Err(reason.into())));
-                }
-            }
-        } else {
-            operation.as_serialized()
-        };
-
-        let subfetch_trace = SubfetchTrace::capture(aliased_operation, &variables.variables);
         let service = subgraph_services
-            .get(service_name)
+            .get(&service_name)
             .expect("we already checked that the service exists during planning; qed");
 
         let mut subgraph_request = SubgraphRequest::builder()
-            .supergraph_request(supergraph_request.clone())
+            .supergraph_request(supergraph_request)
             .subgraph_request(
                 http_ext::Request::builder()
                     .method(http::Method::POST)
                     .uri(uri)
-                    .body(
-                        GraphQLRequest::builder()
-                            .query(aliased_operation)
-                            .and_operation_name(operation_name.as_ref().map(|n| n.to_string()))
-                            .variables(variables.variables)
-                            .build(),
-                    )
+                    .body(GraphQLRequest::default())
                     .build()
                     .expect("it won't fail because the url is correct and already checked; qed"),
             )
             .subgraph_name(service_name.to_string())
-            .operation_kind(*operation_kind)
-            .and_executable_document(operation.as_parsed().ok().cloned())
+            .operation_kind(first.operation_kind)
             .context(context)
             .build();
-        subgraph_request.query_hash = fetch_node.schema_aware_hash.clone();
-        subgraph_request.authorization = fetch_node.authorization.clone();
         // Renamed at the boundary: the walker carries `is_deferred` as a property
         // of the fetch; on the subgraph request it's `is_deferred_fetch` to make
         // clear that it describes *this* fetch (not a query-level flag).
         subgraph_request.is_deferred_fetch = is_deferred;
-        subgraph_request.is_aliased_entities_fetch = variables.contextual_arguments.is_some();
+        match fetches.as_mut_slice() {
+            [fetch] if fetch.batch_member.is_none() => {
+                if let Err(reason) =
+                    use_own_operation(&mut subgraph_request, fetch, &subgraph_schemas)
+                {
+                    let error = FetchError::SubrequestHttpError {
+                        status_code: None,
+                        service: service_name.to_string(),
+                        reason,
+                    }
+                    .to_graphql_error(None);
+                    let errors = fetch.failure(&error);
+                    return Box::pin(std::future::ready(Ok((Value::default(), errors))));
+                }
+            }
+            fetches => {
+                let mut variables = Object::new();
+                for fetch in fetches.iter_mut() {
+                    for (name, value) in std::mem::take(&mut fetch.variables.variables) {
+                        let name = fetch
+                            .shared_variable(name.as_str())
+                            .map_or_else(|| name.clone(), |shared| shared.as_ref().into());
+                        variables.insert(name, value);
+                    }
+                }
+                let sent = subgraph_request.send_fetches(
+                    fetches
+                        .iter()
+                        .filter_map(|fetch| fetch.batch_member.clone())
+                        .collect(),
+                    variables,
+                );
+                if let Err(reason) = sent {
+                    let error = FetchError::SubrequestHttpError {
+                        status_code: None,
+                        service: service_name.to_string(),
+                        reason: reason.to_string(),
+                    }
+                    .to_graphql_error(None);
+                    let errors = fetches
+                        .iter()
+                        .flat_map(|fetch| fetch.failure(&error))
+                        .collect();
+                    return Box::pin(std::future::ready(Ok((Value::default(), errors))));
+                }
+            }
+        }
+
+        let body = subgraph_request.subgraph_request.body();
+        let subfetch_trace =
+            SubfetchTrace::capture(body.query.as_deref().unwrap_or_default(), &body.variables);
         Box::pin(async move {
-            Ok(fetch_node
-                .subgraph_fetch(
-                    service,
-                    subgraph_request,
-                    &current_dir,
-                    &schema,
-                    variables.inverted_paths,
-                    variables
-                        .contextual_arguments
-                        .map(|ctx| ctx.inverted_contexts),
-                    subfetch_trace,
-                    hoist_orphan_errors,
-                )
-                .await)
+            let response = match send_to_subgraph(
+                service,
+                subgraph_request,
+                &service_name,
+                &Path::default(),
+                subfetch_trace.as_ref(),
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    let errors = fetches.iter().flat_map(|fetch| fetch.failure(&error));
+                    return Ok((Value::default(), errors.collect()));
+                }
+            };
+            let mut value = Value::default();
+            let mut errors = Vec::new();
+            for (fetch, response) in fetches.iter().zip(split_response(&fetches, response)) {
+                let (fetched, fetch_errors) =
+                    fetch.merge_response(&schema, response, hoist_orphan_errors);
+                value.type_aware_deep_merge(fetched, &schema);
+                errors.extend(fetch_errors);
+            }
+            Ok((value, errors))
         })
     }
+}
+
+/// Makes `subgraph_request` the request for `fetch` alone, in its own operation, or in one
+/// aliased per context when its entities read different context values.
+fn use_own_operation(
+    subgraph_request: &mut SubgraphRequest,
+    fetch: &mut FetchWithVariables,
+    subgraph_schemas: &SubgraphSchemas,
+) -> Result<(), String> {
+    let FetchNode {
+        service_name,
+        operation,
+        operation_name,
+        ..
+    } = &fetch.fetch_node;
+    let query = if let Some(ctx_arg) = &fetch.variables.contextual_arguments {
+        // The entities in this fetch have different `@fromContext` values, so the operation
+        // must be rewritten into one aliased `_entities` copy per context. The variables map
+        // only holds the per-context (`_<i>`-suffixed) names at this point, so there is no
+        // operation we could fall back to if the rewrite fails: fail the fetch instead.
+        let Some(subgraph_schema) = subgraph_schemas.get(&service_name.to_string()) else {
+            let reason = format!("no schema found for subgraph '{service_name}'");
+            tracing::error!("cannot build aliased operation: {reason}");
+            return Err(reason);
+        };
+        match build_operation_with_aliasing(operation, ctx_arg, subgraph_schema.schema()) {
+            Ok(op) => op.serialize().no_indent().to_string(),
+            Err(err) => {
+                let reason = format!(
+                    "failed to build aliased operation for subgraph '{service_name}': {err:?}"
+                );
+                tracing::error!("cannot build aliased operation: {reason}");
+                return Err(reason);
+            }
+        }
+    } else {
+        operation.as_serialized().to_string()
+    };
+    let body = subgraph_request.subgraph_request.body_mut();
+    body.query = Some(query);
+    body.operation_name = operation_name.as_ref().map(|name| name.to_string());
+    body.variables = std::mem::take(&mut fetch.variables.variables);
+    subgraph_request.executable_document = operation.as_parsed().ok().cloned();
+    subgraph_request.query_hash = fetch.fetch_node.schema_aware_hash.clone();
+    subgraph_request.authorization = fetch.fetch_node.authorization.clone();
+    subgraph_request.is_aliased_entities_fetch = fetch.variables.contextual_arguments.is_some();
+    Ok(())
 }

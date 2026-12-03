@@ -608,7 +608,6 @@ pub(crate) struct FlattenNode {
     /// The operation the members share when they go out together, prepared once their
     /// operations are parsed.
     #[serde(skip)]
-    #[allow(dead_code, reason = "sent once flatten members execute")]
     pub(crate) batch_operation: Option<Arc<BatchOperation>>,
 }
 
