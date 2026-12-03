@@ -316,6 +316,7 @@ fn finalize(
         operation_compression: &mut naming.compression,
         operation_counter: naming.counter,
         fetch_id_counter: naming.fetch_id_counter,
+        fetch_id_generator: parameters.fetch_id_generator.clone(),
         // Generated subgraph operations are valid by construction, so
         // production always skips the O(n) re-validation. Debug builds
         // still assert validity in into_document_unchecked /
@@ -337,6 +338,7 @@ fn finalize(
         crate::query_plan::entity_batch::batch_entity_fetches(
             plan,
             parameters.federated_query_graph.subgraph_schemas(),
+            &parameters.fetch_id_generator,
         )?;
     }
     naming.counter = build_ctx.operation_counter;

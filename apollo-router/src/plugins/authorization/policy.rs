@@ -13,15 +13,12 @@ use apollo_compiler::Name;
 use apollo_compiler::Node;
 use apollo_compiler::ast;
 use apollo_compiler::executable;
-use apollo_compiler::name;
 use apollo_compiler::schema;
 use apollo_compiler::schema::Implementers;
-use apollo_federation::link::spec::Identity;
 use tower::BoxError;
 
 use crate::json_ext::Path;
 use crate::json_ext::PathElement;
-use crate::spec::Schema;
 use crate::spec::TYPENAME;
 use crate::spec::query::transform;
 use crate::spec::query::transform::TransformState;
@@ -31,12 +28,9 @@ pub(crate) struct PolicyExtractionVisitor<'a> {
     schema: &'a schema::Schema,
     fragments: HashMap<&'a Name, &'a Node<executable::Fragment>>,
     pub(crate) extracted_policies: HashSet<String>,
-    policy_directive_name: String,
+    policy_directive_name: &'a str,
     entity_query: bool,
 }
-
-pub(crate) const POLICY_DIRECTIVE_NAME: Name = name!("policy");
-pub(crate) const POLICY_SPEC_VERSION_RANGE: &str = ">=0.1.0, <=0.1.0";
 
 impl<'a> PolicyExtractionVisitor<'a> {
     #[allow(dead_code)]
@@ -44,24 +38,20 @@ impl<'a> PolicyExtractionVisitor<'a> {
         schema: &'a schema::Schema,
         executable: &'a executable::ExecutableDocument,
         entity_query: bool,
-    ) -> Option<Self> {
-        Some(Self {
+        policy_directive_name: &'a str,
+    ) -> Self {
+        Self {
             schema,
             entity_query,
             fragments: executable.fragments.iter().collect(),
             extracted_policies: HashSet::new(),
-            policy_directive_name: Schema::directive_name(
-                schema,
-                &Identity::policy_identity(),
-                POLICY_SPEC_VERSION_RANGE,
-                &POLICY_DIRECTIVE_NAME,
-            )?,
-        })
+            policy_directive_name,
+        }
     }
 
     fn get_policies_from_field(&mut self, field: &schema::FieldDefinition) {
         self.extracted_policies.extend(policy_argument(
-            field.directives.get(&self.policy_directive_name),
+            field.directives.get(self.policy_directive_name),
         ));
 
         if let Some(ty) = self.schema.types.get(field.ty.inner_named_type()) {
@@ -71,7 +61,7 @@ impl<'a> PolicyExtractionVisitor<'a> {
 
     fn get_policies_from_type(&mut self, ty: &schema::ExtendedType) {
         self.extracted_policies.extend(policy_argument(
-            ty.directives().get(&self.policy_directive_name),
+            ty.directives().get(self.policy_directive_name),
         ));
     }
 
@@ -127,7 +117,7 @@ impl traverse::Visitor for PolicyExtractionVisitor<'_> {
     fn operation(&mut self, root_type: &str, node: &executable::Operation) -> Result<(), BoxError> {
         if let Some(ty) = self.schema.types.get(root_type) {
             self.extracted_policies.extend(policy_argument(
-                ty.directives().get(&self.policy_directive_name),
+                ty.directives().get(self.policy_directive_name),
             ));
         }
 
@@ -198,7 +188,7 @@ pub(crate) struct PolicyFilteringVisitor<'a> {
     // the point of application
     fragments_unauthorized_paths: HashMap<String, Vec<Path>>,
     current_path: Path,
-    policy_directive_name: String,
+    policy_directive_name: &'a str,
 }
 
 fn policies_sets_argument(
@@ -226,8 +216,9 @@ impl<'a> PolicyFilteringVisitor<'a> {
         implementers_map: &'a apollo_compiler::collections::HashMap<Name, Implementers>,
         successful_policies: HashSet<String>,
         dry_run: bool,
-    ) -> Option<Self> {
-        Some(Self {
+        policy_directive_name: &'a str,
+    ) -> Self {
+        Self {
             schema,
             state: TransformState::new(),
             implementers_map,
@@ -237,17 +228,12 @@ impl<'a> PolicyFilteringVisitor<'a> {
             unauthorized_paths: vec![],
             fragments_unauthorized_paths: HashMap::new(),
             current_path: Path::default(),
-            policy_directive_name: Schema::directive_name(
-                schema,
-                &Identity::policy_identity(),
-                POLICY_SPEC_VERSION_RANGE,
-                &POLICY_DIRECTIVE_NAME,
-            )?,
-        })
+            policy_directive_name,
+        }
     }
 
     fn is_field_authorized(&self, field: &schema::FieldDefinition) -> bool {
-        if let Some(directive) = field.directives.get(&self.policy_directive_name) {
+        if let Some(directive) = field.directives.get(self.policy_directive_name) {
             let mut field_policies_sets = policies_sets_argument(directive);
 
             // The outer array acts like a logical OR: if any of the inner arrays of policies matches, the field
@@ -271,7 +257,7 @@ impl<'a> PolicyFilteringVisitor<'a> {
     }
 
     fn is_type_authorized(&self, ty: &schema::ExtendedType) -> bool {
-        match ty.directives().get(&self.policy_directive_name) {
+        match ty.directives().get(self.policy_directive_name) {
             None => true,
             Some(directive) => {
                 let mut type_policies_sets = policies_sets_argument(directive);
@@ -378,7 +364,7 @@ impl transform::Visitor for PolicyFilteringVisitor<'_> {
         node: &ast::OperationDefinition,
     ) -> Result<Option<ast::OperationDefinition>, BoxError> {
         let is_authorized = if let Some(ty) = self.schema.get_object(root_type) {
-            match ty.directives.get(&self.policy_directive_name) {
+            match ty.directives.get(self.policy_directive_name) {
                 None => true,
                 Some(directive) => {
                     let mut type_policies_sets = policies_sets_argument(directive);
@@ -669,9 +655,13 @@ mod tests {
     "#;
 
     fn extract(schema: &str, query: &str) -> BTreeSet<String> {
+        extract_with_directive(schema, query, "policy")
+    }
+
+    fn extract_with_directive(schema: &str, query: &str, directive_name: &str) -> BTreeSet<String> {
         let schema = Schema::parse_and_validate(schema, "schema.graphql").unwrap();
         let doc = ExecutableDocument::parse(&schema, query, "query.graphql").unwrap();
-        let mut visitor = PolicyExtractionVisitor::new(&schema, &doc, false).unwrap();
+        let mut visitor = PolicyExtractionVisitor::new(&schema, &doc, false, directive_name);
         traverse::document(&mut visitor, &doc, None).unwrap();
 
         visitor.extracted_policies.into_iter().collect()
@@ -698,11 +688,22 @@ mod tests {
 
     #[track_caller]
     fn filter(schema: &str, query: &str, policies: HashSet<String>) -> (ast::Document, Vec<Path>) {
+        filter_with_directive(schema, query, policies, "policy")
+    }
+
+    #[track_caller]
+    fn filter_with_directive(
+        schema: &str,
+        query: &str,
+        policies: HashSet<String>,
+        directive_name: &str,
+    ) -> (ast::Document, Vec<Path>) {
         let schema = Schema::parse_and_validate(schema, "schema.graphql").unwrap();
         let doc = ast::Document::parse(query, "query.graphql").unwrap();
         doc.to_executable_validate(&schema).unwrap();
         let map = schema.implementers_map();
-        let mut visitor = PolicyFilteringVisitor::new(&schema, &map, policies, false).unwrap();
+        let mut visitor =
+            PolicyFilteringVisitor::new(&schema, &map, policies, false, directive_name);
         (
             transform::document(&mut visitor, &doc).unwrap(),
             visitor.unauthorized_paths,
@@ -1650,8 +1651,8 @@ mod tests {
           }
           "#;
 
-        let extracted_policies = extract(RENAMED_SCHEMA, QUERY);
-        let (doc, paths) = filter(RENAMED_SCHEMA, QUERY, HashSet::new());
+        let extracted_policies = extract_with_directive(RENAMED_SCHEMA, QUERY, "policies");
+        let (doc, paths) = filter_with_directive(RENAMED_SCHEMA, QUERY, HashSet::new(), "policies");
 
         insta::assert_snapshot!(TestResult {
             query: QUERY,

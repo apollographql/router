@@ -149,6 +149,18 @@ impl InputContribution {
         }
     }
 
+    /// This input with only `conditions`, for the part of it one parent
+    /// fetch selects. The rewrites stay, so every part can stand alone.
+    pub(crate) fn with_conditions(&self, conditions: Arc<SelectionSet>) -> Self {
+        let mut part = self.clone();
+        match &mut part {
+            Self::Key { conditions: c, .. } | Self::Requires { conditions: c, .. } => {
+                *c = conditions;
+            }
+        }
+        part
+    }
+
     pub(crate) fn rewrite_info(&self) -> Option<&InputRewriteInfo> {
         match self {
             Self::Key { rewrite_info, .. } => Some(rewrite_info),
@@ -828,7 +840,6 @@ impl FetchGraph {
 
     /// Iterator over all inputs arriving at `node` from parent fetch
     /// groups.
-    #[cfg(test)]
     pub(crate) fn incoming_inputs(
         &self,
         node: NodeIndex,
@@ -843,16 +854,20 @@ impl FetchGraph {
         &self.graph[edge]
     }
 
-    /// Whether adding `new_rewrites` to `edge` would rename two different
-    /// aliases to the same original field name.
+    /// The parent fetch of `edge`.
+    pub(crate) fn edge_source(&self, edge: EdgeIndex) -> Option<NodeIndex> {
+        self.graph.edge_endpoints(edge).map(|(source, _)| source)
+    }
+
+    /// Whether adding `new_rewrites` to `node`'s inputs would rename two
+    /// different aliases to the same original field name.
     pub(crate) fn has_conflicting_condition_rewrites(
         &self,
-        edge: EdgeIndex,
+        node: NodeIndex,
         new_rewrites: &[(Name, Name)],
     ) -> bool {
-        let existing = &self.graph[edge].inputs;
         for (alias, original) in new_rewrites {
-            for input in existing {
+            for input in self.incoming_inputs(node) {
                 if input
                     .condition_alias_rewrites()
                     .iter()
@@ -881,6 +896,23 @@ impl FetchGraph {
     pub(crate) fn add_input_to_edge(&mut self, edge: EdgeIndex, input: InputContribution) {
         self.undo_log.push(FetchGraphOp::AppendEdgeInput(edge));
         self.graph[edge].inputs.push(input);
+    }
+
+    /// Add `input`, which `parent` selects for `child`'s representation, to
+    /// the edge between them, adding the edge if there is none. Errors if the
+    /// edge would create a cycle.
+    pub(crate) fn add_input(
+        &mut self,
+        parent: NodeIndex,
+        child: NodeIndex,
+        input: InputContribution,
+    ) -> Result<(), FederationError> {
+        self.add_ordering_dependency(parent, child)?;
+        let edge = self
+            .find_edge(parent, child)
+            .ok_or_else(|| FederationError::internal("input added across a missing edge"))?;
+        self.add_input_to_edge(edge, input);
+        Ok(())
     }
 
     /// Append a selection to a node's SelectionBuilder.
@@ -1292,11 +1324,13 @@ impl FetchGraph {
             // A conflicted builder (None) must stay alone; treating it as an
             // empty signature map would make it vacuously compatible with
             // every bucket.
-            let Some(signatures) = self.graph[n].selection_builder.field_signatures() else {
+            let (Some(signatures), Some(input_conditions)) = (
+                self.graph[n].selection_builder.field_signatures(),
+                self.input_condition_fingerprints(n),
+            ) else {
                 unmergeable.push(vec![n]);
                 continue;
             };
-            let input_conditions = self.input_condition_fingerprints(n);
             let FetchGroupKind::Entity { merge_at } = &self.graph[n].kind else {
                 continue;
             };
@@ -1355,17 +1389,19 @@ impl FetchGraph {
     }
 
     /// Condition selections this node's entity representation receives per
-    /// source type, deduplicated structurally with an `Arc::ptr_eq` fast path.
-    /// Two nodes disagreeing here would union into a per-type representation
-    /// neither branch's runtime objects satisfy.
-    fn input_condition_fingerprints(&self, node: NodeIndex) -> InputConditions<'_> {
+    /// source type, unioned across incoming edges since one input can be split
+    /// between parents, with a zero-copy `Arc::ptr_eq` fast path for the
+    /// common single-input case. Two nodes disagreeing here would union into a
+    /// per-type representation neither branch's runtime objects satisfy. None
+    /// if the selections can't be unioned.
+    fn input_condition_fingerprints(&self, node: NodeIndex) -> Option<InputConditions<'_>> {
         let mut fingerprints = InputConditions::Empty;
-        for edge in self.graph.edges_directed(node, Direction::Incoming) {
-            for input in &edge.weight().inputs {
-                fingerprints.insert(input.source_type_name(), input.conditions());
-            }
+        for input in self.incoming_inputs(node) {
+            fingerprints
+                .insert(input.source_type_name(), input.conditions())
+                .ok()?;
         }
-        fingerprints
+        Some(fingerprints)
     }
 
     /// Merge each exact union group of mutually unreachable `nodes`. Returns
@@ -1577,28 +1613,37 @@ fn conditions_eq(a: &Arc<SelectionSet>, b: &Arc<SelectionSet>) -> bool {
 }
 
 enum ConditionSet<'a> {
-    One(&'a Arc<SelectionSet>),
-    Many(Vec<&'a Arc<SelectionSet>>),
+    Borrowed(&'a Arc<SelectionSet>),
+    Merged(SelectionSet),
 }
 
 impl<'a> ConditionSet<'a> {
     #[inline]
     fn new(cond: &'a Arc<SelectionSet>) -> Self {
-        Self::One(cond)
+        Self::Borrowed(cond)
     }
 
-    fn insert(&mut self, cond: &'a Arc<SelectionSet>) {
+    fn insert(&mut self, cond: &'a Arc<SelectionSet>) -> Result<(), FederationError> {
         match self {
-            Self::One(existing) => {
+            Self::Borrowed(existing) => {
                 if !conditions_eq(existing, cond) {
-                    *self = Self::Many(vec![*existing, cond]);
+                    let mut merged = (***existing).clone();
+                    merged.add_selection_set(cond)?;
+                    *self = Self::Merged(merged);
                 }
             }
-            Self::Many(list) => {
-                if !list.iter().any(|existing| conditions_eq(existing, cond)) {
-                    list.push(cond);
-                }
+            Self::Merged(merged) => {
+                merged.add_selection_set(cond)?;
             }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn as_selection_set(&self) -> &SelectionSet {
+        match self {
+            Self::Borrowed(cond) => cond.as_ref(),
+            Self::Merged(merged) => merged,
         }
     }
 }
@@ -1607,11 +1652,8 @@ impl PartialEq for ConditionSet<'_> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::One(a), Self::One(b)) => conditions_eq(a, b),
-            (Self::Many(a), Self::Many(b)) => {
-                a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| conditions_eq(x, y)))
-            }
-            _ => false,
+            (Self::Borrowed(a), Self::Borrowed(b)) => conditions_eq(a, b),
+            _ => self.as_selection_set() == other.as_selection_set(),
         }
     }
 }
@@ -1634,12 +1676,16 @@ impl<'a> InputConditions<'a> {
         }
     }
 
-    fn insert(&mut self, ty: &'a Name, cond: &'a Arc<SelectionSet>) {
+    fn insert(
+        &mut self,
+        ty: &'a Name,
+        cond: &'a Arc<SelectionSet>,
+    ) -> Result<(), FederationError> {
         match self {
             Self::Empty => *self = Self::One(ty, ConditionSet::new(cond)),
             Self::One(existing_ty, existing_conds) => {
                 if *existing_ty == ty {
-                    existing_conds.insert(cond);
+                    existing_conds.insert(cond)?;
                 } else {
                     let Self::One(prev_ty, prev_conds) = std::mem::replace(self, Self::Empty)
                     else {
@@ -1651,12 +1697,16 @@ impl<'a> InputConditions<'a> {
                     *self = Self::Many(map);
                 }
             }
-            Self::Many(map) => {
-                map.entry(ty)
-                    .and_modify(|set| set.insert(cond))
-                    .or_insert_with(|| ConditionSet::new(cond));
-            }
+            Self::Many(map) => match map.entry(ty) {
+                hashbrown::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().insert(cond)?;
+                }
+                hashbrown::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(ConditionSet::new(cond));
+                }
+            },
         }
+        Ok(())
     }
 
     fn all(&self, mut f: impl FnMut(&'a Name, &ConditionSet<'a>) -> bool) -> bool {
@@ -2354,6 +2404,46 @@ mod tests {
 
         assert_eq!(g.node_count(), 1);
         assert_eq!(g.merge_at(e1), user_path(None).as_slice());
+    }
+
+    fn user_input(selections: &str) -> InputContribution {
+        let schema = apollo_compiler::schema::Schema::parse_and_validate(
+            "type Query { user: User } type User { id: ID upc: ID }",
+            "schema.graphql",
+        )
+        .expect("valid schema");
+        let schema =
+            crate::schema::ValidFederationSchema::new(schema).expect("valid federation schema");
+        let user = CompositeTypeDefinitionPosition::Object(
+            crate::schema::position::ObjectTypeDefinitionPosition {
+                type_name: apollo_compiler::name!("User"),
+            },
+        );
+        let conditions = SelectionSet::parse(schema, user, selections).expect("selections parse");
+        InputContribution::Requires {
+            source_type_name: apollo_compiler::name!("User"),
+            conditions: Arc::new(conditions),
+            condition_alias_rewrites: Vec::new(),
+            needed_under: Default::default(),
+        }
+    }
+
+    #[test]
+    fn merge_sibling_entities_merges_same_input_split_across_edges() {
+        let mut g = FetchGraph::new();
+        let root = g.get_or_create_root_group(&Arc::from("A"), dummy_root_type());
+        let other = g.add_entity_group(&Arc::from("C"), user_path(None));
+        let sg: Arc<str> = Arc::from("B");
+        let e1 = g.add_entity_group(&sg, user_path(None));
+        let e2 = g.add_entity_group(&sg, user_path(None));
+        g.add_dependency(root, other, vec![]);
+        g.add_dependency(root, e1, vec![user_input("id upc")]);
+        g.add_dependency(root, e2, vec![user_input("id")]);
+        g.add_dependency(other, e2, vec![user_input("upc")]);
+
+        g.merge_sibling_entities();
+
+        assert_eq!(g.node_count(), 3);
     }
 
     #[test]

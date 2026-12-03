@@ -7,6 +7,7 @@ use apollo_compiler::ast;
 use apollo_compiler::validation::Valid;
 use apollo_federation::query_plan::requires_selection;
 use apollo_federation::query_plan::serializable_document::SerializableDocument;
+use apollo_federation::schema::AccessControlDirectiveNames;
 use indexmap::IndexSet;
 use serde::Deserialize;
 use serde::Serialize;
@@ -16,6 +17,7 @@ use tracing::Instrument;
 use tracing::instrument;
 
 use super::log::SubfetchTrace;
+use super::plan::NodeId;
 use super::rewrites;
 use super::selection::execute_selection_set;
 use super::subgraph_context::ContextualArguments;
@@ -136,6 +138,10 @@ pub(crate) struct FetchNode {
     // authorization metadata for the subgraph query
     #[serde(default)]
     pub(crate) authorization: Arc<CacheKeyMetadata>,
+
+    /// The id of the node that sends this fetch: its own, or its flatten's.
+    #[serde(default)]
+    pub(crate) node_id: NodeId,
 }
 
 /// Whether a fetch selects from a root operation type or from `_entities`, and what it sends
@@ -711,7 +717,7 @@ impl FetchNode {
         subgraph_schemas: &SubgraphSchemas,
     ) -> Result<(), ValidationErrors> {
         let schema = &subgraph_schemas[self.service_name.as_ref()];
-        self.operation.init_parsed(schema)?;
+        self.operation.init_parsed(schema.schema())?;
         Ok(())
     }
 
@@ -720,7 +726,8 @@ impl FetchNode {
         subgraph_schemas: &HashedSubgraphSchemas,
     ) -> Result<(), ValidationErrors> {
         let subgraph_schema = &subgraph_schemas[self.service_name.as_ref()];
-        self.operation.init_parsed(&subgraph_schema.schema)?;
+        self.operation
+            .init_parsed(subgraph_schema.schema.schema())?;
         self.schema_aware_hash = Arc::new(subgraph_schema.hash.operation_hash(
             self.operation.as_serialized(),
             self.operation_name.as_deref(),
@@ -731,6 +738,7 @@ impl FetchNode {
     pub(crate) fn extract_authorization_metadata(
         &mut self,
         schema: &Valid<apollo_compiler::Schema>,
+        directives: &AccessControlDirectiveNames,
         global_authorisation_cache_key: &CacheKeyMetadata,
     ) {
         let doc = ExecutableDocument::parse(
@@ -745,6 +753,7 @@ impl FetchNode {
             self.operation_name.as_deref(),
             schema,
             self.kind.is_entities(),
+            directives,
         );
 
         // we need to intersect the cache keys because the global key already takes into account
@@ -819,6 +828,7 @@ mod tests {
             output_rewrites: None,
             schema_aware_hash: Default::default(),
             authorization: Default::default(),
+            node_id: Default::default(),
         }
     }
 

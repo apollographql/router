@@ -768,6 +768,7 @@ mod other_validation_errors_tests {
             &[subgraph_a, subgraph_b],
             CompositionOptions {
                 max_validation_subgraph_paths: Some(10),
+                ..Default::default()
             },
         );
         assert_composition_errors(
@@ -848,6 +849,7 @@ mod other_validation_errors_tests {
             &[subgraph_a, subgraph_b],
             CompositionOptions {
                 max_validation_subgraph_paths: Some(20),
+                ..Default::default()
             },
         );
         assert!(

@@ -47,6 +47,7 @@ pub mod supergraph;
 
 pub mod utils;
 
+use apollo_compiler::Name;
 use apollo_compiler::Schema;
 use apollo_compiler::ast::NamedType;
 use apollo_compiler::collections::HashSet;
@@ -82,6 +83,7 @@ use crate::link::spec_definition::SpecDefinitions;
 use crate::link::tag_spec_definition::TAG_VERSIONS;
 use crate::merge::MergeFailure;
 use crate::merge::merge_subgraphs;
+use crate::schema::AccessControlDirectiveNames;
 use crate::schema::ValidFederationSchema;
 use crate::subgraph::ValidSubgraph;
 pub use crate::supergraph::ValidFederationSubgraph;
@@ -226,7 +228,8 @@ pub(crate) fn validate_supergraph(
     ))
 }
 
-#[derive(Debug)]
+/// A validated supergraph. Cloning it is cheap: the schema is shared, not copied.
+#[derive(Clone, Debug)]
 pub struct Supergraph {
     pub schema: ValidFederationSchema,
 }
@@ -304,6 +307,18 @@ impl Supergraph {
 
     pub fn extract_subgraphs(&self) -> Result<ValidFederationSubgraphs, FederationError> {
         supergraph::extract_subgraphs_from_supergraph(&self.schema, None)
+    }
+
+    /// Returns the names this supergraph uses for `@authenticated`, `@requiresScopes` and
+    /// `@policy`.
+    pub fn access_control_directive_names(&self) -> AccessControlDirectiveNames {
+        self.schema.access_control_directive_names()
+    }
+
+    /// Returns the name this supergraph uses for `@join__field`, or `None` when it doesn't link
+    /// the join spec at a version apollo-federation knows.
+    pub fn join_field_directive_name(&self) -> Option<Name> {
+        self.schema.join_field_directive_name()
     }
 }
 

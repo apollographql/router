@@ -10,6 +10,8 @@ use apollo_federation::query_plan::query_planner::QueryPlanIncrementalDeliveryCo
 use apollo_federation::query_plan::query_planner::QueryPlanOptions;
 use apollo_federation::query_plan::query_planner::QueryPlannerConfig;
 
+use crate::query_plan::build_query_plan_support::find_fetch_nodes_for_subgraph;
+
 fn incremental_config() -> QueryPlannerConfig {
     incremental_config_with_fuel(100_000)
 }
@@ -5420,8 +5422,8 @@ fn inc_requires_hopped_and_local_conditions_share_one_input() {
                 __typename
                 id
                 a {
-                  x
                   y
+                  x
                 }
               }
             } =>
@@ -5846,8 +5848,8 @@ fn inc_requires_conditions_merge_in_either_order() {
                 __typename
                 id
                 a {
-                  x
                   y
+                  x
                 }
               }
             } =>
@@ -7099,7 +7101,7 @@ fn inc_requires_alias_keeps_nested_key_fields() {
     // validate_correctness = false: the correctness checker rejects input
     // KeyRenamer rewrites, which this plan uses to rename an aliased
     // @requires condition back to its field name.
-    assert_plan!(
+    let plan = assert_plan!(
         validate_correctness = false,
         &planner,
         "{ t { label note } }",
@@ -7152,8 +7154,8 @@ fn inc_requires_alias_keeps_nested_key_fields() {
                       id
                     }
                     __require_1_owner: owner {
-                      tag
                       id
+                      tag
                     }
                   }
                 } =>
@@ -7191,7 +7193,169 @@ fn inc_requires_alias_keeps_nested_key_fields() {
                       id
                     }
                     __require_0_owner: owner {
+                      id
                       tag
+                    }
+                  }
+                } =>
+                {
+                  ... on T {
+                    label
+                  }
+                }
+              },
+            },
+          },
+        },
+      },
+    }
+    "###
+    );
+    // The rename rides on both parts of each split input but applies once.
+    for fetch in find_fetch_nodes_for_subgraph("S3", &plan) {
+        let selection = fetch.kind.entity_selection().expect("an entity fetch");
+        assert_eq!(selection.input_rewrites.len(), 1);
+    }
+}
+
+/// Like `inc_requires_alias_keeps_nested_key_fields`, but S1 has no `owner`,
+/// so the key's `owner { id }` is routed from S4 when the conditions are
+/// aliased. The aliases must still carry it.
+#[test]
+fn inc_requires_alias_keeps_routed_nested_key_fields() {
+    let planner = planner!(
+        config = incremental_config(),
+        S1: r#"
+          type Query { t: T }
+          type T @key(fields: "id") { id: ID! }
+        "#,
+        S2: r#"
+          type Owner @key(fields: "id") { id: ID! tag(lang: String): String }
+        "#,
+        S3: r#"
+          type T @key(fields: "id owner { id }") {
+            id: ID!
+            owner: Owner
+            label: String @requires(fields: "owner { tag(lang: \"en\") }")
+            note: String @requires(fields: "owner { tag(lang: \"fr\") }")
+          }
+          type Owner @key(fields: "id") { id: ID! tag(lang: String): String @external }
+        "#,
+        S4: r#"
+          type T @key(fields: "id") { id: ID! owner: Owner @shareable }
+          type Owner @key(fields: "id") { id: ID! }
+        "#,
+    );
+    // validate_correctness = false: the correctness checker rejects input
+    // KeyRenamer rewrites, which this plan uses to rename an aliased
+    // @requires condition back to its field name.
+    assert_plan!(
+        validate_correctness = false,
+        &planner,
+        "{ t { label note } }",
+        @r###"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "S1") {
+          {
+            t {
+              __typename
+              id
+            }
+          }
+        },
+        Flatten(path: "t") {
+          Fetch(service: "S4") {
+            {
+              ... on T {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on T {
+                __require_0_owner: owner {
+                  __typename
+                  id
+                }
+                owner {
+                  id
+                }
+                __require_1_owner: owner {
+                  __typename
+                  id
+                }
+              }
+            }
+          },
+        },
+        Parallel {
+          Sequence {
+            Flatten(path: "t.__require_1_owner") {
+              Fetch(service: "S2") {
+                {
+                  ... on Owner {
+                    __typename
+                    id
+                  }
+                } =>
+                {
+                  ... on Owner {
+                    tag(lang: "fr")
+                  }
+                }
+              },
+            },
+            Flatten(path: "t") {
+              Fetch(service: "S3") {
+                {
+                  ... on T {
+                    __typename
+                    id
+                    __require_1_owner: owner {
+                      id
+                      tag
+                    }
+                    owner {
+                      id
+                    }
+                  }
+                } =>
+                {
+                  ... on T {
+                    note
+                  }
+                }
+              },
+            },
+          },
+          Sequence {
+            Flatten(path: "t.__require_0_owner") {
+              Fetch(service: "S2") {
+                {
+                  ... on Owner {
+                    __typename
+                    id
+                  }
+                } =>
+                {
+                  ... on Owner {
+                    tag(lang: "en")
+                  }
+                }
+              },
+            },
+            Flatten(path: "t") {
+              Fetch(service: "S3") {
+                {
+                  ... on T {
+                    __typename
+                    id
+                    __require_0_owner: owner {
+                      id
+                      tag
+                    }
+                    owner {
                       id
                     }
                   }
