@@ -1011,7 +1011,7 @@ jobs:
             - setup_remote_docker:
                 # CircleCI Image Policy
                 #   https://circleci.com/docs/remote-docker-images-support-policy/
-                version: 20.10.24
+                version: default
                 docker_layer_caching: true
             - attach_workspace:
                 at: artifacts

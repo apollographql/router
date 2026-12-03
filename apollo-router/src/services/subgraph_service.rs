@@ -70,6 +70,8 @@ use crate::plugins::telemetry::config_new::subgraph::events::SubgraphEventRespon
 use crate::plugins::telemetry::config_new::subgraph::selectors::SubgraphRequestBodySize;
 use crate::plugins::telemetry::config_new::subgraph::selectors::SubgraphResponseBodySize;
 use crate::plugins::telemetry::consts::SUBGRAPH_REQUEST_SPAN_NAME;
+use crate::plugins::traffic_shaping::APOLLO_TRAFFIC_SHAPING;
+use crate::plugins::traffic_shaping::TrafficShaping;
 use crate::services::SubgraphRequest;
 use crate::services::SubgraphResponse;
 use crate::services::http::service::WireByteCount;
@@ -1162,11 +1164,22 @@ impl SubgraphServiceFactory {
         notify: Notify<String, graphql::Response>,
         subscription_config: Option<Arc<SubscriptionConfig>>,
     ) -> Self {
+        let traffic_shaping = plugins
+            .iter()
+            .find(|(name, _)| name.as_str() == APOLLO_TRAFFIC_SHAPING)
+            .and_then(|(_, plugin)| plugin.as_any().downcast_ref::<TrafficShaping>());
         let mut map = HashMap::with_capacity(services.len());
         for (name, maker) in services.into_iter() {
             // We have to do a little dance here to insert the subscription layer at the right
             // place: *after* all user plugins, but *before* the subgraph service proper.
             let inner_service = ServiceBuilder::new()
+                // Extensibility layers like Rhai, coprocessors, and user plugins can add headers
+                // that make subgraph requests unsafe to combine, such as auth headers.
+                // Deduplication only runs after they have completed, so its key covers what the
+                // subgraph receives.
+                .option_layer(
+                    traffic_shaping.and_then(|shaping| shaping.subgraph_deduplication_layer(&name)),
+                )
                 .layer(SubscriptionSubgraphLayer::new(
                     notify.clone(),
                     subscription_config.clone(),
