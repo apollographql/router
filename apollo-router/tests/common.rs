@@ -2414,7 +2414,7 @@ impl Drop for IntegrationTest {
 fn config_declares_registry_graph(path: &Path) -> bool {
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|text| serde_yaml::from_str::<serde_yaml::Value>(&text).ok())
+        .and_then(|text| yaml_serde::from_str::<serde_json::Value>(&text).ok())
         .and_then(|document| {
             document
                 .get("registry")?

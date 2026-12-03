@@ -423,7 +423,7 @@ fn read_apollo_key_file(
 fn config_declares_registry_graph(path: &Path) -> bool {
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|text| serde_yaml::from_str::<serde_yaml::Value>(&text).ok())
+        .and_then(|text| yaml_serde::from_str::<serde_json::Value>(&text).ok())
         .and_then(|document| {
             document
                 .get("registry")?
@@ -942,11 +942,11 @@ mod tests {
         assert!(!super::config_declares_registry_graph(&path));
 
         // The shape the integration harness writes: a serde_json document re-serialized as YAML.
-        let document: serde_json::Value = serde_yaml::from_str(
+        let document: serde_json::Value = yaml_serde::from_str(
             "registry:\n  host: \"127.0.0.1:1\"\n  artifacts:\n    graph:\n      reference: \"test-repo:latest\"\n",
         )
         .unwrap();
-        std::fs::write(&path, serde_yaml::to_string(&document).unwrap()).unwrap();
+        std::fs::write(&path, yaml_serde::to_string(&document).unwrap()).unwrap();
         assert!(super::config_declares_registry_graph(&path));
     }
 
