@@ -1,7 +1,9 @@
 //! Mutable BULB search state: the pending-selection stack, the fetch graph
 //! under construction, and O(1) checkpoint/rollback over both.
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use apollo_compiler::Name;
@@ -39,7 +41,7 @@ pub(crate) struct ConditionScope {
     /// chains: mutually recursive @requires would otherwise spiral forever.
     pub(crate) depth: usize,
     /// This condition and the conditions it is nested in, innermost first.
-    ancestry: Arc<ConditionSite>,
+    ancestry: Rc<ConditionSite>,
 }
 
 /// A condition selection and the query graph node it resolves at, linked to
@@ -48,7 +50,7 @@ pub(crate) struct ConditionScope {
 struct ConditionSite {
     query_graph_node: NodeIndex,
     selection: Selection,
-    parent: Option<Arc<ConditionSite>>,
+    parent: Option<Rc<ConditionSite>>,
 }
 
 /// Anchor information for @fromContext across entity boundaries.
@@ -118,9 +120,9 @@ pub(crate) struct PendingSelection {
     /// Lazily computed routing options for this exact pending (see
     /// `cached_routing_options`). Options are a pure function of the pending
     /// and the immutable query graph, and pendings are only queried once
-    /// frozen behind an `Arc`, so first-query-wins memoization is sound.
+    /// frozen behind an `Rc`, so first-query-wins memoization is sound.
     /// Reset by `fork` since forks change the selection or position.
-    pub(crate) routing_options_memo: std::sync::OnceLock<Arc<Vec<RoutingChoice>>>,
+    pub(crate) routing_options_memo: OnceCell<Arc<Vec<RoutingChoice>>>,
 }
 
 /// Type-narrowing state a pending selection carries down the operation,
@@ -154,13 +156,23 @@ impl PendingSelection {
     pub(super) fn fork(&self, selection: Selection) -> Self {
         Self {
             selection,
-            routing_options_memo: std::sync::OnceLock::new(),
+            query_graph_node: self.query_graph_node,
+            fetch_node: self.fetch_node,
+            op_path: self.op_path.clone(),
+            path_in_fetch: self.path_in_fetch.clone(),
+            condition: self.condition.clone(),
+            provides_anchor: self.provides_anchor,
+            narrowing: self.narrowing.clone(),
+            defer_ref: self.defer_ref.clone(),
+            parent_types: self.parent_types.clone(),
+            context_anchor: self.context_anchor.clone(),
+            best_effort: self.best_effort,
             // The restriction belongs to one fork remainder only; a fork is
             // a different selection (a child, a condition, a restructured
             // shape) that may legitimately need another subgraph.
             // `commit_fork` sets it explicitly on the remainders it pushes.
             restrict_to: None,
-            ..self.clone()
+            routing_options_memo: OnceCell::new(),
         }
     }
 
@@ -185,7 +197,7 @@ impl PendingSelection {
             context_anchor: ContextAnchor::default(),
             best_effort: false,
             restrict_to: None,
-            routing_options_memo: std::sync::OnceLock::new(),
+            routing_options_memo: OnceCell::new(),
         }
     }
 
@@ -256,7 +268,7 @@ impl PendingSelection {
         dependent: NodeIndex,
         input: Option<Arc<InputContribution>>,
     ) -> Self {
-        let ancestry = Arc::new(ConditionSite {
+        let ancestry = Rc::new(ConditionSite {
             query_graph_node: self.query_graph_node,
             selection: self.selection.clone(),
             parent: self.condition.as_ref().map(|c| c.ancestry.clone()),
@@ -305,9 +317,9 @@ impl PendingSelection {
 enum PendingOp {
     /// An entry was pushed. Undo: pop and drop it.
     Pushed,
-    /// An entry was popped. Undo: push it back. Holding the `Arc` keeps
+    /// An entry was popped. Undo: push it back. Holding the `Rc` keeps
     /// this O(1) (no deep clone of the selection).
-    Popped(Arc<PendingSelection>),
+    Popped(Rc<PendingSelection>),
     /// A mid-stack entry was lifted to the top (most-constrained-first
     /// ordering). Undo: pop the top and reinsert at its original index.
     Lifted(usize),
@@ -324,7 +336,7 @@ pub(crate) struct PlanState {
     pub(crate) graph: FetchGraph,
     /// Fields/fragments not yet routed to a subgraph. Mutate only through
     /// `push_pending` / `pop_pending` so the undo log stays consistent.
-    pub(crate) pending: Vec<Arc<PendingSelection>>,
+    pub(crate) pending: Vec<Rc<PendingSelection>>,
     /// Undo log for `pending`. Checkpoints record its length; rollback
     /// replays entries in reverse.
     pending_undo: Vec<PendingOp>,
@@ -383,7 +395,7 @@ impl PlanState {
     pub(crate) fn with_graph(graph: FetchGraph, pending: Vec<PendingSelection>) -> Self {
         Self {
             graph,
-            pending: pending.into_iter().map(Arc::new).collect(),
+            pending: pending.into_iter().map(Rc::new).collect(),
             pending_undo: Vec::new(),
             dropped_fields: 0,
             type_explosions: 0,
@@ -409,7 +421,7 @@ impl PlanState {
     /// Push a selection onto the pending stack, logging the mutation.
     pub(super) fn push_pending(&mut self, selection: PendingSelection) {
         self.effort += 1;
-        self.pending.push(Arc::new(selection));
+        self.pending.push(Rc::new(selection));
         self.pending_undo.push(PendingOp::Pushed);
     }
 
@@ -423,8 +435,8 @@ impl PlanState {
     }
 
     /// Pop the top pending selection, logging the mutation. The returned
-    /// `Arc` is shared with the undo log entry, so undo is O(1).
-    pub(super) fn pop_pending(&mut self) -> Option<Arc<PendingSelection>> {
+    /// `Rc` is shared with the undo log entry, so undo is O(1).
+    pub(super) fn pop_pending(&mut self) -> Option<Rc<PendingSelection>> {
         let popped = self.pending.pop()?;
         self.pending_undo.push(PendingOp::Popped(popped.clone()));
         Some(popped)

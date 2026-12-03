@@ -26,6 +26,7 @@ mod test_support;
 mod type_conditions;
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use apollo_compiler::Name;
@@ -540,7 +541,7 @@ impl FieldRoutingSearchSpace {
     /// across rollbacks, like `effort`): the greedy pass has no effort
     /// budget, so a genuinely unplannable operation must not retry forever.
     fn backtrack_forced(&self, state: &mut PlanState, trail: &mut ForcedTrail) -> bool {
-        let mut parked: Option<(Arc<PendingSelection>, RoutingChoice)> = None;
+        let mut parked: Option<(Rc<PendingSelection>, RoutingChoice)> = None;
         loop {
             while trail
                 .frames
@@ -623,7 +624,7 @@ const FORCED_BACKTRACK_CAP: u64 = 256;
 /// One multi-option forced commit on the fast-forward path, kept so a later
 /// drop can rewind to it and try the next-ranked option.
 struct ForcedFrame {
-    pending: Arc<PendingSelection>,
+    pending: Rc<PendingSelection>,
     options: Arc<Vec<RoutingChoice>>,
     /// Next untried option index; `options[0]` was the greedy choice.
     next_option: usize,
@@ -668,7 +669,7 @@ impl FieldRoutingSearchSpace {
         &self,
         candidate: &mut PlanState,
         check_for_cancellation: &dyn Fn() -> Result<(), SingleFederationError>,
-    ) -> Result<AdvanceResult<Arc<PendingSelection>>, SingleFederationError> {
+    ) -> Result<AdvanceResult<Rc<PendingSelection>>, SingleFederationError> {
         match self.fast_forward(candidate, check_for_cancellation) {
             Ok(()) => {}
             Err(FederationError::SingleFederationError(
@@ -692,21 +693,21 @@ impl FieldRoutingSearchSpace {
 
 impl BulbSearchSpace for FieldRoutingSearchSpace {
     type Candidate = PlanState;
-    /// `Arc` so advance() hands out the stack top in O(1).
-    type Decision = Arc<PendingSelection>;
+    /// `Rc` so advance() hands out the stack top in O(1).
+    type Decision = Rc<PendingSelection>;
     type Choice = RoutingChoice;
     type Checkpoint = PlanCheckpoint;
 
     /// Advance past all single-option fields (fast-forward) in place.
     /// Returns the first multi-option decision point, or Complete.
-    fn advance(&self, candidate: &mut PlanState) -> AdvanceResult<Arc<PendingSelection>> {
+    fn advance(&self, candidate: &mut PlanState) -> AdvanceResult<Rc<PendingSelection>> {
         // BULB checks for cancellation between expansions, not within one.
         self.advance_checked(candidate, &|| Ok(()))
             .unwrap_or(AdvanceResult::Complete)
     }
 
     /// Enumerate routing options for a decision.
-    fn options(&self, decision: &Arc<PendingSelection>) -> Vec<RoutingChoice> {
+    fn options(&self, decision: &Rc<PendingSelection>) -> Vec<RoutingChoice> {
         self.cached_routing_options(decision)
             .map(|options| options.as_ref().clone())
             .unwrap_or_default()
@@ -717,7 +718,7 @@ impl BulbSearchSpace for FieldRoutingSearchSpace {
     fn apply(
         &self,
         candidate: &mut PlanState,
-        decision: &Arc<PendingSelection>,
+        decision: &Rc<PendingSelection>,
         choice: &RoutingChoice,
     ) {
         // A choice is a unit of effort even when the commit pushes no
@@ -734,7 +735,7 @@ impl BulbSearchSpace for FieldRoutingSearchSpace {
             return;
         };
         debug_assert!(
-            Arc::ptr_eq(&pending, decision),
+            Rc::ptr_eq(&pending, decision),
             "apply must pop the decision that advance returned",
         );
 
