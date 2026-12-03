@@ -630,8 +630,23 @@ mod tests {
                     import: ["@connect", "@source"]
                 )
                 @source(name: "mcp", http: { baseURL: "http://localhost:4001" })
+                @source(
+                    name: "rest"
+                    http: { baseURL: "http://localhost:4001" }
+                    isSuccess: "$($.error ?? null)->eq(null)"
+                    errors: { message: "$.error.message", extensions: "code: $.error.kind" }
+                )
 
                 type Query {
+                    status(id: ID!): Status
+                    @connect(
+                        source: "rest"
+                        http: { GET: "/status/{$args.id}", stream: "array" }
+                        selection: "$->last { id }"
+                        isSuccess: "$($->last.error ?? null)->eq(null)"
+                        errors: { message: "$->last.error.message", extensions: "$->last { code: error.kind }" }
+                    )
+
                     weather(city: String!): Weather
                     @connect(
                         source: "mcp"
@@ -661,6 +676,10 @@ mod tests {
 
                     featuredStore: Store
                     @connect(source: "mcp", http: { GET: "/featured-store", stream: "array" }, selection: "$->last { id }")
+                }
+
+                type Status {
+                    id: ID
                 }
 
                 type Weather {
