@@ -507,81 +507,82 @@ impl FetchNode {
         hoist_orphan_errors: bool,
     ) -> (Value, Vec<Error>) {
         if self.kind.is_entities() {
-            let entities_path = Path(vec![json_ext::PathElement::Key(
-                "_entities".to_string(),
-                None,
-            )]);
-
-            // when hoist_orphan_errors is enabled, the fallback_dir is the immediate parent of
-            // the current_dir when the current_dir is wildcarded (ie, @, which is PathElement::Flatten)
-            //
-            // this prevents error multiplication across array elements
-            let error_dir = if hoist_orphan_errors {
-                let pos = current_dir
-                    .0
-                    .iter()
-                    .position(|e| matches!(e, json_ext::PathElement::Flatten(_)));
-                match pos {
-                    Some(i) => Path(current_dir.0[..i].to_vec()),
-                    None => current_dir.clone(),
-                }
-            } else {
-                current_dir.clone()
-            };
-
-            // Pre-build a mapping from context index to its supergraph path so that
-            // aliased error remapping is O(1) per error instead of a linear scan
-            // through inverted_contexts. Each context index maps to exactly one path.
-            let context_to_path: Option<HashMap<usize, Path>> =
-                inverted_contexts.as_ref().map(|inv_contexts| {
-                    let mut map = HashMap::new();
-                    for (paths, contexts) in inverted_paths.iter().zip(inv_contexts.iter()) {
-                        for (path, &ctx_idx) in paths.iter().zip(contexts.iter()) {
-                            map.insert(ctx_idx, path.clone());
-                        }
+            let mut errors: Vec<Error> = Vec::new();
+            if !response.errors.is_empty() {
+                // when hoist_orphan_errors is enabled, the fallback_dir is the immediate parent of
+                // the current_dir when the current_dir is wildcarded (ie, @, which is PathElement::Flatten)
+                //
+                // this prevents error multiplication across array elements
+                let error_dir = if hoist_orphan_errors {
+                    let pos = current_dir
+                        .0
+                        .iter()
+                        .position(|e| matches!(e, json_ext::PathElement::Flatten(_)));
+                    match pos {
+                        Some(i) => Path(current_dir.0[..i].to_vec()),
+                        None => current_dir.clone(),
                     }
-                    map
-                });
+                } else {
+                    current_dir.clone()
+                };
 
-            let mut errors: Vec<Error> = vec![];
-            for mut error in response.errors {
-                // the locations correspond to the subgraph query and cannot be linked to locations
-                // in the client query, so we remove them
-                error.locations = Vec::new();
+                // Pre-build a mapping from context index to its supergraph path so that
+                // aliased error remapping is O(1) per error instead of a linear scan
+                // through inverted_contexts. Each context index maps to exactly one path.
+                let context_to_path: Option<HashMap<usize, Path>> =
+                    inverted_contexts.as_ref().map(|inv_contexts| {
+                        let mut map = HashMap::new();
+                        for (paths, contexts) in inverted_paths.iter().zip(inv_contexts.iter()) {
+                            for (path, &ctx_idx) in paths.iter().zip(contexts.iter()) {
+                                map.insert(ctx_idx, path.clone());
+                            }
+                        }
+                        map
+                    });
 
-                // errors with path should be updated to the path of the entity they target
-                if let Some(ref path) = error.path {
-                    if path.starts_with(&entities_path) {
-                        // the error's path has the format '/_entities/1/other' so we ignore the
-                        // first element and then get the index
-                        match path.0.get(1) {
-                            Some(json_ext::PathElement::Index(i)) => {
-                                for values_path in
-                                    inverted_paths.get(*i).iter().flat_map(|v| v.iter())
-                                {
-                                    errors.push(remap_entity_error(&error, values_path, path))
+                errors.reserve(response.errors.len());
+                for mut error in response.errors {
+                    // the locations correspond to the subgraph query and cannot be linked to locations
+                    // in the client query, so we remove them
+                    error.locations = Vec::new();
+
+                    // errors with path should be updated to the path of the entity they target
+                    if let Some(ref path) = error.path {
+                        if matches!(
+                            path.0.first(),
+                            Some(json_ext::PathElement::Key(k, None)) if k == "_entities"
+                        ) {
+                            // the error's path has the format '/_entities/1/other' so we ignore the
+                            // first element and then get the index
+                            match path.0.get(1) {
+                                Some(json_ext::PathElement::Index(i)) => {
+                                    for values_path in
+                                        inverted_paths.get(*i).iter().flat_map(|v| v.iter())
+                                    {
+                                        errors.push(remap_entity_error(&error, values_path, path))
+                                    }
+                                }
+                                _ => {
+                                    error.path = Some(error_dir.clone());
+                                    errors.push(error)
                                 }
                             }
-                            _ => {
-                                error.path = Some(error_dir.clone());
-                                errors.push(error)
+                        } else {
+                            match aliased_error_handling(path, context_to_path.as_ref()) {
+                                AliasedErrorHandling::Remap(values_path) => {
+                                    errors.push(remap_entity_error(&error, &values_path, path))
+                                }
+                                AliasedErrorHandling::Ignore => {}
+                                AliasedErrorHandling::Fallback => {
+                                    error.path = Some(error_dir.clone());
+                                    errors.push(error);
+                                }
                             }
                         }
                     } else {
-                        match aliased_error_handling(path, context_to_path.as_ref()) {
-                            AliasedErrorHandling::Remap(values_path) => {
-                                errors.push(remap_entity_error(&error, &values_path, path))
-                            }
-                            AliasedErrorHandling::Ignore => {}
-                            AliasedErrorHandling::Fallback => {
-                                error.path = Some(error_dir.clone());
-                                errors.push(error);
-                            }
-                        }
+                        error.path = Some(error_dir.clone());
+                        errors.push(error);
                     }
-                } else {
-                    error.path = Some(error_dir.clone());
-                    errors.push(error);
                 }
             }
 
