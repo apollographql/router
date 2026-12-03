@@ -718,17 +718,7 @@ fn stream_license_from_oci(
                 return;
             }
         };
-        let auth = build_auth(&graph_reference, oci_config.apollo_key.as_deref());
         let protocol = oci_config.client_protocol();
-        let mut client = Client::new(ClientConfig {
-            protocol: oci_config.client_protocol(),
-            ..Default::default()
-        });
-        tracing::debug!(
-            "prepared to fetch license from oci over {:?}, auth anonymous? {:?}",
-            protocol,
-            auth == RegistryAuth::Anonymous
-        );
 
         #[derive(PartialEq, Eq, Debug)]
         enum GraphManifestState {
@@ -739,6 +729,21 @@ fn stream_license_from_oci(
         let mut graph_manifest_state = GraphManifestState::Unread;
 
         loop {
+            // Registry credentials can expire between polls (a mirror's docker credential
+            // helper hands out short-lived tokens), and the client caches the first
+            // credential it exchanged per registry, so both are rebuilt every poll, as the
+            // schema fetch does on every call.
+            let auth = build_auth(&graph_reference, oci_config.apollo_key.as_deref());
+            let mut client = Client::new(ClientConfig {
+                protocol: oci_config.client_protocol(),
+                ..Default::default()
+            });
+            tracing::debug!(
+                "fetching license from oci over {:?}, auth anonymous? {:?}",
+                protocol,
+                auth == RegistryAuth::Anonymous
+            );
+
             match graph_manifest_state {
                 // Step 1: Fetch the graph manifest to get the entitlement id
                 // This value will not change once discovered
