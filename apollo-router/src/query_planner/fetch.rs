@@ -224,13 +224,6 @@ impl Variables {
                     .variable_value(name, &body.variables)
                     .and_then(Value::as_bool)
             };
-            let mut variables = Object::with_capacity(1 + variable_usages.len());
-
-            variables.extend(variable_usages.iter().filter_map(|key| {
-                body.variables
-                    .get_key_value(key.as_ref())
-                    .map(|(variable_key, value)| (variable_key.clone(), value.clone()))
-            }));
 
             let mut inverted_paths: Vec<Vec<Path>> = Vec::new();
             let mut inverted_contexts: Vec<Vec<usize>> = Vec::new();
@@ -244,27 +237,27 @@ impl Variables {
                     // a `null` or type-mismatched entity is never sent to the subgraph, so it
                     // must not claim an aliased `_entities_<i>` copy (and its
                     // `$representations_<i>` variable) in the operation either.
-                    let context_index = match subgraph_context.as_mut() {
-                        Some(context) => context.execute_on_path(path),
-                        None => 0,
-                    };
+                    let context_index = subgraph_context
+                        .as_mut()
+                        .map(|context| context.execute_on_path(path));
 
                     rewrites::apply_rewrites(schema, &mut value, input_rewrites);
-                    match values.get_index_of(&value) {
-                        Some(index) => {
-                            // Identical representation values are collapsed. Only add the path & context.
-                            inverted_paths[index].push(path.clone());
+                    let (index, inserted) = values.insert_full(value);
+                    if inserted {
+                        inverted_paths.push(vec![path.clone()]);
+                        if let Some(context_index) = context_index {
+                            inverted_contexts.push(vec![context_index]);
+                            debug_assert!(inverted_contexts.len() == values.len());
+                        }
+                        debug_assert!(inverted_paths.len() == values.len());
+                    } else {
+                        // Identical representation values are collapsed. Only add the path & context.
+                        inverted_paths[index].push(path.clone());
+                        if let Some(context_index) = context_index {
                             inverted_contexts[index].push(context_index);
                             debug_assert!(
                                 inverted_paths[index].len() == inverted_contexts[index].len()
                             );
-                        }
-                        None => {
-                            inverted_paths.push(vec![path.clone()]);
-                            inverted_contexts.push(vec![context_index]);
-                            values.insert(value);
-                            debug_assert!(inverted_paths.len() == values.len());
-                            debug_assert!(inverted_contexts.len() == values.len());
                         }
                     }
                 }
@@ -273,6 +266,13 @@ impl Variables {
             if values.is_empty() {
                 return None;
             }
+
+            let mut variables = Object::with_capacity(1 + variable_usages.len());
+            variables.extend(variable_usages.iter().filter_map(|key| {
+                body.variables
+                    .get_key_value(key.as_ref())
+                    .map(|(variable_key, value)| (variable_key.clone(), value.clone()))
+            }));
 
             let representations: Vec<Value> = Vec::from_iter(values);
             let contextual_arguments = match subgraph_context.as_mut() {

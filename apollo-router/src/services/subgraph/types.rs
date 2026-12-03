@@ -11,6 +11,7 @@ use http::StatusCode;
 use http::Version;
 use itertools::Itertools;
 use multimap::MultiMap;
+use rand::Rng as _;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json_bytes::ByteString;
@@ -234,8 +235,11 @@ impl Clone for Request {
 
 impl SubgraphRequestId {
     pub fn new() -> Self {
+        let mut bytes = [0u8; 16];
+        rand::rng().fill_bytes(&mut bytes);
         SubgraphRequestId(
-            uuid::Uuid::new_v4()
+            uuid::Builder::from_random_bytes(bytes)
+                .into_uuid()
                 .as_hyphenated()
                 .encode_lower(&mut uuid::Uuid::encode_buffer())
                 .to_string(),
@@ -975,5 +979,42 @@ mod tests {
             req_b.to_sha256(&ignored_headers, false),
             "two requests with the same headers in different insertion orders must hash identically"
         );
+    }
+
+    #[test]
+    fn test_subgraph_request_id_format_and_uniqueness() {
+        let mut ids = HashSet::new();
+        for _ in 0..256 {
+            let id = SubgraphRequestId::new();
+            assert_eq!(id.len(), 36);
+            let parsed =
+                uuid::Uuid::parse_str(&id).expect("SubgraphRequestId must be a valid UUID");
+            assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
+            assert_eq!(parsed.get_variant(), uuid::Variant::RFC4122);
+            assert_eq!(id.0, parsed.as_hyphenated().to_string());
+            assert!(ids.insert(id), "SubgraphRequestId values must be unique");
+        }
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    (0..64)
+                        .map(|_| SubgraphRequestId::new())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for handle in handles {
+            for id in handle.join().unwrap() {
+                let parsed =
+                    uuid::Uuid::parse_str(&id).expect("SubgraphRequestId must be a valid UUID");
+                assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
+                assert_eq!(parsed.get_variant(), uuid::Variant::RFC4122);
+                assert!(
+                    ids.insert(id),
+                    "SubgraphRequestId values must be unique across threads"
+                );
+            }
+        }
     }
 }
