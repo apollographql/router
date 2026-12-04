@@ -233,6 +233,7 @@ impl EnabledFeatures {
 #[async_trait::async_trait]
 impl PluginPrivate for Telemetry {
     type Config = config::Conf;
+    type State = ();
 
     async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
         // Log whether we received previous configuration for testing

@@ -330,6 +330,7 @@ pub(crate) struct TrafficShaping {
 #[async_trait::async_trait]
 impl PluginPrivate for TrafficShaping {
     type Config = Config;
+    type State = ();
 
     async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
         Ok(Self {
@@ -887,9 +888,11 @@ mod test {
                     ),
                 ]),
                 None,
+                None,
             )
             .await
-            .expect("create plugins should work"),
+            .expect("create plugins should work")
+            .0,
         );
 
         for (_, plugin) in plugins.iter() {

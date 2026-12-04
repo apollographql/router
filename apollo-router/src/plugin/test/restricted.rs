@@ -23,6 +23,7 @@ register_private_plugin!("experimental", "restricted", Restricted);
 #[async_trait]
 impl PluginPrivate for Restricted {
     type Config = Config;
+    type State = ();
 
     fn licensed_features(
         config: &Self::Config,

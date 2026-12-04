@@ -20,6 +20,7 @@ pub mod serde;
 pub mod test;
 
 use std::any::TypeId;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::task::Context;
@@ -74,6 +75,15 @@ type InstanceFactory =
 type SchemaFactory = fn(&mut SchemaGenerator) -> schemars::Schema;
 
 type LicensedFeaturesFactory = fn(&PluginConfig, &Supergraph) -> Vec<LicensedSetting>;
+
+type StateFactory = fn(Option<&PluginState>) -> PluginState;
+
+/// A plugin's [`PluginPrivate::State`], with its type erased so plugins of different types
+/// can be kept together.
+pub(crate) type PluginState = Arc<dyn std::any::Any + Send + Sync>;
+
+/// Each built plugin's state, by plugin name.
+pub(crate) type PluginStates = HashMap<String, PluginState>;
 
 /// A plugin's config, deserialized when the router configuration is parsed. It validates
 /// itself, so the configuration can run every plugin's rules without knowing their types.
@@ -148,6 +158,12 @@ pub struct PluginInit<T> {
 
     /// The full router yaml before it was parsed and env variables expanded
     pub(crate) raw_yaml: Option<Arc<str>>,
+
+    /// This plugin's state; read it with [`state`](Self::state).
+    pub(crate) state: Option<PluginState>,
+
+    /// Built with [`fake_builder`](Self::fake_builder), outside any pipeline.
+    fake: bool,
 }
 
 impl<T> PluginInit<T>
@@ -194,6 +210,8 @@ where
             notify,
             full_config,
             raw_yaml: original_config_yaml,
+            state: None,
+            fake: false,
         }
     }
 
@@ -230,6 +248,8 @@ where
             notify,
             full_config,
             raw_yaml: original_config_yaml,
+            state: None,
+            fake: false,
         }
     }
 
@@ -267,6 +287,8 @@ where
             notify,
             full_config,
             raw_yaml: original_config_yaml,
+            state: None,
+            fake: false,
         })
     }
 
@@ -302,6 +324,8 @@ where
             notify: notify.unwrap_or_else(Notify::for_tests),
             full_config,
             raw_yaml: original_config_yaml,
+            state: None,
+            fake: true,
         }
     }
 }
@@ -330,6 +354,30 @@ impl<T> PluginInit<T> {
             notify: self.notify.clone(),
             full_config: self.full_config.clone(),
             raw_yaml: self.raw_yaml.clone(),
+            state: None,
+            fake: self.fake,
+        }
+    }
+
+    /// The plugin's state: on a reload, a copy of the state its instance in the running
+    /// pipeline holds; otherwise `S::default()`.
+    ///
+    /// # Panics
+    /// Panics when `S` isn't the plugin's own [`State`](PluginPrivate::State) type, or when
+    /// no state was set and this init wasn't built with [`fake_builder`](Self::fake_builder).
+    // Only test plugins keep state so far.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn state<S: Default + Send + Sync + 'static>(&self) -> Arc<S> {
+        match &self.state {
+            Some(state) => state
+                .clone()
+                .downcast()
+                .expect("a plugin's state is always built as its own State type"),
+            // Nothing keeps the state of a plugin a unit test builds outside a pipeline.
+            None if self.fake => Arc::default(),
+            None => panic!(
+                "this plugin was built without a state: build it in a pipeline, or with `PluginInit::fake_builder` in a unit test"
+            ),
         }
     }
 
@@ -348,6 +396,8 @@ impl<T> PluginInit<T> {
             notify: self.notify,
             full_config: self.full_config,
             raw_yaml: self.raw_yaml,
+            state: self.state,
+            fake: self.fake,
         })
     }
 }
@@ -377,6 +427,7 @@ pub struct PluginFactory {
     instance_factory: InstanceFactory,
     schema_factory: SchemaFactory,
     licensed_features_factory: LicensedFeaturesFactory,
+    state_factory: StateFactory,
     pub(crate) type_id: TypeId,
 }
 
@@ -430,6 +481,17 @@ impl PluginFactory {
                     .expect("a plugin's section is always parsed or built as its own Config type");
                 P::licensed_features(config, supergraph)
             },
+            state_factory: |previous| {
+                let state: P::State = previous
+                    .map(|previous| {
+                        previous
+                            .downcast_ref::<P::State>()
+                            .expect("a plugin's state is always built as its own State type")
+                            .clone()
+                    })
+                    .unwrap_or_default();
+                Arc::new(state)
+            },
             type_id: TypeId::of::<P>(),
         }
     }
@@ -464,6 +526,15 @@ impl PluginFactory {
     /// The config the plugin runs with when the configuration has no section for it.
     pub(crate) fn default_config(&self) -> Result<PluginConfig, BoxError> {
         self.parse_config_value(Value::Object(serde_json::Map::new()))
+    }
+
+    /// The state for a new instance of this plugin: a copy of `previous`, the state of its
+    /// instance in the running pipeline, or the default state when there is none.
+    ///
+    /// # Panics
+    /// Panics when `previous` was built by another plugin.
+    pub(crate) fn new_state(&self, previous: Option<&PluginState>) -> PluginState {
+        (self.state_factory)(previous)
     }
 
     /// Constructs the plugin from config deserialized by [`Self::parse_config`].
@@ -805,6 +876,24 @@ pub(crate) trait PluginPrivate: Send + Sync + 'static {
     /// this section. The config is then passed to [`Plugin::new`] as part of [`PluginInit`].
     type Config: Configuration + Clone + Send + Sync + 'static;
 
+    /// What this plugin keeps across reloads; `()` for a plugin that keeps nothing.
+    ///
+    /// The router keeps the state of every running plugin. On a reload, each new instance
+    /// gets a clone of the state its running instance holds, or `Default` when the running
+    /// pipeline didn't build this plugin, and reads it from
+    /// [`PluginInit::state`] in [`new`](Self::new). A plugin updates its state in place
+    /// while it serves. A reload that fails drops its clones, so the running pipeline's
+    /// state is untouched, and the next attempt clones it again.
+    ///
+    /// `clone()` must return an independent copy, so that the running pipeline and the one
+    /// being built never share state. A derived `Clone` on a state holding `Arc<Mutex<_>>`
+    /// clones the handle, not what it guards: implement `Clone` to copy what is inside.
+    ///
+    /// Telemetry instruments don't belong in the state: [`activate`](Self::activate) can
+    /// install new meter providers, and instruments from the previous ones stop reporting.
+    /// Create them when the service stacks are built.
+    type State: Clone + Default + Send + Sync + 'static;
+
     const HIDDEN_FROM_CONFIG_JSON_SCHEMA: bool = false;
 
     /// The settings in `config` that need a license feature, when the router serves
@@ -913,6 +1002,7 @@ where
     P: PluginUnstable,
 {
     type Config = <P as PluginUnstable>::Config;
+    type State = ();
 
     async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError>
     where
@@ -1278,5 +1368,27 @@ mod tests {
             .create_instance_without_schema(&Value::Null)
             .await
             .expect("a null section is a valid `()` config");
+    }
+
+    #[test]
+    fn a_fake_init_without_a_state_reads_the_default() {
+        let init = PluginInit::fake_builder().config(()).build();
+
+        assert_eq!(*init.with_config((), None).state::<u32>(), 0);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "this plugin was built without a state: build it in a pipeline, or with `PluginInit::fake_builder` in a unit test"
+    )]
+    fn an_init_without_a_state_panics_outside_unit_tests() {
+        let init = PluginInit::builder()
+            .config(())
+            .supergraph_sdl(Arc::default())
+            .supergraph_schema_id(Arc::default())
+            .notify(Notify::for_tests())
+            .build();
+
+        init.state::<u32>();
     }
 }

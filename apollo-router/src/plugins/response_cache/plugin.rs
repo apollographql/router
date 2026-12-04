@@ -461,6 +461,7 @@ pub(crate) struct CacheHitMiss {
 impl PluginPrivate for ResponseCache {
     const HIDDEN_FROM_CONFIG_JSON_SCHEMA: bool = true;
     type Config = Config;
+    type State = ();
 
     fn licensed_features(
         config: &Self::Config,
