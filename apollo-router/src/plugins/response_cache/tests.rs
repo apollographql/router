@@ -9357,3 +9357,45 @@ async fn a_batchs_response_keeps_the_subgraph_outcome() {
     ]
     "###);
 }
+
+/// A member that nulls the response to a batch's misses leaves the batch's data null, so the
+/// fetch service still sends its batch-mates again.
+#[tokio::test]
+async fn a_cached_batch_resends_the_members_another_one_nulled() {
+    let inventory = per_request(|request: &serde_json::Value| {
+        let query = request["query"].as_str().expect("a query");
+        let entities = query
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .find(|token| token.starts_with("_entities") && token.len() > "_entities".len());
+        match entities {
+            Some(key) if query.contains("stockCount") => serde_json::json!({
+                "data": null,
+                "errors": [{ "message": "inventory is down", "path": [key] }],
+            }),
+            _ => answer_inventory(request),
+        }
+    });
+    let (harness, response_cache, _storage, subgraphs) =
+        cached_batch_harness(serde_json::json!({}), inventory).await;
+    let service = harness
+        .extra_private_plugin(response_cache)
+        .build_supergraph()
+        .await
+        .unwrap();
+    let mut response = send_with_cache_debug(
+        &service,
+        "query Q { nested { stockCount } books { item { pages } } }",
+    )
+    .await
+    .unwrap();
+    let body = response.next_response().await.expect("a response");
+    let requests = subgraphs.received_requests().await.expect("requests");
+    let inventory_requests = requests
+        .iter()
+        .filter(|request| request.url.path() == "/inventory")
+        .count();
+
+    assert_eq!(inventory_requests, 2);
+    let data = body.data.expect("data");
+    assert_eq!(data["nested"]["stockCount"], 7);
+}

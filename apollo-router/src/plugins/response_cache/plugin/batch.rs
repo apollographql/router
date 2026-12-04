@@ -116,6 +116,9 @@ struct Outcome {
     headers: http::HeaderMap,
     extensions: http::Extensions,
     ftv1: Option<Value>,
+    /// Whether an execution error nulled the response's data, which the fetch service reads to
+    /// send the other members again.
+    data_nulled: bool,
 }
 
 #[derive(Default)]
@@ -228,6 +231,7 @@ impl Gather {
                     headers: Default::default(),
                     extensions: Default::default(),
                     ftv1: None,
+                    data_nulled: false,
                 });
                 for asked in asked {
                     let _ = asked
@@ -255,6 +259,7 @@ impl Gather {
             headers: parts.headers.clone(),
             extensions: parts.extensions.clone(),
             ftv1: ftv1.clone(),
+            data_nulled: body.data == Some(Value::Null),
         });
         let members = sent.iter().map(|member| Some(&**member));
         let own_bodies = split_by_member(members, body);
@@ -353,6 +358,11 @@ fn combine(
         member.merge_into(response.response.into_body(), &mut data, &mut errors);
     }
     let mut extensions = Object::new();
+    let data = if outcome.as_ref().is_some_and(|outcome| outcome.data_nulled) {
+        Value::Null
+    } else {
+        Value::Object(data)
+    };
     match outcome {
         Some(outcome) => {
             *combined.status_mut() = outcome.status;
@@ -372,7 +382,7 @@ fn combine(
         cache_control.update_response_headers(combined.headers_mut())?;
     }
     *combined.body_mut() = graphql::Response::builder()
-        .data(Value::Object(data))
+        .data(data)
         .errors(errors)
         .extensions(extensions)
         .build();
@@ -522,6 +532,7 @@ mod tests {
             headers: headers.clone(),
             extensions: http::Extensions::new(),
             ftv1: None,
+            data_nulled: false,
         };
 
         let response = combine(
