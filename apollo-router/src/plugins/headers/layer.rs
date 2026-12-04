@@ -32,13 +32,69 @@ use super::config::Remove;
 use crate::services::SubgraphRequest;
 use crate::services::connector;
 
+/// The header rules for one subgraph or connector source, in the order they apply.
+pub(super) struct HeaderRules {
+    operations: Vec<Operation>,
+}
+
+impl HeaderRules {
+    pub(super) fn new(operations: Vec<Operation>) -> Self {
+        Self { operations }
+    }
+
+    pub(super) fn modify_subgraph_request(&self, req: &mut SubgraphRequest) {
+        let mut already_propagated: HashSet<String> = HashSet::new();
+
+        let body_to_value = serde_json_bytes::value::to_value(req.supergraph_request.body()).ok();
+        let supergraph_headers = req.supergraph_request.headers();
+        let context = &req.context;
+        let headers_mut = req.subgraph_request.headers_mut();
+
+        for operation in &self.operations {
+            operation.process_header_rules(
+                &mut already_propagated,
+                supergraph_headers,
+                &body_to_value,
+                context,
+                headers_mut,
+                None,
+            );
+        }
+    }
+
+    pub(super) fn modify_connector_request(&self, req: &mut connector::request_service::Request) {
+        let mut already_propagated: HashSet<String> = HashSet::new();
+
+        let TransportRequest::Http(ref mut http_request) = req.transport_request else {
+            return;
+        };
+        let body_to_value = serde_json::from_str(http_request.inner.body()).ok();
+        let supergraph_headers = req.supergraph_request.headers();
+        let context = &req.context;
+        // We need to know what headers were added prior to this processing to that we can properly override as needed
+        let existing_headers = http_request.inner.headers().clone();
+        let headers_mut = http_request.inner.headers_mut();
+
+        for operation in &self.operations {
+            operation.process_header_rules(
+                &mut already_propagated,
+                supergraph_headers,
+                &body_to_value,
+                context,
+                headers_mut,
+                Some(&existing_headers),
+            );
+        }
+    }
+}
+
 pub(crate) struct HeadersLayer {
-    operations: Arc<Vec<Operation>>,
+    rules: Arc<HeaderRules>,
 }
 
 impl HeadersLayer {
-    pub(super) fn new(operations: Arc<Vec<Operation>>) -> Self {
-        Self { operations }
+    pub(super) fn new(rules: Arc<HeaderRules>) -> Self {
+        Self { rules }
     }
 }
 
@@ -48,15 +104,15 @@ impl<S> Layer<S> for HeadersLayer {
     fn layer(&self, inner: S) -> Self::Service {
         HeadersService {
             inner,
-            operations: self.operations.clone(),
+            rules: self.rules.clone(),
         }
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct HeadersService<S> {
-    pub(super) inner: S,
-    pub(super) operations: Arc<Vec<Operation>>,
+    inner: S,
+    rules: Arc<HeaderRules>,
 }
 
 // Headers from https://datatracker.ietf.org/doc/html/rfc2616#section-13.5.1
@@ -94,7 +150,7 @@ where
     }
 
     fn call(&mut self, mut req: SubgraphRequest) -> Self::Future {
-        Self::modify_subgraph_request(&self.operations, &mut req);
+        self.rules.modify_subgraph_request(&mut req);
         self.inner.call(req)
     }
 }
@@ -112,61 +168,8 @@ where
     }
 
     fn call(&mut self, mut req: connector::request_service::Request) -> Self::Future {
-        Self::modify_connector_request(&self.operations, &mut req);
+        self.rules.modify_connector_request(&mut req);
         self.inner.call(req)
-    }
-}
-
-impl<S> HeadersService<S> {
-    pub(super) fn modify_subgraph_request(
-        operations: &Arc<Vec<Operation>>,
-        req: &mut SubgraphRequest,
-    ) {
-        let mut already_propagated: HashSet<String> = HashSet::new();
-
-        let body_to_value = serde_json_bytes::value::to_value(req.supergraph_request.body()).ok();
-        let supergraph_headers = req.supergraph_request.headers();
-        let context = &req.context;
-        let headers_mut = req.subgraph_request.headers_mut();
-
-        for operation in &**operations {
-            operation.process_header_rules(
-                &mut already_propagated,
-                supergraph_headers,
-                &body_to_value,
-                context,
-                headers_mut,
-                None,
-            );
-        }
-    }
-
-    pub(super) fn modify_connector_request(
-        operations: &Arc<Vec<Operation>>,
-        req: &mut connector::request_service::Request,
-    ) {
-        let mut already_propagated: HashSet<String> = HashSet::new();
-
-        let TransportRequest::Http(ref mut http_request) = req.transport_request else {
-            return;
-        };
-        let body_to_value = serde_json::from_str(http_request.inner.body()).ok();
-        let supergraph_headers = req.supergraph_request.headers();
-        let context = &req.context;
-        // We need to know what headers were added prior to this processing to that we can properly override as needed
-        let existing_headers = http_request.inner.headers().clone();
-        let headers_mut = http_request.inner.headers_mut();
-
-        for operation in &**operations {
-            operation.process_header_rules(
-                &mut already_propagated,
-                supergraph_headers,
-                &body_to_value,
-                context,
-                headers_mut,
-                Some(&existing_headers),
-            );
-        }
     }
 }
 

@@ -423,12 +423,12 @@ fn test_masking_config_disabled() {
 async fn test_insert_static() -> Result<(), BoxError> {
     let (mock, mut handle) = tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Insert(Insert::Static(
-        InsertStatic {
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Insert(
+        Insert::Static(InsertStatic {
             name: "c".try_into()?,
             value: Redacted::new("d".try_into()?),
-        },
-    ))]))
+        }),
+    )])))
     .layer(mock);
 
     let driver = tokio::spawn(async move {
@@ -453,12 +453,12 @@ async fn test_connector_insert_static() -> Result<(), BoxError> {
         connector::request_service::Response,
     >();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Insert(Insert::Static(
-        InsertStatic {
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Insert(
+        Insert::Static(InsertStatic {
             name: "c".try_into()?,
             value: Redacted::new("d".try_into()?),
-        },
-    ))]))
+        }),
+    )])))
     .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_connector_request()));
@@ -478,12 +478,12 @@ async fn test_connector_insert_static() -> Result<(), BoxError> {
 async fn test_insert_from_context() -> Result<(), BoxError> {
     let (mock, mut handle) = tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Insert(Insert::FromContext(
-        InsertFromContext {
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Insert(
+        Insert::FromContext(InsertFromContext {
             name: "header_from_context".try_into()?,
             from_context: "my_key".to_string(),
-        },
-    ))]))
+        }),
+    )])))
     .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_request()));
@@ -506,12 +506,12 @@ async fn test_connector_insert_from_context() -> Result<(), BoxError> {
         connector::request_service::Response,
     >();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Insert(Insert::FromContext(
-        InsertFromContext {
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Insert(
+        Insert::FromContext(InsertFromContext {
             name: "header_from_context".try_into()?,
             from_context: "my_key".to_string(),
-        },
-    ))]))
+        }),
+    )])))
     .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_connector_request()));
@@ -531,13 +531,13 @@ async fn test_connector_insert_from_context() -> Result<(), BoxError> {
 async fn test_insert_from_request_body() -> Result<(), BoxError> {
     let (mock, mut handle) = tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Insert(Insert::FromBody(
-        InsertFromBody {
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Insert(
+        Insert::FromBody(InsertFromBody {
             name: "header_from_request".try_into()?,
             path: JsonPathInst::from_str("$.operationName").unwrap(),
             default: None,
-        },
-    ))]))
+        }),
+    )])))
     .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_request()));
@@ -560,13 +560,13 @@ async fn test_connector_insert_from_request_body() -> Result<(), BoxError> {
         connector::request_service::Response,
     >();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Insert(Insert::FromBody(
-        InsertFromBody {
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Insert(
+        Insert::FromBody(InsertFromBody {
             name: "header_from_request".try_into()?,
             path: JsonPathInst::from_str("$.myCoolField").unwrap(),
             default: None,
-        },
-    ))]))
+        }),
+    )])))
     .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_connector_request()));
@@ -586,13 +586,13 @@ async fn test_connector_insert_from_request_body() -> Result<(), BoxError> {
 async fn test_insert_from_request_body_with_old_access_json_notation() -> Result<(), BoxError> {
     let (mock, mut handle) = tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Insert(Insert::FromBody(
-        InsertFromBody {
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Insert(
+        Insert::FromBody(InsertFromBody {
             name: "header_from_request".try_into()?,
             path: JsonPathInst::from_str(".operationName").unwrap(),
             default: None,
-        },
-    ))]))
+        }),
+    )])))
     .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_request()));
@@ -616,13 +616,13 @@ async fn test_connector_insert_from_request_body_with_old_access_json_notation()
         connector::request_service::Response,
     >();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Insert(Insert::FromBody(
-        InsertFromBody {
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Insert(
+        Insert::FromBody(InsertFromBody {
             name: "header_from_request".try_into()?,
             path: JsonPathInst::from_str(".myCoolField").unwrap(),
             default: None,
-        },
-    ))]))
+        }),
+    )])))
     .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_connector_request()));
@@ -642,9 +642,9 @@ async fn test_connector_insert_from_request_body_with_old_access_json_notation()
 async fn test_remove_exact() -> Result<(), BoxError> {
     let (mock, mut handle) = tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Remove(Remove::Named(
-        "aa".try_into()?,
-    ))]))
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Remove(
+        Remove::Named("aa".try_into()?),
+    )])))
     .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_request()));
@@ -659,9 +659,9 @@ async fn test_remove_exact() -> Result<(), BoxError> {
 async fn test_remove_exact_multiple() -> Result<(), BoxError> {
     let (mock, mut handle) = tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Remove(Remove::Named(
-        "aa".try_into()?,
-    ))]))
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Remove(
+        Remove::Named("aa".try_into()?),
+    )])))
     .layer(mock);
 
     let ctx = Context::new();
@@ -723,9 +723,9 @@ async fn test_connector_remove_exact() -> Result<(), BoxError> {
         connector::request_service::Response,
     >();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Remove(Remove::Named(
-        "aa".try_into()?,
-    ))]))
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Remove(
+        Remove::Named("aa".try_into()?),
+    )])))
     .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_connector_request()));
@@ -740,9 +740,9 @@ async fn test_connector_remove_exact() -> Result<(), BoxError> {
 async fn test_remove_matching() -> Result<(), BoxError> {
     let (mock, mut handle) = tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Remove(Remove::Matching(
-        Regex::from_str("a[ab]")?,
-    ))]))
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Remove(
+        Remove::Matching(Regex::from_str("a[ab]")?),
+    )])))
     .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_request()));
@@ -760,9 +760,9 @@ async fn test_connector_remove_matching() -> Result<(), BoxError> {
         connector::request_service::Response,
     >();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Remove(Remove::Matching(
-        Regex::from_str("a[ab]")?,
-    ))]))
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Remove(
+        Remove::Matching(Regex::from_str("a[ab]")?),
+    )])))
     .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_connector_request()));
@@ -777,11 +777,12 @@ async fn test_connector_remove_matching() -> Result<(), BoxError> {
 async fn test_propagate_matching() -> Result<(), BoxError> {
     let (mock, mut handle) = tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>();
 
-    let mut service =
-        HeadersLayer::new(Arc::new(vec![Operation::Propagate(Propagate::Matching {
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Propagate(
+        Propagate::Matching {
             matching: Regex::from_str("d[ab]")?,
-        })]))
-        .layer(mock);
+        },
+    )])))
+    .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_request()));
     let (request, responder) = handle.next_request().await.unwrap();
@@ -805,11 +806,12 @@ async fn test_connector_propagate_matching() -> Result<(), BoxError> {
         connector::request_service::Response,
     >();
 
-    let mut service =
-        HeadersLayer::new(Arc::new(vec![Operation::Propagate(Propagate::Matching {
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Propagate(
+        Propagate::Matching {
             matching: Regex::from_str("d[ab]")?,
-        })]))
-        .layer(mock);
+        },
+    )])))
+    .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_connector_request()));
     let (request, responder) = handle.next_request().await.unwrap();
@@ -830,11 +832,13 @@ async fn test_connector_propagate_matching() -> Result<(), BoxError> {
 async fn test_propagate_exact() -> Result<(), BoxError> {
     let (mock, mut handle) = tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Propagate(Propagate::Named {
-        named: "da".try_into()?,
-        rename: None,
-        default: None,
-    })]))
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Propagate(
+        Propagate::Named {
+            named: "da".try_into()?,
+            rename: None,
+            default: None,
+        },
+    )])))
     .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_request()));
@@ -857,11 +861,13 @@ async fn test_connector_propagate_exact() -> Result<(), BoxError> {
         connector::request_service::Response,
     >();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Propagate(Propagate::Named {
-        named: "da".try_into()?,
-        rename: None,
-        default: None,
-    })]))
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Propagate(
+        Propagate::Named {
+            named: "da".try_into()?,
+            rename: None,
+            default: None,
+        },
+    )])))
     .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_connector_request()));
@@ -881,11 +887,13 @@ async fn test_connector_propagate_exact() -> Result<(), BoxError> {
 async fn test_propagate_exact_rename() -> Result<(), BoxError> {
     let (mock, mut handle) = tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Propagate(Propagate::Named {
-        named: "da".try_into()?,
-        rename: Some("ea".try_into()?),
-        default: None,
-    })]))
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Propagate(
+        Propagate::Named {
+            named: "da".try_into()?,
+            rename: Some("ea".try_into()?),
+            default: None,
+        },
+    )])))
     .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_request()));
@@ -908,11 +916,13 @@ async fn test_connect_propagate_exact_rename() -> Result<(), BoxError> {
         connector::request_service::Response,
     >();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Propagate(Propagate::Named {
-        named: "da".try_into()?,
-        rename: Some("ea".try_into()?),
-        default: None,
-    })]))
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Propagate(
+        Propagate::Named {
+            named: "da".try_into()?,
+            rename: Some("ea".try_into()?),
+            default: None,
+        },
+    )])))
     .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_connector_request()));
@@ -932,7 +942,7 @@ async fn test_connect_propagate_exact_rename() -> Result<(), BoxError> {
 async fn test_propagate_multiple() -> Result<(), BoxError> {
     let (mock, mut handle) = tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![
         Operation::Propagate(Propagate::Named {
             named: "da".try_into()?,
             rename: Some("ra".try_into()?),
@@ -949,7 +959,7 @@ async fn test_propagate_multiple() -> Result<(), BoxError> {
             rename: Some("ra".try_into()?),
             default: None,
         }),
-    ]))
+    ])))
     .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_request()));
@@ -973,7 +983,7 @@ async fn test_connector_propagate_multiple() -> Result<(), BoxError> {
         connector::request_service::Response,
     >();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![
         Operation::Propagate(Propagate::Named {
             named: "da".try_into()?,
             rename: Some("ra".try_into()?),
@@ -990,7 +1000,7 @@ async fn test_connector_propagate_multiple() -> Result<(), BoxError> {
             rename: Some("ra".try_into()?),
             default: None,
         }),
-    ]))
+    ])))
     .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_connector_request()));
@@ -1010,11 +1020,13 @@ async fn test_connector_propagate_multiple() -> Result<(), BoxError> {
 #[tokio::test]
 async fn test_propagate_exact_default() -> Result<(), BoxError> {
     let (mock, mut handle) = tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>();
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Propagate(Propagate::Named {
-        named: "ea".try_into()?,
-        rename: None,
-        default: Some(Redacted::new("defaulted".try_into()?)),
-    })]))
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Propagate(
+        Propagate::Named {
+            named: "ea".try_into()?,
+            rename: None,
+            default: Some(Redacted::new("defaulted".try_into()?)),
+        },
+    )])))
     .layer(mock);
     let call = tokio::spawn(service.ready().await?.call(example_request()));
     let (request, responder) = handle.next_request().await.unwrap();
@@ -1036,11 +1048,13 @@ async fn test_connector_propagate_exact_default() -> Result<(), BoxError> {
         connector::request_service::Response,
     >();
 
-    let mut service = HeadersLayer::new(Arc::new(vec![Operation::Propagate(Propagate::Named {
-        named: "ea".try_into()?,
-        rename: None,
-        default: Some(Redacted::new("defaulted".try_into()?)),
-    })]))
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Propagate(
+        Propagate::Named {
+            named: "ea".try_into()?,
+            rename: None,
+            default: Some(Redacted::new("defaulted".try_into()?)),
+        },
+    )])))
     .layer(mock);
 
     let call = tokio::spawn(service.ready().await?.call(example_connector_request()));
@@ -1058,12 +1072,9 @@ async fn test_connector_propagate_exact_default() -> Result<(), BoxError> {
 
 #[tokio::test]
 async fn test_propagate_reserved() -> Result<(), BoxError> {
-    let service = HeadersService {
-        inner: tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>().0,
-        operations: Arc::new(vec![Operation::Propagate(Propagate::Matching {
-            matching: Regex::from_str(".*")?,
-        })]),
-    };
+    let rules = HeaderRules::new(vec![Operation::Propagate(Propagate::Matching {
+        matching: Regex::from_str(".*")?,
+    })]);
 
     let mut request = SubgraphRequest {
         supergraph_request: Arc::new(
@@ -1106,7 +1117,7 @@ async fn test_propagate_reserved() -> Result<(), BoxError> {
         is_deferred_fetch: false,
         is_aliased_entities_fetch: false,
     };
-    HeadersService::<tower_test::mock::Mock<SubgraphRequest, SubgraphResponse>>::modify_subgraph_request(&service.operations, &mut request);
+    rules.modify_subgraph_request(&mut request);
     let headers = request
         .subgraph_request
         .headers()
@@ -1134,19 +1145,16 @@ async fn test_propagate_reserved() -> Result<(), BoxError> {
 
 #[tokio::test]
 async fn test_propagate_multiple_matching_rules() -> Result<(), BoxError> {
-    let service = HeadersService {
-        inner: tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>().0,
-        operations: Arc::new(vec![
-            Operation::Propagate(Propagate::Named {
-                named: HeaderName::from_static("dc"),
-                rename: None,
-                default: None,
-            }),
-            Operation::Propagate(Propagate::Matching {
-                matching: Regex::from_str("dc")?,
-            }),
-        ]),
-    };
+    let rules = HeaderRules::new(vec![
+        Operation::Propagate(Propagate::Named {
+            named: HeaderName::from_static("dc"),
+            rename: None,
+            default: None,
+        }),
+        Operation::Propagate(Propagate::Matching {
+            matching: Regex::from_str("dc")?,
+        }),
+    ]);
 
     let mut request = SubgraphRequest {
         supergraph_request: Arc::new(
@@ -1179,7 +1187,7 @@ async fn test_propagate_multiple_matching_rules() -> Result<(), BoxError> {
         is_deferred_fetch: false,
         is_aliased_entities_fetch: false,
     };
-    HeadersService::<tower_test::mock::Mock<SubgraphRequest, SubgraphResponse>>::modify_subgraph_request(&service.operations, &mut request);
+    rules.modify_subgraph_request(&mut request);
     let headers = request
         .subgraph_request
         .headers()

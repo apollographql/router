@@ -11,6 +11,7 @@ use tower::BoxError;
 
 pub(crate) use self::config::Config;
 use self::config::Operation;
+use self::layer::HeaderRules;
 pub(crate) use self::layer::HeadersLayer;
 pub(crate) use self::masking::MaskingContextLayer;
 use self::masking::merge_subgraph_masking;
@@ -20,10 +21,10 @@ use crate::plugin::PluginPrivate;
 register_private_plugin!("apollo", "headers", Headers, mandatory);
 
 pub(crate) struct Headers {
-    all_operations: Arc<Vec<Operation>>,
-    subgraph_operations: HashMap<String, Arc<Vec<Operation>>>,
-    all_connector_operations: Arc<Vec<Operation>>,
-    connector_source_operations: HashMap<String, Arc<Vec<Operation>>>,
+    all_rules: Arc<HeaderRules>,
+    subgraph_rules: HashMap<String, Arc<HeaderRules>>,
+    all_connector_rules: Arc<HeaderRules>,
+    connector_source_rules: HashMap<String, Arc<HeaderRules>>,
 
     masking_rules_map: Arc<crate::services::header_masking::MaskingRulesMap>,
 }
@@ -45,17 +46,14 @@ impl PluginPrivate for Headers {
             .map(|r| r.operations.clone())
             .unwrap_or_default();
 
-        // Build subgraph operations (global + subgraph-specific)
-        let subgraph_operations = init
+        let subgraph_rules = init
             .config
             .subgraphs
             .iter()
             .map(|(subgraph_name, sg_config)| {
-                let mut operations = operations.clone();
-                if let Some(request) = &sg_config.request {
-                    operations.append(&mut request.operations.clone());
-                }
-                (subgraph_name.clone(), Arc::new(operations))
+                let own = sg_config.request.iter().flat_map(|r| &r.operations);
+                let rules = HeaderRules::new(operations.iter().chain(own).cloned().collect());
+                (subgraph_name.clone(), Arc::new(rules))
             })
             .collect();
 
@@ -69,17 +67,21 @@ impl PluginPrivate for Headers {
             .map(|r| r.operations.clone())
             .unwrap_or_default();
 
-        let connector_source_operations = init
+        let connector_source_rules = init
             .config
             .connector
             .sources
             .iter()
             .map(|(source_name, connector_config)| {
-                let mut ops = all_connector_operations.clone();
-                if let Some(request) = &connector_config.request {
-                    ops.append(&mut request.operations.clone());
-                }
-                (source_name.clone(), Arc::new(ops))
+                let own = connector_config.request.iter().flat_map(|r| &r.operations);
+                let rules = HeaderRules::new(
+                    all_connector_operations
+                        .iter()
+                        .chain(own)
+                        .cloned()
+                        .collect(),
+                );
+                (source_name.clone(), Arc::new(rules))
             })
             .collect();
 
@@ -149,10 +151,10 @@ impl PluginPrivate for Headers {
         ));
 
         Ok(Headers {
-            all_operations: Arc::new(operations),
-            all_connector_operations: Arc::new(all_connector_operations),
-            subgraph_operations,
-            connector_source_operations,
+            all_rules: Arc::new(HeaderRules::new(operations)),
+            all_connector_rules: Arc::new(HeaderRules::new(all_connector_operations)),
+            subgraph_rules,
+            connector_source_rules,
             masking_rules_map,
         })
     }
@@ -165,25 +167,18 @@ impl Headers {
     /// once by [`Headers::router_masking_layer`], and consumers resolve per-subgraph rules
     /// at read time via `MaskingRulesMap::get_request(Some(name))` / `get_response(...)`.
     pub(crate) fn subgraph_headers_layer(&self, name: &str) -> HeadersLayer {
-        let operations = self
-            .subgraph_operations
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| self.all_operations.clone());
-
-        HeadersLayer::new(operations)
+        let rules = self.subgraph_rules.get(name).unwrap_or(&self.all_rules);
+        HeadersLayer::new(rules.clone())
     }
 
     /// Returns a layer that applies this connector source's header operations (falling back
     /// to the global connector operations if the source has none of its own).
     pub(crate) fn connector_headers_layer(&self, source_name: &str) -> HeadersLayer {
-        let operations = self
-            .connector_source_operations
+        let rules = self
+            .connector_source_rules
             .get(source_name)
-            .cloned()
-            .unwrap_or_else(|| self.all_connector_operations.clone());
-
-        HeadersLayer::new(operations)
+            .unwrap_or(&self.all_connector_rules);
+        HeadersLayer::new(rules.clone())
     }
 
     /// Returns a layer that inserts a [`MaskingRulesMap`] into the request context.
