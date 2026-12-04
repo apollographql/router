@@ -45,6 +45,8 @@ use crate::query_planner::fetch::OperationKind;
 use crate::services::SubgraphRequest;
 use crate::services::SubgraphResponse;
 use crate::services::connector;
+use crate::services::header_masking::is_sensitive_request_header;
+use crate::services::router;
 use crate::services::subgraph;
 
 fn parse_yaml<T: Configuration>(text: &str) -> Result<T, ConfigError> {
@@ -885,6 +887,62 @@ async fn test_connector_propagate_exact() -> Result<(), BoxError> {
 }
 
 #[tokio::test]
+async fn test_connector_propagate_exact_replaces_connector_header() -> Result<(), BoxError> {
+    let (mock, mut handle) = tower_test::mock::pair::<
+        connector::request_service::Request,
+        connector::request_service::Response,
+    >();
+
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Propagate(
+        Propagate::Named {
+            named: "aa".try_into()?,
+            rename: None,
+            default: None,
+        },
+    )])))
+    .layer(mock);
+
+    let call = tokio::spawn(
+        service
+            .ready()
+            .await?
+            .call(connector_request_with_client_header("aa", "client")),
+    );
+    let (request, responder) = handle.next_request().await.unwrap();
+    request.assert_headers(vec![("aa", "client"), ("ab", "vab"), ("ac", "vac")]);
+    responder.send_response(example_connector_response(request).unwrap());
+    call.await.unwrap()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_connector_propagate_matching_replaces_connector_header() -> Result<(), BoxError> {
+    let (mock, mut handle) = tower_test::mock::pair::<
+        connector::request_service::Request,
+        connector::request_service::Response,
+    >();
+
+    let mut service = HeadersLayer::new(Arc::new(HeaderRules::new(vec![Operation::Propagate(
+        Propagate::Matching {
+            matching: Regex::from_str("^a.*")?,
+        },
+    )])))
+    .layer(mock);
+
+    let call = tokio::spawn(
+        service
+            .ready()
+            .await?
+            .call(connector_request_with_client_header("aa", "client")),
+    );
+    let (request, responder) = handle.next_request().await.unwrap();
+    request.assert_headers(vec![("aa", "client"), ("ab", "vab"), ("ac", "vac")]);
+    responder.send_response(example_connector_response(request).unwrap());
+    call.await.unwrap()?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_propagate_exact_rename() -> Result<(), BoxError> {
     let (mock, mut handle) = tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>();
 
@@ -1077,7 +1135,7 @@ async fn test_propagate_reserved() -> Result<(), BoxError> {
         matching: Regex::from_str(".*")?,
     })]);
 
-    let mut request = SubgraphRequest {
+    let request = SubgraphRequest {
         supergraph_request: Arc::new(
             http::Request::builder()
                 .header("da", "vda")
@@ -1118,8 +1176,8 @@ async fn test_propagate_reserved() -> Result<(), BoxError> {
         is_deferred_fetch: false,
         is_aliased_entities_fetch: false,
     };
-    rules.modify_subgraph_request(&mut request);
-    let headers = request
+    let received = send_through_layer(rules, request).await;
+    let headers = received
         .subgraph_request
         .headers()
         .iter()
@@ -1157,7 +1215,7 @@ async fn test_propagate_multiple_matching_rules() -> Result<(), BoxError> {
         }),
     ]);
 
-    let mut request = SubgraphRequest {
+    let request = SubgraphRequest {
         supergraph_request: Arc::new(
             http::Request::builder()
                 .header("da", "vda")
@@ -1188,8 +1246,8 @@ async fn test_propagate_multiple_matching_rules() -> Result<(), BoxError> {
         is_deferred_fetch: false,
         is_aliased_entities_fetch: false,
     };
-    rules.modify_subgraph_request(&mut request);
-    let headers = request
+    let received = send_through_layer(rules, request).await;
+    let headers = received
         .subgraph_request
         .headers()
         .iter()
@@ -1201,6 +1259,19 @@ async fn test_propagate_multiple_matching_rules() -> Result<(), BoxError> {
     );
 
     Ok(())
+}
+
+/// Sends `request` through a `HeadersLayer` with `rules` and returns the request the inner
+/// service received.
+async fn send_through_layer(rules: HeaderRules, request: SubgraphRequest) -> SubgraphRequest {
+    let (mock, mut handle) = tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>();
+    let mut service = HeadersLayer::new(Arc::new(rules)).layer(mock);
+
+    let call = tokio::spawn(service.ready().await.unwrap().call(request));
+    let (received, responder) = handle.next_request().await.unwrap();
+    responder.send_response(subgraph::Response::fake_builder().build());
+    call.await.unwrap().unwrap();
+    received
 }
 
 fn example_response(req: SubgraphRequest) -> Result<SubgraphResponse, BoxError> {
@@ -1357,6 +1428,20 @@ fn example_connector_request() -> connector::request_service::Request {
         ),
         operation: Default::default(),
     }
+}
+
+fn connector_request_with_client_header(
+    name: &'static str,
+    value: &'static str,
+) -> connector::request_service::Request {
+    let mut request = example_connector_request();
+    request.supergraph_request = Arc::new(
+        http::Request::builder()
+            .header(name, value)
+            .body(Request::builder().query("query").build())
+            .expect("expecting valid request"),
+    );
+    request
 }
 
 impl SubgraphRequest {
@@ -1519,6 +1604,42 @@ async fn test_layer_left_out_without_operations() {
         harness.connector_headers_layer("reviews.api"),
         Either::Right(_)
     ));
+}
+
+#[tokio::test]
+async fn test_router_masking_layer_puts_rules_in_context() {
+    let harness = PluginTestHarness::<Headers>::builder()
+        .config(
+            r#"
+            headers:
+              all:
+                request:
+                  masking:
+                    sensitive_headers:
+                      - x-tenant-secret
+            "#,
+        )
+        .build()
+        .await
+        .expect("test harness");
+
+    let (mock, mut handle) = tower_test::mock::pair::<router::Request, router::Response>();
+    let mut service = harness.router_masking_layer().layer(mock);
+
+    let request = router::Request::fake_builder().build().unwrap();
+    assert!(!is_sensitive_request_header(
+        &request.context,
+        "x-tenant-secret"
+    ));
+
+    let call = tokio::spawn(service.ready().await.unwrap().call(request));
+    let (received, responder) = handle.next_request().await.unwrap();
+    assert!(is_sensitive_request_header(
+        &received.context,
+        "x-tenant-secret"
+    ));
+    responder.send_response(router::Response::fake_builder().build().unwrap());
+    call.await.unwrap().unwrap();
 }
 
 async fn assert_headers(
