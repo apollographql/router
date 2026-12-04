@@ -27,10 +27,7 @@ use crate::cache::DeduplicatingCache;
 use crate::cache::redis::RedisCacheStorage;
 use crate::introspection;
 use crate::introspection::IntrospectionService;
-use crate::layers::DEFAULT_BUFFER_SIZE;
 use crate::layers::InternalServiceBuilderExt as _;
-use crate::layers::ServiceBuilderExt as _;
-use crate::layers::unconstrained_buffer::UnconstrainedBuffer;
 use crate::plugins::authorization::AuthorizationPlugin;
 use crate::plugins::batching::BatchingPlugin;
 use crate::plugins::circuit_breaker::CircuitBreaker;
@@ -333,18 +330,16 @@ pub(crate) fn build_connector_request_services(
 ) -> ConnectorRequestServices {
     let mut map = HashMap::with_capacity(connector_http_services.len());
     for (source, http_client) in connector_http_services.into_iter() {
-        // One buffer per connector source provides per-source backpressure and lets
-        // every clone from [`ConnectorRequestServices::get`] share this stack. It mirrors
-        // the per-subgraph buffer in [`build_subgraph_service`], whose comment explains the
-        // boxes.
-        let service = UnconstrainedBuffer::new(
+        // One pool per connector source lets every clone from
+        // [`ConnectorRequestServices::get`] share this stack. It mirrors the per-subgraph pool in
+        // [`build_subgraph_service`], whose comment explains the boxes.
+        let service = pooled_layer(format!("connector_source:{source}")).layer(
             ServiceBuilder::new()
                 .layer(box_clone_layer())
                 .apply_required_plugin_layer(plugins, |h: &Headers| {
                     h.connector_headers_layer(&source)
                 })
                 .apply_plugin_layer(plugins, Telemetry::instrument_connector_layer)
-                .buffered()
                 .layer(box_clone_layer())
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
                     t.connector_source_error_response_layer(&source)
@@ -369,7 +364,6 @@ pub(crate) fn build_connector_request_services(
                     plugin.connector_request_service(service, source.clone())
                 })
                 .service(ConnectorRequestService { http_client }.boxed_clone()),
-            DEFAULT_BUFFER_SIZE,
         );
         map.insert(source, service);
     }
@@ -466,7 +460,7 @@ fn build_connector_services(
             .boxed_clone();
         services.insert(
             service_name.to_string(),
-            UnconstrainedBuffer::new(service, DEFAULT_BUFFER_SIZE),
+            pooled_layer(format!("connector:{service_name}")).layer(service),
         );
     }
 

@@ -1,7 +1,7 @@
 //! The layers that decide whether a request to a subgraph or connector source goes ahead.
 //!
-//! Admission has three parts, from the outside in: a buffer, the error responses and the rate
-//! limit. The rate limit rejects a request over the limit itself, and every clone of the
+//! Admission has two parts, from the outside in: the error responses and the rate limit. The rate
+//! limit rejects a request over the limit itself, and every pooled instance and clone of the
 //! service shares its bucket. The error responses must sit above it, to turn its rejection into
 //! a rate-limited response.
 //!

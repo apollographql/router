@@ -488,7 +488,7 @@ impl TrafficShaping {
 /// A target with no traffic shaping configuration, neither its own block nor `all`, gets an
 /// identity layer from every constructor. The layers go in this order, from the outside in:
 ///
-/// 1. admission: a buffer, error responses and rate limit (the stage places the buffer itself)
+/// 1. admission: error responses and rate limit
 /// 2. deduplication (subgraphs only)
 /// 3. timeout, which answers its own errors
 /// 4. compression
