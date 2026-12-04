@@ -3469,3 +3469,54 @@ async fn a_member_with_a_field_error_keeps_its_data_when_another_nulls_the_respo
     assert_eq!(data["books"][0]["item"]["pages"], json!(10));
     assert_eq!(data["films"][0]["item"]["minutes"], json!(90));
 }
+
+/// A flatten of one fetch at one path reports that path on its span, as it would without a
+/// shared operation.
+#[tokio::test]
+async fn a_lone_fetch_reports_its_path_on_the_flatten_span() {
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::Context as LayerContext;
+    use tracing_subscriber::prelude::*;
+
+    struct FlattenPaths(Arc<std::sync::Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber> Layer<S> for FlattenPaths {
+        fn on_new_span(
+            &self,
+            attributes: &tracing::span::Attributes<'_>,
+            _: &tracing::Id,
+            _: LayerContext<'_, S>,
+        ) {
+            if attributes.metadata().name() != super::FLATTEN_SPAN_NAME {
+                return;
+            }
+            attributes.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    if field.name() == "graphql.path" {
+                        self.0.lock().expect("paths").push(format!("{value:?}"));
+                    }
+                },
+            );
+        }
+    }
+    let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(FlattenPaths(paths.clone())),
+    );
+    let mut plan = stock_books_and_films_plan();
+    plan["nodes"][1]["members"]
+        .as_array_mut()
+        .expect("members")
+        .truncate(1);
+    let (response, _) = run_batch_plan(
+        plan,
+        "{ nested { stockCount } }",
+        per_request(answer_inventory),
+    )
+    .await;
+
+    assert_eq!(
+        response.data.expect("data")["nested"]["stockCount"],
+        json!(7)
+    );
+    assert_eq!(*paths.lock().expect("paths"), ["/nested"]);
+}

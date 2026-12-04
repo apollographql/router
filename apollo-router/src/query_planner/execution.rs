@@ -630,7 +630,12 @@ async fn execute_flatten(
                     with_variables(member, paths, Some(batch_member.clone()))
                 })
                 .collect();
-            vec![(parent_path.clone(), fetches)]
+            // One fetch at one path reports that path, as it would without a shared operation.
+            let span_path = match flatten.members.as_slice() {
+                [member] if member.paths.len() == 1 => response_path(&member.paths[0]),
+                _ => parent_path.clone(),
+            };
+            vec![(span_path, fetches)]
         }
         None => flatten
             .members
