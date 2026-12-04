@@ -152,10 +152,11 @@ pub(super) fn narrowed_by_entry_conditions(
 
 /// Every complete assignment of the variables `entries`' conditions read, as the literals that
 /// fix it. What the router sends, and so the key the subgraph resolves it by, changes only with
-/// these.
+/// these. They are listed one at a time ([`EntryConfigurations`]), since there are two to the power
+/// of the number of variables.
 pub(super) fn entry_configurations(
     entries: &[&requires_selection::Selection],
-) -> Vec<BooleanCondition> {
+) -> EntryConfigurations {
     fn collect(selection: &requires_selection::Selection, out: &mut Vec<Name>) {
         match selection {
             requires_selection::Selection::Field(field) => {
@@ -177,25 +178,70 @@ pub(super) fn entry_configurations(
     entries
         .iter()
         .for_each(|entry| collect(entry, &mut variables));
-    let mut configurations: Vec<BooleanCondition> = vec![Vec::new()];
-    for variable in variables.iter().rev() {
-        configurations = configurations
-            .into_iter()
-            .flat_map(|configuration| {
-                [true, false].map(|positive| {
-                    let literal = if positive {
-                        BooleanLiteral::Positive(variable.clone())
-                    } else {
-                        BooleanLiteral::Negative(variable.clone())
-                    };
-                    let mut extended = vec![literal];
-                    extended.extend(configuration.iter().cloned());
-                    extended
-                })
+    let next = Some(vec![true; variables.len()]);
+    EntryConfigurations { variables, next }
+}
+
+/// The complete assignments of some variables, each as the literals that fix it in the variables'
+/// order: the first variable varies fastest and the last slowest, each taking `true` before
+/// `false`. This is counting in binary with `true` as 0 and the first variable as the lowest digit,
+/// so only the assignment to give next is held, however many variables there are.
+pub(super) struct EntryConfigurations {
+    variables: Vec<Name>,
+    /// The assignment to give next, or none once every one has been given.
+    next: Option<Vec<bool>>,
+}
+
+impl EntryConfigurations {
+    /// How many configurations are still to come, saturating at `usize::MAX`.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        let Some(values) = &self.next else {
+            return 0;
+        };
+        // The assignment to give next is the binary number its `false` values spell; those
+        // from it to the last, all `false`, are still to come.
+        let given = values
+            .iter()
+            .enumerate()
+            .filter(|(_, positive)| !**positive)
+            .try_fold(0usize, |given, (digit, _)| {
+                1usize
+                    .checked_shl(digit as u32)
+                    .and_then(|place| given.checked_add(place))
+            });
+        1usize
+            .checked_shl(values.len() as u32)
+            .zip(given)
+            .map_or(usize::MAX, |(all, given)| all - given)
+    }
+}
+
+impl Iterator for EntryConfigurations {
+    type Item = BooleanCondition;
+
+    fn next(&mut self) -> Option<BooleanCondition> {
+        let values = self.next.take()?;
+        let configuration = self
+            .variables
+            .iter()
+            .zip(&values)
+            .map(|(variable, &positive)| {
+                if positive {
+                    BooleanLiteral::Positive(variable.clone())
+                } else {
+                    BooleanLiteral::Negative(variable.clone())
+                }
             })
             .collect();
+        let mut following = values;
+        if let Some(digit) = following.iter().position(|&positive| positive) {
+            following[digit] = false;
+            following[..digit].fill(true);
+            self.next = Some(following);
+        }
+        Some(configuration)
     }
-    configurations
 }
 
 //==================================================================================================
