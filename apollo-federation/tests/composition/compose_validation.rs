@@ -347,6 +347,259 @@ fn merge_validations_errors_if_subgraph_required_with_arg_not_in_supergraph() {
     );
 }
 
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_inaccessible_input_field_not_in_resolving_subgraph()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          y: Int @requires(fields: "x(filter: { secret: 1 })")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 })"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.x" as "Filter.secret" is not defined in subgraph "subgraphB""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_input_field_not_in_resolving_subgraph() {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+          secret: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          y: Int @requires(fields: "x(filter: { secret: 1 })")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 })"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.x" as "Filter.secret" is not defined in subgraph "subgraphB""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_inaccessible_enum_value_not_in_resolving_subgraph()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        enum Mode {
+          A
+          SECRET @inaccessible
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(mode: Mode): Int @external
+          y: Int @requires(fields: "x(mode: SECRET)")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        enum Mode {
+          A
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(mode: Mode): Int
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(mode: SECRET)"): cannot provide enum value "Mode.SECRET" in argument "mode" of field "T.x" as "Mode.SECRET" is not defined in subgraph "subgraphB""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_nested_enum_value_not_in_resolving_subgraph()
+{
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        enum Mode {
+          A
+          SECRET @inaccessible
+        }
+
+        input Filter {
+          modes: [Mode]
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filters: [Filter]): Int @external
+          y: Int @requires(fields: "x(filters: [{ modes: [A] }, { modes: [SECRET] }])")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        enum Mode {
+          A
+        }
+
+        input Filter {
+          modes: [Mode]
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filters: [Filter]): Int
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filters: [{ modes: [A] }, { modes: [SECRET] }])"): cannot provide enum value "Mode.SECRET" in argument "filters" of field "T.x" as "Mode.SECRET" is not defined in subgraph "subgraphB""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_accepts_required_inaccessible_input_field_defined_in_resolving_subgraph() {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          y: Int @requires(fields: "x(filter: { secret: 1 })")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        input Filter {
+          x: Int
+          secret: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int
+        }
+        "#,
+    };
+
+    let subgraph_c = ServiceDefinition {
+        name: "subgraphC",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+        }
+
+        type Query {
+          f(filter: Filter): Int
+        }
+        "#,
+    };
+
+    compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b, subgraph_c])
+        .expect("subgraph resolving T.x defines Filter.secret");
+}
+
 // =============================================================================
 // POST-MERGE VALIDATIONS - Tests for validation after the merge phase
 // =============================================================================
