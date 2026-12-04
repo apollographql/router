@@ -193,27 +193,26 @@ pub(super) struct EntryConfigurations {
 }
 
 impl EntryConfigurations {
-    /// How many configurations are still to come, saturating at `usize::MAX`.
+    /// How many configurations are still to come, exactly where the count fits in a `usize` and
+    /// saturating at `usize::MAX` where it does not.
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         let Some(values) = &self.next else {
             return 0;
         };
-        // The assignment to give next is the binary number its `false` values spell; those
-        // from it to the last, all `false`, are still to come.
-        let given = values
+        // The assignments given are the binary numbers below the one the next assignment's `false`
+        // values spell, so those still to come, from it to the last, all `false`, are one more than
+        // the number its `true` values spell.
+        values
             .iter()
             .enumerate()
-            .filter(|(_, positive)| !**positive)
-            .try_fold(0usize, |given, (digit, _)| {
+            .filter(|(_, positive)| **positive)
+            .try_fold(1usize, |still_to_come, (digit, _)| {
                 1usize
                     .checked_shl(digit as u32)
-                    .and_then(|place| given.checked_add(place))
-            });
-        1usize
-            .checked_shl(values.len() as u32)
-            .zip(given)
-            .map_or(usize::MAX, |(all, given)| all - given)
+                    .and_then(|place| still_to_come.checked_add(place))
+            })
+            .unwrap_or(usize::MAX)
     }
 }
 

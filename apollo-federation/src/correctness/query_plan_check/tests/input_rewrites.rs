@@ -901,3 +901,29 @@ fn the_configurations_still_to_come_are_counted() {
         assert_eq!(listed.next().is_some(), remaining > 0);
     }
 }
+
+// What it protects: the count still to come is exact wherever it fits, however many have been
+// given, and saturates only where it does not. A control of changed behaviour: counting from two
+// to the power of the variables, as before, saturates for sixty-four variables before the count
+// is consumed, and reports as many still to come after two are given.
+#[test]
+fn the_configurations_still_to_come_are_counted_exactly_where_they_fit() {
+    let listed = |variables: usize| {
+        let names: Vec<String> = (0..variables).map(|index| format!("v{index}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        growth_entries(&names)
+            .iter()
+            .map(|entry| serde_json::from_str(entry).expect("valid entry json"))
+            .collect::<Vec<requires_selection::Selection>>()
+    };
+    let entries = listed(64);
+    let mut configurations = entry_configurations(&entries.iter().collect::<Vec<_>>());
+    configurations.next();
+    configurations.next();
+    assert_eq!(configurations.len(), usize::MAX - 1);
+    let entries = listed(65);
+    let mut configurations = entry_configurations(&entries.iter().collect::<Vec<_>>());
+    configurations.next();
+    configurations.next();
+    assert_eq!(configurations.len(), usize::MAX);
+}
