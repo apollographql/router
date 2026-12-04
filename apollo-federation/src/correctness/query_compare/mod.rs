@@ -82,6 +82,7 @@ use apollo_compiler::ExecutableDocument;
 use apollo_compiler::Name;
 use apollo_compiler::Node;
 use apollo_compiler::ast;
+use apollo_compiler::collections::IndexSet;
 use apollo_compiler::executable::Field;
 use apollo_compiler::executable::FragmentMap;
 use apollo_compiler::executable::Operation;
@@ -314,6 +315,10 @@ pub fn groups_decided() -> u64 {
 pub(crate) struct Work {
     /// Names [`child_position`] gathered from lists of possible types.
     pub(crate) child_types_gathered: u64,
+    /// Regions [`refine_type_regions`] asked a type condition to split.
+    pub(crate) region_splits: u64,
+    /// Types [`entries_by_region`] read of the occurrences' type conditions.
+    pub(crate) occurrence_types_read: u64,
 }
 
 #[cfg(test)]
@@ -423,37 +428,41 @@ fn split_possible_type_region(region: Vec<Name>, allowed: &[Name]) -> Split {
 /// Refines the parent's runtime types into regions on which every condition of this response
 /// name is constant. Every type in a region is therefore interchangeable, which is why the
 /// per-region checks below only ever look at the region's first type.
+///
+/// Each distinct type condition refines the regions once, in the order the occurrences first
+/// carry it. Once a condition has split the regions, each lies inside it or outside it, so the
+/// same condition again splits nothing and leaves them in order: refining by every occurrence's
+/// condition gives the same regions, at a cost that grows with the occurrences, of which a buffer
+/// that many fetches wrote into holds many under few conditions.
 fn guarded_field_group_type_regions(
     schema: &SchemaView<'_>,
     parent_region: &[Name],
     left: &GuardedFieldGroup<'_>,
     right: &GuardedFieldGroup<'_>,
 ) -> schema_view::Regions {
-    let conditions: Vec<Vec<Name>> = left
+    let distinct: IndexSet<&[Name]> = left
         .entries
         .iter()
         .chain(right.entries.iter())
-        .map(|entry| entry.condition.possible_types.clone())
+        .map(|entry| &*entry.condition.possible_types)
         .collect();
+    let conditions: Vec<Vec<Name>> = distinct.iter().map(|allowed| allowed.to_vec()).collect();
     schema.cached_regions(parent_region, conditions, || {
-        refine_type_regions(parent_region, left, right)
+        refine_type_regions(parent_region, &distinct)
     })
 }
 
-fn refine_type_regions(
-    parent_region: &[Name],
-    left: &GuardedFieldGroup<'_>,
-    right: &GuardedFieldGroup<'_>,
-) -> Vec<Vec<Name>> {
+fn refine_type_regions(parent_region: &[Name], conditions: &IndexSet<&[Name]>) -> Vec<Vec<Name>> {
     let mut regions: Vec<Vec<Name>> = if parent_region.is_empty() {
         Vec::new()
     } else {
         vec![parent_region.to_vec()]
     };
-    for entry in left.entries.iter().chain(right.entries.iter()) {
-        let allowed = &entry.condition.possible_types;
+    for allowed in conditions {
         let mut refined = Vec::with_capacity(regions.len());
         for region in regions {
+            #[cfg(test)]
+            count(|work| work.region_splits += 1);
             match split_possible_type_region(region, allowed) {
                 Split::Whole(region) => refined.push(region),
                 Split::Parts(included, excluded) => {
@@ -483,32 +492,57 @@ fn guarded_field_group_boolean_variables(
     variables
 }
 
-/// The occurrences that are active for `runtime_type` under `assignment`.
+/// Of the occurrences a region holds ([`entries_by_region`]), the fields active under
+/// `assignment`: those whose Boolean condition it satisfies, their type condition admitting the
+/// region already.
 fn active_fields<'doc>(
-    group: &GuardedFieldGroup<'doc>,
+    region_entries: &[&ConditionedField<'doc>],
     assignment: &Assignment,
-    runtime_type: &Name,
 ) -> Vec<&'doc Field> {
-    group
-        .entries
+    region_entries
         .iter()
-        .filter(|entry| entry.condition.allows(assignment, runtime_type))
+        .filter(|entry| entry.condition.allows_under(assignment))
         .map(|entry| entry.field)
         .collect()
 }
 
-/// The occurrences whose type condition admits `runtime_type`, regardless of Boolean conditions.
-/// The symbolic shortcuts work over these, deciding the Boolean part by clause subtraction
-/// instead of by enumeration.
-fn entries_at_runtime_type<'a, 'doc>(
+/// For each region, the occurrences whose type condition admits its types, regardless of Boolean
+/// conditions, in order. The symbolic shortcuts work over these, deciding the Boolean part by
+/// clause subtraction instead of by enumeration.
+///
+/// The regions refine their parent by every occurrence's type condition
+/// ([`guarded_field_group_type_regions`]), so an occurrence admits all of a region's types or none,
+/// and it is found admitting the region's first. Each occurrence is read once, its types looked up
+/// among the regions' first types: asking every occurrence at every region reads the occurrences
+/// times the regions, and a buffer many fetches wrote into under an abstract type holds many of
+/// both.
+fn entries_by_region<'a, 'doc>(
     group: &'a GuardedFieldGroup<'doc>,
-    runtime_type: &Name,
-) -> Vec<&'a ConditionedField<'doc>> {
-    group
-        .entries
+    regions: &[Vec<Name>],
+) -> Vec<Vec<&'a ConditionedField<'doc>>> {
+    let mut by_region: Vec<Vec<&'a ConditionedField<'doc>>> = vec![Vec::new(); regions.len()];
+    let first_types: apollo_compiler::collections::IndexMap<&Name, usize> = regions
         .iter()
-        .filter(|entry| entry.condition.possible_types.contains(runtime_type))
-        .collect()
+        .enumerate()
+        .filter_map(|(index, region)| region.first().map(|first| (first, index)))
+        .collect();
+    for entry in &group.entries {
+        #[cfg(test)]
+        count(|work| work.occurrence_types_read += entry.condition.possible_types.len() as u64);
+        for ty in entry.condition.possible_types.iter() {
+            if let Some(&index) = first_types.get(ty) {
+                let entries = &mut by_region[index];
+                // An occurrence is listed once, whatever its type condition repeats.
+                if !entries
+                    .last()
+                    .is_some_and(|last| std::ptr::eq(*last, entry))
+                {
+                    entries.push(entry);
+                }
+            }
+        }
+    }
+    by_region
 }
 
 //==================================================================================================
@@ -740,16 +774,14 @@ fn guarded_field_groups_include<T: PathConstraint>(
             Some(parent_type) => schema.possible_types(parent_type).to_vec(),
             None => {
                 // Without a fixed execution parent type the region is whatever the conditions
-                // themselves reach.
-                let mut region: Vec<Name> = Vec::new();
-                for entry in left.entries.iter().chain(right.entries.iter()) {
-                    for ty in &entry.condition.possible_types {
-                        if !region.contains(ty) {
-                            region.push(ty.clone());
-                        }
-                    }
-                }
-                region
+                // themselves reach, each type once, in the order the occurrences first reach it.
+                let region: IndexSet<&Name> = left
+                    .entries
+                    .iter()
+                    .chain(right.entries.iter())
+                    .flat_map(|entry| entry.condition.possible_types.iter())
+                    .collect();
+                region.into_iter().cloned().collect()
             }
         };
         let regions = guarded_field_group_type_regions(schema, &parent_region, left, right);
@@ -830,13 +862,15 @@ fn group_symbolically_includes<T: PathConstraint>(
     if left.response_name != right.response_name {
         return false;
     }
-    for region in regions {
+    let left_by_region = entries_by_region(left, regions);
+    let right_by_region = entries_by_region(right, regions);
+    for ((region, left_entries), right_entries) in
+        regions.iter().zip(&left_by_region).zip(&right_by_region)
+    {
         // Every type in a region satisfies the same conditions, so the first one stands for all.
         let Some(runtime_type) = region.first() else {
             continue;
         };
-        let left_entries = entries_at_runtime_type(left, runtime_type);
-        let right_entries = entries_at_runtime_type(right, runtime_type);
         let Some(right_head) = right_entries.first() else {
             continue; // the right side never produces this response name here
         };
@@ -891,8 +925,8 @@ fn group_symbolically_includes<T: PathConstraint>(
             return false;
         };
 
-        let left_contributions = conditioned_contributions(&left_entries);
-        let right_contributions = conditioned_contributions(&right_entries);
+        let left_contributions = conditioned_contributions(left_entries);
+        let right_contributions = conditioned_contributions(right_entries);
         for task in tasks {
             let (Ok(left_child), Ok(right_child)) = (
                 of_type_region_under(
@@ -1021,14 +1055,18 @@ fn group_includes_for_regions<T: PathConstraint>(
     // Each task with the first region it came from and the field it is below, for the
     // explanation.
     let mut pending = Vec::new();
-    for region in regions {
+    let left_by_region = entries_by_region(left, regions);
+    let right_by_region = entries_by_region(right, regions);
+    for ((region, left_entries), right_entries) in
+        regions.iter().zip(&left_by_region).zip(&right_by_region)
+    {
         // Every type in a region satisfies exactly the same conditions, so the first one stands
         // for all of them when deciding which occurrences are active.
         let Some(runtime_type) = region.first() else {
             continue;
         };
-        let left_fields = active_fields(left, assignment, runtime_type);
-        let right_fields = active_fields(right, assignment, runtime_type);
+        let left_fields = active_fields(left_entries, assignment);
+        let right_fields = active_fields(right_entries, assignment);
 
         let parent_types: Vec<Name> = match fixed_parent_type {
             Some(parent_type) => vec![parent_type.clone()],
@@ -1127,34 +1165,61 @@ fn scalar_field_includes(
     right: &GuardedFieldGroup<'_>,
     regions: &[Vec<Name>],
 ) -> bool {
-    regions.iter().flatten().all(|runtime_type| {
-        scalar_field_includes_at_runtime_type(schema, fixed_parent_type, runtime_type, left, right)
-    })
+    let left_by_region = entries_by_region(left, regions);
+    let right_by_region = entries_by_region(right, regions);
+    regions
+        .iter()
+        .zip(&left_by_region)
+        .zip(&right_by_region)
+        .all(|((region, left_entries), right_entries)| {
+            scalar_field_includes_in_region(
+                schema,
+                fixed_parent_type,
+                region,
+                left,
+                right,
+                left_entries,
+                right_entries,
+            )
+        })
 }
 
-/// Decides a scalar field group symbolically. Requiring one resolver call across the whole
-/// runtime-type slice matches the field-merge invariant directly, while clause subtraction
-/// handles unions such as `@include(if: $x)` together with `@skip(if: $x)`.
-fn scalar_field_includes_at_runtime_type(
+/// The scalar shortcut at every runtime type of `region`, one of the regions `left` and `right`
+/// refine their parent into ([`guarded_field_group_type_regions`]).
+///
+/// Every type of the region carries the same occurrences of each side, so what is asked of the
+/// occurrences is asked once, at the region's first type; only the field's definition is looked up
+/// at each type, and with the parent type fixed not even that differs. Asking all of it at every
+/// type, as the shortcut is stated, costs the occurrences times the types of a position, which a
+/// buffer many fetches wrote into under an abstract type makes large.
+fn scalar_field_includes_in_region(
     schema: &SchemaView<'_>,
     fixed_parent_type: Option<&Name>,
-    runtime_type: &Name,
+    region: &[Name],
     left: &GuardedFieldGroup<'_>,
     right: &GuardedFieldGroup<'_>,
+    left_entries: &[&ConditionedField<'_>],
+    right_entries: &[&ConditionedField<'_>],
 ) -> bool {
+    if region.is_empty() {
+        return true;
+    }
     if left.response_name != right.response_name {
         return false;
     }
-    let left_entries = entries_at_runtime_type(left, runtime_type);
-    let right_entries = entries_at_runtime_type(right, runtime_type);
     let Some(right_head) = right_entries.first() else {
         return true;
     };
-    let parent_type = fixed_parent_type.unwrap_or(runtime_type);
-    let Some(definition) = schema.lookup_field(parent_type, &right_head.field.name) else {
-        return false;
+    let parent_types = match fixed_parent_type {
+        Some(parent_type) => std::slice::from_ref(parent_type),
+        None => region,
     };
-    if schema.is_composite(&definition.ty) {
+    let scalar_everywhere = parent_types.iter().all(|parent_type| {
+        schema
+            .lookup_field(parent_type, &right_head.field.name)
+            .is_some_and(|definition| !schema.is_composite(&definition.ty))
+    });
+    if !scalar_everywhere {
         return false;
     }
     let same_call =
@@ -1178,36 +1243,47 @@ fn composite_field_includes(
     right: &GuardedFieldGroup<'_>,
     regions: &[Vec<Name>],
 ) -> bool {
-    regions.iter().flatten().all(|runtime_type| {
-        composite_field_includes_at_runtime_type(
-            schema,
-            fixed_parent_type,
-            runtime_type,
-            left,
-            right,
-        )
-    })
+    let left_by_region = entries_by_region(left, regions);
+    let right_by_region = entries_by_region(right, regions);
+    regions
+        .iter()
+        .zip(&left_by_region)
+        .zip(&right_by_region)
+        .all(|((region, left_entries), right_entries)| {
+            composite_field_includes_in_region(
+                schema,
+                fixed_parent_type,
+                region,
+                left,
+                right,
+                left_entries,
+                right_entries,
+            )
+        })
 }
 
-/// The composite counterpart of the scalar shortcut, deliberately limited to the one-to-one case:
-/// field merging stays with the general search, while a broader type or directive guard can still
-/// bypass recursion when the child selections have a syntactic witness.
-fn composite_field_includes_at_runtime_type(
+/// The composite shortcut at every runtime type of `region`, asked as
+/// [`scalar_field_includes_in_region`] asks its own: of the occurrences once, and of the field's
+/// definition at each parent type the region's types give.
+fn composite_field_includes_in_region(
     schema: &SchemaView<'_>,
     fixed_parent_type: Option<&Name>,
-    runtime_type: &Name,
+    region: &[Name],
     left: &GuardedFieldGroup<'_>,
     right: &GuardedFieldGroup<'_>,
+    left_entries: &[&ConditionedField<'_>],
+    right_entries: &[&ConditionedField<'_>],
 ) -> bool {
+    if region.is_empty() {
+        return true;
+    }
     if left.response_name != right.response_name {
         return false;
     }
-    let left_entries = entries_at_runtime_type(left, runtime_type);
-    let right_entries = entries_at_runtime_type(right, runtime_type);
-    let [right_entry] = right_entries.as_slice() else {
+    let [right_entry] = right_entries else {
         return right_entries.is_empty();
     };
-    let [left_entry] = left_entries.as_slice() else {
+    let [left_entry] = left_entries else {
         return false;
     };
     if !same_resolver_call(left_entry.field, right_entry.field) {
@@ -1219,24 +1295,29 @@ fn composite_field_includes_at_runtime_type(
     ) {
         return false;
     }
-    let parent_type = fixed_parent_type.unwrap_or(runtime_type);
-    let Some(definition) = schema.lookup_field(parent_type, &right_entry.field.name) else {
-        return false;
-    };
-    if !schema.is_composite(&definition.ty) {
-        return false;
-    }
     let left_selections: Vec<&Selection> = field_selections(left_entry.field).iter().collect();
     let right_selections: Vec<&Selection> = field_selections(right_entry.field).iter().collect();
-    selection_set_syntactically_includes(
-        schema,
-        schema.possible_types(definition.ty.inner_named_type()),
-        &left_selections,
-        left.scope,
-        &right_selections,
-        right.scope,
-        &[],
-    )
+    let parent_types = match fixed_parent_type {
+        Some(parent_type) => std::slice::from_ref(parent_type),
+        None => region,
+    };
+    parent_types.iter().all(|parent_type| {
+        let Some(definition) = schema.lookup_field(parent_type, &right_entry.field.name) else {
+            return false;
+        };
+        if !schema.is_composite(&definition.ty) {
+            return false;
+        }
+        selection_set_syntactically_includes(
+            schema,
+            schema.possible_types(definition.ty.inner_named_type()),
+            &left_selections,
+            left.scope,
+            &right_selections,
+            right.scope,
+            &[],
+        )
+    })
 }
 
 //==================================================================================================
