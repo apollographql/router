@@ -1,4 +1,4 @@
-//! The pools each subgraph's and connector source's stacks sit in.
+//! Tests for the pools around each subgraph's and connector source's stack, and around plugin endpoints.
 //!
 //! Each test builds the real stack with the stage builders, through [`stage_stack`], and holds
 //! several handles ready at once, which makes the pool create an instance of the stack for each.
@@ -214,6 +214,38 @@ async fn source_instances_share_one_rate_limit() {
                 .count(),
             2
         );
+    }
+    .with_metrics()
+    .await;
+}
+
+#[tokio::test]
+async fn endpoint_clones_ready_at_once_each_get_an_instance() {
+    async {
+        let service = tower::service_fn(|request: router::Request| async move {
+            router::Response::fake_builder()
+                .context(request.context)
+                .build()
+        });
+        let handler = crate::plugin::Handler::new(service.boxed_clone());
+        let mut handlers = [handler.clone(), handler.clone(), handler];
+        for handler in &mut handlers {
+            handler.ready().await.expect("the endpoint becomes ready");
+        }
+
+        assert_up_down_counter!(
+            "apollo.service_pool.instance.count",
+            3,
+            "apollo.service_pool.name" = "plugin_endpoint",
+            "apollo.service_pool.instance.state" = "in_use"
+        );
+
+        for handler in &mut handlers {
+            let request = router::Request::fake_builder()
+                .build()
+                .expect("a fake request builds");
+            handler.call(request).await.expect("the endpoint answers");
+        }
     }
     .with_metrics()
     .await;

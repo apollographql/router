@@ -8,7 +8,7 @@ Other changes operators may notice:
 
 - A subgraph or connector source `global_rate_limit` is now a token bucket. It accepts a burst of `capacity` requests, then one more every `interval` divided by `capacity`. Before, it accepted `capacity` requests in each `interval`, starting a new count when the interval ended.
 - New metrics: `apollo.platform.qos.limits.requests` counts requests accepted and rejected by each rate limit, and `apollo.service_pool.instance.count`, `apollo.service_pool.acquire.duration` and `apollo.service_pool.instance.dropped` report each pool. See [standard instruments](https://www.apollographql.com/docs/graphos/routing/observability/router-telemetry-otel/enabling-telemetry/standard-instruments). Every request through a subgraph or connector source `global_rate_limit` also opens an `apollo.qos.rate_limit` span, described in [traffic shaping](https://www.apollographql.com/docs/graphos/routing/performance/traffic-shaping#rate-limiting).
-- A plugin's `subgraph_service`, `connector_request_service` and `connector_service` hooks still run once for each subgraph, source or connector, but the pool clones the service each returns to make each instance. Before, every request shared one copy. A plugin whose service isn't ready now makes requests wait rather than fail.
+- A plugin's `subgraph_service`, `connector_request_service` and `connector_service` hooks still run once for each subgraph, source or connector, but the pool clones the service each returns to make each instance. The same goes for the service behind each plugin web endpoint. Before, every request shared one copy. A plugin whose service isn't ready now makes requests wait rather than fail.
 
 No configuration change is needed.
 
