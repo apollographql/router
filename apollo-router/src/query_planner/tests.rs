@@ -3402,3 +3402,44 @@ fn a_batch_member_keeps_the_authorization_of_its_fetch() {
         assert_eq!(batched.fetch.authorization, member.fetch.authorization);
     }
 }
+
+/// A failed member nulls the data of the response it shares, so its batch-mates go out again
+/// and get the data they would have had on their own.
+#[tokio::test]
+async fn a_failed_member_keeps_its_batch_mates_data() {
+    let mut plan = stock_books_and_films_plan();
+    plan["nodes"][1]["members"]
+        .as_array_mut()
+        .expect("members")
+        .truncate(2);
+    let inventory = |request: &serde_json::Value| {
+        let query = request["query"].as_str().expect("a query");
+        match ["_entities1", "_entities"]
+            .into_iter()
+            .find(|field| query.contains(field))
+        {
+            Some(field) => serde_json::json!({
+                "data": null,
+                "errors": [{ "message": "inventory is down", "path": [field] }],
+            }),
+            None => answer_inventory(request),
+        }
+    };
+    let (response, requests) = run_batch_plan(
+        plan,
+        "query Shelf($first: Int) { nested { stockCount } books { item { pages(first: $first) } } }",
+        per_request(inventory),
+    )
+    .await;
+
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let data = response.data.expect("data");
+    assert_eq!(data["nested"]["stockCount"], json!(7));
+    assert_eq!(data["books"][0]["item"]["pages"], json!(null));
+    let messages: Vec<_> = response
+        .errors
+        .iter()
+        .map(|error| error.message.as_str())
+        .collect();
+    assert!(messages.contains(&"inventory is down"), "{messages:?}");
+}

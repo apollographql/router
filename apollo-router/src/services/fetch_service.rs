@@ -30,6 +30,7 @@ use crate::query_planner::FETCH_SPAN_NAME;
 use crate::query_planner::SubgraphSchemas;
 use crate::query_planner::build_operation_with_aliasing;
 use crate::query_planner::fetch::FetchNode;
+use crate::query_planner::fetch::blamed_fetches;
 use crate::query_planner::fetch::expand_flattened_errors;
 use crate::query_planner::fetch::send_to_subgraph;
 use crate::query_planner::fetch::split_response;
@@ -238,6 +239,7 @@ impl FetchService {
             context,
             is_deferred,
         } = request;
+        let retry_request = (supergraph_request.clone(), context.clone());
 
         let first = &fetches[0].fetch_node;
         let service_name = first.service_name.clone();
@@ -286,12 +288,14 @@ impl FetchService {
             }
             fetches => {
                 let mut variables = Object::new();
-                for fetch in fetches.iter_mut() {
-                    for (name, value) in std::mem::take(&mut fetch.variables.variables) {
+                // Each fetch keeps its variables in case it goes out again without a batch-mate
+                // that failed.
+                for fetch in fetches.iter() {
+                    for (name, value) in &fetch.variables.variables {
                         let name = fetch
                             .shared_variable(name.as_str())
                             .map_or_else(|| name.clone(), |shared| shared.as_ref().into());
-                        variables.insert(name, value);
+                        variables.insert(name, value.clone());
                     }
                 }
                 let sent = subgraph_request.send_fetches(
@@ -336,17 +340,60 @@ impl FetchService {
                     return Ok((Value::default(), errors.collect()));
                 }
             };
-            let mut value = Value::default();
-            let mut errors = Vec::new();
-            for (fetch, response) in fetches.iter().zip(split_response(&fetches, response)) {
-                let (fetched, fetch_errors) =
-                    fetch.merge_response(&schema, response, hoist_orphan_errors);
-                value.type_aware_deep_merge(fetched, &schema);
-                errors.extend(fetch_errors);
-            }
+            let Some(blamed) = blamed_fetches(&fetches, &response) else {
+                return Ok(merge_responses(
+                    &schema,
+                    &fetches,
+                    response,
+                    hoist_orphan_errors,
+                ));
+            };
+            // A failed member nulls the data of the whole response, so the others go out again
+            // for the data they would have had on their own.
+            let (failed, unaffected): (Vec<_>, Vec<_>) = fetches
+                .into_iter()
+                .zip(blamed)
+                .partition(|(_, blamed)| *blamed);
+            let unaffected = unaffected.into_iter().map(|(fetch, _)| fetch).collect();
+            let failed: Vec<_> = failed.into_iter().map(|(fetch, _)| fetch).collect();
+            let (supergraph_request, context) = retry_request;
+            let retried = Self::fetch_with_subgraph_service(
+                schema.clone(),
+                subgraph_services,
+                subgraph_schemas,
+                FetchRequest {
+                    fetches: unaffected,
+                    supergraph_request,
+                    context,
+                    is_deferred,
+                },
+                hoist_orphan_errors,
+            );
+            let (mut value, mut errors) =
+                merge_responses(&schema, &failed, response, hoist_orphan_errors);
+            let (retried_value, retried_errors) = retried.await?;
+            value.type_aware_deep_merge(retried_value, &schema);
+            errors.extend(retried_errors);
             Ok((value, errors))
         })
     }
+}
+
+/// The data and errors of `fetches` from the response they were sent together for.
+fn merge_responses(
+    schema: &Schema,
+    fetches: &[FetchWithVariables],
+    response: crate::graphql::Response,
+    hoist_orphan_errors: bool,
+) -> (Value, Vec<crate::graphql::Error>) {
+    let mut value = Value::default();
+    let mut errors = Vec::new();
+    for (fetch, response) in fetches.iter().zip(split_response(fetches, response)) {
+        let (fetched, fetch_errors) = fetch.merge_response(schema, response, hoist_orphan_errors);
+        value.type_aware_deep_merge(fetched, schema);
+        errors.extend(fetch_errors);
+    }
+    (value, errors)
 }
 
 /// Makes `subgraph_request` the request for `fetch` alone, in its own operation, or in one

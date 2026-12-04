@@ -432,6 +432,36 @@ pub(crate) fn split_response(
     split_by_member(members, response)
 }
 
+/// For a response to `fetches` sent together whose data an execution error nulled, whether each
+/// fetch owns one of its errors. None when every fetch or none of them does, since sending them
+/// apart would change nothing. A response without data failed before execution, so it is not
+/// retried.
+pub(crate) fn blamed_fetches(
+    fetches: &[FetchWithVariables],
+    response: &graphql::Response,
+) -> Option<Vec<bool>> {
+    if fetches.len() < 2 || response.data != Some(Value::Null) {
+        return None;
+    }
+    let mut blamed = vec![false; fetches.len()];
+    for error in &response.errors {
+        let Some(PathElement::Key(head, _)) = error.path.as_ref().and_then(|path| path.0.first())
+        else {
+            continue;
+        };
+        let owner = fetches.iter().position(|fetch| {
+            fetch
+                .batch_member
+                .as_ref()
+                .is_some_and(|member| member.own_key(head).is_some())
+        });
+        if let Some(owner) = owner {
+            blamed[owner] = true;
+        }
+    }
+    (blamed.contains(&true) && blamed.contains(&false)).then_some(blamed)
+}
+
 /// Each member's own response, from the response to `members` sent together.
 pub(crate) fn split_by_member<'a>(
     members: impl Iterator<Item = Option<&'a BatchMember>> + Clone,
