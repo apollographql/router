@@ -6,9 +6,8 @@
 use std::ops::ControlFlow;
 use std::task::Poll;
 
-use futures::FutureExt;
-use futures::future::BoxFuture;
 use http::HeaderMap;
+use http::HeaderValue;
 use http::Method;
 use http::StatusCode;
 use http::header::ACCEPT;
@@ -26,14 +25,12 @@ use mime::APPLICATION_JSON;
 use tower::BoxError;
 use tower::Layer;
 use tower::Service;
-use tower::ServiceBuilder;
 use tower::ServiceExt;
 
 use crate::error::FetchError;
 use crate::graphql;
-use crate::layers::ServiceBuilderExt;
 use crate::layers::ServiceExt as _;
-use crate::layers::async_checkpoint::AsyncCheckpointService;
+use crate::layers::sync_checkpoint::CheckpointService;
 use crate::services::MULTIPART_DEFER_ACCEPT;
 use crate::services::MULTIPART_DEFER_SPEC_PARAMETER;
 use crate::services::MULTIPART_DEFER_SPEC_VALUE;
@@ -170,6 +167,10 @@ where
     }
 }
 
+#[allow(clippy::declare_interior_mutable_const)]
+pub(crate) static GRAPHQL_JSON_RESPONSE_CONTENT_TYPE_HEADER_VALUE: HeaderValue =
+    HeaderValue::from_static(GRAPHQL_JSON_RESPONSE_HEADER_VALUE);
+
 /// A layer for the router service that rejects requests that do not have an expected Content-Type,
 /// or that have an Accept header that is not supported by the router.
 ///
@@ -183,26 +184,18 @@ pub(crate) struct RouterContentNegotiationLayer {}
 
 impl<S> Layer<S> for RouterContentNegotiationLayer
 where
-    S: Service<router::Request, Response = router::Response, Error = BoxError>
-        + Send
-        + Clone
-        + 'static,
+    S: Service<router::Request, Response = router::Response, Error = BoxError> + Send + 'static,
     <S as Service<router::Request>>::Future: Send + 'static,
 {
-    type Service = AsyncCheckpointService<
-        S,
-        BoxFuture<'static, Result<ControlFlow<router::Response, router::Request>, BoxError>>,
-        router::Request,
-    >;
+    type Service = CheckpointService<S, router::Request>;
 
     fn layer(&self, service: S) -> Self::Service {
-        ServiceBuilder::new()
-            .checkpoint_async(move |req: router::Request| {
-                async move {
-                    if req.router_request.method() != Method::GET
-                        && !content_type_is_json(req.router_request.headers())
-                    {
-                        let response = http::Response::builder()
+        CheckpointService::new(
+            move |req| {
+                if req.router_request.method() != Method::GET
+                    && !content_type_is_json(req.router_request.headers())
+                {
+                    let response = http::Response::builder()
                         .status(StatusCode::UNSUPPORTED_MEDIA_TYPE)
                         .header(CONTENT_TYPE, APPLICATION_JSON.essence_str())
                         .body(router::body::from_bytes(
@@ -222,71 +215,70 @@ where
                         ))
                         .expect("cannot fail");
 
-                        return Ok(ControlFlow::Break(response.into()));
-                    }
-
-                    if req.router_request.method() == Method::GET
-                        && !content_type_is_strictly_json_or_missing(req.router_request.headers())
-                    {
-                        let response = http::Response::builder()
-                        .status(StatusCode::UNSUPPORTED_MEDIA_TYPE)
-                        .header(CONTENT_TYPE, APPLICATION_JSON.essence_str())
-                        .body(router::body::from_bytes(
-                            serde_json::json!({
-                                "errors": [
-                                    graphql::Error::builder()
-                                        .message(format!("GET request 'content-type' header may only contain: {:?}", APPLICATION_JSON.essence_str()))
-                                        .extension_code("INVALID_CONTENT_TYPE_HEADER")
-                                        .build()
-                                ]
-                            })
-                            .to_string(),
-                        ))
-                        .expect("cannot fail");
-
-                        return Ok(ControlFlow::Break(response.into()));
-                    }
-
-                    let accepts = parse_accept(req.router_request.headers());
-
-                    if accepts.wildcard
-                        || accepts.multipart_defer
-                        || accepts.multipart_subscription
-                        || accepts.json
-                    {
-                        req.context
-                            .extensions()
-                            .with_lock(|lock| lock.insert(accepts));
-
-                        Ok(ControlFlow::Continue(req))
-                    } else {
-                        let response = http::Response::builder()
-                        .status(StatusCode::NOT_ACCEPTABLE)
-                        .header(CONTENT_TYPE, APPLICATION_JSON.essence_str())
-                        .body(router::body::from_bytes(
-                            serde_json::json!({
-                                "errors": [
-                                    graphql::Error::builder()
-                                        .message(format!(
-                                            r#"'accept' header must be one of: \"*/*\", {:?}, {:?}, {:?} or {:?}"#,
-                                            APPLICATION_JSON.essence_str(),
-                                            GRAPHQL_JSON_RESPONSE_HEADER_VALUE,
-                                            MULTIPART_SUBSCRIPTION_ACCEPT,
-                                            MULTIPART_DEFER_ACCEPT
-                                        ))
-                                        .extension_code("INVALID_ACCEPT_HEADER")
-                                        .build()
-                                ]
-                            })
-                            .to_string()
-                        )).expect("cannot fail");
-
-                        Ok(ControlFlow::Break(response.into()))
-                    }
+                    return Ok(ControlFlow::Break(response.into()));
                 }
-                .boxed()
-            })
-            .service(service)
+
+                if req.router_request.method() == Method::GET
+                    && !content_type_is_strictly_json_or_missing(req.router_request.headers())
+                {
+                    let response = http::Response::builder()
+                    .status(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+                    .header(CONTENT_TYPE, APPLICATION_JSON.essence_str())
+                    .body(router::body::from_bytes(
+                        serde_json::json!({
+                            "errors": [
+                                graphql::Error::builder()
+                                    .message(format!("GET request 'content-type' header may only contain: {:?}", APPLICATION_JSON.essence_str()))
+                                    .extension_code("INVALID_CONTENT_TYPE_HEADER")
+                                    .build()
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .expect("cannot fail");
+
+                    return Ok(ControlFlow::Break(response.into()));
+                }
+
+                let accepts = parse_accept(req.router_request.headers());
+
+                if accepts.wildcard
+                    || accepts.multipart_defer
+                    || accepts.multipart_subscription
+                    || accepts.json
+                {
+                    req.context
+                        .extensions()
+                        .with_lock(|lock| lock.insert(accepts));
+
+                    Ok(ControlFlow::Continue(req))
+                } else {
+                    let response = http::Response::builder()
+                    .status(StatusCode::NOT_ACCEPTABLE)
+                    .header(CONTENT_TYPE, APPLICATION_JSON.essence_str())
+                    .body(router::body::from_bytes(
+                        serde_json::json!({
+                            "errors": [
+                                graphql::Error::builder()
+                                    .message(format!(
+                                        r#"'accept' header must be one of: \"*/*\", {:?}, {:?}, {:?} or {:?}"#,
+                                        APPLICATION_JSON.essence_str(),
+                                        GRAPHQL_JSON_RESPONSE_HEADER_VALUE,
+                                        MULTIPART_SUBSCRIPTION_ACCEPT,
+                                        MULTIPART_DEFER_ACCEPT
+                                    ))
+                                    .extension_code("INVALID_ACCEPT_HEADER")
+                                    .build()
+                            ]
+                        })
+                        .to_string()
+                    )).expect("cannot fail");
+
+                    Ok(ControlFlow::Break(response.into()))
+                }
+            },
+            service,
+        )
     }
 }
 
@@ -315,6 +307,7 @@ where
                 let ClientRequestAccepts {
                     wildcard: accepts_wildcard,
                     json: accepts_json,
+                    graphql_response_json: accepts_json_response,
                     multipart_defer: accepts_multipart_defer,
                     multipart_subscription: accepts_multipart_subscription,
                 } = context.extensions().with_lock(|lock| {
@@ -324,9 +317,12 @@ where
                 });
 
                 if !res.has_next.unwrap_or_default() && (accepts_json || accepts_wildcard) {
-                    parts
-                        .headers
-                        .insert(CONTENT_TYPE, APPLICATION_JSON_HEADER_VALUE.clone());
+                    let content_type = if accepts_json_response {
+                        GRAPHQL_JSON_RESPONSE_CONTENT_TYPE_HEADER_VALUE.clone()
+                    } else {
+                        APPLICATION_JSON_HEADER_VALUE.clone()
+                    };
+                    parts.headers.insert(CONTENT_TYPE, content_type);
                 } else if accepts_multipart_defer {
                     parts.headers.insert(
                         CONTENT_TYPE,
@@ -401,13 +397,17 @@ fn parse_accept(headers: &HeaderMap) -> ClientRequestAccepts {
         if let Ok(str) = value.to_str() {
             for result in MediaTypeList::new(str) {
                 if let Ok(mime) = result {
+                    let is_graphql_response_json = mime.ty == APPLICATION
+                        && mime.subty.as_str() == "graphql-response"
+                        && mime.suffix == Some(JSON);
                     if !accepts.json
                         && ((mime.ty == APPLICATION && mime.subty == JSON)
-                            || (mime.ty == APPLICATION
-                                && mime.subty.as_str() == "graphql-response"
-                                && mime.suffix == Some(JSON)))
+                            || is_graphql_response_json)
                     {
                         accepts.json = true
+                    }
+                    if !accepts.graphql_response_json && is_graphql_response_json {
+                        accepts.graphql_response_json = true
                     }
                     if !accepts.wildcard && (mime.ty == _STAR && mime.subty == _STAR) {
                         accepts.wildcard = true
@@ -483,6 +483,7 @@ mod tests {
         default_headers.append(ACCEPT, HeaderValue::from_static("foo/bar"));
         let accepts = parse_accept(&default_headers);
         assert!(accepts.json);
+        assert!(!accepts.graphql_response_json);
 
         let mut default_headers = HeaderMap::new();
         default_headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
@@ -504,6 +505,7 @@ mod tests {
         default_headers.append(ACCEPT, HeaderValue::from_static("foo/bar"));
         let accepts = parse_accept(&default_headers);
         assert!(accepts.json);
+        assert!(accepts.graphql_response_json);
 
         let mut default_headers = HeaderMap::new();
         default_headers.insert(
@@ -522,6 +524,17 @@ mod tests {
         );
         let accepts = parse_accept(&default_headers);
         assert!(accepts.multipart_subscription);
+
+        // A spec-compliant GraphQL-over-HTTP client accepting both, with application/json as a
+        // lower-priority fallback: application/graphql-response+json should still be preferred.
+        let mut default_headers = HeaderMap::new();
+        default_headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/graphql-response+json, application/json;q=0.9"),
+        );
+        let accepts = parse_accept(&default_headers);
+        assert!(accepts.json);
+        assert!(accepts.graphql_response_json);
     }
 
     #[tokio::test]

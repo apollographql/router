@@ -203,8 +203,10 @@ use super::response_shape_compare::ComparisonError;
 use crate::compat::coerce_executable_values_for_comparison;
 use crate::correctness::CheckerOptions;
 use crate::query_plan::DeferredDependency;
+use crate::query_plan::EntitySelection;
 use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::FetchNode;
+use crate::query_plan::ParallelNode;
 use crate::query_plan::PlanNode;
 use crate::query_plan::QueryPlan;
 use crate::query_plan::TopLevelPlanNode;
@@ -442,7 +444,6 @@ fn condition_variables(plan: &QueryPlan) -> IndexSet<Name> {
             PlanNode::Fetch(fetch) => entry_variables(fetch, out),
             PlanNode::Sequence(sequence) => sequence.nodes.iter().for_each(|n| walk(n, out)),
             PlanNode::Parallel(parallel) => parallel.nodes.iter().for_each(|n| walk(n, out)),
-            PlanNode::Flatten(flatten) => walk(&flatten.node, out),
             PlanNode::Defer(defer) => {
                 defer.primary.node.iter().for_each(|n| walk(n, out));
                 defer
@@ -473,7 +474,6 @@ fn condition_variables(plan: &QueryPlan) -> IndexSet<Name> {
         Some(TopLevelPlanNode::Parallel(node)) => {
             node.nodes.iter().for_each(|n| walk(n, &mut out));
         }
-        Some(TopLevelPlanNode::Flatten(node)) => walk(&node.node, &mut out),
         Some(TopLevelPlanNode::Defer(node)) => {
             node.primary.node.iter().for_each(|n| walk(n, &mut out));
             node.deferred
@@ -549,13 +549,27 @@ impl<'a> Checker<'a> {
                 Ok(added)
             }
             PlanNode::Flatten(flatten) => {
+                let Some((flatten_path, fetch)) = flatten.single() else {
+                    // Fetches sent together never read what each other fetch, so they select
+                    // what they would run in parallel, each at its paths.
+                    let nodes = flatten.batched_fetches();
+                    return self.walk_node(
+                        &PlanNode::Parallel(ParallelNode {
+                            nodes,
+                            node_id: flatten.node_id,
+                        }),
+                        reached,
+                        available,
+                        readable,
+                    );
+                };
                 if self.options.check_empty_flatten_path_type_condition {
-                    check_path_reaches_a_type(&flatten.path)?;
+                    check_path_reaches_a_type(flatten_path)?;
                 }
                 let mut path = reached.path.to_vec();
-                path.extend(flatten.path.iter().cloned());
+                path.extend(flatten_path.iter().cloned());
                 self.walk_node(
-                    &flatten.node,
+                    &PlanNode::Fetch(Box::new(fetch.clone())),
                     Reached {
                         path: &path,
                         ..reached
@@ -764,8 +778,10 @@ impl<'a> Checker<'a> {
             &fetch.output_rewrites,
             selected,
         );
-        let contributed =
-            remove_context_arguments(&context_variables(&fetch.context_rewrites), contributed);
+        let contributed = remove_context_arguments(
+            &context_variables(fetch.kind.context_rewrites()),
+            contributed,
+        );
         Ok(selections_at(
             self.supergraph_schema,
             available,
@@ -1447,12 +1463,27 @@ fn typename_inspected_paths(
         .map(|end| &path[..=end])
 }
 
+/// An entity fetch's `requires`, and nothing for a root fetch.
+fn requires(fetch: &FetchNode) -> &[requires_selection::Selection] {
+    fetch
+        .kind
+        .entity_selection()
+        .map_or(&[], |selection| &selection.requires)
+}
+
+/// The rewrites applied to what an entity fetch sends, and nothing for a root fetch.
+fn input_rewrites(fetch: &FetchNode) -> &[Arc<FetchDataRewrite>] {
+    fetch
+        .kind
+        .entity_selection()
+        .map_or(&[], |selection| &selection.input_rewrites)
+}
+
 /// The type condition each `requires` entry declares.
 ///
 /// This is the model's `requiresWellFormed`: every entry is a type-conditioned inline fragment.
 fn require_types(fetch: &FetchNode) -> Result<Vec<&Name>, ComparisonError> {
-    fetch
-        .requires
+    requires(fetch)
         .iter()
         .map(|require_item| match require_item {
             requires_selection::Selection::InlineFragment(fragment) => {

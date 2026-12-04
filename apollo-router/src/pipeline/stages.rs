@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use apollo_cache_memory::InMemoryConfig;
 use apollo_federation::query_plan::query_planner::QueryPlanner;
 use indexmap::IndexMap;
 use tower::Service;
@@ -17,9 +18,6 @@ use tower::util::BoxService;
 use super::acquire::HttpClientInputsMaps;
 use crate::Configuration;
 use crate::apollo_studio_interop::extended_references_layer::ExtendedReferencesLayer;
-use crate::batching::BatchQueryPlanAnalysisLayer;
-use crate::batching::JoinBatchRequestsLayer;
-use crate::batching::SplitBatchRequestLayer;
 use crate::cache::DeduplicatingCache;
 use crate::cache::redis::RedisCacheStorage;
 use crate::introspection;
@@ -29,14 +27,13 @@ use crate::layers::InternalServiceBuilderExt as _;
 use crate::layers::ServiceBuilderExt as _;
 use crate::layers::unconstrained_buffer::UnconstrainedBuffer;
 use crate::plugins::authorization::AuthorizationPlugin;
-use crate::plugins::authorization::extract_authorization_checks_layer::ExtractAuthorizationChecksLayer;
+use crate::plugins::batching::BatchingPlugin;
 use crate::plugins::circuit_breaker::CircuitBreaker;
 use crate::plugins::connectors::request_limit::RequestLimitLayer;
 use crate::plugins::connectors::tracing::connect_spec_version_instrument;
 use crate::plugins::headers::Headers;
 use crate::plugins::include_subgraph_errors::IncludeSubgraphErrors;
-use crate::plugins::limits::operation_limits_layer::EnforceOperationLimitsLayer;
-use crate::plugins::limits::response_size_limit::SubgraphResponseSizeLimitLayer;
+use crate::plugins::limits::LimitsPlugin;
 use crate::plugins::subscription::APOLLO_SUBSCRIPTION_PLUGIN;
 use crate::plugins::subscription::Subscription;
 use crate::plugins::subscription::SubscriptionConfig;
@@ -45,7 +42,6 @@ use crate::plugins::subscription::subgraph::SubscriptionSubgraphLayer;
 use crate::plugins::telemetry::Telemetry;
 use crate::plugins::telemetry::config::ApolloMetricsReferenceMode;
 use crate::plugins::telemetry::config::Conf as TelemetryConfig;
-use crate::plugins::traffic_shaping::ShapingTarget;
 use crate::plugins::traffic_shaping::TrafficShaping;
 use crate::query_planner::CachingQueryPlanner;
 use crate::query_planner::QueryPlanCache;
@@ -75,7 +71,6 @@ use crate::services::layers::persisted_queries::PersistedQueryExpander;
 use crate::services::layers::static_page::StaticPageLayer;
 use crate::services::query_parsing;
 use crate::services::query_parsing::cache::QueryParsingCacheLayer;
-use crate::services::query_parsing::recursive_selections_limit::LimitRecursiveSelectionLayer;
 use crate::services::query_parsing::service::QueryParsingService;
 use crate::services::query_planner;
 use crate::services::router;
@@ -144,19 +139,40 @@ pub(crate) fn build_query_planner_service(
     .boxed_clone()
 }
 
-/// Builds the HTTP client service stack for one target around the [`HttpClientService`]
-/// built from `inputs`.
-///
-/// `name` is the subgraph name — for a connector source's client, the name of the
-/// subgraph that owns the source — and is what the plugin hook receives.
+/// What an HTTP client calls, and so whose settings it uses.
+#[derive(Clone, Debug)]
+pub(crate) enum HttpClientTarget {
+    /// A subgraph, by name.
+    Subgraph(Arc<str>),
+    /// A connector source, keyed by `<subgraph name>.<source name>`.
+    ConnectorSource(Arc<str>),
+}
+
+impl HttpClientTarget {
+    /// The name of the subgraph this target belongs to: the subgraph itself, or the subgraph
+    /// that owns the connector source.
+    fn subgraph_name(&self) -> &str {
+        match self {
+            Self::Subgraph(name) => name,
+            Self::ConnectorSource(source) => source.split('.').next().unwrap_or(source),
+        }
+    }
+}
+
+/// Builds the HTTP client service stack for `target` around the [`HttpClientService`] built from `inputs`.
 pub(crate) fn build_http_client_service(
-    name: &str,
+    target: HttpClientTarget,
     inputs: HttpClientInputs,
     plugins: Arc<Plugins>,
 ) -> http::BoxCloneService {
+    let name = target.subgraph_name();
     ServiceBuilder::new()
-        .layer(JoinBatchRequestsLayer::new(name))
-        .layer(SubgraphResponseSizeLimitLayer::new(name))
+        .apply_required_plugin_layer(&plugins, |b: &BatchingPlugin| {
+            b.join_batch_requests_layer(name)
+        })
+        .apply_required_plugin_layer(&plugins, |l: &LimitsPlugin| {
+            l.subgraph_response_size_limit_layer(name)
+        })
         .apply_plugin_layer(&plugins, Telemetry::overhead_subgraph_request_timing_layer)
         .apply_plugin_layer(&plugins, Telemetry::instrument_http_client_layer)
         .apply_plugin_layer(&plugins, Telemetry::custom_instrument_http_client_layer)
@@ -183,17 +199,22 @@ pub(crate) fn build_http_services(
     let subgraph_services = subgraph_inputs
         .into_iter()
         .map(|(name, inputs)| {
-            let service = build_http_client_service(&name, inputs, plugins.clone());
+            let service = build_http_client_service(
+                HttpClientTarget::Subgraph(name.as_str().into()),
+                inputs,
+                plugins.clone(),
+            );
             (name, service)
         })
         .collect();
     let connector_services = connector_inputs
         .into_iter()
         .map(|(source, inputs)| {
-            // source_config_key() format is "{subgraph_name}.{source_or_synthetic}"; the
-            // http_client_service plugin hook receives the subgraph name, not the source key.
-            let subgraph_name = source.split('.').next().unwrap_or(&source);
-            let service = build_http_client_service(subgraph_name, inputs, plugins.clone());
+            let service = build_http_client_service(
+                HttpClientTarget::ConnectorSource(source.as_str().into()),
+                inputs,
+                plugins.clone(),
+            );
             (source, service)
         })
         .collect();
@@ -209,6 +230,7 @@ pub(crate) fn build_subgraph_service(
 ) -> BufferedSubgraphService {
     let subscription_config = subscription_plugin_config(plugins).map(Arc::new);
     let apq_enabled = configuration.apq.subgraph.get(name).enabled;
+    let target = HttpClientTarget::Subgraph(name.into());
 
     // The stack is boxed at three points, so no layer wraps a type that names the whole stack
     // beneath it; [`box_layer`] explains why that matters. The trade-off is one boxed future
@@ -236,12 +258,8 @@ pub(crate) fn build_subgraph_service(
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_error_response_layer(name)
         })
-        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-            t.load_shed_layer(ShapingTarget::Subgraph(name))
-        })
-        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-            t.rate_limit_layer(ShapingTarget::Subgraph(name))
-        })
+        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| t.load_shed_layer(&target))
+        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| t.rate_limit_layer(&target))
         .layer(box_layer())
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_deduplication_layer(name)
@@ -301,6 +319,7 @@ pub(crate) fn build_connector_request_services(
 ) -> ConnectorRequestServices {
     let mut map = HashMap::with_capacity(connector_http_services.len());
     for (source, http_client) in connector_http_services.into_iter() {
+        let target = HttpClientTarget::ConnectorSource(source.as_str().into());
         // One buffer per connector source provides per-source backpressure and lets
         // every clone from [`ConnectorRequestServices::get`] share this stack. It mirrors
         // the per-subgraph buffer in [`build_subgraph_service`], whose comment explains the
@@ -318,10 +337,10 @@ pub(crate) fn build_connector_request_services(
                     t.connector_source_error_response_layer(&source)
                 })
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-                    t.load_shed_layer(ShapingTarget::ConnectorSource(&source))
+                    t.load_shed_layer(&target)
                 })
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-                    t.rate_limit_layer(ShapingTarget::ConnectorSource(&source))
+                    t.rate_limit_layer(&target)
                 })
                 // The operation's `max_requests` is admission too: a request over it is never sent,
                 // so no plugin hook sees it.
@@ -481,10 +500,17 @@ fn subscription_plugin_config(plugins: &Plugins) -> Option<SubscriptionConfig> {
 
 /// Build a query parsing service with in-memory caching.
 ///
-/// The cache size is the same as the query plan cache size.
+/// The cache size is the same as the query plan cache size. When the authorization plugin has
+/// directives enabled and the schema links one of them, each parsed document also carries its
+/// operation's authorization requirements, worked out once on a cache miss.
+///
+/// # Panics
+///
+/// If a mandatory plugin is missing from `plugins`.
 pub(crate) fn build_query_parsing_service(
     schema: Arc<Schema>,
     configuration: Arc<Configuration>,
+    plugins: &Plugins,
 ) -> query_parsing::BoxCloneService {
     let cache_limit = configuration
         .supergraph
@@ -492,15 +518,19 @@ pub(crate) fn build_query_parsing_service(
         .cache
         .in_memory
         .limit;
-    let max_recursive_selections = configuration.limits.router.max_recursive_selections;
-    let warn_only = configuration.limits.router.warn_only;
+
+    let cache_config = InMemoryConfig {
+        limit: u64::try_from(cache_limit.get()).expect("usize should fit in u64"),
+    };
 
     ServiceBuilder::new()
-        .layer(QueryParsingCacheLayer::new(cache_limit))
-        .layer(LimitRecursiveSelectionLayer::new(
-            max_recursive_selections,
-            warn_only,
-        ))
+        .layer(QueryParsingCacheLayer::new(cache_config))
+        .apply_required_plugin_layer(
+            plugins,
+            AuthorizationPlugin::authorization_requirements_layer,
+        )
+        .apply_required_plugin_layer(plugins, LimitsPlugin::measure_operation_limits_layer)
+        .apply_required_plugin_layer(plugins, LimitsPlugin::recursive_selections_limit_layer)
         .service(QueryParsingService::new(schema, configuration))
         .boxed_clone()
 }
@@ -573,7 +603,7 @@ fn build_execution_service(
         .unwrap_or_default();
 
     ServiceBuilder::new()
-        .layer(BatchQueryPlanAnalysisLayer::new())
+        .apply_required_plugin_layer(&plugins, BatchingPlugin::query_plan_analysis_layer)
         .layer(SubscriptionExecutionLayer::new(
             configuration.notify.clone(),
         ))
@@ -621,13 +651,11 @@ fn build_supergraph_service(
             IncludeSubgraphErrors::redact_subgraph_errors_layer,
         )
         .apply_plugin_layer(&plugins, Telemetry::instrument_supergraph_layer)
-        .rust_plugins(plugins, |plugin, service| {
+        .rust_plugins(plugins.clone(), |plugin, service| {
             plugin.supergraph_service(service)
         })
         .layer(AllowOnlyHttpPostMutationsLayer::default())
-        .layer(EnforceOperationLimitsLayer::new(
-            &configuration.limits.router,
-        ))
+        .apply_required_plugin_layer(&plugins, LimitsPlugin::enforce_operation_limits_layer)
         .service(supergraph_service)
 }
 
@@ -643,8 +671,6 @@ pub(crate) fn build_router_service(
     configuration: &Configuration,
     plugins: Arc<Plugins>,
 ) -> router::BoxCloneService {
-    let enable_authorization_directives =
-        AuthorizationPlugin::enable_directives(configuration, &schema);
     let extended_references = matches!(
         TelemetryConfig::metrics_reference_mode(configuration),
         ApolloMetricsReferenceMode::Extended
@@ -655,10 +681,15 @@ pub(crate) fn build_router_service(
         .apply_required_plugin_layer(&plugins, Headers::router_masking_layer)
         .apply_plugin_layer(&plugins, Telemetry::allocation_metrics_layer)
         .apply_plugin_layer(&plugins, Telemetry::instrument_router_layer)
-        .rust_plugins(plugins, |plugin, service| plugin.router_service(service))
+        // Enforce the header list limit before the plugins, so no downstream layer sees anything
+        // over the limit.
+        .apply_required_plugin_layer(&plugins, LimitsPlugin::router_header_list_limit_layer)
+        .rust_plugins(plugins.clone(), |plugin, service| {
+            plugin.router_service(service)
+        })
         .layer(content_negotiation::RouterContentNegotiationLayer::default())
         .layer(DisplayRouterRequestLayer)
-        .layer(SplitBatchRequestLayer::new(configuration.batching.clone()))
+        .apply_required_plugin_layer(&plugins, BatchingPlugin::split_batch_request_layer)
         .layer(RouterToSupergraphRequestLayer)
         .layer(ExpandIdsLayer::new(persisted_queries.clone()))
         .layer(APQCachingLayer::new(Arc::new(apq_expander)))
@@ -666,9 +697,9 @@ pub(crate) fn build_router_service(
             query_parsing_service,
             configuration.supergraph.redact_query_validation_errors,
         ))
-        .option_layer(
-            enable_authorization_directives
-                .then(|| ExtractAuthorizationChecksLayer::new(schema.clone())),
+        .apply_required_plugin_layer(
+            &plugins,
+            AuthorizationPlugin::extract_authorization_checks_layer,
         )
         .option_layer(extended_references.then(|| ExtendedReferencesLayer::new(schema)))
         .layer(EnforceSafelistLayer::new(persisted_queries))

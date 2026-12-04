@@ -47,7 +47,7 @@ impl Plugin for DoNotExecute {
 
     fn execution_service(&self, service: execution::BoxCloneService) -> execution::BoxCloneService {
         ServiceBuilder::new()
-            .checkpoint_async(|req: execution::Request| async move {
+            .checkpoint(|req: execution::Request| {
                 Ok(ControlFlow::Break(
                     execution::Response::fake_builder()
                         .context(req.context)

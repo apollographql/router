@@ -49,7 +49,7 @@ use crate::services::subgraph::http::create_certificate_store;
 use crate::services::subgraph::http::generate_tls_client_config;
 
 #[cfg(test)]
-mod fake_redis;
+pub(super) mod fake_redis;
 
 pub(super) static ACTIVE_CLIENT_COUNT: AtomicU64 = AtomicU64::new(0);
 const SUPPORTED_REDIS_SCHEMES: [&str; 6] = [
@@ -143,6 +143,9 @@ struct DropSafeRedisPool {
     // Keep-alive for replica connections; only present in cluster mode, where the router
     // establishes replica connections. `None` otherwise.
     replica_heartbeat_abort_handle: Option<AbortHandle>,
+    // The replica filter the pool's clients share, so tests can run the replica heartbeat.
+    #[cfg(test)]
+    replica_filter: Option<Arc<RouteableReplicaFilter>>,
     watcher_abort_handle: AbortHandle,
     // Held so the metrics polling task is aborted (via the collector's Drop) when the
     // pool is dropped.
@@ -400,6 +403,12 @@ impl RedisCacheStorage {
 
     /// Initializes an inner client pool
     pub(crate) async fn create_client_pool(&self) -> Result<(), BoxError> {
+        let replica_filter = self.is_cluster.then(|| {
+            Arc::new(RouteableReplicaFilter::new(
+                self.redis_client_config.client_config.clone(),
+                self.redis_client_config.timeout,
+            ))
+        });
         let client_pool = Builder::from_config(self.redis_client_config.client_config.clone())
             .with_config(|client_config| {
                 if self.is_cluster {
@@ -429,8 +438,8 @@ impl RedisCacheStorage {
                 // attempt, aborts the client and recreates the whole pool, taking the primary down
                 // with it. Non-cluster pools keep fred's defaults: lazy replica connections that
                 // are never opened because nothing is routed to them.
-                if self.is_cluster {
-                    configure_cluster_replicas(&mut config.replica);
+                if let Some(filter) = &replica_filter {
+                    configure_cluster_replicas(&mut config.replica, filter.clone());
                 }
                 config.tcp = TcpConfig {
                     #[cfg(target_os = "linux")]
@@ -553,11 +562,12 @@ impl RedisCacheStorage {
 
         // fred's heartbeat above only reaches the primary connection (its PING doesn't set
         // `use_replica`). In cluster mode we also hold eager replica connections, so we run a
-        // second heartbeat to keep those sockets warm and prevent server-side idle reaping.
-        let replica_heartbeat_handle = if self.is_cluster {
+        // second heartbeat to keep those sockets warm and prevent server-side idle reaping, and to
+        // stop routing to replicas that stop answering.
+        let replica_heartbeat_handle = replica_filter.clone().map(|filter| {
             let client_heartbeats = client_pool.clone();
             let caller = self.redis_client_config.caller;
-            Some(tokio::spawn(async move {
+            tokio::spawn(async move {
                 let mut ticker = tokio::time::interval_at(
                     Instant::now() + REDIS_HEARTBEAT_INTERVAL,
                     REDIS_HEARTBEAT_INTERVAL,
@@ -566,12 +576,10 @@ impl RedisCacheStorage {
 
                 loop {
                     ticker.tick().await;
-                    ping_replicas(&client_heartbeats, caller).await;
+                    ping_replicas(&client_heartbeats, &filter, caller).await;
                 }
-            }))
-        } else {
-            None
-        };
+            })
+        });
 
         let pooled_client_arc = Arc::new(client_pool);
         let metrics_collector = RedisMetricsCollector::new(
@@ -587,6 +595,8 @@ impl RedisCacheStorage {
             replica_heartbeat_abort_handle: replica_heartbeat_handle
                 .as_ref()
                 .map(|h| h.abort_handle()),
+            #[cfg(test)]
+            replica_filter,
             watcher_abort_handle: watcher_handle.abort_handle(),
             _metrics_collector: metrics_collector,
         };
@@ -769,13 +779,6 @@ impl RedisCacheStorage {
     pub(crate) async fn get<K: KeyType, V: ValueType>(
         &self,
         key: RedisKey<K>,
-    ) -> Result<RedisValue<V>, RedisError> {
-        self.get_with_options(key, Options::default()).await
-    }
-
-    pub(crate) async fn get_with_options<K: KeyType, V: ValueType>(
-        &self,
-        key: RedisKey<K>,
         options: Options,
     ) -> Result<RedisValue<V>, RedisError> {
         let key = self.make_key(key);
@@ -817,7 +820,7 @@ impl RedisCacheStorage {
     ///
     /// The outer `Result` covers total failures (ie the standalone node is down), while the inner
     /// `Result`s cover partial cluster failures and values not being found.
-    pub(crate) async fn get_multiple_with_options<K: KeyType, V: ValueType>(
+    pub(crate) async fn get_multiple<K: KeyType, V: ValueType>(
         &self,
         keys: Vec<RedisKey<K>>,
         options: Options,
@@ -869,6 +872,11 @@ impl RedisCacheStorage {
         }
     }
 
+    /// Insert a value into the cache.
+    ///
+    /// # Errors
+    /// Even if the insert fails, this function does not return an error. Instead, the error is
+    /// recorded in metrics only.
     pub(crate) async fn insert<K: KeyType, V: ValueType>(
         &self,
         key: RedisKey<K>,
@@ -893,9 +901,8 @@ impl RedisCacheStorage {
         }
     }
 
-    /// Delete keys *without* adding the `namespace` prefix because `keys` is from
-    /// `scan_with_namespaced_results` and already includes it.
-    pub(crate) async fn delete_from_scan_result_with_options<I>(
+    /// Delete keys *without* adding the `namespace` prefix. The caller must add the namespace.
+    pub(crate) async fn delete_raw_keys<I>(
         &self,
         keys: I,
         options: Options,
@@ -928,7 +935,11 @@ impl RedisCacheStorage {
 }
 
 /// Replica settings for cluster mode, where reads are routed to replicas.
-fn configure_cluster_replicas(replica: &mut ReplicaConfig) {
+///
+/// With eager connections and fatal reconnection errors, fred fails the whole client if it can't
+/// connect to a replica it routes to. The [`RouteableReplicaFilter`] prevents that by probing each
+/// replica before fred connects to it, and leaving out the ones that can't complete a connection.
+fn configure_cluster_replicas(replica: &mut ReplicaConfig, filter: Arc<RouteableReplicaFilter>) {
     // NOTE: this defaults to true in fred but we're intentionally paying attention to
     // errors because sometimes fred gets into a funky state with its redis
     // connections. Sometimes, eg, a brief network outage in whatever cloud provider folks are
@@ -950,7 +961,7 @@ fn configure_cluster_replicas(replica: &mut ReplicaConfig) {
     // radius for sync failures but we now have a ReplicaFilter doing that work for us
     // (by removing unrouteable replicas from what we try to route to)
     replica.lazy_connections = false;
-    replica.filter = Some(Arc::new(RouteableReplicaFilter::default()));
+    replica.filter = Some(filter);
 }
 
 /// Send a keep-alive `PING` to the replica connections held by the pool, so eager replica sockets
@@ -961,36 +972,70 @@ fn configure_cluster_replicas(replica: &mut ReplicaConfig) {
 /// counter and can skew a round (one replica pinged twice, another skipped), but that only happens
 /// when replica traffic is flowing and already keeping the sockets warm. When idle -- the case that
 /// causes reaping -- our N pings cover all N replicas.
-async fn ping_replicas(pool: &RedisPool, caller: &'static str) {
-    // 3 multiplier is arbitrary (observational) - clusters typically have 2-3 replicas per node
-    let mut tasks = Vec::with_capacity(pool.clients().len() * 3);
+///
+/// When a ping fails, the client's replicas are re-synced, so the [`RouteableReplicaFilter`] probes
+/// each one again and leaves out any that stopped answering. fred only notices an unresponsive
+/// connection once nothing has been written to it for `UnresponsiveConfig::max_timeout`, which
+/// steady traffic prevents, so without this a replica that stalls after connecting keeps receiving
+/// (and timing out) its share of reads.
+///
+/// One failed ping is enough to re-sync, which has a cost: fred re-syncs inside the client's
+/// router task, so the client's other commands wait while it probes each replica and reopens its
+/// connection to every one that passes. A stalled replica holds that up for one Redis `timeout`.
+/// Every client whose ping failed re-syncs, but they share one probe of each replica.
+///
+/// A left-out replica isn't pinged, since no client routes to it, so nothing else would bring it
+/// back once it recovers. Once its left-out period is up, the filter forgets it and every client
+/// re-syncs once, which probes it again. A replica that's still broken is left out again, so it
+/// costs one Redis `timeout` and one re-sync of every client per period. A replica the cluster no
+/// longer lists costs one re-sync of every client, after which it's forgotten.
+async fn ping_replicas(pool: &RedisPool, filter: &RouteableReplicaFilter, caller: &'static str) {
+    // Taken once for the whole pool, since every client must re-sync to route to the replica again.
+    let recheck = filter.take_replicas_to_recheck();
+    join_all(
+        pool.clients()
+            .iter()
+            .map(|client| ping_client_replicas(client, recheck, caller)),
+    )
+    .await;
+}
 
-    for client in pool.clients() {
-        // `nodes()` maps each replica server to its primary.
-        for (_replica, primary) in client.replicas().nodes() {
-            let client = client.clone();
-            tasks.push(async move {
-                let options = Options {
-                    cluster_node: Some(primary),
-                    fail_fast: true,
-                    ..Default::default()
-                };
+async fn ping_client_replicas(client: &Client, recheck: bool, caller: &'static str) {
+    // `nodes()` maps each replica server to its primary.
+    let pings = client.replicas().nodes().into_values().map(|primary| {
+        let options = Options {
+            cluster_node: Some(primary),
+            fail_fast: true,
+            ..Default::default()
+        };
+        async move {
+            client
+                .replicas()
+                .with_options(&options)
+                .ping::<()>(Some(REPLICA_HEARTBEAT_PING_MSG.to_string()))
+                .await
+        }
+    });
 
-                if let Err(err) = client
-                    .replicas()
-                    .with_options(&options)
-                    .ping::<()>(Some(REPLICA_HEARTBEAT_PING_MSG.to_string()))
-                    .await
-                {
-                    // Keep-alive is best-effort; log and move on. We don't record this as a query
-                    // error since it doesn't correspond to a user-facing cache operation.
-                    tracing::info!(caller = caller, error = ?err, "replica heartbeat ping failed");
-                }
-            })
+    let mut all_answered = true;
+    for result in join_all(pings).await {
+        if let Err(err) = result {
+            // A failed ping only re-syncs this client's replicas; it isn't recorded as a query
+            // error since it doesn't correspond to a user-facing cache operation.
+            tracing::info!(caller = caller, error = ?err, "replica heartbeat ping failed");
+            all_answered = false;
         }
     }
 
-    join_all(tasks).await;
+    if (!all_answered || recheck)
+        && let Err(err) = client.replicas().sync(false).await
+    {
+        tracing::info!(
+            caller = caller,
+            error = ?err,
+            "failed to re-sync replicas at the replica heartbeat"
+        );
+    }
 }
 
 /// Sets up the error, reconnection, and unresponsive event listeners
@@ -1058,7 +1103,10 @@ fn setup_event_listeners(caller: &'static str, client: &Client) {
     any(not(feature = "ci"), all(target_arch = "x86_64", target_os = "linux"))
 ))]
 impl RedisCacheStorage {
-    pub(crate) async fn truncate_namespace(&self) -> Result<(), RedisError> {
+    /// Test helper that deletes all keys in this storage's namespace.
+    ///
+    /// If the storage doesn't have a namespace, this silently does nothing.
+    pub(crate) async fn truncate_namespace_for_test(&self) -> Result<(), RedisError> {
         use std::pin::Pin;
 
         use fred::prelude::Key;
@@ -1084,11 +1132,12 @@ impl RedisCacheStorage {
         }
 
         // remove all members of this namespace
-        self.delete_from_scan_result(keys.into_iter()).await?;
+        self.delete_raw_keys(keys.into_iter(), Default::default())
+            .await?;
         Ok(())
     }
 
-    pub(crate) fn strip_namespace(&self, key: String) -> String {
+    fn strip_namespace(&self, key: String) -> String {
         match &self.namespace {
             Some(namespace) => key
                 .strip_prefix(&format!("{namespace}:"))
@@ -1098,80 +1147,37 @@ impl RedisCacheStorage {
         }
     }
 
-    pub(crate) async fn get_multiple<K: KeyType, V: ValueType>(
-        &self,
-        keys: Vec<RedisKey<K>>,
-    ) -> Result<Vec<Result<RedisValue<V>, RedisError>>, RedisError> {
-        self.get_multiple_with_options(keys, Options::default())
-            .await
-    }
+    /// Test helper that returns a list of all keys in this namespace,
+    /// with the namespace string stripped from each key.
+    pub(crate) async fn all_keys_in_namespace_for_test(&self) -> Result<Vec<String>, BoxError> {
+        use fred::types::scan::Scanner;
+        use futures::stream::BoxStream;
+        use tokio_stream::StreamExt as _;
 
-    /// Inserts multiple records. Returns Ok(()) on success, emitting traces for successful
-    /// inserts, and otherwise an error and error traces and error-level log
-    pub(crate) async fn insert_multiple<K: KeyType, V: ValueType>(
-        &self,
-        data: &[(RedisKey<K>, RedisValue<V>)],
-        ttl: Option<Duration>,
-    ) -> Result<(), RedisError> {
-        tracing::trace!("inserting into redis: {:#?}", data);
-        let expiration = self.expiration(ttl);
+        let pattern = self.make_key(RedisKey("*"));
 
-        // NB: if we were using MSET here, we'd need to split the keys by hash slot. however, fred
-        // seems to split the pipeline by hash slot in the background.
-        let pipeline = self.pipeline().await?;
-        for (key, value) in data {
-            let key = self.make_key(key.clone());
-            let _: Result<(), _> = pipeline
-                .set(key, value.clone(), expiration.clone(), None, false)
-                .await;
-        }
+        let client = self.client().await?;
+        let mut scan_stream: BoxStream<_> = if self.is_cluster {
+            // NOTE: scans might be better send to only the read replicas, but the read-only client
+            // doesn't have a scan_cluster(), just a paginated version called scan_page()
+            Box::pin(client.scan_cluster(pattern, None, None))
+        } else {
+            Box::pin(client.scan(pattern, None, None))
+        };
 
-        let result: Result<Vec<()>, _> = pipeline.all().await;
-        match result {
-            Ok(values) => tracing::trace!("successfully inserted {} values", values.len()),
-            Err(err) => {
-                tracing::trace!("caught error during insert: {err:?}");
-                self.record_query_error(&err);
+        let mut keys = Vec::default();
+        while let Some(result) = scan_stream.next().await {
+            if let Some(page_keys) = result?.take_results() {
+                let mut str_keys: Vec<String> = page_keys
+                    .into_iter()
+                    .map(|k| k.into_string().unwrap())
+                    .map(|k| self.strip_namespace(k))
+                    .collect();
+                keys.append(&mut str_keys);
             }
         }
 
-        Ok(())
-    }
-
-    /// Delete keys *without* adding the `namespace` prefix because `keys` is from
-    /// `scan_with_namespaced_results` and already includes it.
-    pub(crate) async fn delete_from_scan_result<I>(&self, keys: I) -> Result<u32, RedisError>
-    where
-        I: Iterator<Item = fred::types::Key>,
-    {
-        self.delete_from_scan_result_with_options(keys, Options::default())
-            .await
-    }
-
-    /// The keys returned in `ScanResult` do include the prefix from `namespace` configuration.
-    pub(crate) async fn scan_with_namespaced_results(
-        &self,
-        pattern: String,
-        count: Option<u32>,
-    ) -> Result<
-        std::pin::Pin<
-            Box<
-                dyn futures::Stream<Item = Result<fred::types::scan::ScanResult, RedisError>>
-                    + Send,
-            >,
-        >,
-        RedisError,
-    > {
-        let pattern = self.make_key(RedisKey(pattern));
-        if self.is_cluster {
-            // NOTE: scans might be better send to only the read replicas, but the read-only client
-            // doesn't have a scan_cluster(), just a paginated version called scan_page()
-            Ok(Box::pin(
-                self.client().await?.scan_cluster(pattern, count, None),
-            ))
-        } else {
-            Ok(Box::pin(self.client().await?.scan(pattern, count, None)))
-        }
+        Ok(keys)
     }
 }
 
@@ -1386,12 +1392,24 @@ mod test {
         const CONNECT_STALLED: &str = "connecting should not wait on a replica";
 
         async fn connect(redis: &FakeRedis) -> Result<RedisCacheStorage, BoxError> {
-            let config = serde_json::from_value(json!({
+            connect_with(redis, json!({})).await
+        }
+
+        /// Connects with the fields of `overrides` replacing the matrix's defaults.
+        async fn connect_with(
+            redis: &FakeRedis,
+            overrides: serde_json::Value,
+        ) -> Result<RedisCacheStorage, BoxError> {
+            let mut config = json!({
                 "urls": [redis.url],
                 "required_to_start": true,
                 "timeout": "1s",
-            }))?;
-            let storage = RedisCacheStorage::new(config, "test").await?;
+            });
+            if let (Some(config), Some(overrides)) = (config.as_object_mut(), overrides.as_object())
+            {
+                config.extend(overrides.clone());
+            }
+            let storage = RedisCacheStorage::new(serde_json::from_value(config)?, "test").await?;
             tokio::time::timeout(DEADLINE, storage.create_client_pool())
                 .await
                 .map_err(|_| CONNECT_STALLED)??;
@@ -1407,13 +1425,14 @@ mod test {
                     .insert(single.clone(), RedisValue("one".to_string()), None)
                     .await;
                 storage
-                    .insert_multiple(&[(multiple.clone(), RedisValue("two".to_string()))], None)
-                    .await?;
+                    .insert(multiple.clone(), RedisValue("two".to_string()), None)
+                    .await;
 
-                let value: RedisValue<String> = storage.get(single.clone()).await?;
+                let value: RedisValue<String> =
+                    storage.get(single.clone(), Default::default()).await?;
                 assert_eq!(value.0, "one");
                 let values = storage
-                    .get_multiple::<_, String>(vec![single, multiple])
+                    .get_multiple::<_, String>(vec![single, multiple], Default::default())
                     .await?
                     .into_iter()
                     .map(|value| value.map(|value| value.0))
@@ -1424,6 +1443,37 @@ mod test {
             tokio::time::timeout(DEADLINE, commands)
                 .await
                 .map_err(|_| "commands should not wait on a replica")?
+        }
+
+        /// Runs one round of the replica heartbeat, as the pool's heartbeat task does every
+        /// `REDIS_HEARTBEAT_INTERVAL`.
+        async fn ping_replicas(storage: &RedisCacheStorage) {
+            let (pool, filter) = {
+                let inner = storage.inner.read();
+                let inner = inner.as_ref().expect("pool");
+                (inner.pool.clone(), inner.replica_filter.clone())
+            };
+            let filter = filter.expect("a cluster pool has a replica filter");
+            crate::cache::redis::ping_replicas(&pool, &filter, "test").await;
+        }
+
+        /// Ends the time left-out replicas must wait before they're probed again, as if it had
+        /// passed.
+        fn end_left_out_period(storage: &RedisCacheStorage) {
+            storage
+                .inner
+                .read()
+                .as_ref()
+                .and_then(|inner| inner.replica_filter.as_ref())
+                .expect("a cluster pool has a replica filter")
+                .end_left_out_period();
+        }
+
+        fn assert_pool_kept(storage: &RedisCacheStorage) {
+            assert!(
+                storage.inner.read().is_some(),
+                "the pool should not have been marked for recreation"
+            );
         }
 
         #[tokio::test]
@@ -1448,13 +1498,8 @@ mod test {
         /// replica that never answered recreated the pool in a loop). In a cluster, reads go to
         /// healthy replicas, falling back to the primary when there are none (with lazy replica
         /// connections, fred's round-robin never reached a connected replica when there were two,
-        /// and reads retried forever).
-        ///
-        /// KNOWN ISSUE: a cluster connects to every replica eagerly and treats replica errors as
-        /// fatal (see `configure_cluster_replicas`), so a replica that accepts connections but
-        /// can't serve commands fails the whole connection, and without `required_to_start` the
-        /// pool is recreated in a loop. Only a replica that refuses connections is filtered out.
-        /// Those cases assert the current behaviour so that changing it is deliberate.
+        /// and reads retried forever). A cluster replica that can't serve commands is left out
+        /// rather than failing the connection.
         #[tokio::test]
         #[rstest::rstest]
         async fn pool_stays_usable_and_routes_reads(
@@ -1473,28 +1518,7 @@ mod test {
             behaviours[0] = first_replica;
             let redis = FakeRedis::start(topology, &behaviours).await;
 
-            let connected = connect(&redis).await;
-            // KNOWN ISSUE: see the doc comment above.
-            if topology.is_cluster()
-                && matches!(first_replica, Behaviour::Dropping | Behaviour::Unresponsive)
-            {
-                let error = connected
-                    .err()
-                    .expect(
-                        "a cluster replica that can't serve commands is expected to fail the connection",
-                    )
-                    .to_string();
-                // an unresponsive replica stalls the connection until the deadline; a dropping
-                // one fails it at once
-                let stalled = error == CONNECT_STALLED;
-                assert_eq!(
-                    stalled,
-                    matches!(first_replica, Behaviour::Unresponsive),
-                    "{error}"
-                );
-                return Ok(());
-            }
-            let storage = connected?;
+            let storage = connect(&redis).await?;
             round_trip(&storage).await?;
 
             assert!(
@@ -1518,6 +1542,176 @@ mod test {
                     "reads should fall back to the primary"
                 );
             }
+            Ok(())
+        }
+
+        /// A cluster replica that stops answering after the pool connected is left out at the
+        /// next replica heartbeat, rather than timing out its share of reads until fred notices.
+        #[tokio::test]
+        async fn replica_that_stalls_is_left_out_at_the_next_heartbeat() -> Result<(), BoxError> {
+            let redis = FakeRedis::start(Topology::Cluster, &[Behaviour::Healthy]).await;
+            let replica = &redis.replicas[0].stats;
+            let storage = connect(&redis).await?;
+            round_trip(&storage).await?;
+            assert!(replica.reads() > 0, "reads should go to the replica");
+
+            replica.stall();
+            ping_replicas(&storage).await;
+
+            let primary_reads = redis.primary.reads();
+            round_trip(&storage).await?;
+            assert!(
+                redis.primary.reads() > primary_reads,
+                "reads should fall back to the primary"
+            );
+            assert_pool_kept(&storage);
+            Ok(())
+        }
+
+        /// When one of two cluster replicas stalls, reads move to the other replica rather than
+        /// to the primary.
+        #[tokio::test]
+        async fn reads_move_to_the_other_replica_when_one_stalls() -> Result<(), BoxError> {
+            let redis =
+                FakeRedis::start(Topology::Cluster, &[Behaviour::Healthy, Behaviour::Healthy])
+                    .await;
+            let (stalled, healthy) = (&redis.replicas[0].stats, &redis.replicas[1].stats);
+            let storage = connect(&redis).await?;
+
+            stalled.stall();
+            ping_replicas(&storage).await;
+
+            let primary_reads = redis.primary.reads();
+            let healthy_reads = healthy.reads();
+            round_trip(&storage).await?;
+            assert!(
+                healthy.reads() > healthy_reads,
+                "reads should go to the healthy replica"
+            );
+            assert_eq!(
+                redis.primary.reads(),
+                primary_reads,
+                "reads should stay off the primary"
+            );
+            assert_pool_kept(&storage);
+            Ok(())
+        }
+
+        /// When a replica stalls, every client in the pool fails its heartbeat ping and re-syncs at
+        /// once. They share one probe of the stalled replica, so it gets one new connection
+        /// rather than one per client.
+        #[tokio::test]
+        async fn pool_clients_share_one_probe_of_a_stalled_replica() -> Result<(), BoxError> {
+            let redis = FakeRedis::start(Topology::Cluster, &[Behaviour::Healthy]).await;
+            let replica = &redis.replicas[0].stats;
+            let storage = connect_with(&redis, json!({ "pool_size": 4 })).await?;
+
+            replica.stall();
+            let connections = replica.connections();
+            ping_replicas(&storage).await;
+            assert_eq!(
+                replica.connections() - connections,
+                1,
+                "the clients should share one probe"
+            );
+
+            let primary_reads = redis.primary.reads();
+            round_trip(&storage).await?;
+            assert!(
+                redis.primary.reads() > primary_reads,
+                "reads should fall back to the primary"
+            );
+            assert_pool_kept(&storage);
+            Ok(())
+        }
+
+        /// A replica left out after it stalled gets reads again once it recovers: when its left-out
+        /// period ends, the next heartbeat re-syncs every client, so each one probes it again.
+        #[tokio::test]
+        async fn stalled_replica_gets_reads_again_once_it_recovers() -> Result<(), BoxError> {
+            let redis = FakeRedis::start(Topology::Cluster, &[Behaviour::Healthy]).await;
+            let replica = &redis.replicas[0].stats;
+            let storage = connect_with(&redis, json!({ "pool_size": 2 })).await?;
+
+            replica.stall();
+            ping_replicas(&storage).await;
+            replica.resume();
+
+            // still left out until its period ends
+            ping_replicas(&storage).await;
+            let replica_reads = replica.reads();
+            round_trip(&storage).await?;
+            assert_eq!(
+                replica.reads(),
+                replica_reads,
+                "the replica should be left out"
+            );
+
+            end_left_out_period(&storage);
+            ping_replicas(&storage).await;
+            assert_reads_go_only_to_replicas(&redis, &storage).await?;
+            assert!(replica.reads() > replica_reads);
+            Ok(())
+        }
+
+        /// A replica that couldn't serve commands when the pool connected gets reads once it
+        /// recovers.
+        #[tokio::test]
+        async fn replica_unhealthy_at_startup_gets_reads_once_it_recovers() -> Result<(), BoxError>
+        {
+            let redis = FakeRedis::start(Topology::Cluster, &[Behaviour::Healthy]).await;
+            let replica = &redis.replicas[0].stats;
+            replica.stall();
+            let storage = connect_with(&redis, json!({ "pool_size": 2 })).await?;
+            round_trip(&storage).await?;
+            assert_eq!(replica.reads(), 0, "the replica should be left out");
+
+            replica.resume();
+            end_left_out_period(&storage);
+            ping_replicas(&storage).await;
+            assert_reads_go_only_to_replicas(&redis, &storage).await?;
+            assert!(replica.reads() > 0);
+            Ok(())
+        }
+
+        /// Runs enough round trips to use every client in the pool, and checks none of them
+        /// read from the primary.
+        async fn assert_reads_go_only_to_replicas(
+            redis: &FakeRedis,
+            storage: &RedisCacheStorage,
+        ) -> Result<(), BoxError> {
+            let primary_reads = redis.primary.reads();
+            for _ in 0..storage.redis_client_config.pool_size {
+                round_trip(storage).await?;
+            }
+            assert_eq!(
+                redis.primary.reads(),
+                primary_reads,
+                "every client should read from the replicas"
+            );
+            assert_pool_kept(storage);
+            Ok(())
+        }
+
+        /// A cluster replica that restarts after the pool connected (closing its connections and
+        /// refusing to serve new ones) doesn't fail the client.
+        #[tokio::test]
+        async fn replica_that_restarts_does_not_fail_the_pool() -> Result<(), BoxError> {
+            let redis = FakeRedis::start(Topology::Cluster, &[Behaviour::Healthy]).await;
+            let replica = &redis.replicas[0].stats;
+            let storage = connect(&redis).await?;
+            round_trip(&storage).await?;
+
+            replica.restart();
+            ping_replicas(&storage).await;
+
+            let primary_reads = redis.primary.reads();
+            round_trip(&storage).await?;
+            assert!(
+                redis.primary.reads() > primary_reads,
+                "reads should fall back to the primary"
+            );
+            assert_pool_kept(&storage);
             Ok(())
         }
     }
@@ -1682,7 +1876,7 @@ mod test {
             storage
                 .insert(key.clone(), RedisValue("after".to_string()), None)
                 .await;
-            let fetched: RedisValue<String> = storage.get(key).await?;
+            let fetched: RedisValue<String> = storage.get(key, Default::default()).await?;
             assert_eq!(fetched.0, "after");
             Ok(())
         }
@@ -1826,38 +2020,36 @@ mod test {
         }
 
         /// Pipeline operations (batched commands) should work after client recreation.
-        /// insert_multiple uses pipeline() under the hood.
+        /// `get` uses pipeline() under the hood when it needs to reset the TTL.
         #[tokio::test]
         #[rstest::rstest]
         async fn pipeline_operations_work_after_recreation(
             #[values(Standalone, PrimaryWithReplica, Sentinel, Cluster)] deployment: Deployment,
         ) -> Result<(), BoxError> {
             let _guard = lock_for_static().lock().await;
-            let storage = RedisCacheStorage::new(redis_config(deployment), "test").await?;
+
+            let mut config = redis_config(deployment);
+            config.reset_ttl = true;
+
+            let storage = RedisCacheStorage::new(config, "test").await?;
             storage.create_client_pool().await?;
 
             storage.inner.write().take();
             let _ = storage.client().await;
             wait_for_recreation(&storage).await;
 
-            let data = vec![
-                (
-                    RedisKey("pipe_key_1".to_string()),
-                    RedisValue("val_1".to_string()),
-                ),
-                (
-                    RedisKey("pipe_key_2".to_string()),
-                    RedisValue("val_2".to_string()),
-                ),
-            ];
-            storage.insert_multiple(&data, None).await?;
+            storage
+                .insert(
+                    RedisKey("ttl_key".to_string()),
+                    RedisValue("val".to_string()),
+                    None, // the standard redis test config sets a TTL
+                )
+                .await;
 
-            let fetched1: RedisValue<String> =
-                storage.get(RedisKey("pipe_key_1".to_string())).await?;
-            let fetched2: RedisValue<String> =
-                storage.get(RedisKey("pipe_key_2".to_string())).await?;
-            assert_eq!(fetched1.0, "val_1");
-            assert_eq!(fetched2.0, "val_2");
+            let fetched: RedisValue<String> = storage
+                .get(RedisKey("ttl_key".to_string()), Default::default())
+                .await?;
+            assert_eq!(fetched.0, "val");
             Ok(())
         }
 
@@ -1941,41 +2133,7 @@ mod test {
             Ok(())
         }
 
-        /// scan_with_namespaced_results should work after client recreation
-        #[tokio::test]
-        #[rstest::rstest]
-        async fn scan_works_after_recreation(
-            #[values(Standalone, PrimaryWithReplica, Sentinel, Cluster)] deployment: Deployment,
-        ) -> Result<(), BoxError> {
-            let _guard = lock_for_static().lock().await;
-            use fred::types::scan::Scanner;
-            use futures::StreamExt;
-
-            let storage = RedisCacheStorage::new(redis_config(deployment), "test").await?;
-            storage.create_client_pool().await?;
-            let key = RedisKey("scan_test_key".to_string());
-            storage
-                .insert(key, RedisValue("value".to_string()), None)
-                .await;
-
-            storage.inner.write().take();
-            let _ = storage.client().await;
-            wait_for_recreation(&storage).await;
-
-            let mut stream = storage
-                .scan_with_namespaced_results("*".to_string(), Some(100))
-                .await?;
-            let mut found_keys = Vec::new();
-            while let Some(result) = stream.next().await {
-                if let Some(keys) = result?.take_results() {
-                    found_keys.extend(keys);
-                }
-            }
-            assert!(!found_keys.is_empty(), "scan should find at least one key");
-            Ok(())
-        }
-
-        /// Tests that `insert_multiple` and `get_multiple` are successful when run against clustered Redis.
+        /// Tests that `get_multiple` is successful when run against clustered Redis.
         ///
         /// Clustered Redis works by hashing each key to one of 16384 hash slots, and assigning each hash
         /// slot to a node. Operations which interact with multiple keys (`MGET`, `MSET`) *cannot* be
@@ -2013,18 +2171,18 @@ mod test {
 
             // insert values
             let keys: Vec<_> = data.keys().cloned().collect();
-            let data: Vec<_> = data.into_iter().collect();
-            let _ = storage.insert_multiple(&data, None).await;
+            for (key, value) in data {
+                storage.insert(key, value, None).await;
+            }
 
-            // make a `get` call for each key and ensure that it has the expected value. this tests both
-            // the `get` and `insert_multiple` functions
+            // make a `get` call for each key and ensure that it has the expected value.
             for key in &keys {
-                let value: RedisValue<usize> = storage.get(key.clone()).await?;
+                let value: RedisValue<usize> = storage.get(key.clone(), Default::default()).await?;
                 assert_eq!(value.0, expected_value);
             }
 
             // test the `mget` functionality
-            let values = storage.get_multiple(keys).await?;
+            let values = storage.get_multiple(keys, Default::default()).await?;
             for value in values {
                 let value: RedisValue<usize> = value?;
                 assert_eq!(value.0, expected_value);
@@ -2147,7 +2305,9 @@ mod test {
 
             let data = [("a", "1"), ("b", "2"), ("c", "3")]
                 .map(|(k, v)| (RedisKey(k.to_string()), RedisValue(v.to_string())));
-            let _ = storage.insert_multiple(&data, None).await;
+            for (key, value) in &data {
+                storage.insert(key.clone(), value.clone(), None).await;
+            }
 
             // check different orders of fetches to make everything is ordered correctly, including
             // when some values are none
@@ -2171,7 +2331,7 @@ mod test {
                     .map(|value| value.map(ToString::to_string))
                     .collect();
 
-                let values = storage.get_multiple(keys).await?;
+                let values = storage.get_multiple(keys, Default::default()).await?;
                 let parsed_values: Vec<Option<String>> =
                     values.into_iter().map(|v| v.ok().map(|v| v.0)).collect();
                 assert_eq!(parsed_values, expected_values);

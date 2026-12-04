@@ -389,6 +389,20 @@ impl InstrumentData {
             "$..tracing.otlp[?(@.enabled==true)]",
             opt.tracing.datadog,
             "$..tracing.datadog[?(@.enabled==true)]",
+            opt.tracing.datadog.enable_span_mapping,
+            "$..tracing.datadog[?(@.enable_span_mapping==true)]",
+            opt.tracing.datadog.fixed_span_names,
+            "$..tracing.datadog[?(@.fixed_span_names==true)]",
+            opt.tracing.datadog.resource_mapping,
+            "$..tracing.datadog.resource_mapping",
+            opt.tracing.datadog.span_metrics,
+            "$..tracing.datadog.span_metrics",
+            opt.tracing.datadog.sampler,
+            "$..tracing.datadog.sampler",
+            opt.tracing.common.preview_datadog_agent_sampling,
+            "$..tracing.common[?(@.preview_datadog_agent_sampling==true)]",
+            opt.tracing.propagation.datadog,
+            "$..tracing.propagation[?(@.datadog==true)]",
             opt.events,
             "$..events",
             opt.events.router,
@@ -767,7 +781,7 @@ mod test {
                 let input = std::str::from_utf8(&source.data)
                     .expect("expected utf8")
                     .to_string();
-                let yaml = &serde_yaml::from_str::<serde_json::Value>(&input)
+                let yaml = &yaml_serde::from_str::<serde_json::Value>(&input)
                     .expect("config must be valid yaml");
 
                 let mut data = InstrumentData::default();
@@ -790,7 +804,7 @@ mod test {
             let source = Asset::get(&file_name).expect("test file must exist");
             let input = std::str::from_utf8(&source.data).expect("expected utf8");
             let migrated = crate::configuration::upgrade::upgrade_configuration(
-                &serde_yaml::from_str(input).expect("config must be valid yaml"),
+                &yaml_serde::from_str(input).expect("config must be valid yaml"),
                 false,
                 crate::configuration::upgrade::UpgradeMode::current_minor(),
             )

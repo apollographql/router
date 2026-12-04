@@ -42,6 +42,7 @@ use crate::plugins::telemetry::otlp::no_retries;
 use crate::plugins::telemetry::otlp::process_endpoint;
 use crate::plugins::telemetry::reload::metrics::MetricsBuilder;
 use crate::plugins::telemetry::reload::metrics::MetricsConfigurator;
+use crate::plugins::telemetry::reload::metrics::instrument_default_buckets;
 
 pub(crate) mod histogram;
 pub(crate) mod studio;
@@ -246,14 +247,18 @@ impl Config {
             .with_reader(MeterProviderType::Apollo, default_reader)
             .with_resource(MeterProviderType::Apollo, resource.clone());
 
-        // Configure histogram buckets for Apollo metrics
+        // Configure histogram buckets for Apollo metrics, preferring per-instrument
+        // defaults for histograms that don't measure durations
         let apollo_buckets = default_buckets();
         builder.with_view(MeterProviderType::Apollo, move |instrument: &Instrument| {
             if instrument.kind() == InstrumentKind::Histogram {
+                let boundaries = instrument_default_buckets(instrument.name())
+                    .map(<[f64]>::to_vec)
+                    .unwrap_or_else(|| apollo_buckets.clone());
                 Some(
                     Stream::builder()
                         .with_aggregation(Aggregation::ExplicitBucketHistogram {
-                            boundaries: apollo_buckets.clone(),
+                            boundaries,
                             record_min_max: true,
                         })
                         .build()
@@ -339,7 +344,6 @@ mod test {
     use crate::configuration::ExternalValues;
     use crate::configuration::expansion::Expansion;
     use crate::context::OPERATION_KIND;
-    use crate::plugin::Plugin;
     use crate::plugin::PluginInit;
     use crate::plugin::PluginPrivate;
     use crate::plugins::subscription;
@@ -729,7 +733,7 @@ mod test {
         }
         TestHarness::builder()
             .extra_private_plugin(plugin)
-            .extra_plugin(create_subscription_plugin().await?)
+            .extra_private_plugin(create_subscription_plugin().await?)
             .build_router()
             .await?
             .oneshot(request_builder.build()?.try_into().unwrap())
@@ -775,7 +779,7 @@ mod test {
 
     async fn create_telemetry_plugin(full_config: &str) -> Result<Telemetry, BoxError> {
         create_telemetry_plugin_from_value(
-            serde_yaml::from_str(full_config).expect("yaml must be valid"),
+            yaml_serde::from_str(full_config).expect("yaml must be valid"),
         )
         .await
     }
@@ -797,7 +801,7 @@ mod test {
     }
 
     async fn create_subscription_plugin() -> Result<subscription::Subscription, BoxError> {
-        <subscription::Subscription as Plugin>::new(PluginInit::fake_new(
+        <subscription::Subscription as PluginPrivate>::new(PluginInit::fake_new(
             subscription::SubscriptionConfig::default(),
             Default::default(),
         ))

@@ -1,4 +1,4 @@
-//! Construction of the router's serving pipeline from configuration, schema, and license.
+//! Construction of the router's serving pipeline from configuration and schema.
 //!
 //! A [`Pipeline`] is one immutable, fully wired instance of the router's request-handling
 //! stack, plus the pieces a hot reload needs from it (configuration, schema, plugins, and
@@ -80,6 +80,7 @@ pub(crate) use self::acquire::create_query_planner;
 use self::acquire::maybe_bootstrap_telemetry;
 pub(crate) use self::acquire::parse_http_client_inputs;
 pub(crate) use self::plugins::create_plugins;
+pub(crate) use self::stages::HttpClientTarget;
 pub(crate) use self::stages::build_apq_expander;
 #[cfg(test)]
 pub(crate) use self::stages::build_connector_request_services;
@@ -106,7 +107,6 @@ use crate::services::router;
 use crate::services::router::pipeline_handle::PipelineHandle;
 use crate::services::supergraph;
 use crate::spec::Schema;
-use crate::uplink::license_enforcement::LicenseState;
 
 mod acquire;
 mod plugins;
@@ -114,7 +114,7 @@ mod stages;
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// Builds a serving pipeline from configuration, schema, and license.
+/// Builds a serving pipeline from configuration and schema.
 ///
 /// Runs the acquire, activate, and assemble phases the module docs describe. On a hot
 /// reload, pass the previous pipeline's configuration and in-memory query-plan cache.
@@ -126,25 +126,18 @@ pub(crate) async fn build_pipeline(
     previous_config: Option<Arc<Configuration>>,
     previous_cache: Option<InMemoryQueryPlanCache>,
     extra_plugins: Option<Vec<(String, Box<dyn DynPlugin>)>>,
-    license: Arc<LicenseState>,
 ) -> Result<Pipeline, BoxError> {
     // Bootstrap telemetry before creating any spans: on first boot the global tracer
     // provider is still the no-op bootstrap provider, so a span created earlier would
     // never be exported and every span under it would arrive as an orphan.
-    let bootstrap_telemetry_plugin = maybe_bootstrap_telemetry(
-        &configuration,
-        &schema,
-        &license,
-        previous_config.as_deref(),
-    )
-    .await?;
+    let bootstrap_telemetry_plugin =
+        maybe_bootstrap_telemetry(&configuration, &schema, previous_config.as_deref()).await?;
 
     let acquired = acquire(
         &configuration,
         &schema,
         previous_config,
         extra_plugins,
-        license,
         bootstrap_telemetry_plugin,
     )
     .instrument(tracing::info_span!("prepare_pipeline"))
@@ -204,7 +197,8 @@ fn assemble(
         query_plan_cache.clone(),
     );
     let apq_expander = build_apq_expander(&configuration, apq_redis);
-    let query_parsing_service = build_query_parsing_service(schema.clone(), configuration.clone());
+    let query_parsing_service =
+        build_query_parsing_service(schema.clone(), configuration.clone(), &plugins);
 
     let supergraph_service = tracing::info_span!("supergraph_creation").in_scope(|| {
         let (subgraph_http_services, connector_http_services) =
@@ -261,7 +255,6 @@ pub(crate) async fn build_supergraph_for_test_harness(
     configuration: Arc<Configuration>,
     schema: Arc<Schema>,
     extra_plugins: Vec<(String, Box<dyn DynPlugin>)>,
-    license: Arc<LicenseState>,
 ) -> Result<(Arc<Plugins>, supergraph::BoxCloneService), BoxError> {
     let (query_planner, subgraph_schemas) = create_query_planner(&schema, &configuration)?;
     let plugins: Arc<Plugins> = Arc::new(
@@ -271,7 +264,6 @@ pub(crate) async fn build_supergraph_for_test_harness(
             subgraph_schemas.clone(),
             None,
             Some(extra_plugins),
-            license,
             None,
         )
         .instrument(tracing::info_span!("plugins"))
@@ -342,6 +334,10 @@ impl RouterFactory for Pipeline {
     fn pipeline_handle(&self) -> Arc<PipelineHandle> {
         self.pipeline_handle.clone()
     }
+
+    fn plugins(&self) -> Arc<Plugins> {
+        self.plugins.clone()
+    }
 }
 
 impl Pipeline {
@@ -392,7 +388,8 @@ pub(crate) async fn from_supergraph_mock_with_configuration(
         .build_common()
         .await
         .unwrap();
-    let query_parsing_service = build_query_parsing_service(schema.clone(), configuration.clone());
+    let query_parsing_service =
+        build_query_parsing_service(schema.clone(), configuration.clone(), &plugins);
 
     let apq_expander = build_apq_expander(
         &configuration,

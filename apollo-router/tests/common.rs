@@ -170,7 +170,8 @@ pub fn mint_license_jwt(
     let secret_bytes = URL_SAFE_NO_PAD
         .decode(TEST_LICENSE_JWKS_SECRET_BASE64URL)
         .expect("test JWKS secret is valid base64url");
-    let key = jsonwebtoken::EncodingKey::from_secret(&secret_bytes);
+    let key =
+        jsonwebtoken::EncodingKey::from_secret(&secret_bytes).expect("secret bytes non-empty");
     let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
     let mut claims = serde_json::json!({
         "exp": 10000000000_u64,
@@ -201,7 +202,8 @@ pub fn mint_version_incompatible_license_jwt() -> String {
     let secret_bytes = URL_SAFE_NO_PAD
         .decode(TEST_LICENSE_JWKS_SECRET_BASE64URL)
         .expect("test JWKS secret is valid base64url");
-    let key = jsonwebtoken::EncodingKey::from_secret(&secret_bytes);
+    let key =
+        jsonwebtoken::EncodingKey::from_secret(&secret_bytes).expect("secret bytes non-empty");
     let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
     let claims = serde_json::json!({
         "exp": 10000000000_u64,
@@ -502,7 +504,7 @@ impl IntegrationTest {
 
         std::fs::write(
             &self.test_config_location,
-            serde_yaml::to_string(&updated_config).unwrap(),
+            yaml_serde::to_string(&updated_config).unwrap(),
         )
         .expect("Failed to write updated config");
     }
@@ -885,7 +887,7 @@ impl IntegrationTest {
 
         fs::write(
             &test_config_location,
-            serde_yaml::to_string(&config).unwrap(),
+            yaml_serde::to_string(&config).unwrap(),
         )
         .expect("could not write config");
         fs::copy(&supergraph, &test_schema_location).expect("could not write schema");
@@ -1351,7 +1353,7 @@ impl IntegrationTest {
             &self.redis_namespace,
             Some(&self.port_replacements),
         );
-        let mut content = serde_yaml::to_string(&config).unwrap();
+        let mut content = yaml_serde::to_string(&config).unwrap();
         // Append a unique comment so file content always changes. PollWatcher uses
         // with_compare_contents(true); identical rewrites may not emit Data events on Windows.
         let stamp = SystemTime::now()
@@ -2428,7 +2430,7 @@ fn merge_overrides(
     }
 
     // Parse the config as yaml
-    let mut config: Value = serde_yaml::from_str(&yaml_with_ports).unwrap();
+    let mut config: Value = yaml_serde::from_str(&yaml_with_ports).unwrap();
 
     // Insert subgraph overrides, making sure to keep other overrides if present
     let overrides = subgraph_overrides

@@ -950,7 +950,8 @@ pub(super) fn check_context_rewrites(
     fetch: &FetchNode,
     requires_types: &[Name],
 ) -> Result<(), ComparisonError> {
-    let mut variables = context_variables(&fetch.context_rewrites);
+    let context_rewrites = fetch.kind.context_rewrites();
+    let mut variables = context_variables(context_rewrites);
     // Several rewrites can bind one variable; the check is the same for each, so ask it once.
     variables.dedup();
     if variables.is_empty() {

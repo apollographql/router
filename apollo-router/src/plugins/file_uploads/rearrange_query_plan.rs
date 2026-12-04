@@ -11,7 +11,7 @@ use super::MapField;
 use super::Result as UploadResult;
 use super::error::FileUploadError;
 use crate::query_planner::DeferredNode;
-use crate::query_planner::FlattenNode;
+use crate::query_planner::NodeId;
 use crate::query_planner::PlanNode;
 use crate::services::execution::QueryPlan;
 
@@ -39,7 +39,16 @@ pub(super) fn rearrange_query_plan(
     }
 
     let root = root
-        .map(|root| rearrange_plan_node(root, &mut IndexMap::default(), &variable_ranges))
+        .map(|root| {
+            // A node this adds needs an id no node in the plan has.
+            let mut next_id = root.max_node_id().0 + 1;
+            rearrange_plan_node(
+                root,
+                &mut IndexMap::default(),
+                &variable_ranges,
+                &mut next_id,
+            )
+        })
         .transpose()?;
     Ok(QueryPlan {
         root: root.map(Arc::new),
@@ -55,29 +64,32 @@ fn rearrange_plan_node<'a>(
     node: &PlanNode,
     acc_variables: &mut IndexMap<&'a str, &'a (Option<usize>, Option<usize>)>,
     variable_ranges: &'a HashMap<&str, (Option<usize>, Option<usize>)>,
+    next_id: &mut u64,
 ) -> UploadResult<PlanNode> {
     Ok(match node {
         PlanNode::Condition {
             condition,
             if_clause,
             else_clause,
+            node_id,
         } => {
             // Rearrange and validate nodes inside 'if_clause'
             let if_clause = if_clause
                 .as_ref()
-                .map(|node| rearrange_plan_node(node, acc_variables, variable_ranges))
+                .map(|node| rearrange_plan_node(node, acc_variables, variable_ranges, next_id))
                 .transpose();
 
             // Rearrange and validate nodes inside 'if_clause'
             let else_clause = else_clause
                 .as_ref()
-                .map(|node| rearrange_plan_node(node, acc_variables, variable_ranges))
+                .map(|node| rearrange_plan_node(node, acc_variables, variable_ranges, next_id))
                 .transpose();
 
             PlanNode::Condition {
                 condition: condition.clone(),
                 if_clause: if_clause?.map(Box::new),
                 else_clause: else_clause?.map(Box::new),
+                node_id: *node_id,
             }
         }
         PlanNode::Fetch(fetch) => {
@@ -89,7 +101,11 @@ fn rearrange_plan_node<'a>(
             }
             PlanNode::Fetch(fetch.clone())
         }
-        PlanNode::Subscription { primary, rest } => {
+        PlanNode::Subscription {
+            primary,
+            rest,
+            node_id,
+        } => {
             // Extract variables used in this node
             for variable in primary.variable_usages.iter() {
                 if let Some((name, range)) = variable_ranges.get_key_value(variable.as_ref()) {
@@ -105,6 +121,7 @@ fn rearrange_plan_node<'a>(
                     rest,
                     &mut rest_variables,
                     variable_ranges,
+                    next_id,
                 ));
                 if !rest_variables.is_empty() {
                     return Err(FileUploadError::VariablesForbiddenInsideSubscription(
@@ -119,16 +136,21 @@ fn rearrange_plan_node<'a>(
             PlanNode::Subscription {
                 primary: primary.clone(),
                 rest: rest.clone(),
+                node_id: *node_id,
             }
         }
-        PlanNode::Defer { primary, deferred } => {
+        PlanNode::Defer {
+            primary,
+            deferred,
+            node_id,
+        } => {
             let mut primary = primary.clone();
             let deferred = deferred.clone();
 
             // Rearrange and validate nodes inside 'primary'
             let primary_node = primary
                 .node
-                .map(|node| rearrange_plan_node(&node, acc_variables, variable_ranges))
+                .map(|node| rearrange_plan_node(&node, acc_variables, variable_ranges, next_id))
                 .transpose();
 
             // Error if 'deferred' contains file variables
@@ -140,6 +162,7 @@ fn rearrange_plan_node<'a>(
                         node,
                         &mut deferred_variables,
                         variable_ranges,
+                        next_id,
                     ));
                 }
             }
@@ -153,17 +176,26 @@ fn rearrange_plan_node<'a>(
             }
 
             primary.node = primary_node?.map(Box::new);
-            PlanNode::Defer { primary, deferred }
+            PlanNode::Defer {
+                primary,
+                deferred,
+                node_id: *node_id,
+            }
         }
         PlanNode::Flatten(flatten_node) => {
-            // Rearrange and validate nodes inside 'flatten_node'
-            let node = rearrange_plan_node(&flatten_node.node, acc_variables, variable_ranges)?;
-            PlanNode::Flatten(FlattenNode {
-                node: Box::new(node),
-                path: flatten_node.path.clone(),
-            })
+            // Extract variables used in this node.
+            let usages = flatten_node
+                .members
+                .iter()
+                .flat_map(|member| member.fetch.variable_usages.iter());
+            for variable in usages {
+                if let Some((name, range)) = variable_ranges.get_key_value(variable.as_ref()) {
+                    acc_variables.entry(name).or_insert(range);
+                }
+            }
+            PlanNode::Flatten(flatten_node.clone())
         }
-        PlanNode::Sequence { nodes } => {
+        PlanNode::Sequence { nodes, node_id } => {
             // We can't rearange nodes inside a Sequence so just error if "file ranges" of nodes overlaps.
             let mut sequence = Vec::new();
             let mut sequence_last = None;
@@ -172,7 +204,8 @@ fn rearrange_plan_node<'a>(
             let mut duplicate_variables = IndexSet::new();
             for node in nodes.iter() {
                 let mut node_variables = IndexMap::new();
-                let node = rearrange_plan_node(node, &mut node_variables, variable_ranges)?;
+                let node =
+                    rearrange_plan_node(node, &mut node_variables, variable_ranges, next_id)?;
                 sequence.push(node);
 
                 for (variable, range) in node_variables.into_iter() {
@@ -201,9 +234,12 @@ fn rearrange_plan_node<'a>(
             if has_overlap {
                 return Err(FileUploadError::MisorderedVariables);
             }
-            PlanNode::Sequence { nodes: sequence }
+            PlanNode::Sequence {
+                nodes: sequence,
+                node_id: *node_id,
+            }
         }
-        PlanNode::Parallel { nodes } => {
+        PlanNode::Parallel { nodes, node_id } => {
             // We can rearange nodes inside a Parallel, so we order all nodes based on the first file they use and wrap them into Sequence node.
             // Note: we don't wrap or change order of nodes that don't use "file variables".
             let mut parallel = Vec::new();
@@ -212,7 +248,8 @@ fn rearrange_plan_node<'a>(
 
             for node in nodes.iter() {
                 let mut node_variables = IndexMap::new();
-                let node = rearrange_plan_node(node, &mut node_variables, variable_ranges)?;
+                let node =
+                    rearrange_plan_node(node, &mut node_variables, variable_ranges, next_id)?;
                 if node_variables.is_empty() {
                     parallel.push(node);
                     continue;
@@ -250,7 +287,10 @@ fn rearrange_plan_node<'a>(
             if sequence.len() <= 1 {
                 // if there are no node competing for files, keep nodes nodes in Parallel
                 parallel.extend(sequence.into_values().map(|(node, _)| node));
-                PlanNode::Parallel { nodes: parallel }
+                PlanNode::Parallel {
+                    nodes: parallel,
+                    node_id: *node_id,
+                }
             } else {
                 let mut nodes = Vec::new();
                 let mut sequence_last_file = None;
@@ -264,11 +304,22 @@ fn rearrange_plan_node<'a>(
 
                 if parallel.is_empty() {
                     // if all nodes competing for files replace Parallel with Sequence
-                    PlanNode::Sequence { nodes }
+                    PlanNode::Sequence {
+                        nodes,
+                        node_id: *node_id,
+                    }
                 } else {
                     // if some of the nodes competing for files wrap them with Sequence within Parallel
-                    parallel.push(PlanNode::Sequence { nodes });
-                    PlanNode::Parallel { nodes: parallel }
+                    let sequence_id = NodeId(*next_id);
+                    *next_id += 1;
+                    parallel.push(PlanNode::Sequence {
+                        nodes,
+                        node_id: sequence_id,
+                    });
+                    PlanNode::Parallel {
+                        nodes: parallel,
+                        node_id: *node_id,
+                    }
                 }
             }
         }
@@ -317,9 +368,26 @@ mod tests {
         normalize_json::<PlanNode>(json!({
           "kind": "Fetch",
           "serviceName": service_name.to_owned(),
+          "fetchKind": { "kind": "Root" },
           "variableUsages": variables.to_owned(),
           "operation": "",
           "operationKind": "query"
+        }))
+    }
+
+    fn fake_flatten(service_name: &str, variables: Vec<&str>) -> serde_json::Value {
+        normalize_json::<PlanNode>(json!({
+          "kind": "Flatten",
+          "members": [{
+            "paths": [[]],
+            "fetch": {
+              "serviceName": service_name.to_owned(),
+              "fetchKind": { "kind": "Root" },
+              "variableUsages": variables.to_owned(),
+              "operation": "",
+              "operationKind": "query"
+            },
+          }],
         }))
     }
 
@@ -360,7 +428,10 @@ mod tests {
         .unwrap();
 
         let result = rearrange_query_plan(&query_plan, &map_field);
-        assert_eq!(to_root_json(result.unwrap()), root_json);
+        assert_eq!(
+            to_root_json(result.unwrap()),
+            normalize_json::<PlanNode>(root_json)
+        );
     }
 
     #[test]
@@ -429,7 +500,10 @@ mod tests {
         .unwrap();
 
         let result = rearrange_query_plan(&query_plan, &map_field);
-        assert_eq!(to_root_json(result.unwrap()), root_json);
+        assert_eq!(
+            to_root_json(result.unwrap()),
+            normalize_json::<PlanNode>(root_json)
+        );
     }
 
     #[test]
@@ -476,7 +550,10 @@ mod tests {
         .unwrap();
 
         let result = rearrange_query_plan(&query_plan, &map_field);
-        assert_eq!(to_root_json(result.unwrap()), root_json);
+        assert_eq!(
+            to_root_json(result.unwrap()),
+            normalize_json::<PlanNode>(root_json)
+        );
     }
 
     #[test]
@@ -562,11 +639,7 @@ mod tests {
 
     #[test]
     fn test_valid_flatten_node() {
-        let root_json = json!({
-          "kind": "Flatten",
-          "path": [],
-          "node": fake_fetch("uploads", vec!["file"]),
-        });
+        let root_json = fake_flatten("uploads", vec!["file"]);
         let query_plan = fake_query_plan(root_json.clone());
 
         let map_field = MapField::new(indexmap! {
@@ -575,31 +648,10 @@ mod tests {
         .unwrap();
 
         let result = rearrange_query_plan(&query_plan, &map_field);
-        assert_eq!(to_root_json(result.unwrap()), root_json);
-    }
-
-    #[test]
-    fn test_inner_error_within_flatten_node() {
-        let query_plan = fake_query_plan(json!({
-          "kind": "Flatten",
-          "path": [],
-          "node": {
-            "kind": "Sequence",
-            "nodes": [
-              fake_fetch("uploads1", vec!["file2"]),
-              fake_fetch("uploads2", vec!["file1"])
-            ]
-          },
-        }));
-
-        let map_field = MapField::new(indexmap! {
-            "0".to_owned() => vec!["variables.file1".to_owned()],
-            "1".to_owned() => vec!["variables.file2".to_owned()],
-        })
-        .unwrap();
-
-        let result = rearrange_query_plan(&query_plan, &map_field);
-        assert_matches!(result, Err(FileUploadError::MisorderedVariables));
+        assert_eq!(
+            to_root_json(result.unwrap()),
+            normalize_json::<PlanNode>(root_json)
+        );
     }
 
     #[test]
@@ -607,11 +659,7 @@ mod tests {
         let query_plan = fake_query_plan(json!({
           "kind": "Sequence",
           "nodes": [
-            {
-              "kind": "Flatten",
-              "path": [],
-              "node": fake_fetch("uploads1", vec!["file"]),
-            },
+            fake_flatten("uploads1", vec!["file"]),
             fake_fetch("uploads2", vec!["file"]),
           ]
         }));
@@ -646,7 +694,10 @@ mod tests {
         .unwrap();
 
         let result = rearrange_query_plan(&query_plan, &map_field);
-        assert_eq!(to_root_json(result.unwrap()), root_json);
+        assert_eq!(
+            to_root_json(result.unwrap()),
+            normalize_json::<PlanNode>(root_json)
+        );
     }
 
     #[test]
@@ -736,14 +787,14 @@ mod tests {
         let result = rearrange_query_plan(&query_plan, &map_field);
         assert_eq!(
             to_root_json(result.unwrap()),
-            json!({
+            normalize_json::<PlanNode>(json!({
               "kind": "Parallel",
               "nodes": [
                 fake_fetch("subgraph1", vec!["not_a_file"]),
                 fake_fetch("subgraph2", vec!["not_a_file"]),
                 fake_fetch("uploads1", vec!["file1"]),
               ]
-            })
+            }))
         );
     }
 
@@ -766,13 +817,13 @@ mod tests {
         let result = rearrange_query_plan(&query_plan, &map_field);
         assert_eq!(
             to_root_json(result.unwrap()),
-            json!({
+            normalize_json::<PlanNode>(json!({
               "kind": "Sequence",
               "nodes": [
                 fake_fetch("uploads1", vec!["file1"]),
                 fake_fetch("uploads2", vec!["file2"])
               ]
-            })
+            }))
         );
     }
 
@@ -796,7 +847,7 @@ mod tests {
         let result = rearrange_query_plan(&query_plan, &map_field);
         assert_eq!(
             to_root_json(result.unwrap()),
-            json!({
+            normalize_json::<PlanNode>(json!({
               "kind": "Parallel",
               "nodes": [
                 fake_fetch("subgraph1", vec!["not_a_file"]),
@@ -805,10 +856,12 @@ mod tests {
                   "nodes": [
                     fake_fetch("uploads1", vec!["file1"]),
                     fake_fetch("uploads2", vec!["file2"])
-                  ]
+                  ],
+                  // The sequence is new, so it takes an id no node in the plan has.
+                  "nodeId": 1
                 }
               ]
-            })
+            }))
         );
     }
 
@@ -831,13 +884,13 @@ mod tests {
         let result = rearrange_query_plan(&query_plan, &map_field);
         assert_eq!(
             to_root_json(result.unwrap()),
-            json!({
+            normalize_json::<PlanNode>(json!({
               "kind": "Sequence",
               "nodes": [
                 fake_fetch("uploads2", vec!["file0"]),
                 fake_fetch("uploads1", vec!["file1"])
               ]
-            })
+            }))
         );
     }
 

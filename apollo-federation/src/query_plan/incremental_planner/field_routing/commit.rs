@@ -20,11 +20,9 @@ use super::FieldRoutingSearchSpace;
 use super::NodeSource;
 use super::RoutingSiteKey;
 use super::context;
-use super::requires::gated_input_path;
-use super::requires::trailing_condition_fragments;
-use super::requires::trailing_conditions_context;
-use super::requires::unconditioned_input_path;
-use super::requires::with_own_conditions;
+use super::requires::input_gate;
+use super::requires::path_condition_fragments;
+use super::requires::path_conditions_context;
 use super::routing::RoutingChoice;
 use super::selection_label;
 use super::state::CONDITION_DEPTH_LIMIT;
@@ -313,19 +311,15 @@ impl FieldRoutingSearchSpace {
             None => (true, (None, None)),
         };
 
-        // Key fields plus __typename, which identifies the entity type. The
-        // hop is gated on the trailing conditions and the field's own, so
-        // its inputs keep them (see `gated_input_path`).
-        let gate_path = with_own_conditions(&pending.op_path, &pending.selection);
-        let input_path = gated_input_path(&gate_path);
+        // Key fields plus __typename, which identifies the entity type.
+        let (gate_path, needed_under) = input_gate(pending)?;
         self.append_entity_inputs_at(
             state,
             pending.fetch_node,
-            &input_path,
+            &gate_path,
             anchor_key.as_ref(),
             &source,
         );
-        let needed_under = trailing_conditions_context(&gate_path)?;
 
         let merge_at = self.pending_merge_at(state, pending);
 
@@ -383,7 +377,14 @@ impl FieldRoutingSearchSpace {
             None
         };
 
-        let edge = self.wire_key_edge(state, pending.fetch_node, new_group, key_input);
+        // The anchor's edge carries the part of the key it selects; routed
+        // parts reach the group from the fetches that select them.
+        let anchor_key_input = key_input
+            .as_ref()
+            .zip(anchor_key.as_ref())
+            .map(|(input, anchor_key)| input.with_conditions(anchor_key.clone()));
+        let edge = self.wire_key_edge(state, pending.fetch_node, new_group, anchor_key_input);
+        let key_input = key_input.map(Arc::new);
 
         // Keys the current fetch cannot resolve directly are routed as
         // pending selections; ordering edges to the new group are wired as
@@ -402,21 +403,11 @@ impl FieldRoutingSearchSpace {
                     )));
                 }
                 self.commit_circular_key_conditions(
-                    state,
-                    pending,
-                    routed_key,
-                    &source,
-                    pending.fetch_node,
-                    &pending.op_path,
-                    new_group,
+                    state, pending, routed_key, &source, &gate_path, new_group, key_input,
                 )?;
             } else {
                 self.push_condition_pendings_at(
-                    state,
-                    pending,
-                    routed_key,
-                    new_group,
-                    &input_path,
+                    state, pending, routed_key, new_group, &gate_path, key_input,
                 )?;
             }
         }
@@ -486,9 +477,9 @@ impl FieldRoutingSearchSpace {
         pending: &PendingSelection,
         key_conditions: &Arc<SelectionSet>,
         source: &NodeSource,
-        anchor_fetch: NodeIndex,
         anchor_path: &SharedPath<Arc<OpPathElement>>,
         new_group: NodeIndex,
+        key_input: Option<Arc<InputContribution>>,
     ) -> Result<(), FederationError> {
         if !self.can_satisfy(key_conditions, &source.type_pos, &source.schema) {
             return Err(FederationError::internal(format!(
@@ -497,14 +488,28 @@ impl FieldRoutingSearchSpace {
                 key_conditions,
             )));
         }
-        self.append_entity_inputs(
+        self.append_entity_inputs_at(
             state,
-            anchor_fetch,
+            pending.fetch_node,
             anchor_path,
             Some(key_conditions),
             source,
         );
-        self.push_condition_pendings(state, pending, key_conditions, new_group)?;
+        if let Some(key_input) = &key_input {
+            state.graph.add_input(
+                pending.fetch_node,
+                new_group,
+                key_input.with_conditions(key_conditions.clone()),
+            )?;
+        }
+        self.push_condition_pendings_at(
+            state,
+            pending,
+            key_conditions,
+            new_group,
+            anchor_path,
+            key_input,
+        )?;
         Ok(())
     }
 
@@ -551,7 +556,19 @@ impl FieldRoutingSearchSpace {
                 )
             };
 
+            let mut hop_key_input = None;
             if let Some(key_conds) = exit_key {
+                let dest_type: CompositeTypeDefinitionPosition =
+                    qg.node_weight(next_dest_node)?.type_.clone().try_into()?;
+                let key_input = InputContribution::Key {
+                    source_type_name: hop_type_pos.type_name().clone(),
+                    conditions: key_conds.clone(),
+                    rewrite_info: InputRewriteInfo {
+                        dest_type,
+                        dest_subgraph: next_subgraph.clone(),
+                    },
+                    needed_under: Default::default(),
+                };
                 let hop_source = self.node_source(hop.target_node)?;
                 let hop_path = self.entity_root_path(hop_type_pos.type_name())?;
                 let hop_anchor = pending
@@ -564,34 +581,25 @@ impl FieldRoutingSearchSpace {
                     self.can_resolve_in_place(hop.target_node, key_conds, &hop_source)?;
                 let (in_place, routed) =
                     self.split_in_place(state, &hop_anchor, key_conds, resolvable_in_place);
-                self.append_entity_inputs(
+                self.append_entity_inputs_at(
                     state,
                     prev_group,
                     &hop_path,
                     in_place.as_ref(),
                     &hop_source,
                 );
+                hop_key_input = in_place.map(|in_place| key_input.with_conditions(in_place));
                 if let Some(routed) = &routed {
-                    self.push_condition_pendings(state, &hop_anchor, routed, next_group)?;
+                    self.push_condition_pendings_at(
+                        state,
+                        &hop_anchor,
+                        routed,
+                        next_group,
+                        &hop_path,
+                        Some(Arc::new(key_input)),
+                    )?;
                 }
             }
-
-            let hop_key_input = match exit_key {
-                Some(key_conds) => {
-                    let dest_type: CompositeTypeDefinitionPosition =
-                        qg.node_weight(next_dest_node)?.type_.clone().try_into()?;
-                    Some(InputContribution::Key {
-                        source_type_name: hop_type_pos.type_name().clone(),
-                        conditions: key_conds.clone(),
-                        rewrite_info: InputRewriteInfo {
-                            dest_type,
-                            dest_subgraph: next_subgraph.clone(),
-                        },
-                        needed_under: Default::default(),
-                    })
-                }
-                None => None,
-            };
 
             let hop_edge = self.wire_key_edge(state, prev_group, next_group, hop_key_input);
             last = Some((next_group, hop_edge));
@@ -904,7 +912,7 @@ impl FieldRoutingSearchSpace {
         } else {
             // Hops restart the op path at the new group's root: empty for
             // root hops; for key hops, `... on <ConcreteType>` (entity
-            // fetches start from the _Entity union) plus any trailing
+            // fetches start from the _Entity union) plus the ancestor
             // @skip/@include fragments.
             let base = if matches!(choice, RoutingChoice::RootHop(_)) {
                 SharedPath::new()
@@ -913,7 +921,7 @@ impl FieldRoutingSearchSpace {
                     qg.edge_endpoints(choice.edge_index().expect("edge-based choice"))?;
                 let dest = self.node_source(field_source)?;
                 let mut initial_path = self.entity_root_path(dest.type_pos.type_name())?;
-                for element in trailing_condition_fragments(&pending.op_path) {
+                for element in path_condition_fragments(&pending.op_path) {
                     initial_path = initial_path.pushed(element);
                 }
                 initial_path
@@ -1007,12 +1015,12 @@ impl FieldRoutingSearchSpace {
         let source = self.node_source(pending.query_graph_node)?;
         let subgraph = qg.node_weight(pending.query_graph_node)?.source.clone();
 
-        // The redirect target is gated on the trailing conditions
+        // The redirect target is gated on the path conditions
         // (`defer_redirect_target`), so the inputs keep them.
         self.append_entity_inputs_at(
             state,
             pending.fetch_node,
-            &gated_input_path(&pending.op_path),
+            &pending.op_path,
             Some(&key_conditions),
             &source,
         );
@@ -1039,7 +1047,7 @@ impl FieldRoutingSearchSpace {
                 dest_type,
                 dest_subgraph: subgraph,
             },
-            needed_under: trailing_conditions_context(&pending.op_path)?,
+            needed_under: path_conditions_context(&pending.op_path)?,
         });
 
         let edge = self.wire_key_edge(state, pending.fetch_node, new_group, key_input);
@@ -1117,7 +1125,7 @@ impl FieldRoutingSearchSpace {
             SharedPath::new()
         } else {
             let mut path = self.entity_root_path(type_pos.type_name())?;
-            for element in trailing_condition_fragments(&pending.op_path) {
+            for element in path_condition_fragments(&pending.op_path) {
                 path = path.pushed(element);
             }
             path
@@ -1410,25 +1418,7 @@ impl FieldRoutingSearchSpace {
     }
 
     /// Select entity-representation inputs (key fields when given, plus
-    /// __typename) in `fetch_node` at the unconditioned input path.
-    pub(super) fn append_entity_inputs(
-        &self,
-        state: &mut PlanState,
-        fetch_node: NodeIndex,
-        op_path: &SharedPath<Arc<OpPathElement>>,
-        key_conditions: Option<&Arc<SelectionSet>>,
-        source: &NodeSource,
-    ) {
-        self.append_entity_inputs_at(
-            state,
-            fetch_node,
-            &unconditioned_input_path(op_path),
-            key_conditions,
-            source,
-        );
-    }
-
-    /// Select entity-representation inputs in `fetch_node` at `input_path`.
+    /// __typename) in `fetch_node` at `input_path`.
     pub(super) fn append_entity_inputs_at(
         &self,
         state: &mut PlanState,
@@ -1470,22 +1460,8 @@ impl FieldRoutingSearchSpace {
         })
     }
 
-    pub(super) fn push_condition_pendings(
-        &self,
-        state: &mut PlanState,
-        anchor: &PendingSelection,
-        conditions_arc: &Arc<SelectionSet>,
-        dependent: NodeIndex,
-    ) -> Result<(), FederationError> {
-        // Condition data is entity-fetch input: route it unconditionally
-        // (see `unconditioned_input_path`).
-        let input_path = unconditioned_input_path(&anchor.op_path);
-        self.push_condition_pendings_at(state, anchor, conditions_arc, dependent, &input_path)
-    }
-
-    /// [`Self::push_condition_pendings`] at `input_path`, e.g. a
-    /// `gated_input_path` for the key parts of a fetch whose representation
-    /// is built under the conditions that path keeps.
+    /// Route the conditions `dependent` reads from `anchor` as pendings at
+    /// `input_path`.
     pub(super) fn push_condition_pendings_at(
         &self,
         state: &mut PlanState,
@@ -1493,6 +1469,7 @@ impl FieldRoutingSearchSpace {
         conditions_arc: &Arc<SelectionSet>,
         dependent: NodeIndex,
         input_path: &SharedPath<Arc<OpPathElement>>,
+        input: Option<Arc<InputContribution>>,
     ) -> Result<(), FederationError> {
         let conditions: &SelectionSet = conditions_arc;
         // Bound requires-of-requires nesting: mutually recursive @requires
@@ -1524,7 +1501,9 @@ impl FieldRoutingSearchSpace {
         // deferred section.
         let anchor_defer = state.graph.node(anchor.fetch_node).defer_ref.clone();
         for sel in conditions.selections.values().rev().cloned() {
-            let mut forked = anchor.fork(sel).into_condition_for(dependent);
+            let mut forked = anchor
+                .fork(sel)
+                .into_condition_for(dependent, input.clone());
             forked.op_path = input_path.clone();
             forked.defer_ref = anchor_defer.clone();
             state.push_pending(forked);
@@ -1582,7 +1561,13 @@ impl FieldRoutingSearchSpace {
             state
                 .graph
                 .append_selection(fetch_node, &target.op_path, None);
-            return Ok(());
+            return self.add_condition_input(
+                state,
+                pending,
+                fetch_node,
+                &target.response_path,
+                None,
+            );
         };
 
         // Bulk-insert: when the entire subtree is local to one subgraph
@@ -1596,7 +1581,13 @@ impl FieldRoutingSearchSpace {
                 &target.op_path,
                 Some(&Arc::new(sub_ss.clone())),
             );
-            return Ok(());
+            return self.add_condition_input(
+                state,
+                pending,
+                fetch_node,
+                &target.response_path,
+                Some(sub_ss),
+            );
         }
 
         let child_provides_anchor =

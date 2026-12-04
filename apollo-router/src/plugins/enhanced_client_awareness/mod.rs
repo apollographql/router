@@ -38,7 +38,7 @@ impl Plugin for EnhancedClientAwareness {
         service: supergraph::BoxCloneService,
     ) -> supergraph::BoxCloneService {
         ServiceBuilder::new()
-            .checkpoint_async(|request: supergraph::Request| async move {
+            .checkpoint(|request: supergraph::Request| {
                 if let Some(client_library_metadata) = request
                     .supergraph_request
                     .body()
@@ -93,10 +93,11 @@ impl Plugin for EnhancedClientAwareness {
     }
 }
 
-register_plugin!(
+register_private_plugin!(
     "apollo",
     "enhanced_client_awareness",
-    EnhancedClientAwareness
+    EnhancedClientAwareness,
+    mandatory
 );
 
 #[cfg(test)]
