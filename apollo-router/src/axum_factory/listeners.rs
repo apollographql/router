@@ -34,7 +34,6 @@ use tower_http::normalize_path::NormalizePathLayer;
 use tower_service::Service;
 
 use crate::ListenAddr;
-use crate::axum_factory::ENDPOINT_CALLBACK;
 use crate::axum_factory::Endpoint;
 use crate::axum_factory::connection_handle::ConnectionHandle;
 use crate::axum_factory::connection_handle::listener_attributes;
@@ -125,14 +124,10 @@ pub(super) fn extra_endpoints(
 /// header-list check, so they get the limits plugin's endpoint layer instead. HTTP/1.1 header
 /// limits need none: hyper enforces them on the connection, before any route is chosen.
 pub(super) fn endpoint_router(endpoint: Endpoint, plugins: &Plugins) -> Router {
-    let mut router = endpoint.into_router().layer(
+    endpoint.into_router().layer(
         ServiceBuilder::new()
             .apply_plugin_layer(plugins, LimitsPlugin::endpoint_header_list_limit_layer),
-    );
-    if let Some(main_endpoint_layer) = ENDPOINT_CALLBACK.get() {
-        router = main_endpoint_layer(router);
-    }
-    router
+    )
 }
 
 /// Binding different listen addresses to the same port will "relax" the requirements, which
@@ -636,12 +631,11 @@ fn record_connection_error(
     } else if let Some(error_type) = http2_go_away_sent(err).and_then(http2_error_type) {
         use opentelemetry::KeyValue;
 
-        let mut attributes = vec![
-            KeyValue::new("error.type", error_type),
-            KeyValue::new("network.protocol.name", "http"),
-            KeyValue::new("network.protocol.version", "2"),
-        ];
-        attributes.extend(listener_attributes(address));
+        let mut attributes = Vec::with_capacity(5);
+        attributes.push(KeyValue::new("error.type", error_type));
+        attributes.push(KeyValue::new("network.protocol.name", "http"));
+        attributes.push(KeyValue::new("network.protocol.version", "2"));
+        listener_attributes(address, &mut attributes);
         u64_counter_with_unit!(
             "apollo.router.server.connection.errors",
             "Number of client connections the router closed with a protocol error code.",
@@ -1067,8 +1061,8 @@ mod tests {
             .collect()
     }
 
-    /// Sends a request over a new h2c connection. Also returns the client connection task, which
-    /// ends once the router has closed the connection.
+    /// Sends a request over a new h2c connection. Also returns the client connection task; the
+    /// request sender is dropped on return, so the task can end without the router closing it.
     async fn try_send_h2c(
         addr: &ListenAddr,
         path: &str,
@@ -1211,10 +1205,12 @@ mod tests {
 
     // HTTP/2 frame types and flags (RFC 9113, section 6).
     const HEADERS_FRAME: u8 = 0x1;
+    const PING_FRAME: u8 = 0x6;
     const GOAWAY_FRAME: u8 = 0x7;
     const CONTINUATION_FRAME: u8 = 0x9;
     const END_STREAM: u8 = 0x1;
     const END_HEADERS: u8 = 0x4;
+    const PING_ACK: u8 = 0x1;
 
     /// Writes raw HTTP/2 frames after the client preface, then reads until the router closes the
     /// connection. Returns the error code of the GOAWAY the router sent, if any.
@@ -1453,21 +1449,59 @@ mod tests {
         .0
     }
 
+    /// Opens a raw h2c connection and has the router serve `GET /custom` on stream 1, so a
+    /// graceful shutdown waits for the connection to close.
+    async fn raw_h2c_with_served_request(addr: &ListenAddr) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt;
+
+        let (ip, port) = addr.ip_and_port().unwrap();
+        let mut stream = tokio::net::TcpStream::connect((ip, port)).await.unwrap();
+        stream.write_all(H2_PREFACE_AND_SETTINGS).await.unwrap();
+
+        // GET /custom on stream 1, HPACK-encoded with the static table: :method GET,
+        // :scheme http, then :path as a literal.
+        let mut block = vec![0x82, 0x86, 0x04, 7];
+        block.extend(b"/custom");
+        let request = h2_frame(HEADERS_FRAME, END_HEADERS | END_STREAM, 1, &block);
+        stream.write_all(&request).await.unwrap();
+        while let Some((kind, stream_id, _)) = read_h2_frame(&mut stream).await {
+            if kind == HEADERS_FRAME && stream_id == 1 {
+                break;
+            }
+        }
+        stream
+    }
+
     #[tokio::test]
     async fn it_does_not_count_http2_connections_closed_by_graceful_shutdown() {
         async {
+            use tokio::io::AsyncWriteExt;
+
             let server = init_with_custom_endpoint().await;
             let addr = server.graphql_listen_address().clone().unwrap();
-
-            // One served request, so the shutdown branch waits for the connection to close.
-            let (response, conn) = try_send_h2c(&addr, "/custom", []).await;
-            assert_eq!(response.unwrap().status(), StatusCode::OK);
+            // The client keeps this connection open, so only the router can close it.
+            let mut stream = raw_h2c_with_served_request(&addr).await;
 
             server.shutdown().await.unwrap();
-            // The router sends GOAWAY NO_ERROR and closes the connection, which ends the client's
-            // connection task.
-            conn.await.unwrap().unwrap();
+            // Graceful shutdown sends GOAWAY NO_ERROR and a PING, then a final GOAWAY NO_ERROR
+            // once the client acknowledges the PING.
+            let mut go_aways = Vec::new();
+            while let Some((kind, _, payload)) = read_h2_frame(&mut stream).await {
+                match kind {
+                    GOAWAY_FRAME => go_aways.push(go_away_reason(&payload)),
+                    PING_FRAME => {
+                        let ack = h2_frame(PING_FRAME, PING_ACK, 0, &payload);
+                        stream.write_all(&ack).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
 
+            assert_eq!(
+                go_aways,
+                [h2::Reason::NO_ERROR, h2::Reason::NO_ERROR],
+                "the router closes the connection gracefully"
+            );
             assert!(
                 crate::metrics::collect_metrics()
                     .find(CONNECTION_ERRORS)
@@ -1486,20 +1520,7 @@ mod tests {
             let server = init_with_custom_endpoint().await;
             let addr = server.graphql_listen_address().clone().unwrap();
             let (ip, port) = addr.ip_and_port().unwrap();
-            let mut stream = tokio::net::TcpStream::connect((ip, port)).await.unwrap();
-            stream.write_all(H2_PREFACE_AND_SETTINGS).await.unwrap();
-
-            // GET /custom on stream 1, HPACK-encoded with the static table: :method GET,
-            // :scheme http, then :path as a literal.
-            let mut block = vec![0x82, 0x86, 0x04, 7];
-            block.extend(b"/custom");
-            let request = h2_frame(HEADERS_FRAME, END_HEADERS | END_STREAM, 1, &block);
-            stream.write_all(&request).await.unwrap();
-            while let Some((kind, stream_id, _)) = read_h2_frame(&mut stream).await {
-                if kind == HEADERS_FRAME && stream_id == 1 {
-                    break;
-                }
-            }
+            let mut stream = raw_h2c_with_served_request(&addr).await;
 
             // Graceful shutdown starts with a GOAWAY NO_ERROR. This client never answers the
             // PING that follows, so the router keeps reading frames from it.

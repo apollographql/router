@@ -88,7 +88,7 @@ use tracing::error;
 use tracing::info;
 use tracing::warn;
 
-use crate::configuration::shared::Client;
+use crate::configuration::shared::HttpClientConfig;
 use crate::services::http::HttpClientService;
 use crate::services::http::HttpRequest;
 use crate::services::router;
@@ -509,7 +509,7 @@ impl SnapshotServer {
                 .with_native_roots()
                 .expect("Able to load native roots")
                 .with_no_client_auth(),
-            Client::builder().build(),
+            HttpClientConfig::builder().build(),
         )
         .expect("can create a HttpService");
         let app = Router::new()

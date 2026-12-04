@@ -222,11 +222,14 @@ impl CompositionHint {
     }
 }
 
-#[derive(Clone, Debug)]
+/// Variants are declared from least to most severe so the derived ordering can be used as a
+/// threshold, e.g. `level >= HintLevel::Info`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HintLevel {
-    Warn,
-    Info,
+    #[default]
     Debug,
+    Info,
+    Warn,
 }
 
 impl HintLevel {

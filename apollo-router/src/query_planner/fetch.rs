@@ -453,7 +453,7 @@ impl FetchNode {
         let (value, errors) = self.response_at_path(
             schema,
             current_dir,
-            paths,
+            &paths,
             contexts,
             response,
             hoist_orphan_errors,
@@ -501,7 +501,7 @@ impl FetchNode {
         &'a self,
         schema: &Schema,
         current_dir: &'a Path,
-        inverted_paths: Vec<Vec<Path>>,
+        inverted_paths: &[Vec<Path>],
         inverted_contexts: Option<Vec<Vec<usize>>>,
         response: graphql::Response,
         hoist_orphan_errors: bool,
@@ -623,10 +623,10 @@ impl FetchNode {
                 // the alias already removed and silently receive no data. In that case this
                 // must be changed to read the alias without removing it.
                 for (paths, contexts) in inverted_paths
-                    .into_iter()
+                    .iter()
                     .zip(inverted_contexts.unwrap_or_default().into_iter())
                 {
-                    for (path, context) in paths.into_iter().zip(contexts.into_iter()) {
+                    for (path, context) in paths.iter().zip(contexts.into_iter()) {
                         let alias = format!("_entities_{context}");
                         let Some(entities) = map.remove(alias.as_str()) else {
                             continue;
@@ -644,7 +644,7 @@ impl FetchNode {
                         };
 
                         rewrites::apply_rewrites(schema, &mut entity, &self.output_rewrites);
-                        insert_entity_at_paths(&mut value, &[path], entity);
+                        insert_entity_at_paths(&mut value, std::slice::from_ref(path), entity);
                     }
                 }
 
@@ -901,7 +901,7 @@ mod tests {
             ..Default::default()
         };
         let (value, errors) =
-            node.response_at_path(&schema, &current_dir, vec![], None, response, false);
+            node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert!(errors.is_empty());
         assert_eq!(value, expected);
@@ -950,8 +950,7 @@ mod tests {
             .error(make_error(error_path))
             .build();
 
-        let (_, errors) =
-            node.response_at_path(&schema, &current_dir, vec![], None, response, false);
+        let (_, errors) = node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].path.as_ref().unwrap(), &expected_path);
@@ -978,8 +977,7 @@ mod tests {
             .error(graphql::Error::builder().message("error 3").build())
             .build();
 
-        let (_, errors) =
-            node.response_at_path(&schema, &current_dir, vec![], None, response, false);
+        let (_, errors) = node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert_eq!(errors.len(), 3);
         assert_eq!(
@@ -1008,8 +1006,7 @@ mod tests {
             )
             .build();
 
-        let (_, errors) =
-            node.response_at_path(&schema, &current_dir, vec![], None, response, false);
+        let (_, errors) = node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].extension_code().as_deref(), Some("UNAUTHORIZED"));
@@ -1059,8 +1056,7 @@ mod tests {
             .error(make_error(error_path))
             .build();
 
-        let (_, errors) =
-            node.response_at_path(&schema, &current_dir, vec![], None, response, true);
+        let (_, errors) = node.response_at_path(&schema, &current_dir, &[], None, response, true);
 
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].path.as_ref().unwrap(), &expected_path);
@@ -1095,8 +1091,7 @@ mod tests {
             .error(make_error(error_path))
             .build();
 
-        let (_, errors) =
-            node.response_at_path(&schema, &current_dir, vec![], None, response, false);
+        let (_, errors) = node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].path.as_ref().unwrap(), &expected_path);
@@ -1120,8 +1115,14 @@ mod tests {
             }))
             .build();
 
-        let (value, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, None, response, false);
+        let (value, errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            None,
+            response,
+            false,
+        );
 
         assert!(errors.is_empty());
         let top = value.as_object().unwrap().get("topField").unwrap();
@@ -1145,8 +1146,14 @@ mod tests {
             }))
             .build();
 
-        let (value, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, None, response, false);
+        let (value, errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            None,
+            response,
+            false,
+        );
 
         assert!(errors.is_empty());
         let arr = value
@@ -1191,8 +1198,14 @@ mod tests {
             )
             .build();
 
-        let (_value, mut errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, None, response, false);
+        let (_value, mut errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            None,
+            response,
+            false,
+        );
 
         // One error per path the entity landed at, each naming that path...
         assert_eq!(errors.len(), 2);
@@ -1231,7 +1244,7 @@ mod tests {
             .build();
 
         let (value, errors) =
-            node.response_at_path(&schema, &current_dir, vec![], None, response, false);
+            node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert!(errors.is_empty());
         assert_eq!(value, Value::default());
@@ -1253,8 +1266,14 @@ mod tests {
             }))
             .build();
 
-        let (value, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, None, response, false);
+        let (value, errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            None,
+            response,
+            false,
+        );
 
         assert!(errors.is_empty());
         let arr = value
@@ -1290,7 +1309,7 @@ mod tests {
         let (value, errors) = node.response_at_path(
             &schema,
             &current_dir,
-            inverted_paths,
+            &inverted_paths,
             Some(inverted_contexts),
             response,
             false,
@@ -1340,7 +1359,7 @@ mod tests {
         let (value, errors) = node.response_at_path(
             &schema,
             &current_dir,
-            inverted_paths,
+            &inverted_paths,
             Some(inverted_contexts),
             response,
             false,
@@ -1387,7 +1406,7 @@ mod tests {
         let (_, errors) = node.response_at_path(
             &schema,
             &current_dir,
-            inverted_paths,
+            &inverted_paths,
             Some(inverted_contexts),
             response,
             false,
@@ -1420,8 +1439,14 @@ mod tests {
             )
             .build();
 
-        let (_, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, None, response, false);
+        let (_, errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            None,
+            response,
+            false,
+        );
 
         assert_eq!(errors.len(), 1);
         assert_eq!(
@@ -1450,7 +1475,7 @@ mod tests {
         let (_, errors) = node.response_at_path(
             &schema,
             &current_dir,
-            vec![vec![Path(vec![key("data"), index(0)])]],
+            &[vec![Path(vec![key("data"), index(0)])]],
             None,
             response,
             false,
@@ -1479,8 +1504,14 @@ mod tests {
             )
             .build();
 
-        let (_, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, None, response, false);
+        let (_, errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            None,
+            response,
+            false,
+        );
 
         assert_eq!(errors.len(), 2);
         assert_eq!(
@@ -1508,8 +1539,7 @@ mod tests {
             )
             .build();
 
-        let (_, errors) =
-            node.response_at_path(&schema, &current_dir, vec![], None, response, false);
+        let (_, errors) = node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert!(errors.is_empty());
     }
@@ -1531,8 +1561,14 @@ mod tests {
             )
             .build();
 
-        let (_, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, None, response, false);
+        let (_, errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            None,
+            response,
+            false,
+        );
 
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].extension_code().as_deref(), Some("FORBIDDEN"));
@@ -1563,8 +1599,14 @@ mod tests {
             )
             .build();
 
-        let (_, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, None, response, false);
+        let (_, errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            None,
+            response,
+            false,
+        );
 
         assert_eq!(errors.len(), 1);
         assert_eq!(
@@ -1588,7 +1630,7 @@ mod tests {
             .build();
 
         let (value, errors) =
-            node.response_at_path(&schema, &current_dir, vec![], None, response, false);
+            node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert_eq!(value, Value::Null);
         assert_eq!(errors.len(), 1);
@@ -1605,7 +1647,7 @@ mod tests {
             .build();
 
         let (value, errors) =
-            node.response_at_path(&schema, &current_dir, vec![], None, response, false);
+            node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert_eq!(value, Value::Null);
         assert!(errors.is_empty());
@@ -1621,7 +1663,7 @@ mod tests {
             .build();
 
         let (value, errors) =
-            node.response_at_path(&schema, &current_dir, vec![], None, response, false);
+            node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert_eq!(value, Value::Null);
         assert_eq!(errors.len(), 1);
@@ -1650,7 +1692,7 @@ mod tests {
             .build();
 
         let (value, errors) =
-            node.response_at_path(&schema, &current_dir, vec![], None, response, true);
+            node.response_at_path(&schema, &current_dir, &[], None, response, true);
 
         assert_eq!(value, Value::Null);
         assert_eq!(errors.len(), 3);
@@ -1686,7 +1728,7 @@ mod tests {
             .build();
 
         let (value, errors) =
-            node.response_at_path(&schema, &current_dir, vec![], None, response, true);
+            node.response_at_path(&schema, &current_dir, &[], None, response, true);
 
         assert_eq!(value, Value::Null);
         assert_eq!(errors.len(), 2);
@@ -1710,7 +1752,7 @@ mod tests {
             .build();
 
         let (value, errors) =
-            node.response_at_path(&schema, &current_dir, vec![], None, response, false);
+            node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert_eq!(value, Value::Null);
         assert!(errors.is_empty());
@@ -1728,7 +1770,7 @@ mod tests {
             .build();
 
         let (value, errors) =
-            node.response_at_path(&schema, &current_dir, vec![], None, response, true);
+            node.response_at_path(&schema, &current_dir, &[], None, response, true);
 
         assert_eq!(value, Value::Null);
         assert_eq!(errors.len(), 1);
@@ -1748,7 +1790,7 @@ mod tests {
         };
 
         let (value, errors) =
-            node.response_at_path(&schema, &current_dir, vec![], None, response, true);
+            node.response_at_path(&schema, &current_dir, &[], None, response, true);
 
         assert_eq!(value, Value::Null);
         assert_eq!(errors.len(), 1);
@@ -1782,7 +1824,7 @@ mod tests {
             .build();
 
         let (_, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, None, response, true);
+            node.response_at_path(&schema, &current_dir, &inverted_paths, None, response, true);
 
         assert_eq!(errors.len(), 3);
         assert_eq!(
