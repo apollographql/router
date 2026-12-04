@@ -26,11 +26,11 @@ use url::Url;
 use crate::LicenseSource;
 use crate::configuration::AutomaticUpgrade;
 use crate::configuration::ConfigurationParser;
-use crate::configuration::RegistryOverrides;
 use crate::configuration::generate_config_schema;
 use crate::configuration::generate_upgrade;
+use crate::configuration::legacy_registry::LegacyRegistry;
 use crate::configuration::registry::file_declares_graph_artifact;
-use crate::configuration::registry::resolve_environment_reference;
+use crate::configuration::registry::file_declares_registry_section;
 use crate::metrics::meter_provider_internal;
 use crate::plugin::plugins;
 use crate::plugins::telemetry::reload::otel::init_telemetry;
@@ -247,30 +247,18 @@ impl Opt {
         })
     }
 
-    /// The CLI and environment inputs the configuration's `registry` section is resolved
-    /// against.
-    pub(crate) fn registry_overrides(&self) -> RegistryOverrides {
-        RegistryOverrides {
-            graph_reference: self.graph_artifact_reference.clone(),
-            apollo_key: self.apollo_key.clone(),
-            hot_reload: self.hot_reload,
-            // Test-only override of the poll interval, in whole seconds.
-            poll_interval: std::env::var("TEST_APOLLO_OCI_POLL_INTERVAL")
-                .ok()
-                .and_then(|s| {
-                    s.parse::<u64>()
-                        .ok()
-                        .filter(|&val| (1..=60).contains(&val))
-                        .map(Duration::from_secs)
-                }),
-        }
-    }
-
     /// The graph artifact named by `APOLLO_GRAPH_ARTIFACT_REFERENCE`: `APOLLO_KEY` is only
     /// required when the reference points at an Apollo-hosted registry.
     pub(crate) fn oci_config(&self) -> Result<OciConfig, anyhow::Error> {
-        resolve_environment_reference(&self.registry_overrides())?
-            .ok_or(Self::err_require_opt("APOLLO_GRAPH_ARTIFACT_REFERENCE"))
+        let reference = self
+            .graph_artifact_reference
+            .clone()
+            .ok_or(Self::err_require_opt("APOLLO_GRAPH_ARTIFACT_REFERENCE"))?;
+        let resolved =
+            LegacyRegistry::new(reference, self.apollo_key.clone(), self.hot_reload).resolve()?;
+        Ok(resolved
+            .graph
+            .expect("the legacy path always fills the graph slot"))
     }
 
     /// Order of precedence for licenses:
@@ -651,6 +639,16 @@ impl Executable {
                 Some(ConfigurationSource::File { path, .. }) if file_declares_graph_artifact(path)
             );
         if opt.graph_artifact_reference.is_some() {
+            // The resolver re-checks the environment variable on configuration reloads; this
+            // startup check also covers the CLI flag form.
+            if matches!(
+                &configuration,
+                Some(ConfigurationSource::File { path, .. }) if file_declares_registry_section(path)
+            ) {
+                return Err(anyhow!(
+                    "APOLLO_GRAPH_ARTIFACT_REFERENCE cannot be combined with the registry section of the configuration file; declare the artifact as registry.artifacts.graph and unset the variable"
+                ));
+            }
             tracing::warn!(
                 "APOLLO_GRAPH_ARTIFACT_REFERENCE / --graph-artifact-reference is deprecated and will be removed in a future release; declare the artifact as registry.artifacts.graph in the configuration file instead"
             );
@@ -829,7 +827,7 @@ impl Executable {
             .is_telemetry_disabled(opt.anonymous_telemetry_disabled)
             .and_configuration(configuration)
             .and_uplink(uplink_config)
-            .registry_overrides(opt.registry_overrides())
+            .and_apollo_key(opt.apollo_key.clone())
             .schema(schema_source)
             .license(license)
             .shutdown(shutdown.unwrap_or(ShutdownSource::CtrlC))

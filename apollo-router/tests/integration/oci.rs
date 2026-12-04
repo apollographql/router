@@ -1973,8 +1973,8 @@ async fn test_router_oci_pq_served_from_standalone_artifact() -> Result<(), BoxE
         return Ok(());
     }
 
-    // A tag reference, never moved: the PQ pointer tag below needs --hot-reload, which a
-    // digest-pinned schema reference refuses.
+    // A tag reference, never moved: the registry section follows it without any --hot-reload
+    // involvement (the flag only watches the configuration file).
     let (_schema_server, schema_reference, _enable_404, _serve_updated) =
         setup_mock_oci_server_with_tag(
             include_str!("fixtures/oci_initial_schema.graphql"),
@@ -2020,8 +2020,8 @@ async fn test_router_oci_pq_pointer_move_hot_swaps() -> Result<(), BoxError> {
         return Ok(());
     }
 
-    // A tag reference, never moved: the PQ pointer tag below needs --hot-reload, which a
-    // digest-pinned schema reference refuses.
+    // A tag reference, never moved: the registry section follows it without any --hot-reload
+    // involvement (the flag only watches the configuration file).
     let (_schema_server, schema_reference, _enable_404, _serve_updated) =
         setup_mock_oci_server_with_tag(
             include_str!("fixtures/oci_initial_schema.graphql"),
@@ -2137,8 +2137,8 @@ async fn test_router_oci_pq_emptied_artifact_blocks_operations() -> Result<(), B
         return Ok(());
     }
 
-    // A tag reference, never moved: the PQ pointer tag below needs --hot-reload, which a
-    // digest-pinned schema reference refuses.
+    // A tag reference, never moved: the registry section follows it without any --hot-reload
+    // involvement (the flag only watches the configuration file).
     let (_schema_server, schema_reference, _enable_404, _serve_updated) =
         setup_mock_oci_server_with_tag(
             include_str!("fixtures/oci_initial_schema.graphql"),
@@ -2472,8 +2472,9 @@ async fn test_router_registry_config_rejects_the_environment_reference() -> Resu
     let (_subgraphs_server, subgraph_overrides) = setup_mock_subgraphs().await;
 
     // The deprecated environment variable cannot be combined with a `registry` section: the
-    // section's settings would silently apply to the environment reference, so the
-    // configuration is refused.
+    // section's settings would silently apply to the environment reference, so startup is
+    // refused. The error is a top-level `anyhow::Error` printed via `eprintln!` in `main.rs`,
+    // so it lands on stderr.
     let mut router = IntegrationTest::builder()
         .config(registry_config(
             MIN_CONFIG,
@@ -2491,7 +2492,7 @@ async fn test_router_registry_config_rejects_the_environment_reference() -> Resu
 
     router.start().await;
     router
-        .wait_for_log_message("cannot be combined with the registry section")
+        .wait_for_stderr_message("cannot be combined with the registry section")
         .await;
     router.assert_shutdown().await;
     Ok(())

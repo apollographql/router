@@ -56,7 +56,6 @@ pub(crate) use self::plugin_configs::ApolloPlugins;
 pub(crate) use self::plugin_configs::ParsedPlugin;
 pub(crate) use self::plugin_configs::UserPlugins;
 use self::registry::Registry;
-pub use self::registry::RegistryOverrides;
 use self::registry::ResolvedRegistry;
 pub(crate) use self::schema::generate_config_schema;
 pub(crate) use self::schema::generate_upgrade;
@@ -85,6 +84,7 @@ pub(crate) mod cooperative_cancellation;
 pub(crate) mod cors;
 pub(crate) mod expansion;
 pub(crate) mod header_masking_config;
+pub(crate) mod legacy_registry;
 pub(crate) mod metrics;
 pub(crate) mod mode;
 mod persisted_queries;
@@ -247,9 +247,9 @@ pub struct Configuration {
     #[serde(default)]
     pub(crate) registry: Registry,
 
-    /// `registry` resolved against the CLI and environment inputs the router was started with
-    /// (see [`Configuration::resolve_registry`]). Not user configuration: computed on every
-    /// configuration instance, so a reload that changes the section rebuilds the pollers.
+    /// `registry` in its ready-to-fetch form (see [`Configuration::resolve_registry`]). Not part
+    /// of the configuration file: computed on every configuration instance, so a reload that
+    /// changes the section rebuilds the pollers.
     #[serde(skip)]
     pub(crate) resolved_registry: ResolvedRegistry,
 
@@ -1765,14 +1765,15 @@ pub(crate) struct HoistOrphanErrors {
 }
 
 impl Configuration {
-    /// Resolve the `registry` section against the CLI flags and environment variables it is
-    /// combined with, filling [`Configuration::resolved_registry`]. Called on every configuration
-    /// instance before it is applied; an error means the section is unusable as written.
+    /// Resolve the `registry` section, filling [`Configuration::resolved_registry`].
+    /// `apollo_key` is the `APOLLO_KEY` the router was started with, the one input the section
+    /// needs that cannot live in `router.yaml`. Called on every configuration instance before it
+    /// is applied; an error means the section is unusable as written.
     pub(crate) fn resolve_registry(
         &mut self,
-        overrides: &RegistryOverrides,
+        apollo_key: Option<&str>,
     ) -> Result<(), ConfigurationError> {
-        self.resolved_registry = self.registry.resolve(overrides)?;
+        self.resolved_registry = self.registry.resolve(apollo_key)?;
         Ok(())
     }
 }
