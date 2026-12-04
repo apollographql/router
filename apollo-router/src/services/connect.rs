@@ -6,6 +6,7 @@ use std::sync::Arc;
 use apollo_compiler::ExecutableDocument;
 use apollo_compiler::executable::FieldSet;
 use apollo_compiler::validation::Valid;
+use apollo_federation::schema::ValidFederationSchema;
 use static_assertions::assert_impl_all;
 use tower::BoxError;
 
@@ -23,6 +24,8 @@ pub(crate) struct Request {
     pub(crate) service_name: Arc<str>,
     pub(crate) context: Context,
     pub(crate) operation: Arc<Valid<ExecutableDocument>>,
+    /// The connector subgraph schema that `operation` was validated against.
+    pub(crate) schema: ValidFederationSchema,
     pub(crate) supergraph_request: Arc<http::Request<GraphQLRequest>>,
     pub(crate) variables: Variables,
     pub(crate) keys: Option<Valid<FieldSet>>,
@@ -57,6 +60,7 @@ impl Request {
         service_name: Arc<str>,
         context: Context,
         operation: Arc<Valid<ExecutableDocument>>,
+        schema: ValidFederationSchema,
         supergraph_request: Arc<http::Request<GraphQLRequest>>,
         variables: Variables,
         keys: Option<Valid<FieldSet>>,
@@ -65,6 +69,7 @@ impl Request {
             service_name,
             context,
             operation,
+            schema,
             supergraph_request,
             variables,
             keys,

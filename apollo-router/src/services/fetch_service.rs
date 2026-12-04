@@ -109,6 +109,7 @@ impl FetchService {
         {
             Self::fetch_with_connector_service(
                 self.schema.clone(),
+                self.subgraph_schemas.clone(),
                 self.connector_services.clone(),
                 connector.id.subgraph_name.clone(),
                 request,
@@ -139,6 +140,7 @@ impl FetchService {
 
     fn fetch_with_connector_service(
         schema: Arc<Schema>,
+        subgraph_schemas: Arc<SubgraphSchemas>,
         connector_services: Arc<ConnectorServices>,
         subgraph_name: String,
         request: FetchRequest,
@@ -165,6 +167,10 @@ impl FetchService {
                 .ok_or("no connector found for service")?;
 
             let keys = connector.resolvable_key(schema.supergraph_schema())?;
+            let subgraph_schema = subgraph_schemas
+                .get(fetch_node.service_name.as_ref())
+                .ok_or("no schema found for connector service")?
+                .clone();
 
             let (_parts, response) = match connector_services
                 .get(&fetch_node.service_name)
@@ -174,6 +180,7 @@ impl FetchService {
                         .service_name(fetch_node.service_name.clone())
                         .context(context)
                         .operation(operation?)
+                        .schema(subgraph_schema)
                         .supergraph_request(supergraph_request)
                         .variables(variables)
                         .and_keys(keys)

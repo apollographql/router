@@ -201,6 +201,7 @@ async fn execute(
 
     let tasks = make_requests(
         &request.operation,
+        request.schema.schema(),
         &request.variables,
         request.keys.as_ref(),
         &context,

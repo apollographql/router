@@ -1,8 +1,10 @@
 use apollo_compiler::ExecutableDocument;
 use apollo_compiler::Node;
+use apollo_compiler::Schema;
 use apollo_compiler::executable::Field;
 use apollo_compiler::executable::Operation;
 use apollo_compiler::executable::Selection;
+use apollo_compiler::schema::Type;
 use apollo_compiler::schema::Value;
 use serde_json::Number;
 use serde_json_bytes::ByteString;
@@ -15,14 +17,19 @@ use super::MakeRequestError;
 
 pub(super) fn field_arguments_map(
     field: &Node<Field>,
+    schema: &Schema,
     variables: &Map<ByteString, JSONValue>,
 ) -> Result<Map<ByteString, JSONValue>, BoxError> {
     let mut arguments = Map::new();
 
     for argument in field.arguments.iter() {
+        let ty = field
+            .definition
+            .argument_by_name(&argument.name)
+            .map(|def| &*def.ty);
         arguments.insert(
             argument.name.as_str(),
-            argument_value_to_json(&argument.value, variables)?,
+            argument_value_to_json(&argument.value, ty, schema, variables)?,
         );
     }
 
@@ -32,12 +39,14 @@ pub(super) fn field_arguments_map(
         {
             arguments.insert(
                 argument_def.name.as_str(),
-                argument_value_to_json(value, variables).map_err(|err| {
-                    format!(
-                        "failed to convert default value on {}({}:) to json: {}",
-                        field.definition.name, argument_def.name, err
-                    )
-                })?,
+                argument_value_to_json(value, Some(&argument_def.ty), schema, variables).map_err(
+                    |err| {
+                        format!(
+                            "failed to convert default value on {}({}:) to json: {}",
+                            field.definition.name, argument_def.name, err
+                        )
+                    },
+                )?,
             );
         }
     }
@@ -45,8 +54,14 @@ pub(super) fn field_arguments_map(
     Ok(arguments)
 }
 
+/// Converts an argument value to JSON, coercing it to `ty` the way a GraphQL server would before
+/// running a resolver: integers become strings for `ID`. Connectors have no downstream GraphQL server to do that, so `$args` must
+/// already hold coerced values. `ty` is `None` when the type is unknown, and the value is then
+/// converted as is.
 pub(super) fn argument_value_to_json(
-    value: &apollo_compiler::ast::Value,
+    value: &Value,
+    ty: Option<&Type>,
+    schema: &Schema,
     variables: &Map<ByteString, JSONValue>,
 ) -> Result<JSONValue, BoxError> {
     match value {
@@ -54,7 +69,7 @@ pub(super) fn argument_value_to_json(
         Value::Enum(e) => Ok(JSONValue::String(e.as_str().into())),
         Value::Variable(name) => Ok(variables
             .get(name.as_str())
-            .cloned()
+            .map(|value| coerce_json_value(value, ty, schema))
             .unwrap_or(JSONValue::Null)),
         Value::String(s) => Ok(JSONValue::String(s.as_str().into())),
         Value::Float(f) => Ok(JSONValue::Number(
@@ -64,21 +79,73 @@ pub(super) fn argument_value_to_json(
             )
             .ok_or_else(|| BoxError::from("Failed to parse float"))?,
         )),
-        Value::Int(i) => Ok(JSONValue::Number(Number::from(
-            i.try_to_i32().map_err(|_| "Failed to parse int")?,
-        ))),
+        Value::Int(i) if is_id(ty) => Ok(JSONValue::String(i.as_str().into())),
+        // Validation already holds `Int` to 32 bits, but custom scalars accept integers of any
+        // size.
+        Value::Int(i) => Ok(JSONValue::Number(
+            i.as_str()
+                .parse::<Number>()
+                .map_err(|_| "Failed to parse int")?,
+        )),
         Value::Boolean(b) => Ok(JSONValue::Bool(*b)),
-        Value::List(l) => Ok(JSONValue::Array(
-            l.iter()
-                .map(|v| argument_value_to_json(v, variables))
-                .collect::<Result<Vec<_>, _>>()?,
-        )),
-        Value::Object(o) => Ok(JSONValue::Object(
-            o.iter()
-                .map(|(k, v)| argument_value_to_json(v, variables).map(|v| (k.as_str().into(), v)))
-                .collect::<Result<Map<_, _>, _>>()?,
-        )),
+        Value::List(l) => {
+            let item_ty = ty.map(Type::item_type);
+            Ok(JSONValue::Array(
+                l.iter()
+                    .map(|v| argument_value_to_json(v, item_ty, schema, variables))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ))
+        }
+        Value::Object(o) => {
+            let input_object = ty.and_then(|ty| schema.get_input_object(ty.inner_named_type()));
+            Ok(JSONValue::Object(
+                o.iter()
+                    .map(|(k, v)| {
+                        let field_ty = input_object
+                            .and_then(|object| object.fields.get(k))
+                            .map(|field| &*field.ty);
+                        argument_value_to_json(v, field_ty, schema, variables)
+                            .map(|v| (k.as_str().into(), v))
+                    })
+                    .collect::<Result<Map<_, _>, _>>()?,
+            ))
+        }
     }
+}
+
+/// The router validates variables against their declared types without coercing them, so an
+/// integer passed for an `ID` is still a JSON number here.
+fn coerce_json_value(value: &JSONValue, ty: Option<&Type>, schema: &Schema) -> JSONValue {
+    let Some(ty) = ty else {
+        return value.clone();
+    };
+    match value {
+        JSONValue::Number(n) if is_id(Some(ty)) => JSONValue::String(n.to_string().into()),
+        JSONValue::Array(items) => JSONValue::Array(
+            items
+                .iter()
+                .map(|item| coerce_json_value(item, Some(ty.item_type()), schema))
+                .collect(),
+        ),
+        JSONValue::Object(fields) => match schema.get_input_object(ty.inner_named_type()) {
+            Some(input_object) => JSONValue::Object(
+                fields
+                    .iter()
+                    .map(|(k, v)| {
+                        let field_ty = input_object.fields.get(k.as_str()).map(|field| &*field.ty);
+                        (k.clone(), coerce_json_value(v, field_ty, schema))
+                    })
+                    .collect(),
+            ),
+            // A custom scalar can hold an object, which is passed through untouched.
+            None => value.clone(),
+        },
+        _ => value.clone(),
+    }
+}
+
+fn is_id(ty: Option<&Type>) -> bool {
+    ty.is_some_and(|ty| ty.inner_named_type() == "ID")
 }
 
 /// Looks for _entities near the root of the operation. Also looks for
