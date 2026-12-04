@@ -16,6 +16,7 @@
 
 use apollo_compiler::Name;
 use apollo_compiler::ast;
+use apollo_compiler::collections::IndexSet;
 use apollo_compiler::executable::Field;
 use apollo_compiler::executable::FragmentMap;
 use apollo_compiler::executable::Selection;
@@ -395,6 +396,7 @@ fn extract_selection<'doc>(
     fragments: &'doc FragmentMap,
     current: &Condition,
     selection: &'doc Selection,
+    kept: Option<&IndexSet<&Name>>,
     out: &mut Vec<ConditionedField<'doc>>,
 ) -> Result<(), ComparisonError> {
     if let Some(view) = fragment_view(selection, fragments)? {
@@ -415,7 +417,7 @@ fn extract_selection<'doc>(
         // Terminates because a valid document has no fragment reference cycles, so resolving a
         // spread always descends into strictly less remaining syntax.
         for nested in view.selections {
-            extract_selection(schema, fragments, &narrowed, nested, out)?;
+            extract_selection(schema, fragments, &narrowed, nested, kept, out)?;
         }
         return Ok(());
     }
@@ -423,6 +425,11 @@ fn extract_selection<'doc>(
     let Selection::Field(field) = selection else {
         unreachable!("fragment_view returns None only for a field");
     };
+    if kept.is_some_and(|kept| !kept.contains(field.response_name())) {
+        return Ok(()); // never read
+    }
+    #[cfg(test)]
+    super::count(|work| work.fields_extracted += 1);
     let Some(literals) = literals_for_directives(&field.directives) else {
         return Ok(()); // never active
     };
@@ -438,26 +445,43 @@ fn extract_fields<'doc>(
     fragments: &'doc FragmentMap,
     current: &Condition,
     selections: &[&'doc Selection],
+    kept: Option<&IndexSet<&Name>>,
     out: &mut Vec<ConditionedField<'doc>>,
 ) -> Result<(), ComparisonError> {
-    selections
-        .iter()
-        .try_for_each(|selection| extract_selection(schema, fragments, current, selection, out))
+    selections.iter().try_for_each(|selection| {
+        extract_selection(schema, fragments, current, selection, kept, out)
+    })
 }
 
-/// Extracts one selection-set boundary rooted at a named composite type.
+/// The response names `entries` produce, which is all an extraction compared with them need keep.
+///
+/// Inclusion reads the other side only through the groups of the response names this side
+/// produces ([`super::guarded_field_groups_include`]), so a field of any other name is extracted
+/// for nothing; extracting it costs its condition, and the other side is often a buffer many
+/// fetches wrote into, compared with the little one fetch needs. Fragments are still resolved
+/// whatever they hold, so what fails to extract fails as before.
+pub(crate) fn response_names<'a>(entries: &'a [ConditionedField<'_>]) -> IndexSet<&'a Name> {
+    entries
+        .iter()
+        .map(|entry| entry.field.response_name())
+        .collect()
+}
+
+/// Extracts one selection-set boundary rooted at a named composite type, keeping the fields whose
+/// response names are `kept`, or every field.
 pub(crate) fn of_selection_set<'doc>(
     schema: &SchemaView<'_>,
     fragments: &'doc FragmentMap,
     parent_type: &Name,
     selections: &[&'doc Selection],
+    kept: Option<&IndexSet<&Name>>,
 ) -> Result<Vec<ConditionedField<'doc>>, ComparisonError> {
     let root = Condition {
         possible_types: schema.possible_types(parent_type).to_vec(),
         boolean_condition: Vec::new(),
     };
     let mut out = Vec::new();
-    extract_fields(schema, fragments, &root, selections, &mut out)?;
+    extract_fields(schema, fragments, &root, selections, kept, &mut out)?;
     Ok(out)
 }
 
@@ -476,6 +500,7 @@ pub(crate) fn of_type_region_under<'doc>(
     fragments: &'doc FragmentMap,
     region: &[Name],
     contributions: &[(BooleanCondition, Vec<&'doc Selection>)],
+    kept: Option<&IndexSet<&Name>>,
 ) -> Result<Vec<ConditionedField<'doc>>, ComparisonError> {
     let mut out = Vec::new();
     for (inherited, selections) in contributions {
@@ -483,7 +508,7 @@ pub(crate) fn of_type_region_under<'doc>(
             possible_types: region.to_vec(),
             boolean_condition: inherited.clone(),
         };
-        extract_fields(schema, fragments, &root, selections, &mut out)?;
+        extract_fields(schema, fragments, &root, selections, kept, &mut out)?;
     }
     Ok(out)
 }
@@ -496,12 +521,13 @@ pub(crate) fn of_type_region<'doc>(
     fragments: &'doc FragmentMap,
     region: &[Name],
     selections: &[&'doc Selection],
+    kept: Option<&IndexSet<&Name>>,
 ) -> Result<Vec<ConditionedField<'doc>>, ComparisonError> {
     let root = Condition {
         possible_types: region.to_vec(),
         boolean_condition: Vec::new(),
     };
     let mut out = Vec::new();
-    extract_fields(schema, fragments, &root, selections, &mut out)?;
+    extract_fields(schema, fragments, &root, selections, kept, &mut out)?;
     Ok(out)
 }

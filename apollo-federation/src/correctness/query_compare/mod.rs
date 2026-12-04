@@ -98,6 +98,7 @@ use self::conditions::fragment_view;
 use self::conditions::of_selection_set;
 use self::conditions::of_type_region;
 use self::conditions::of_type_region_under;
+use self::conditions::response_names;
 pub use self::error::ComparisonError;
 pub use self::error::Mismatch;
 pub use self::error::PathSegment;
@@ -318,6 +319,8 @@ pub(crate) struct Work {
     pub(crate) region_splits: u64,
     /// Types [`entries_by_region`] read of the occurrences' type conditions.
     pub(crate) occurrence_types_read: u64,
+    /// Fields extraction gave a condition to.
+    pub(crate) fields_extracted: u64,
 }
 
 #[cfg(test)]
@@ -727,10 +730,25 @@ fn selection_set_includes<'doc, T: PathConstraint>(
     right_selections: &[&'doc Selection],
     right_scope: Scope<'doc>,
 ) -> Result<(), ComparisonError> {
-    let left_entries =
-        of_selection_set(schema, left_scope.fragments, parent_type, left_selections)?;
-    let right_entries =
-        of_selection_set(schema, right_scope.fragments, parent_type, right_selections)?;
+    // The left side is extracted for the response names the right produces ([`response_names`]).
+    let right_entries = of_selection_set(
+        schema,
+        right_scope.fragments,
+        parent_type,
+        right_selections,
+        None,
+    );
+    let left_entries = {
+        let kept = right_entries.as_deref().ok().map(response_names);
+        of_selection_set(
+            schema,
+            left_scope.fragments,
+            parent_type,
+            left_selections,
+            kept.as_ref(),
+        )
+    }?;
+    let right_entries = right_entries?;
     guarded_field_groups_include(
         schema,
         constraint,
@@ -918,20 +936,24 @@ fn group_symbolically_includes<T: PathConstraint>(
         let left_contributions = conditioned_contributions(left_entries);
         let right_contributions = conditioned_contributions(right_entries);
         for task in tasks {
-            let (Ok(left_child), Ok(right_child)) = (
+            let right_child = of_type_region_under(
+                schema,
+                task.right_scope.fragments,
+                &task.possible_types,
+                &right_contributions,
+                None,
+            );
+            let left_child = {
+                let kept = right_child.as_deref().ok().map(response_names);
                 of_type_region_under(
                     schema,
                     task.left_scope.fragments,
                     &task.possible_types,
                     &left_contributions,
-                ),
-                of_type_region_under(
-                    schema,
-                    task.right_scope.fragments,
-                    &task.possible_types,
-                    &right_contributions,
-                ),
-            ) else {
+                    kept.as_ref(),
+                )
+            };
+            let (Ok(left_child), Ok(right_child)) = (left_child, right_child) else {
                 return false;
             };
             if guarded_field_groups_include(
@@ -1079,18 +1101,24 @@ fn group_includes_for_regions<T: PathConstraint>(
             ) {
                 continue;
             }
-            let left_child = of_type_region(
-                schema,
-                task.left_scope.fragments,
-                &task.possible_types,
-                &task.left_selections,
-            )?;
             let right_child = of_type_region(
                 schema,
                 task.right_scope.fragments,
                 &task.possible_types,
                 &task.right_selections,
-            )?;
+                None,
+            );
+            let left_child = {
+                let kept = right_child.as_deref().ok().map(response_names);
+                of_type_region(
+                    schema,
+                    task.left_scope.fragments,
+                    &task.possible_types,
+                    &task.left_selections,
+                    kept.as_ref(),
+                )
+            }?;
+            let right_child = right_child?;
             guarded_field_groups_include(
                 schema,
                 &task.constraint,
