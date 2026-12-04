@@ -322,10 +322,13 @@ impl FetchService {
                 }
             };
             let Some(blamed) = blamed_fetches(&fetches, &response) else {
+                // A fetch sent alone goes out in its own operation.
+                let shared = fetches.len() > 1;
                 return Ok(merge_responses(
                     &schema,
                     &fetches,
                     response,
+                    shared,
                     hoist_orphan_errors,
                 ));
             };
@@ -343,7 +346,7 @@ impl FetchService {
             }
             let (mut value, mut errors) = if let [_] = failed.as_slice() {
                 let failed: Vec<_> = failed.drain(..).map(|(fetch, _)| fetch).collect();
-                merge_responses(&schema, &failed, response, hoist_orphan_errors)
+                merge_responses(&schema, &failed, response, true, hoist_orphan_errors)
             } else {
                 resent.extend(failed.into_iter().map(|(fetch, _)| vec![fetch]));
                 (Value::default(), Vec::new())
@@ -377,6 +380,7 @@ fn merge_responses(
     schema: &Schema,
     fetches: &[FetchWithVariables],
     response: crate::graphql::Response,
+    shared: bool,
     hoist_orphan_errors: bool,
 ) -> (Value, Vec<crate::graphql::Error>) {
     let mut value = Value::default();
@@ -386,7 +390,10 @@ fn merge_responses(
     // repeat one an earlier group reported there.
     let mut member: Option<&BatchMember> = None;
     let mut reported_by_member = HashSet::new();
-    for (fetch, response) in fetches.iter().zip(split_response(fetches, response)) {
+    for (fetch, response) in fetches
+        .iter()
+        .zip(split_response(fetches, response, shared))
+    {
         let (fetched, fetch_errors) = fetch.merge_response(schema, response, hoist_orphan_errors);
         value.type_aware_deep_merge(fetched, schema);
         let this_member = fetch.batch_member.as_deref();

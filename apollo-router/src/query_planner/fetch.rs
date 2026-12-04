@@ -446,13 +446,15 @@ fn errors_by_member<'a>(
     by_member
 }
 
-/// Each fetch's own response, from the response to `fetches` sent together. A fetch sent alone
-/// goes out in its own operation, so the response is all its own.
+/// Each fetch's own response, from `response`. When it answered the fetches' shared operation,
+/// it holds each one's data under that fetch's keys. Otherwise it answered the only fetch's own
+/// operation and is all its own.
 pub(crate) fn split_response(
     fetches: &[FetchWithVariables],
     response: graphql::Response,
+    shared: bool,
 ) -> Vec<graphql::Response> {
-    if let [_] = fetches {
+    if !shared {
         return vec![response];
     }
     let members = fetches.iter().map(|fetch| fetch.batch_member.as_deref());

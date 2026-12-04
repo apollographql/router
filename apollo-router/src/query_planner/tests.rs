@@ -3438,6 +3438,40 @@ async fn a_failed_member_keeps_its_batch_mates_data() {
     assert!(messages.contains(&"inventory is down"), "{messages:?}");
 }
 
+/// A lone member that failed is merged from the response it shared, under its own keys only.
+#[tokio::test]
+async fn a_lone_failed_member_reports_its_error_at_its_own_path() {
+    let mut plan = stock_books_and_films_plan();
+    plan["nodes"][1]["members"]
+        .as_array_mut()
+        .expect("members")
+        .truncate(2);
+    let inventory = |request: &serde_json::Value| {
+        let query = request["query"].as_str().expect("a query");
+        if query.contains("_entities1") {
+            serde_json::json!({
+                "data": null,
+                "errors": [{ "message": "inventory is down", "path": ["_entities1", 0, "pages"] }],
+            })
+        } else {
+            answer_inventory(request)
+        }
+    };
+    let (response, _) = run_batch_plan(
+        plan,
+        "query Shelf($first: Int) { nested { stockCount } books { item { pages(first: $first) } } }",
+        per_request(inventory),
+    )
+    .await;
+
+    let paths: Vec<_> = response
+        .errors
+        .iter()
+        .map(|error| error.path.as_ref().map(|path| path.to_string()))
+        .collect();
+    assert_eq!(paths, [Some("/books/0/item/pages".to_string())]);
+}
+
 /// An error on a nullable field does not null the response, so when several members have errors
 /// each goes out again alone to learn whether it was the one that did.
 #[tokio::test]
