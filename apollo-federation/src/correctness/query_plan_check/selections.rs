@@ -642,6 +642,8 @@ pub(super) fn selections_at(
 /// to it, and a later fetch mounted there reproduces each as the same selection; inclusion reads
 /// equal selections as one, so kept, the copies would only double with every fetch along a chain
 /// at one site. Copies differing in anything else, a guard included, are all kept, in order.
+/// The set hashes a copy by its head alone ([`DistinctCopy`]) and compares copies whole, so it
+/// keeps exactly the copies a set of whole selections keeps.
 #[allow(clippy::too_many_arguments)]
 fn selections_under_key(
     schema: &ValidFederationSchema,
@@ -652,7 +654,7 @@ fn selections_under_key(
     path: &[FetchDataPathElement],
     mounted: &[Selection],
 ) -> Vec<Selection> {
-    let mut out = IndexSet::default();
+    let mut out: IndexSet<DistinctCopy> = IndexSet::default();
     for selection in available {
         match selection {
             Selection::Field(field) => {
@@ -676,7 +678,11 @@ fn selections_under_key(
                     inner,
                 );
                 // An unguarded field is selected on every type the path narrowed away.
-                out.extend(under_reached_types(schema, pending, reproduced));
+                out.extend(
+                    under_reached_types(schema, pending, reproduced)
+                        .into_iter()
+                        .map(DistinctCopy),
+                );
             }
             Selection::InlineFragment(fragment) => {
                 if !type_condition_admits(schema, pending, fragment.type_condition.as_ref()) {
@@ -692,23 +698,68 @@ fn selections_under_key(
                     path,
                     mounted,
                 );
-                out.extend(wrap_non_empty(
-                    |selections| {
-                        let mut copy = (**fragment).clone();
-                        copy.selection_set =
-                            selection_set(fragment.selection_set.ty.clone(), selections);
-                        Selection::InlineFragment(Node::new(copy))
-                    },
-                    inner,
-                ));
+                out.extend(
+                    wrap_non_empty(
+                        |selections| {
+                            let mut copy = (**fragment).clone();
+                            copy.selection_set =
+                                selection_set(fragment.selection_set.ty.clone(), selections);
+                            Selection::InlineFragment(Node::new(copy))
+                        },
+                        inner,
+                    )
+                    .into_iter()
+                    .map(DistinctCopy),
+                );
             }
             // Unreachable: `available` holds only what fetches contributed, and
             // `inline_fragment_spreads` removed their spreads at the mount boundary.
             Selection::FragmentSpread(_) => {}
         }
     }
-    out.into_iter().collect()
+    out.into_iter().map(|copy| copy.0).collect()
 }
+
+/// A reproduced copy as [`selections_under_key`] keeps it once: hashed by its head alone, its name,
+/// alias or type condition and the sizes of what it holds, and compared whole. Equal copies have
+/// equal heads, so they hash alike and the set keeps exactly the copies it would keep hashing them
+/// whole; what changes is that no hash descends into a copy's selections, its arguments' values or
+/// its field definition, which a whole hash reads at every level of every copy.
+struct DistinctCopy(Selection);
+
+impl std::hash::Hash for DistinctCopy {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match &self.0 {
+            Selection::Field(field) => {
+                0u8.hash(state);
+                field.name.hash(state);
+                field.alias.hash(state);
+                field.arguments.len().hash(state);
+                field.directives.len().hash(state);
+                field.selection_set.selections.len().hash(state);
+            }
+            Selection::InlineFragment(fragment) => {
+                1u8.hash(state);
+                fragment.type_condition.hash(state);
+                fragment.directives.len().hash(state);
+                fragment.selection_set.selections.len().hash(state);
+            }
+            Selection::FragmentSpread(spread) => {
+                2u8.hash(state);
+                spread.fragment_name.hash(state);
+                spread.directives.len().hash(state);
+            }
+        }
+    }
+}
+
+impl PartialEq for DistinctCopy {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for DistinctCopy {}
 
 //==================================================================================================
 // Key renamers
@@ -1316,5 +1367,95 @@ mod tests {
         assert!(type_condition_admits(&schema, None, Some(&name!("Book"))));
         assert!(type_condition_admits(&schema, Some(&[name!("Film")]), None));
         assert!(type_condition_admits(&schema, None, None));
+    }
+}
+
+#[cfg(test)]
+mod distinct_copy_tests {
+    use apollo_compiler::ExecutableDocument;
+    use apollo_compiler::schema::Schema;
+
+    use super::*;
+
+    const DEEP: &str = r#"
+        type Query { a: A }
+        type A { a: A, b(x: [Int]): Int }
+    "#;
+
+    fn deep_schema() -> ValidFederationSchema {
+        ValidFederationSchema::new(Schema::parse_and_validate(DEEP, "schema.graphql").unwrap())
+            .unwrap()
+    }
+
+    fn first(schema: &ValidFederationSchema, operation: &str) -> Selection {
+        ExecutableDocument::parse_and_validate(schema.schema(), operation, "op.graphql")
+            .unwrap()
+            .operations
+            .get(None)
+            .unwrap()
+            .selection_set
+            .selections[0]
+            .clone()
+    }
+
+    /// A hasher counting the bytes written to it.
+    #[derive(Default)]
+    struct Counting(usize);
+
+    impl std::hash::Hasher for Counting {
+        fn finish(&self) -> u64 {
+            self.0 as u64
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            self.0 += bytes.len();
+        }
+    }
+
+    fn written(hashed: &impl std::hash::Hash) -> usize {
+        let mut hasher = Counting::default();
+        hashed.hash(&mut hasher);
+        hasher.0
+    }
+
+    /// What it protects: keeping each distinct copy once costs a hash per copy that reads the
+    /// copy's head alone, so the work does not grow with what the copy holds. A control of changed
+    /// behaviour: hashing the selection whole writes more the deeper it is.
+    #[test]
+    fn a_distinct_copy_is_hashed_by_its_head_whatever_it_holds() {
+        let schema = deep_schema();
+        let shallow = first(&schema, "{ a { b(x: [1]) } }");
+        let deep = first(
+            &schema,
+            "{ a { a { a { a { a { a { b(x: [1, 2, 3, 4]) } } } } } } }",
+        );
+        assert_eq!(
+            written(&DistinctCopy(shallow.clone())),
+            written(&DistinctCopy(deep.clone()))
+        );
+        assert!(written(&deep) > written(&shallow));
+    }
+
+    /// What it protects: the set keeps exactly the copies a set of whole selections keeps, in the
+    /// same order, among copies whose heads are alike and whose bodies differ.
+    #[test]
+    fn distinct_copies_are_kept_as_whole_selections_keep_them() {
+        let schema = deep_schema();
+        let copies: Vec<Selection> = [
+            "{ a { b(x: [1]) } }",
+            "{ a { b(x: [2]) } }",
+            "{ a { b(x: [1]) } }",
+            "{ a { a { b } } }",
+            "{ a { b(x: [2]) } }",
+        ]
+        .iter()
+        .map(|operation| first(&schema, operation))
+        .collect();
+        let whole: IndexSet<Selection> = copies.iter().cloned().collect();
+        let by_head: IndexSet<DistinctCopy> = copies.iter().cloned().map(DistinctCopy).collect();
+        assert_eq!(
+            by_head.into_iter().map(|copy| copy.0).collect::<Vec<_>>(),
+            whole.into_iter().collect::<Vec<_>>()
+        );
     }
 }
