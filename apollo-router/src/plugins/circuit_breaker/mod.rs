@@ -67,6 +67,7 @@ use std::sync::Arc;
 use apollo_configuration::configuration;
 use apollo_federation::connectors::runtime::errors::Error;
 use apollo_federation::connectors::runtime::http_json_transport::TransportRequest;
+use apollo_qos::circuit_breaker::CircuitBreaker as Circuit;
 use apollo_qos::circuit_breaker::CircuitBreakerConfig;
 use apollo_qos::circuit_breaker::CircuitBreakerLayer;
 use apollo_qos::circuit_breaker::Outcome;
@@ -129,14 +130,14 @@ struct ConnectorConfig {
 /// circuit, or records no outcome.
 ///
 /// A function pointer rather than a closure so that the resulting
-/// [`CircuitBreakerLayer`] has a nameable type, which the per-target layer cache needs.
+/// [`CircuitBreakerLayer`] has a nameable type, which [`CircuitLayer`] needs to hold it.
 type Classifier<Res> = fn(&Res) -> Outcome;
 
 /// The circuits for one kind of target: all subgraphs, or all connector sources.
 ///
-/// Holds the configuration for each target, and caches the layer built for each one. The cache is
-/// what makes a circuit a circuit: however many times the router asks for a service for a given
-/// target, every one of them has to record its outcomes against the same state.
+/// Holds the configuration for each target, and the circuit created for each one. Keeping the
+/// circuit is what makes it a circuit: however many times the router asks for a service for a
+/// given target, every one of them has to record its outcomes against the same state.
 ///
 /// The state lives as long as the plugin instance, so it starts empty again whenever the router
 /// rebuilds its plugins — on a configuration change or a schema reload — as the per-subgraph
@@ -150,7 +151,7 @@ struct Circuits<Res> {
     /// over it.
     named: HashMap<String, CircuitBreakerConfig>,
     classifier: Classifier<Res>,
-    layers: Mutex<HashMap<String, CircuitBreakerLayer<Classifier<Res>>>>,
+    circuits: Mutex<HashMap<String, Circuit>>,
 }
 
 impl<Res> Circuits<Res> {
@@ -163,7 +164,7 @@ impl<Res> Circuits<Res> {
             all,
             named,
             classifier,
-            layers: Mutex::new(HashMap::new()),
+            circuits: Mutex::new(HashMap::new()),
         }
     }
 
@@ -174,11 +175,14 @@ impl<Res> Circuits<Res> {
     fn layer(&self, target: &str) -> CircuitBreakerLayer<Classifier<Res>> {
         let config = self.named.get(target).unwrap_or(&self.all);
 
-        self.layers
+        let circuit = self
+            .circuits
             .lock()
             .entry(target.to_string())
-            .or_insert_with(|| CircuitBreakerLayer::new(target, config.clone(), self.classifier))
-            .clone()
+            .or_insert_with(|| Circuit::new(config.clone()))
+            .clone();
+
+        CircuitBreakerLayer::new(target, circuit, self.classifier)
     }
 }
 
