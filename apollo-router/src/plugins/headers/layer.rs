@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
@@ -69,7 +68,7 @@ impl HeaderRules {
             client_headers: req.supergraph_request.headers(),
             body: body.as_ref(),
             context: &req.context,
-            original_headers: None,
+            original_header_names: None,
         };
         self.apply(&inputs, req.subgraph_request.headers_mut());
     }
@@ -83,21 +82,22 @@ impl HeaderRules {
             .then(|| serde_json::from_str(http_request.inner.body()).ok())
             .flatten();
         // Propagation replaces headers the connector set itself, but not ones an earlier rule
-        // inserted, so it needs the headers as they were before any rule ran.
-        let original_headers = self
+        // inserted, so it needs the header names as they were before any rule ran.
+        let original_header_names: Option<Vec<HeaderName>> = self
             .propagates
-            .then(|| http_request.inner.headers().clone());
+            .then(|| http_request.inner.headers().keys().cloned().collect());
         let inputs = RuleInputs {
             client_headers: req.supergraph_request.headers(),
             body: body.as_ref(),
             context: &req.context,
-            original_headers: original_headers.as_ref(),
+            original_header_names: original_header_names.as_deref(),
         };
         self.apply(&inputs, http_request.inner.headers_mut());
     }
 
-    fn apply(&self, inputs: &RuleInputs<'_>, headers: &mut HeaderMap) {
-        let mut already_propagated = HashSet::new();
+    fn apply<'a>(&'a self, inputs: &RuleInputs<'a>, headers: &mut HeaderMap) {
+        // A request propagates few headers, so a linear scan costs less than hashing them.
+        let mut already_propagated = Vec::new();
         for operation in &self.operations {
             match operation {
                 Operation::Insert(insert) => insert.apply(inputs, headers),
@@ -114,8 +114,8 @@ struct RuleInputs<'a> {
     client_headers: &'a HeaderMap,
     body: Option<&'a Value>,
     context: &'a crate::Context,
-    /// The request's headers before any rule ran; present only when a rule propagates.
-    original_headers: Option<&'a HeaderMap>,
+    /// The request's header names before any rule ran; present only when a rule propagates.
+    original_header_names: Option<&'a [HeaderName]>,
 }
 
 pub(crate) struct HeadersLayer {
@@ -281,10 +281,10 @@ impl Remove {
 }
 
 impl Propagate {
-    fn apply(
-        &self,
-        inputs: &RuleInputs<'_>,
-        already_propagated: &mut HashSet<HeaderName>,
+    fn apply<'a>(
+        &'a self,
+        inputs: &RuleInputs<'a>,
+        already_propagated: &mut Vec<&'a HeaderName>,
         headers: &mut HeaderMap,
     ) {
         match self {
@@ -294,7 +294,7 @@ impl Propagate {
                 default,
             } => {
                 let target = rename.as_ref().unwrap_or(named);
-                if already_propagated.contains(target) {
+                if already_propagated.contains(&target) {
                     return;
                 }
                 clear_original_header(inputs, target, headers);
@@ -308,7 +308,7 @@ impl Propagate {
                 } else {
                     return;
                 }
-                already_propagated.insert(target.clone());
+                already_propagated.push(target);
             }
             Propagate::Matching { matching } => {
                 let matched = inputs
@@ -319,14 +319,14 @@ impl Propagate {
                     })
                     .chunk_by(|(name, _)| *name);
                 for (name, values) in &matched {
-                    if already_propagated.contains(name) {
+                    if already_propagated.contains(&name) {
                         continue;
                     }
                     clear_original_header(inputs, name, headers);
                     for (_, value) in values {
                         headers.append(name, value.clone());
                     }
-                    already_propagated.insert(name.clone());
+                    already_propagated.push(name);
                 }
             }
         }
@@ -337,8 +337,8 @@ impl Propagate {
 /// itself), so propagation replaces it rather than appending to it.
 fn clear_original_header(inputs: &RuleInputs<'_>, name: &HeaderName, headers: &mut HeaderMap) {
     if inputs
-        .original_headers
-        .is_some_and(|original| original.contains_key(name))
+        .original_header_names
+        .is_some_and(|original| original.contains(name))
     {
         headers.remove(name);
     }
