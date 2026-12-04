@@ -637,22 +637,7 @@ impl FlattenNode {
     }
 
     fn prepare_batch_operation(&mut self) {
-        // A fetch alone at one path goes out on its own until the response cache can look up a
-        // batch's fetches.
-        if self.single().is_none() {
-            self.batch_operation = BatchOperation::new(&self.members).map(Arc::new);
-        }
-    }
-
-    /// The fetch and the path it merges at, when the node is one fetch at one path.
-    pub(crate) fn single(&self) -> Option<(&Path, &fetch::FetchNode)> {
-        let [member] = self.members.as_slice() else {
-            return None;
-        };
-        let [path] = member.paths.as_slice() else {
-            return None;
-        };
-        Some((path, &member.fetch))
+        self.batch_operation = BatchOperation::new(&self.members).map(Arc::new);
     }
 }
 

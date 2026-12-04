@@ -240,7 +240,6 @@ async fn fetch_includes_operation_name() {
     )]);
     let sf = FetchService::new(
         schema.clone(),
-        Default::default(),
         Arc::new(ssf),
         Arc::new(ConnectorServices::empty(schema.clone())),
         None,
@@ -298,7 +297,6 @@ async fn fetch_makes_post_requests() {
     )]);
     let sf = FetchService::new(
         schema.clone(),
-        Default::default(),
         Arc::new(ssf),
         Arc::new(ConnectorServices::empty(schema.clone())),
         None,
@@ -498,7 +496,6 @@ async fn defer() {
     ]);
     let sf = FetchService::new(
         schema.clone(),
-        Default::default(),
         Arc::new(ssf),
         Arc::new(ConnectorServices::empty(schema.clone())),
         None,
@@ -600,7 +597,6 @@ async fn defer_if_condition() {
     let ssf = subgraph_services(vec![("accounts".into(), mocked_accounts.boxed_clone())]);
     let fetch_service = FetchService::new(
         schema.clone(),
-        Default::default(),
         Arc::new(ssf),
         Arc::new(ConnectorServices::empty(schema.clone())),
         None,
@@ -760,7 +756,6 @@ async fn dependent_mutations() {
     ]);
     let sf = FetchService::new(
         schema.clone(),
-        Default::default(),
         Arc::new(ssf),
         Arc::new(ConnectorServices::empty(schema.clone())),
         None,
@@ -2229,7 +2224,6 @@ async fn defer_depends_skips_fetch_when_typename_missing() {
     ]);
     let sf = FetchService::new(
         schema.clone(),
-        Default::default(),
         Arc::new(ssf),
         Arc::new(ConnectorServices::empty(schema.clone())),
         None,
@@ -3444,6 +3438,40 @@ async fn a_failed_member_keeps_its_batch_mates_data() {
     assert!(messages.contains(&"inventory is down"), "{messages:?}");
 }
 
+/// A lone member that failed is merged from the response it shared, under its own keys only.
+#[tokio::test]
+async fn a_lone_failed_member_reports_its_error_at_its_own_path() {
+    let mut plan = stock_books_and_films_plan();
+    plan["nodes"][1]["members"]
+        .as_array_mut()
+        .expect("members")
+        .truncate(2);
+    let inventory = |request: &serde_json::Value| {
+        let query = request["query"].as_str().expect("a query");
+        if query.contains("_entities1") {
+            serde_json::json!({
+                "data": null,
+                "errors": [{ "message": "inventory is down", "path": ["_entities1", 0, "pages"] }],
+            })
+        } else {
+            answer_inventory(request)
+        }
+    };
+    let (response, _) = run_batch_plan(
+        plan,
+        "query Shelf($first: Int) { nested { stockCount } books { item { pages(first: $first) } } }",
+        per_request(inventory),
+    )
+    .await;
+
+    let paths: Vec<_> = response
+        .errors
+        .iter()
+        .map(|error| error.path.as_ref().map(|path| path.to_string()))
+        .collect();
+    assert_eq!(paths, [Some("/books/0/item/pages".to_string())]);
+}
+
 /// An error on a nullable field does not null the response, so when several members have errors
 /// each goes out again alone to learn whether it was the one that did.
 #[tokio::test]
@@ -3474,4 +3502,55 @@ async fn a_member_with_a_field_error_keeps_its_data_when_another_nulls_the_respo
     assert_eq!(data["nested"]["stockCount"], json!(7));
     assert_eq!(data["books"][0]["item"]["pages"], json!(10));
     assert_eq!(data["films"][0]["item"]["minutes"], json!(90));
+}
+
+/// A flatten of one fetch at one path reports that path on its span, as it would without a
+/// shared operation.
+#[tokio::test]
+async fn a_lone_fetch_reports_its_path_on_the_flatten_span() {
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::Context as LayerContext;
+    use tracing_subscriber::prelude::*;
+
+    struct FlattenPaths(Arc<std::sync::Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber> Layer<S> for FlattenPaths {
+        fn on_new_span(
+            &self,
+            attributes: &tracing::span::Attributes<'_>,
+            _: &tracing::Id,
+            _: LayerContext<'_, S>,
+        ) {
+            if attributes.metadata().name() != super::FLATTEN_SPAN_NAME {
+                return;
+            }
+            attributes.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    if field.name() == "graphql.path" {
+                        self.0.lock().expect("paths").push(format!("{value:?}"));
+                    }
+                },
+            );
+        }
+    }
+    let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(FlattenPaths(paths.clone())),
+    );
+    let mut plan = stock_books_and_films_plan();
+    plan["nodes"][1]["members"]
+        .as_array_mut()
+        .expect("members")
+        .truncate(1);
+    let (response, _) = run_batch_plan(
+        plan,
+        "{ nested { stockCount } }",
+        per_request(answer_inventory),
+    )
+    .await;
+
+    assert_eq!(
+        response.data.expect("data")["nested"]["stockCount"],
+        json!(7)
+    );
+    assert_eq!(*paths.lock().expect("paths"), ["/nested"]);
 }
