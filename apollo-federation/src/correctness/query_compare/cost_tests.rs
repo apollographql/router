@@ -50,6 +50,7 @@ fn work_to_include(schema: &ValidFederationSchema, left: &str, right: &str) -> W
         occurrence_types_read: after.occurrence_types_read - before.occurrence_types_read,
         fields_extracted: after.fields_extracted - before.fields_extracted,
         type_lists_built: after.type_lists_built - before.type_lists_built,
+        narrowings_kept: after.narrowings_kept - before.narrowings_kept,
     }
 }
 
@@ -151,4 +152,39 @@ fn copies_under_an_abstract_type_share_their_types() {
     let many = work_to_include(&schema, &copies(64), right);
     assert!(few.type_lists_built > 0);
     assert_eq!(many.type_lists_built, few.type_lists_built);
+}
+
+// What it protects: one extraction keeps a narrowing for each distinct list of types and type
+// condition, so a fragment spread along many paths, each arriving at an equal list, keeps what one
+// path keeps however many paths there are. Here `F{k}` spreads `F{k - 1}` under a fragment on each
+// of two interfaces `N` implements, so the spreads reach the innermost field along `2^k` paths,
+// and every path narrows `[N]` to `[N]`. A control of changed behaviour: telling lists apart by
+// where they are held, as the memo did, keeps a narrowing per path, four times more for every two
+// levels.
+#[test]
+fn a_fragment_shared_along_many_paths_keeps_what_one_path_keeps() {
+    let source = "type Query { n: N }\n\
+                  interface I { id: ID }\n\
+                  interface J { id: ID }\n\
+                  type N implements I & J { id: ID }\n";
+    let schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(source, "schema.graphql").unwrap())
+            .unwrap();
+    let shared = |depth: usize| {
+        let mut operation = format!(
+            "{{ n {{ ...F{depth} @include(if: true) }} }} fragment F0 on N {{ id @skip(if: true) }}"
+        );
+        for level in 1..=depth {
+            let below = level - 1;
+            operation += &format!(
+                " fragment F{level} on N {{ ... on I {{ ...F{below} }} ... on J {{ ...F{below} }} }}"
+            );
+        }
+        operation
+    };
+    let left = "{ n { id } }";
+    let shallow = work_to_include(&schema, left, &shared(4));
+    let deep = work_to_include(&schema, left, &shared(8));
+    assert!(shallow.narrowings_kept > 0);
+    assert_eq!(deep.narrowings_kept, shallow.narrowings_kept);
 }

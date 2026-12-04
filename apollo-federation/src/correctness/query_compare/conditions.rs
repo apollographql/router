@@ -15,6 +15,7 @@
 //! specialized away here.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use apollo_compiler::Name;
@@ -316,17 +317,22 @@ fn condition_under_type(
     type_name: &Name,
     narrowings: &mut Narrowings,
 ) -> Option<Condition> {
-    let possible_types = narrowings
-        .0
-        .entry((SameList(start.possible_types.clone()), type_name.clone()))
-        .or_insert_with(|| {
+    let key = (SameList(start.possible_types.clone()), type_name.clone());
+    let possible_types = match narrowings.by_start.get(&key) {
+        Some(narrowed) => narrowed.clone(),
+        None => {
             #[cfg(test)]
-            super::count(|work| work.type_lists_built += 1);
+            super::count(|work| {
+                work.type_lists_built += 1;
+                work.narrowings_kept += 1;
+            });
             let possible_types =
                 intersect_possible_types(&start.possible_types, schema.possible_types(type_name));
-            (!possible_types.is_empty()).then(|| possible_types.into())
-        })
-        .clone()?;
+            let narrowed = (!possible_types.is_empty()).then(|| narrowings.shared(possible_types));
+            narrowings.by_start.insert(key, narrowed.clone());
+            narrowed
+        }
+    }?;
     Some(Condition {
         possible_types,
         boolean_condition: start.boolean_condition.clone(),
@@ -334,7 +340,7 @@ fn condition_under_type(
 }
 
 /// The narrowings [`condition_under_type`] has made in one extraction, by the list of types it
-/// started from and the type condition it narrowed by.
+/// started from and the type condition it narrowed by, and the lists it holds.
 ///
 /// Every contribution an extraction reads starts from one shared list of types, and so does every
 /// field inside one fragment, so the same fragment met in each of many contributions, as copies of
@@ -342,8 +348,31 @@ fn condition_under_type(
 /// here it is intersected once; intersecting two lists of a few hundred types each time costs their
 /// product. A list is told apart by where it is held, which the key holding it keeps from being
 /// reused while the narrowings last, so the result is exactly the one intersecting gives.
+///
+/// Every list a narrowing gives is held once, however many times it is reached
+/// ([`Narrowings::shared`]), so a fragment reached along many paths, as spreads of one fragment
+/// inside others reach it, narrows one list and keeps one narrowing, not one per path. What the
+/// narrowings keep until the extraction ends is a narrowing per distinct list and type condition
+/// met, and each distinct list.
 #[derive(Default)]
-struct Narrowings(HashMap<(SameList, Name), Option<Rc<[Name]>>>);
+struct Narrowings {
+    by_start: HashMap<(SameList, Name), Option<Rc<[Name]>>>,
+    lists: HashSet<Rc<[Name]>>,
+}
+
+impl Narrowings {
+    /// `list`, held once: the equal list already held if there is one.
+    fn shared(&mut self, list: impl Into<Rc<[Name]>> + AsRef<[Name]>) -> Rc<[Name]> {
+        if let Some(held) = self.lists.get(list.as_ref()) {
+            return held.clone();
+        }
+        #[cfg(test)]
+        super::count(|work| work.narrowings_kept += 1);
+        let list: Rc<[Name]> = list.into();
+        self.lists.insert(list.clone());
+        list
+    }
+}
 
 /// A list of types, equal only to itself.
 struct SameList(Rc<[Name]>);
@@ -523,12 +552,12 @@ pub(crate) fn of_selection_set<'doc>(
 ) -> Result<Vec<ConditionedField<'doc>>, ComparisonError> {
     #[cfg(test)]
     super::count(|work| work.type_lists_built += 1);
+    let mut narrowings = Narrowings::default();
     let root = Condition {
         possible_types: schema.possible_types(parent_type).into(),
         boolean_condition: Vec::new(),
     };
     let mut out = Vec::new();
-    let mut narrowings = Narrowings::default();
     extract_fields(
         schema,
         fragments,
@@ -593,12 +622,12 @@ pub(crate) fn of_type_region<'doc>(
 ) -> Result<Vec<ConditionedField<'doc>>, ComparisonError> {
     #[cfg(test)]
     super::count(|work| work.type_lists_built += 1);
+    let mut narrowings = Narrowings::default();
     let root = Condition {
         possible_types: region.into(),
         boolean_condition: Vec::new(),
     };
     let mut out = Vec::new();
-    let mut narrowings = Narrowings::default();
     extract_fields(
         schema,
         fragments,
