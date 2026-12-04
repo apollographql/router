@@ -18,6 +18,7 @@ use serde::Serialize;
 
 use super::ConfigurationError;
 use crate::registry::OciConfig;
+use crate::registry::OciReferenceType;
 use crate::registry::RegistryAuthMode;
 use crate::registry::is_apollo_graph_artifact_reference;
 use crate::registry::should_use_ssl;
@@ -89,27 +90,13 @@ pub(crate) struct ArtifactReference {
     pub(crate) reference: String,
 }
 
-/// Inputs to resolution that live outside `router.yaml`: the CLI flags and environment variables
-/// the router was started with. Not user configuration and not subject to semver.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RegistryOverrides {
-    /// `APOLLO_GRAPH_ARTIFACT_REFERENCE` / `--graph-artifact-reference`: the deprecated,
-    /// configuration-free way to name the graph artifact. Refused alongside a `registry` section.
-    pub graph_reference: Option<String>,
-    /// `APOLLO_KEY`, sent to Apollo-hosted registries.
-    pub apollo_key: Option<String>,
-    /// `--hot-reload`: whether a tag reference for the graph artifact is followed.
-    pub hot_reload: bool,
-    /// A poll interval that wins over `registry.poll_interval` (tests only).
-    pub poll_interval: Option<Duration>,
-}
-
-/// The per-slot fetch configuration a [`Registry`] resolves to under a set of
-/// [`RegistryOverrides`]. Carried on every `Configuration` instance so the pollers it drives are
-/// rebuilt when it changes.
+/// The per-slot fetch configuration a [`Registry`] resolves to. Carried on every `Configuration`
+/// instance so the pollers it drives are rebuilt when it changes. The deprecated environment
+/// reference never appears here; it is resolved by [`super::legacy_registry::LegacyRegistry`]
+/// into this same shape.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ResolvedRegistry {
-    /// The graph artifact, from `APOLLO_GRAPH_ARTIFACT_REFERENCE` or `registry.artifacts.graph`.
+    /// The graph artifact, from `registry.artifacts.graph`.
     pub(crate) graph: Option<OciConfig>,
     /// The persisted-queries artifact, from `registry.artifacts.persisted_queries`.
     pub(crate) persisted_queries: Option<OciConfig>,
@@ -118,15 +105,33 @@ pub(crate) struct ResolvedRegistry {
 impl Registry {
     /// Turn the section into per-slot fetch configuration.
     ///
+    /// The section is resolved from `router.yaml` alone, plus the one secret that cannot live
+    /// there: `apollo_key` is the `APOLLO_KEY` the router was started with, consumed by the
+    /// `auto` and `apollo_key` auth modes. Tag references are followed and digest references are
+    /// pinned; `--hot-reload` plays no part in this section.
+    ///
     /// The section and the deprecated `APOLLO_GRAPH_ARTIFACT_REFERENCE` are mutually exclusive:
     /// the section's `auth`, `poll_interval` and `insecure` would otherwise silently apply to the
     /// environment reference too, so a configuration that writes the section at all must also
-    /// declare its graph artifact there.
+    /// declare its graph artifact there. The startup check in `executable.rs` covers the CLI
+    /// flag; the environment variable is re-checked here so that adding the section on a
+    /// configuration reload is refused too.
     pub(crate) fn resolve(
         &self,
-        overrides: &RegistryOverrides,
+        apollo_key: Option<&str>,
     ) -> Result<ResolvedRegistry, ConfigurationError> {
-        if overrides.graph_reference.is_some() && *self != Self::default() {
+        self.resolve_with(
+            apollo_key,
+            std::env::var_os("APOLLO_GRAPH_ARTIFACT_REFERENCE").is_some(),
+        )
+    }
+
+    fn resolve_with(
+        &self,
+        apollo_key: Option<&str>,
+        legacy_reference_set: bool,
+    ) -> Result<ResolvedRegistry, ConfigurationError> {
+        if legacy_reference_set && *self != Self::default() {
             return Err(invalid(
                 "APOLLO_GRAPH_ARTIFACT_REFERENCE cannot be combined with the registry section",
                 "move the reference to registry.artifacts.graph (a value that must come from the \
@@ -135,22 +140,18 @@ impl Registry {
             ));
         }
 
-        let graph_reference = overrides.graph_reference.clone().or_else(|| {
-            self.artifacts
+        Ok(ResolvedRegistry {
+            graph: self
+                .artifacts
                 .graph
                 .as_ref()
-                .map(|slot| self.absolute(&slot.reference))
-        });
-
-        Ok(ResolvedRegistry {
-            graph: graph_reference
-                .map(|reference| self.oci_config(reference, overrides, overrides.hot_reload))
+                .map(|slot| self.oci_config(self.absolute(&slot.reference), apollo_key))
                 .transpose()?,
             persisted_queries: self
                 .artifacts
                 .persisted_queries
                 .as_ref()
-                .map(|slot| self.oci_config(self.absolute(&slot.reference), overrides, true))
+                .map(|slot| self.oci_config(self.absolute(&slot.reference), apollo_key))
                 .transpose()?,
         })
     }
@@ -186,30 +187,29 @@ impl Registry {
     fn oci_config(
         &self,
         reference: String,
-        overrides: &RegistryOverrides,
-        hot_reload: bool,
+        apollo_key: Option<&str>,
     ) -> Result<OciConfig, ConfigurationError> {
-        let (reference, _) = validate_oci_reference(&reference)
+        let (reference, reference_type) = validate_oci_reference(&reference)
             .map_err(|err| invalid("invalid registry artifact reference", err.to_string()))?;
 
         // Only the key that will actually be sent is carried: `auto` sends it to Apollo-hosted
         // registries (where it is required) and ignores it elsewhere.
         let apollo_key = match self.auth {
             RegistryAuthMode::Auto if is_apollo_graph_artifact_reference(&reference) => {
-                Some(require_apollo_key(overrides, &reference)?)
+                Some(require_apollo_key(apollo_key, &reference)?)
             }
-            RegistryAuthMode::Auto => overrides.apollo_key.clone(),
-            RegistryAuthMode::ApolloKey => Some(require_apollo_key(overrides, &reference)?),
+            RegistryAuthMode::Auto => apollo_key.map(str::to_string),
+            RegistryAuthMode::ApolloKey => Some(require_apollo_key(apollo_key, &reference)?),
             RegistryAuthMode::DockerCredentials | RegistryAuthMode::Anonymous => None,
         };
 
         Ok(OciConfig {
             apollo_key,
             use_ssl: !self.insecure && should_use_ssl(&reference),
+            // A tag is followed, a digest is pinned; this section has no `--hot-reload` coupling.
+            hot_reload: reference_type == OciReferenceType::Tag,
             reference,
-            hot_reload,
-            poll_interval: overrides
-                .poll_interval
+            poll_interval: test_poll_interval()
                 .or(self.poll_interval)
                 .unwrap_or(DEFAULT_POLL_INTERVAL),
             auth: self.auth,
@@ -217,11 +217,11 @@ impl Registry {
     }
 }
 
-fn require_apollo_key(
-    overrides: &RegistryOverrides,
+pub(crate) fn require_apollo_key(
+    apollo_key: Option<&str>,
     reference: &str,
 ) -> Result<String, ConfigurationError> {
-    overrides.apollo_key.clone().ok_or_else(|| {
+    apollo_key.map(str::to_string).ok_or_else(|| {
         invalid(
             "APOLLO_KEY is required to fetch from this registry",
             format!(
@@ -231,13 +231,27 @@ fn require_apollo_key(
     })
 }
 
-/// The graph artifact named by `APOLLO_GRAPH_ARTIFACT_REFERENCE`, resolved as an absent
-/// `registry` section resolves it: `APOLLO_KEY` is only required when the reference points at an
-/// Apollo-hosted registry. The deprecated legacy path.
-pub(crate) fn resolve_environment_reference(
-    overrides: &RegistryOverrides,
-) -> Result<Option<OciConfig>, ConfigurationError> {
-    Ok(Registry::default().resolve(overrides)?.graph)
+/// Test-only override of the poll interval, in whole seconds (`TEST_APOLLO_OCI_POLL_INTERVAL`),
+/// so integration tests can poll fast without writing intervals into every fixture.
+pub(crate) fn test_poll_interval() -> Option<Duration> {
+    std::env::var("TEST_APOLLO_OCI_POLL_INTERVAL")
+        .ok()
+        .and_then(|s| {
+            s.parse::<u64>()
+                .ok()
+                .filter(|&val| (1..=60).contains(&val))
+                .map(Duration::from_secs)
+        })
+}
+
+/// Whether the configuration file at `path` has a `registry` section at all; the deprecated
+/// environment reference is refused alongside one.
+pub(crate) fn file_declares_registry_section(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| yaml_serde::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|document| document.get("registry").cloned())
+        .is_some_and(|section| !section.is_null())
 }
 
 /// Whether the configuration file at `path` declares `registry.artifacts.graph`. A cheap probe
@@ -281,15 +295,6 @@ mod tests {
         })
     }
 
-    fn overrides() -> RegistryOverrides {
-        RegistryOverrides {
-            graph_reference: None,
-            apollo_key: Some("key".to_string()),
-            hot_reload: true,
-            poll_interval: None,
-        }
-    }
-
     #[test]
     fn relative_references_resolve_under_the_default_host() {
         let registry = Registry {
@@ -299,7 +304,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let resolved = registry.resolve(&overrides()).unwrap();
+        let resolved = registry.resolve_with(Some("key"), false).unwrap();
         let graph = resolved.graph.unwrap();
         assert_eq!(
             graph.reference,
@@ -319,6 +324,21 @@ mod tests {
     }
 
     #[test]
+    fn a_tag_is_followed_and_a_digest_is_pinned() {
+        let digest = format!("my-graph@sha256:{}", "0".repeat(64));
+        let registry = Registry {
+            artifacts: Artifacts {
+                graph: slot(&digest),
+                persisted_queries: slot("persistedqueries/my-graph:prod"),
+            },
+            ..Default::default()
+        };
+        let resolved = registry.resolve_with(Some("key"), false).unwrap();
+        assert!(!resolved.graph.unwrap().hot_reload);
+        assert!(resolved.persisted_queries.unwrap().hot_reload);
+    }
+
+    #[test]
     fn host_and_prefix_apply_to_every_slot() {
         let registry = Registry {
             host: Some("mirror.internal:5000".to_string()),
@@ -331,7 +351,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let resolved = registry.resolve(&overrides()).unwrap();
+        let resolved = registry.resolve_with(Some("key"), false).unwrap();
         assert_eq!(
             resolved.graph.as_ref().unwrap().reference,
             "mirror.internal:5000/apollo-remote/my-graph:prod"
@@ -355,7 +375,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let resolved = registry.resolve(&overrides()).unwrap();
+        let resolved = registry.resolve_with(Some("key"), false).unwrap();
         assert_eq!(
             resolved.graph.unwrap().reference,
             "other.example.com/team/my-graph:prod"
@@ -368,15 +388,10 @@ mod tests {
 
     #[test]
     fn the_environment_reference_conflicts_with_any_registry_section() {
-        let with_env = |registry: Registry| {
-            registry.resolve(&RegistryOverrides {
-                graph_reference: Some("artifact.api.apollographql.com/my-graph:prod".to_string()),
-                ..overrides()
-            })
-        };
+        let with_legacy_reference = |registry: Registry| registry.resolve_with(Some("key"), true);
 
         // A declared graph slot conflicts, including one naming the same registry.
-        let err = with_env(Registry {
+        let err = with_legacy_reference(Registry {
             artifacts: Artifacts {
                 graph: slot("my-graph:prod"),
                 ..Default::default()
@@ -388,29 +403,16 @@ mod tests {
 
         // So does any other field: the section's settings would silently apply to the
         // environment reference otherwise.
-        let err = with_env(Registry {
+        let err = with_legacy_reference(Registry {
             poll_interval: Some(Duration::from_secs(5)),
             ..Default::default()
         })
         .unwrap_err();
         assert!(err.to_string().contains("cannot be combined"), "{err}");
-    }
 
-    #[test]
-    fn an_empty_section_with_only_the_environment_reference_is_the_legacy_setup() {
-        let resolved = Registry::default()
-            .resolve(&RegistryOverrides {
-                graph_reference: Some("artifact.api.apollographql.com/my-graph:prod".to_string()),
-                hot_reload: false,
-                ..overrides()
-            })
-            .unwrap();
-        let graph = resolved.graph.unwrap();
-        assert_eq!(
-            graph.reference,
-            "artifact.api.apollographql.com/my-graph:prod"
-        );
-        assert!(!graph.hot_reload);
+        // An absent section resolves to nothing; the legacy path has its own resolver.
+        let resolved = Registry::default().resolve_with(Some("key"), true).unwrap();
+        assert!(resolved.graph.is_none());
         assert!(resolved.persisted_queries.is_none());
     }
 
@@ -427,10 +429,7 @@ mod tests {
         };
         let key_for = |registry: Registry, apollo_key: Option<&str>| {
             registry
-                .resolve(&RegistryOverrides {
-                    apollo_key: apollo_key.map(str::to_string),
-                    ..overrides()
-                })
+                .resolve_with(apollo_key, false)
                 .map(|resolved| resolved.graph.unwrap().apollo_key)
         };
 
@@ -499,6 +498,11 @@ mod tests {
         std::fs::write(&path, "supergraph:\n  introspection: false\n").unwrap();
         assert!(!file_declares_graph_artifact(&path));
 
+        // A section without a graph slot: the section probe sees it, the graph probe does not.
+        std::fs::write(&path, "registry:\n  poll_interval: 5s\n").unwrap();
+        assert!(!file_declares_graph_artifact(&path));
+        assert!(file_declares_registry_section(&path));
+
         // The shape the integration harness writes: a serde_json document re-serialized as YAML.
         let document: serde_json::Value = yaml_serde::from_str(
             "registry:\n  host: \"127.0.0.1:1\"\n  artifacts:\n    graph:\n      reference: \"test-repo:latest\"\n",
@@ -506,6 +510,7 @@ mod tests {
         .unwrap();
         std::fs::write(&path, yaml_serde::to_string(&document).unwrap()).unwrap();
         assert!(file_declares_graph_artifact(&path));
+        assert!(file_declares_registry_section(&path));
     }
 
     #[test]
@@ -517,6 +522,6 @@ mod tests {
             },
             ..Default::default()
         };
-        assert!(registry.resolve(&overrides()).is_err());
+        assert!(registry.resolve_with(Some("key"), false).is_err());
     }
 }
