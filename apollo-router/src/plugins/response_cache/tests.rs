@@ -9399,3 +9399,49 @@ async fn a_cached_batch_resends_the_members_another_one_nulled() {
     let data = body.data.expect("data");
     assert_eq!(data["nested"]["stockCount"], 7);
 }
+
+/// A plugin that runs before the cache and edits a batch's shared operation gets its edit sent,
+/// as it would without the cache.
+#[tokio::test]
+async fn a_plugin_edit_of_a_cached_batch_goes_out() {
+    let (harness, response_cache, _storage, subgraphs) =
+        cached_batch_harness(serde_json::json!({}), per_request(answer_inventory)).await;
+    let service = harness
+        .subgraph_hook(|name, service| {
+            if name != "inventory" {
+                return service;
+            }
+            service
+                .map_request(|mut request: subgraph::Request| {
+                    let body = request.subgraph_request.body_mut();
+                    let query = body.query.as_mut().expect("a query");
+                    *query = query.replace(": stockCount", ": stockCount @skip(if: true)");
+                    request
+                })
+                .boxed_clone()
+        })
+        .extra_private_plugin(response_cache)
+        .build_supergraph()
+        .await
+        .unwrap();
+    let mut response = send_with_cache_debug(
+        &service,
+        "query Q { nested { stockCount } books { item { pages } } }",
+    )
+    .await
+    .unwrap();
+    response.next_response().await.expect("a response");
+
+    let requests = subgraphs.received_requests().await.expect("requests");
+    let queries: Vec<_> = requests
+        .iter()
+        .filter(|request| request.url.path() == "/inventory")
+        .map(|request| String::from_utf8_lossy(&request.body).to_string())
+        .collect();
+    assert!(
+        queries
+            .iter()
+            .any(|query| query.contains("stockCount @skip(if: true)")),
+        "{queries:#?}"
+    );
+}

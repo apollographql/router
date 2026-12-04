@@ -1566,7 +1566,12 @@ impl CacheService {
             None
         };
 
+        // A plugin that changed a batch's shared operation sends the one request it changed, so
+        // its members can't be answered or stored as the fetches they are on their own.
         if let Some(fetch_batch) = request.fetch_batch.clone() {
+            if !fetch_batch.is_sent_by(request.subgraph_request.body()) {
+                return self.service.call(request).await;
+            }
             return self
                 .call_service_for_fetch_batch(request, fetch_batch, storage, cache_control)
                 .await;
