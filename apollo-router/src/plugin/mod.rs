@@ -20,6 +20,7 @@ pub mod serde;
 pub mod test;
 
 use std::any::TypeId;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::task::Context;
@@ -74,6 +75,15 @@ type InstanceFactory =
 type SchemaFactory = fn(&mut SchemaGenerator) -> schemars::Schema;
 
 type LicensedFeaturesFactory = fn(&PluginConfig, &Supergraph) -> Vec<LicensedSetting>;
+
+type StateFactory = fn(Option<&PluginState>) -> PluginState;
+
+/// A plugin's [`PluginPrivate::State`], with its type erased so plugins of different types
+/// can be kept together.
+pub(crate) type PluginState = Arc<dyn std::any::Any + Send + Sync>;
+
+/// Each built plugin's state, by plugin name.
+pub(crate) type PluginStates = HashMap<String, PluginState>;
 
 /// A plugin's config, deserialized when the router configuration is parsed. It validates
 /// itself, so the configuration can run every plugin's rules without knowing their types.
@@ -148,6 +158,9 @@ pub struct PluginInit<T> {
 
     /// The full router yaml before it was parsed and env variables expanded
     pub(crate) raw_yaml: Option<Arc<str>>,
+
+    /// This plugin's state; read it with [`state`](Self::state).
+    pub(crate) state: Option<PluginState>,
 }
 
 impl<T> PluginInit<T>
@@ -194,6 +207,7 @@ where
             notify,
             full_config,
             raw_yaml: original_config_yaml,
+            state: None,
         }
     }
 
@@ -230,6 +244,7 @@ where
             notify,
             full_config,
             raw_yaml: original_config_yaml,
+            state: None,
         }
     }
 
@@ -267,6 +282,7 @@ where
             notify,
             full_config,
             raw_yaml: original_config_yaml,
+            state: None,
         })
     }
 
@@ -302,6 +318,7 @@ where
             notify: notify.unwrap_or_else(Notify::for_tests),
             full_config,
             raw_yaml: original_config_yaml,
+            state: None,
         }
     }
 }
@@ -330,6 +347,24 @@ impl<T> PluginInit<T> {
             notify: self.notify.clone(),
             full_config: self.full_config.clone(),
             raw_yaml: self.raw_yaml.clone(),
+            state: None,
+        }
+    }
+
+    /// The plugin's state: on a reload, a copy of the state its instance in the running
+    /// pipeline holds; otherwise `S::default()`.
+    ///
+    /// # Panics
+    /// Panics when `S` isn't the plugin's own [`State`](PluginPrivate::State) type.
+    // Only test plugins keep state so far.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn state<S: Default + Send + Sync + 'static>(&self) -> Arc<S> {
+        match &self.state {
+            Some(state) => state
+                .clone()
+                .downcast()
+                .expect("a plugin's state is always built as its own State type"),
+            None => Arc::default(),
         }
     }
 
@@ -348,6 +383,7 @@ impl<T> PluginInit<T> {
             notify: self.notify,
             full_config: self.full_config,
             raw_yaml: self.raw_yaml,
+            state: self.state,
         })
     }
 }
@@ -377,6 +413,7 @@ pub struct PluginFactory {
     instance_factory: InstanceFactory,
     schema_factory: SchemaFactory,
     licensed_features_factory: LicensedFeaturesFactory,
+    state_factory: StateFactory,
     pub(crate) type_id: TypeId,
 }
 
@@ -430,6 +467,17 @@ impl PluginFactory {
                     .expect("a plugin's section is always parsed or built as its own Config type");
                 P::licensed_features(config, supergraph)
             },
+            state_factory: |previous| {
+                let state: P::State = previous
+                    .map(|previous| {
+                        previous
+                            .downcast_ref::<P::State>()
+                            .expect("a plugin's state is always built as its own State type")
+                            .clone()
+                    })
+                    .unwrap_or_default();
+                Arc::new(state)
+            },
             type_id: TypeId::of::<P>(),
         }
     }
@@ -464,6 +512,15 @@ impl PluginFactory {
     /// The config the plugin runs with when the configuration has no section for it.
     pub(crate) fn default_config(&self) -> Result<PluginConfig, BoxError> {
         self.parse_config_value(Value::Object(serde_json::Map::new()))
+    }
+
+    /// The state for a new instance of this plugin: a copy of `previous`, the state of its
+    /// instance in the running pipeline, or the default state when there is none.
+    ///
+    /// # Panics
+    /// Panics when `previous` was built by another plugin.
+    pub(crate) fn new_state(&self, previous: Option<&PluginState>) -> PluginState {
+        (self.state_factory)(previous)
     }
 
     /// Constructs the plugin from config deserialized by [`Self::parse_config`].
@@ -805,9 +862,23 @@ pub(crate) trait PluginPrivate: Send + Sync + 'static {
     /// this section. The config is then passed to [`Plugin::new`] as part of [`PluginInit`].
     type Config: Configuration + Clone + Send + Sync + 'static;
 
-    /// The state this plugin hands to its successor when the router reloads.
-    /// Use `()` for a plugin that keeps nothing across reloads.
-    type State: Send + 'static;
+    /// What this plugin keeps across reloads; `()` for a plugin that keeps nothing.
+    ///
+    /// The router keeps the state of every running plugin. On a reload, each new instance
+    /// gets a clone of the state its running instance holds, or `Default` when the running
+    /// pipeline didn't build this plugin, and reads it from
+    /// [`PluginInit::state`] in [`new`](Self::new). A plugin updates its state in place
+    /// while it serves. A reload that fails drops its clones, so the running pipeline's
+    /// state is untouched, and the next attempt clones it again.
+    ///
+    /// `clone()` must return an independent copy, so that the running pipeline and the one
+    /// being built never share state. A derived `Clone` on a state holding `Arc<Mutex<_>>`
+    /// clones the handle, not what it guards: implement `Clone` to copy what is inside.
+    ///
+    /// Telemetry instruments don't belong in the state: [`activate`](Self::activate) can
+    /// install new meter providers, and instruments from the previous ones stop reporting.
+    /// Create them when the service stacks are built.
+    type State: Clone + Default + Send + Sync + 'static;
 
     const HIDDEN_FROM_CONFIG_JSON_SCHEMA: bool = false;
 
@@ -909,33 +980,6 @@ pub(crate) trait PluginPrivate: Send + Sync + 'static {
 
     /// The point of no return this plugin is about to go live
     fn activate(&self) {}
-
-    /// Receives the state the previous pipeline's instance of this plugin handed over.
-    ///
-    /// Called on a reload, only when the previous pipeline built this plugin and its
-    /// [`hand_over_state`](Self::hand_over_state) returned a state. It runs once every
-    /// plugin is built and before [`activate`](Self::activate), so no service stack exists
-    /// yet and nothing after it fails the pipeline build. Restarting the server afterwards
-    /// can still fail, but that failure stops the router rather than being retried. A
-    /// reload that fails before this call never makes it. The previous pipeline keeps
-    /// serving until the new one replaces it, so state shared between the two is used by
-    /// both.
-    ///
-    /// Telemetry instruments don't belong in the state: [`activate`](Self::activate) can
-    /// install new meter providers, and instruments from the previous ones stop reporting.
-    /// Create them when the service stacks are built.
-    fn inherit_state(&self, _previous: Self::State) {}
-
-    /// The state to hand to this plugin's instance in the next pipeline.
-    ///
-    /// Called on each reload that builds this plugin again, once the new pipeline's plugins
-    /// are built and before it warms up. This pipeline keeps serving until the new one
-    /// replaces it, so what it learns after this call reaches the next pipeline only through
-    /// state the two share, such as an `Arc`. A reload that fails before then doesn't call
-    /// it, and the next reload calls it again. The default hands over nothing.
-    fn hand_over_state(&self) -> Option<Self::State> {
-        None
-    }
 }
 
 #[async_trait]
@@ -1073,16 +1117,7 @@ pub(crate) trait DynPlugin: Send + Sync + 'static {
 
     /// The point of no return, this plugin is about to go live
     fn activate(&self) {}
-
-    /// Passes this plugin the state its previous instance handed over. A state of another
-    /// type is ignored.
-    fn inherit_state(&self, previous: HandedOverState);
-
-    fn hand_over_state(&self) -> Option<HandedOverState>;
 }
-
-/// A plugin's state handed from one pipeline to the next, with its type erased.
-pub(crate) type HandedOverState = Box<dyn std::any::Any + Send>;
 
 #[async_trait]
 impl<T> DynPlugin for T
@@ -1157,16 +1192,6 @@ where
 
     fn activate(&self) {
         self.activate()
-    }
-
-    fn inherit_state(&self, previous: HandedOverState) {
-        if let Ok(state) = previous.downcast::<T::State>() {
-            PluginPrivate::inherit_state(self, *state);
-        }
-    }
-
-    fn hand_over_state(&self) -> Option<HandedOverState> {
-        PluginPrivate::hand_over_state(self).map(|state| Box::new(state) as HandedOverState)
     }
 }
 

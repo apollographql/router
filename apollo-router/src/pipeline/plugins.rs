@@ -16,12 +16,15 @@ use crate::plugin::DynPlugin;
 use crate::plugin::PluginConfig;
 use crate::plugin::PluginFactory;
 use crate::plugin::PluginInit;
+use crate::plugin::PluginStates;
 use crate::plugins::telemetry::reload::otel::apollo_opentelemetry_initialized;
 use crate::query_planner::SubgraphSchemas;
 use crate::services::Plugins;
 use crate::spec::Schema;
 
-/// Processes the plugins in the order below and returns the built instances keyed by name.
+/// Processes the plugins in the order below and returns the built instances and their
+/// states, keyed by name. On a reload, each plugin's state is a copy of its entry in
+/// `previous_states`.
 ///
 /// Mandatory plugins are instantiated even with no user config for them; optional
 /// plugins only when configured. A pre-activated telemetry instance is spliced in directly
@@ -33,7 +36,8 @@ pub(crate) async fn create_plugins(
     initial_telemetry_plugin: Option<Box<dyn DynPlugin>>,
     extra_plugins: Option<Vec<(String, Box<dyn DynPlugin>)>>,
     previous_config: Option<Arc<Configuration>>,
-) -> Result<Plugins, BoxError> {
+    previous_states: Option<&PluginStates>,
+) -> Result<(Plugins, PluginStates), BoxError> {
     let extra = extra_plugins.unwrap_or_default();
     let apollo_telemetry_plugin_mandatory = apollo_opentelemetry_initialized();
 
@@ -54,7 +58,9 @@ pub(crate) async fn create_plugins(
             .collect(),
         configuration,
         previous_config: previous_config.as_deref(),
+        previous_states,
         plugin_instances: Plugins::default(),
+        plugin_states: PluginStates::default(),
         errors: Vec::new(),
         context: PluginInit::router_builder()
             .config(())
@@ -165,7 +171,10 @@ struct PluginRegistrar<'a> {
     configuration: &'a Configuration,
     /// The configuration of the pipeline being replaced, on a hot reload.
     previous_config: Option<&'a Configuration>,
+    /// The states of the running pipeline's plugins, on a hot reload.
+    previous_states: Option<&'a PluginStates>,
     plugin_instances: Plugins,
+    plugin_states: PluginStates,
     errors: Vec<ConfigurationError>,
     /// The initialisation context every plugin shares; only the configuration differs.
     context: PluginInit<()>,
@@ -300,11 +309,14 @@ impl PluginRegistrar<'_> {
         previous_config: Option<PluginConfig>,
         full_config: Option<Value>,
     ) {
+        let state = factory.new_state(self.previous_states.and_then(|states| states.get(&name)));
         let mut plugin_init = self.context.with_config(plugin_config, previous_config);
         plugin_init.full_config = full_config;
+        plugin_init.state = Some(state.clone());
 
         match factory.create_from_config(plugin_init).await {
             Ok(plugin) => {
+                let _ = self.plugin_states.insert(name.clone(), state);
                 let _ = self.plugin_instances.insert(name, plugin);
             }
             Err(err) => self.errors.push(ConfigurationError::PluginConfiguration {
@@ -314,13 +326,13 @@ impl PluginRegistrar<'_> {
         }
     }
 
-    /// Returns the built plugin instances, or the aggregated configuration errors if any
-    /// plugin failed to build.
+    /// Returns the built plugin instances and their states, or the aggregated configuration
+    /// errors if any plugin failed to build.
     ///
     /// # Panics
     /// Panics when a registered Apollo plugin factory was never claimed by an `add_*`
     /// call, meaning the plugin is missing from the ordering list in [`create_plugins`].
-    fn finish(self) -> Result<Plugins, BoxError> {
+    fn finish(self) -> Result<(Plugins, PluginStates), BoxError> {
         let unused_apollo_plugin_names = self.factories.keys().copied().collect::<Vec<_>>();
         if !unused_apollo_plugin_names.is_empty() {
             panic!(
@@ -349,7 +361,7 @@ impl PluginRegistrar<'_> {
 
             Err(configuration_errors(&self.errors))
         } else {
-            Ok(self.plugin_instances)
+            Ok((self.plugin_instances, self.plugin_states))
         }
     }
 }

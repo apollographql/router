@@ -111,9 +111,17 @@ async fn create_plugins_instantiates_mandatory_plugins() {
     let schema = test_schema(&configuration);
     let (_planner, subgraph_schemas) = create_query_planner(&schema, &configuration).unwrap();
 
-    let plugins = create_plugins(&configuration, &schema, subgraph_schemas, None, None, None)
-        .await
-        .unwrap();
+    let (plugins, _) = create_plugins(
+        &configuration,
+        &schema,
+        subgraph_schemas,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     assert!(plugins.contains_key("apollo.include_subgraph_errors"));
     assert!(plugins.contains_key("apollo.traffic_shaping"));

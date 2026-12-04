@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
-use parking_lot::Mutex;
 use tower::BoxError;
 
 use crate::configuration::Configuration;
@@ -15,57 +14,59 @@ use crate::router_factory::PipelineFactory;
 use crate::router_factory::RouterServiceFactory;
 use crate::spec::Schema;
 
-const COUNTS_INHERITS: &str = "test.counts_inherits";
+const COUNTS_BUILDS: &str = "test.counts_builds";
 
-/// Hands on a counter of how many times its state was inherited, and a value it learned
-/// while serving. Every pipeline that inherits the counter shares it, so an inherit shows
-/// in the pipeline that handed it over. The learned value is copied, so it reaches the next
-/// pipeline only if the state is taken after it was learned.
-struct CountsInherits {
-    inherits: Mutex<Arc<AtomicU32>>,
-    learned: Mutex<u32>,
+/// Counts in its state how many times it was built, in its pipeline and every one before
+/// it, and holds a value it learned while serving.
+struct CountsBuilds {
+    state: Arc<Counts>,
 }
 
-/// `test.counts_inherits` takes no settings.
-#[apollo_configuration::configuration]
-struct CountsInheritsConfig {}
+#[derive(Default)]
+struct Counts {
+    builds: AtomicU32,
+    learned: AtomicU32,
+}
 
-register_private_plugin!("test", "counts_inherits", CountsInherits);
+/// Copies the counters, so a pipeline never changes another's state.
+impl Clone for Counts {
+    fn clone(&self) -> Self {
+        Self {
+            builds: AtomicU32::new(self.builds.load(Ordering::Relaxed)),
+            learned: AtomicU32::new(self.learned.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// `test.counts_builds` takes no settings.
+#[apollo_configuration::configuration]
+struct CountsBuildsConfig {}
+
+register_private_plugin!("test", "counts_builds", CountsBuilds);
 
 #[async_trait::async_trait]
-impl PluginPrivate for CountsInherits {
-    type Config = CountsInheritsConfig;
-    type State = (Arc<AtomicU32>, u32);
+impl PluginPrivate for CountsBuilds {
+    type Config = CountsBuildsConfig;
+    type State = Counts;
 
-    async fn new(_init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
-        Ok(Self {
-            inherits: Mutex::default(),
-            learned: Mutex::default(),
-        })
-    }
-
-    fn inherit_state(&self, (inherits, learned): Self::State) {
-        inherits.fetch_add(1, Ordering::Relaxed);
-        *self.inherits.lock() = inherits;
-        *self.learned.lock() = learned;
-    }
-
-    fn hand_over_state(&self) -> Option<Self::State> {
-        Some((self.inherits.lock().clone(), *self.learned.lock()))
+    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+        let state = init.state::<Counts>();
+        state.builds.fetch_add(1, Ordering::Relaxed);
+        Ok(Self { state })
     }
 }
 
 const WITH_STATE: &str = indoc::indoc! {"
     plugins:
-      test.counts_inherits: {}
+      test.counts_builds: {}
 "};
 
 const WITHOUT_STATE: &str = "";
 
-/// Builds `test.counts_inherits` before a plugin that fails to start.
+/// Builds `test.counts_builds` before a plugin that fails to start.
 const FAILING: &str = indoc::indoc! {"
     plugins:
-      test.counts_inherits: {}
+      test.counts_builds: {}
       test.always_fails_to_start:
         name: fails
 "};
@@ -93,21 +94,22 @@ async fn build(
         .await
 }
 
-fn counts_inherits(pipeline: &Pipeline) -> Option<&CountsInherits> {
-    pipeline.plugins.get(COUNTS_INHERITS).map(|plugin| {
-        plugin
+fn counts(pipeline: &Pipeline) -> Option<&Counts> {
+    pipeline.plugins.get(COUNTS_BUILDS).map(|plugin| {
+        &*plugin
             .as_any()
-            .downcast_ref::<CountsInherits>()
-            .expect("the plugin is CountsInherits")
+            .downcast_ref::<CountsBuilds>()
+            .expect("the plugin is CountsBuilds")
+            .state
     })
 }
 
-fn inherits(pipeline: &Pipeline) -> Option<u32> {
-    counts_inherits(pipeline).map(|plugin| plugin.inherits.lock().load(Ordering::Relaxed))
+fn builds(pipeline: &Pipeline) -> Option<u32> {
+    counts(pipeline).map(|counts| counts.builds.load(Ordering::Relaxed))
 }
 
 #[tokio::test]
-async fn state_survives_a_reload() {
+async fn new_sees_the_running_pipelines_state() {
     let first = build(configuration(WITH_STATE), None)
         .await
         .expect("the first pipeline builds");
@@ -115,9 +117,9 @@ async fn state_survives_a_reload() {
         .await
         .expect("the reload builds");
 
-    // The second pipeline inherited the first one's counter and handed the same one on.
-    assert_eq!(inherits(&first), Some(1));
-    assert_eq!(inherits(&second), Some(1));
+    // The second build counted on from the first one's state, in a copy of its own.
+    assert_eq!(builds(&first), Some(1));
+    assert_eq!(builds(&second), Some(2));
 }
 
 #[tokio::test]
@@ -125,24 +127,24 @@ async fn state_learned_while_serving_survives_a_reload() {
     let first = build(configuration(WITH_STATE), None)
         .await
         .expect("the first pipeline builds");
-    *counts_inherits(&first)
+    counts(&first)
         .expect("the first pipeline built the plugin")
         .learned
-        .lock() = 7;
+        .store(7, Ordering::Relaxed);
 
     let second = build(configuration(WITH_STATE), Some(&first))
         .await
         .expect("the reload builds");
 
-    let learned = *counts_inherits(&second)
+    let learned = counts(&second)
         .expect("the reload built the plugin")
         .learned
-        .lock();
+        .load(Ordering::Relaxed);
     assert_eq!(learned, 7);
 }
 
 #[tokio::test]
-async fn a_failed_reload_keeps_the_previous_state() {
+async fn a_failed_reload_leaves_the_running_state_untouched() {
     let first = build(configuration(WITH_STATE), None)
         .await
         .expect("the first pipeline builds");
@@ -150,13 +152,14 @@ async fn a_failed_reload_keeps_the_previous_state() {
         .await
         .err()
         .expect("a plugin fails to start, so the reload fails");
-    assert_eq!(inherits(&first), Some(0));
+    // The failed reload built the plugin, counting in its own copy.
+    assert_eq!(builds(&first), Some(1));
 
     let next = build(configuration(WITH_STATE), Some(&first))
         .await
         .expect("the next reload builds");
-    assert_eq!(inherits(&first), Some(1));
-    assert_eq!(inherits(&next), Some(1));
+    assert_eq!(builds(&first), Some(1));
+    assert_eq!(builds(&next), Some(2));
 }
 
 #[tokio::test]
@@ -171,7 +174,6 @@ async fn a_plugin_not_built_on_a_reload_drops_its_state() {
         .await
         .expect("the reload with the plugin builds");
 
-    assert_eq!(inherits(&without), None);
-    assert_eq!(inherits(&first), Some(0));
-    assert_eq!(inherits(&with_again), Some(0));
+    assert_eq!(builds(&without), None);
+    assert_eq!(builds(&with_again), Some(1));
 }

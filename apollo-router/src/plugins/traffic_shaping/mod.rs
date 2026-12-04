@@ -888,9 +888,11 @@ mod test {
                     ),
                 ]),
                 None,
+                None,
             )
             .await
-            .expect("create plugins should work"),
+            .expect("create plugins should work")
+            .0,
         );
 
         for (_, plugin) in plugins.iter() {

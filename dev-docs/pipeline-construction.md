@@ -26,8 +26,6 @@ sequenceDiagram
         BP->>BP: PersistedQueryExpander::new (manifest fetch)
     end
 
-    BP->>BP: pass_on_states (each previous plugin hands over its state, its successor inherits it)
-
     rect rgba(110, 90, 220, 0.15)
         Note over BP: Activate — the point of no return, infallible
         BP->>BP: plugin activate() hooks
@@ -48,7 +46,7 @@ sequenceDiagram
     BP-->>SM: Pipeline (router service, plugins, cache handle, pipeline handle)
 ```
 
-The state machine holds the returned `Pipeline` across reloads: it implements `RouterFactory` (per-request `create()`, `web_endpoints()`, `pipeline_handle()`) and supplies the previous configuration, in-memory query-plan cache and plugins when the next reload builds its successor.
+The state machine holds the returned `Pipeline` across reloads: it implements `RouterFactory` (per-request `create()`, `web_endpoints()`, `pipeline_handle()`) and supplies the previous configuration, in-memory query-plan cache and plugin states when the next reload builds its successor.
 
 ### Why the split is sound
 
@@ -81,19 +79,17 @@ Construction is slow enough to need its own observability — a reload blocks on
 
 ### Plugin state across reloads
 
-Every reload builds new plugin instances, so a plugin that must keep something across reloads, such as a circuit's failure history, hands it to its successor. `PluginPrivate` declares the type as `State` (`()` for the stateless plugins) and has two hooks, both infallible:
+Every reload builds new plugin instances, so a plugin that must keep something across reloads, such as a circuit's failure history, declares it as its `PluginPrivate::State` (`()` for the stateless plugins). The running `Pipeline` keeps each plugin's state by name. While a reload builds plugins, each new instance gets a clone of the state its running instance holds, or `Default` when the running pipeline didn't build it, and reads it from `PluginInit::state` in `new()`. A plugin updates its state in place while it serves.
 
-- `hand_over_state` runs on the previous pipeline's instance, on a reload, after acquire and before activate. The previous pipeline is still serving, so the state includes what the plugin learned up to that point; anything it learns while the new pipeline warms up carries over only through shared handles.
-- `inherit_state` then receives that state on the new instance.
+The rules follow from that:
 
-The rules follow from where those calls sit:
+- `clone()` must return an independent copy, so the running pipeline and the one being built never share state. A derived `Clone` on a state holding `Arc<Mutex<_>>` shares the handle; such a state implements `Clone` by copying what is inside.
+- A reload that fails drops its clones, so the running pipeline's state is untouched, and the next attempt clones it again. `new()` can therefore read, reset or rewrite its copy freely.
+- The running pipeline keeps serving while the new one activates, assembles and warms up. What it learns after its state was cloned doesn't reach the new pipeline.
+- A plugin the reload doesn't build has no state in the new pipeline, so it starts from `Default` when a later reload builds it again.
+- The telemetry plugin's `activate` can install new meter providers after plugins are built, so a `State` holds no telemetry instruments; a plugin creates them when it builds its service stacks.
 
-- Only a plugin both pipelines build passes its state on. A plugin the reload doesn't build is not in the new pipeline, so its state is gone by the reload after.
-- A reload that fails during acquire calls neither hook; the state machine keeps the previous pipeline, and the next reload asks it for its state again. Nothing after `inherit_state` can fail the build. Restarting the HTTP server afterwards can still fail, but that failure stops the router rather than being retried.
-- The previous pipeline keeps serving until the state machine swaps in the new one, so a `State` holding shared handles (an `Arc` to a circuit, say) is used by both pipelines during warm-up.
-- The telemetry plugin's `activate` can install new meter providers after `inherit_state`, so a `State` holds no telemetry instruments; a plugin creates them when it builds its service stacks.
-
-`pipeline/tests/plugin_state.rs` covers these with a test plugin that counts how many times its state was inherited and carries a value it learned while serving.
+`pipeline/tests/plugin_state.rs` covers these with a test plugin that counts its builds in its state and carries a value it learned while serving.
 
 ### Plugin ordering
 

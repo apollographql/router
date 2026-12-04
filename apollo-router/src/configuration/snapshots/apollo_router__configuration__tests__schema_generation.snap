@@ -3230,9 +3230,9 @@ expression: "&schema"
         }
       ]
     },
-    "CountsInheritsConfig": {
+    "CountsBuildsConfig": {
       "additionalProperties": false,
-      "description": "`test.counts_inherits` takes no settings.",
+      "description": "`test.counts_builds` takes no settings.",
       "type": "object"
     },
     "DatadogConfig": {
@@ -7266,8 +7266,8 @@ expression: "&schema"
         "test.always_starts_and_stops": {
           "$ref": "#/$defs/Conf"
         },
-        "test.counts_inherits": {
-          "$ref": "#/$defs/CountsInheritsConfig"
+        "test.counts_builds": {
+          "$ref": "#/$defs/CountsBuildsConfig"
         },
         "test.records_previous_config": {
           "$ref": "#/$defs/Conf"
