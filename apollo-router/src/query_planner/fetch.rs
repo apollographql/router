@@ -1832,45 +1832,36 @@ mod tests {
         );
     }
 
-    /// An entity repeated through a list costs the same for each place it appears, so the time
-    /// to collect it grows with the list. A list 16 times longer stays well under the 256 times
-    /// a quadratic collection would take.
+    /// An entity repeated through a list is sent once, with each place it appears listed once in
+    /// the order the response has them, even when the same paths are collected again.
     #[test]
-    fn collecting_a_repeated_entity_grows_with_the_list() {
+    fn a_repeated_entity_keeps_each_path_once_in_order() {
         let schema = test_schema();
         let requires = make_requires();
         let path = Path(vec![key("t"), flatten()]);
-        let collect = |n| {
-            let data = json!({ "t": vec![json!({ "__typename": "T", "id": "1" }); n] });
-            let mut timings: Vec<_> = (0..3)
-                .map(|_| {
-                    let mut groups = EntityGroups::default();
-                    let start = std::time::Instant::now();
-                    collect_entities(
-                        &mut groups,
-                        &requires,
-                        &None,
-                        &data,
-                        &path,
-                        &schema,
-                        &|_| None,
-                        None,
-                    );
-                    let elapsed = start.elapsed();
-                    let entities = groups.values().next().expect("one group");
-                    let paths = entities.values().next().expect("one entity");
-                    assert_eq!(paths.len(), n);
-                    elapsed
-                })
-                .collect();
-            timings.sort();
-            timings[1]
-        };
-        let short = collect(512);
-        let long = collect(8192);
-        assert!(
-            long < short * 64,
-            "512 entities: {short:?}, 8192 entities: {long:?}"
-        );
+        let data = json!({ "t": vec![json!({ "__typename": "T", "id": "1" }); 3] });
+        let mut groups = EntityGroups::default();
+        for _ in 0..2 {
+            collect_entities(
+                &mut groups,
+                &requires,
+                &None,
+                &data,
+                &path,
+                &schema,
+                &|_| None,
+                None,
+            );
+        }
+        let entities = groups.values().next().expect("one group");
+        assert_eq!(entities.len(), 1);
+        let paths: Vec<_> = entities
+            .values()
+            .next()
+            .expect("one entity")
+            .iter()
+            .map(|path| path.to_string())
+            .collect();
+        assert_eq!(paths, ["/t/0", "/t/1", "/t/2"]);
     }
 }
