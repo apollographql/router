@@ -818,3 +818,91 @@ fn defaulted_boolean_passes_the_boundary_is_accepted() {
         )
         .unwrap();
 }
+
+//==================================================================================================
+// Listing the configurations
+
+/// Every configuration of `entries`' conditions as the checker lists them, each spelled as its
+/// literals are displayed.
+fn configurations(entries: &[String]) -> Vec<String> {
+    let entries: Vec<requires_selection::Selection> = entries
+        .iter()
+        .map(|entry| serde_json::from_str(entry).expect("valid entry json"))
+        .collect();
+    entry_configurations(&entries.iter().collect::<Vec<_>>())
+        .map(|configuration| {
+            configuration
+                .iter()
+                .map(|literal| literal.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+// What it protects: the configurations are listed one at a time, in the order a full listing gives
+// them, the first variable varying fastest and each taking `true` first, so the first that fails
+// a case is the one it always was. A control of preserved behaviour: the listing is the one
+// written out here.
+#[test]
+fn configurations_are_listed_with_the_first_variable_varying_fastest() {
+    let entries = vec![
+        entry(&key_inputs()),
+        fragment(Some("T"), &[include("x"), skip("y")], &[input("a")]),
+        fragment(
+            Some("T"),
+            &[],
+            &[fragment(None, &[include("z")], &[input("a")])],
+        ),
+    ];
+    assert_eq!(
+        configurations(&entries),
+        [
+            "$x $y $z",
+            "¬$x $y $z",
+            "$x ¬$y $z",
+            "¬$x ¬$y $z",
+            "$x $y ¬$z",
+            "¬$x $y ¬$z",
+            "$x ¬$y ¬$z",
+            "¬$x ¬$y ¬$z",
+        ]
+    );
+    assert_eq!(configurations(&[entry(&key_inputs())]), [""]);
+}
+
+// What it protects: listing the configurations of sixty-four variables holds one at a time, so the
+// first is given at once though there are 2^64 of them. A control of changed behaviour: listing
+// every configuration before giving the first, as the checker once did, never returns here.
+#[test]
+fn the_first_of_many_configurations_is_given_without_listing_the_rest() {
+    let names: Vec<String> = (0..64).map(|index| format!("v{index}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let entries: Vec<requires_selection::Selection> = growth_entries(&names)
+        .iter()
+        .map(|entry| serde_json::from_str(entry).expect("valid entry json"))
+        .collect();
+    let mut listed = entry_configurations(&entries.iter().collect::<Vec<_>>());
+    assert_eq!(listed.len(), usize::MAX);
+    let first = listed.next().expect("a first configuration");
+    let second = listed.next().expect("a second configuration");
+    assert_eq!(first.len(), 64);
+    assert_eq!(first[0].to_string(), "$v0");
+    assert_eq!(first[63].to_string(), "$v63");
+    assert_eq!(second[0].to_string(), "¬$v0");
+    assert_eq!(second[1].to_string(), "$v1");
+}
+
+// What it protects: the count of configurations still to come falls by one with each given.
+#[test]
+fn the_configurations_still_to_come_are_counted() {
+    let entries: Vec<requires_selection::Selection> = growth_entries(&["x", "y", "z"])
+        .iter()
+        .map(|entry| serde_json::from_str(entry).expect("valid entry json"))
+        .collect();
+    let mut listed = entry_configurations(&entries.iter().collect::<Vec<_>>());
+    for remaining in (0..=8).rev() {
+        assert_eq!(listed.len(), remaining);
+        assert_eq!(listed.next().is_some(), remaining > 0);
+    }
+}

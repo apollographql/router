@@ -1238,3 +1238,53 @@ fn fragment_merged_into_a_field_is_accepted() {
     ])
     .unwrap();
 }
+
+//==================================================================================================
+// Many entry variables
+
+// What it protects: a case is judged in each configuration of the entries' conditions as the
+// configuration is reached, so a case that fails in the first is rejected though the entries read
+// sixty-four variables and there are 2^64 configurations. Here `Item`'s key is not resolvable in
+// `ratings`, so every configuration fails, the first, where every variable holds, named. A
+// control of changed behaviour: listing every configuration before judging the first, as the
+// checker once did, never returns here.
+#[test]
+fn a_case_failing_among_many_entry_variables_is_rejected_in_its_first_configuration() {
+    let fixture = entity_interfaces();
+    let variables: Vec<String> = (0..64).map(|index| format!("v{index}")).collect();
+    let mut entries = vec![entry_on("Book", field("isbn"))];
+    entries.extend(
+        variables.iter().map(|variable| {
+            fragment_under(Some("Book"), &[("include", variable)], &[field("isbn")])
+        }),
+    );
+    let plan = root_then_entities(
+        &fixture,
+        &feed_fetch("isbn", None),
+        FEED_PATH,
+        &fetch_json(
+            "ratings",
+            &[],
+            &entries,
+            &[send_as("Item")],
+            "... on Book { rating } ... on Item { id }",
+        ),
+    );
+    let error = fixture
+        .check(&plan, "{ feed { ... on Book { rating } } }")
+        .expect_err("`Item`'s key is not resolvable in `ratings`")
+        .to_string();
+    let first = variables
+        .iter()
+        .map(|variable| format!("${variable}"))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    assert!(
+        error.contains(&format!("is not met for `Book` when {first}:")),
+        "{error}"
+    );
+    assert!(
+        error.contains("will not resolve the entity from this key"),
+        "{error}"
+    );
+}
