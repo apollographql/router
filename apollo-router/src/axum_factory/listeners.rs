@@ -34,7 +34,6 @@ use tower_http::normalize_path::NormalizePathLayer;
 use tower_service::Service;
 
 use crate::ListenAddr;
-use crate::axum_factory::ENDPOINT_CALLBACK;
 use crate::axum_factory::Endpoint;
 use crate::axum_factory::connection_handle::ConnectionHandle;
 use crate::axum_factory::connection_handle::listener_attributes;
@@ -125,14 +124,10 @@ pub(super) fn extra_endpoints(
 /// header-list check, so they get the limits plugin's endpoint layer instead. HTTP/1.1 header
 /// limits need none: hyper enforces them on the connection, before any route is chosen.
 pub(super) fn endpoint_router(endpoint: Endpoint, plugins: &Plugins) -> Router {
-    let mut router = endpoint.into_router().layer(
+    endpoint.into_router().layer(
         ServiceBuilder::new()
             .apply_plugin_layer(plugins, LimitsPlugin::endpoint_header_list_limit_layer),
-    );
-    if let Some(main_endpoint_layer) = ENDPOINT_CALLBACK.get() {
-        router = main_endpoint_layer(router);
-    }
-    router
+    )
 }
 
 /// Binding different listen addresses to the same port will "relax" the requirements, which
