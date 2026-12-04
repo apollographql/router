@@ -1447,6 +1447,26 @@ mod tests {
     }
 
     #[test]
+    fn aliased_fields_cost_the_same_as_unaliased_fields() {
+        let schema = "type Query { book: Book } type Book { pages: Int author: Author } type Author { name: String }";
+        let plain = basic_actual_cost(
+            schema,
+            "{ book { pages author { name } } }",
+            "{}",
+            br#"{"data":{"book":{"pages":3,"author":{"name":"a"}}}}"#,
+        );
+        let aliased = basic_actual_cost(
+            schema,
+            "{ b: book { p: pages a: author { n: name } } }",
+            "{}",
+            br#"{"data":{"b":{"p":3,"a":{"n":"a"}}}}"#,
+        );
+
+        assert!(plain > 0.0);
+        assert_eq!(aliased, plain);
+    }
+
+    #[test]
     fn object_cost() {
         let schema = include_str!("./fixtures/basic_schema.graphql");
         let query = include_str!("./fixtures/basic_object_query.graphql");
