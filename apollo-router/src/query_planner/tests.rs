@@ -841,6 +841,61 @@ async fn flatten_with_several_members_is_unsupported() {
     assert_eq!(codes, vec![Some("UNSUPPORTED_QUERY_PLAN".into())]);
 }
 
+#[test]
+fn a_plan_prepares_the_operation_its_flattens_share() {
+    let schema = "type Query { a: Int b: Int }";
+    let schema = apollo_compiler::Schema::parse_and_validate(schema, "schema.graphql")
+        .expect("valid schema");
+    let mut subgraph_schemas = HashMap::default();
+    subgraph_schemas.insert(
+        "X".to_owned(),
+        query_planner::HashedSubgraphSchema::new(
+            apollo_federation::schema::ValidFederationSchema::new(schema)
+                .expect("valid federation schema"),
+        ),
+    );
+    let fetch = |operation: &str| {
+        format!(
+            r#"{{
+                "serviceName": "X",
+                "fetchKind": {{ "kind": "Root" }},
+                "variableUsages": [],
+                "operation": "{operation}",
+                "operationKind": "query"
+            }}"#
+        )
+    };
+    let mut root: PlanNode = serde_json::from_str(&format!(
+        r#"{{
+            "kind": "Flatten",
+            "members": [
+                {{ "paths": [["x"]], "fetch": {} }},
+                {{ "paths": [["y"]], "fetch": {} }}
+            ]
+        }}"#,
+        fetch("{a}"),
+        fetch("{b}"),
+    ))
+    .expect("plan JSON");
+
+    root.init_parsed_operations_and_hash_subqueries(&subgraph_schemas)
+        .expect("valid operations");
+    let PlanNode::Flatten(flatten) = root else {
+        unreachable!("the plan is one flatten node");
+    };
+    let operation = flatten
+        .batch_operation
+        .as_ref()
+        .expect("the members share an operation");
+    let operation =
+        query_planner::batch_operation::join(operation.members.iter().map(|member| &**member))
+            .expect("members to join");
+    assert_eq!(
+        operation.serialize().no_indent().to_string(),
+        "{ _r0_a: a _r1_b: b }"
+    );
+}
+
 #[tokio::test]
 async fn alias_renaming() {
     let schema = r#"schema
