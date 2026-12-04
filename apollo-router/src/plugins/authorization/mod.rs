@@ -245,8 +245,8 @@ impl AuthorizationPlugin {
         }
     }
 
-    /// Report authorization errors for the given unauthorized paths, as an error log and/or on the
-    /// given GraphQL response.
+    /// Report authorization errors for the given (non-empty) unauthorized paths,
+    /// as an error log and/or on the given GraphQL response.
     pub(crate) fn report_authorization_errors(
         configuration: &Configuration,
         unauthorized: &UnauthorizedPaths,
