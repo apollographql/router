@@ -3358,18 +3358,21 @@ async fn a_subgraph_circuit_records_the_requests_it_accepts_and_rejects() {
             "apollo.qos.circuit_breaker.requests",
             1,
             "apollo.qos.circuit_breaker.name" = "products",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
             "apollo.qos.circuit_breaker.status" = "accepted"
         );
         assert_counter!(
             "apollo.qos.circuit_breaker.requests",
             1,
             "apollo.qos.circuit_breaker.name" = "products",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
             "apollo.qos.circuit_breaker.status" = "rejected"
         );
         assert_counter!(
             "apollo.qos.circuit_breaker.transitions",
             1,
             "apollo.qos.circuit_breaker.name" = "products",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
             "apollo.qos.circuit_breaker.transition.from" = "closed",
             "apollo.qos.circuit_breaker.transition.to" = "open"
         );
@@ -3412,18 +3415,21 @@ async fn a_connector_circuit_records_the_requests_it_accepts_and_rejects() {
             "apollo.qos.circuit_breaker.requests",
             1,
             "apollo.qos.circuit_breaker.name" = "products.api",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
             "apollo.qos.circuit_breaker.status" = "accepted"
         );
         assert_counter!(
             "apollo.qos.circuit_breaker.requests",
             1,
             "apollo.qos.circuit_breaker.name" = "products.api",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
             "apollo.qos.circuit_breaker.status" = "rejected"
         );
         assert_counter!(
             "apollo.qos.circuit_breaker.transitions",
             1,
             "apollo.qos.circuit_breaker.name" = "products.api",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
             "apollo.qos.circuit_breaker.transition.from" = "closed",
             "apollo.qos.circuit_breaker.transition.to" = "open"
         );
