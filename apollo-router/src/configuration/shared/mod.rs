@@ -29,7 +29,7 @@ pub(crate) struct HttpClientConfig {
     #[schemars(with = "Option<String>", transform = without_default)]
     /// Specify a timeout for idle sockets being kept-alive in the client's connection pool.
     /// Defaults to 15 seconds; `null` disables idle eviction.
-    // std's Duration has no Validate impl; callers build Client with it directly.
+    // std Duration has no Validate impl, but the type guarantees validity.
     #[config(default = default_pool_idle_timeout(), skip_validate)]
     pub(crate) pool_idle_timeout: Option<Duration>,
 
@@ -37,7 +37,7 @@ pub(crate) struct HttpClientConfig {
     /// unset (the default), keep-alive pings are disabled.
     #[serde(deserialize_with = "humantime_serde::deserialize")]
     #[schemars(with = "Option<String>", default)]
-    // std's Duration has no Validate impl; callers build Client with it directly.
+    // std Duration has no Validate impl, but the type guarantees validity.
     #[config(skip_validate)]
     pub(crate) experimental_http2_keep_alive_interval: Option<Duration>,
 
@@ -47,7 +47,7 @@ pub(crate) struct HttpClientConfig {
     // `unwrap_or(DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT)`'ed at the callsite.
     #[serde(deserialize_with = "humantime_serde::deserialize")]
     #[schemars(with = "Option<String>", default)]
-    // std's Duration has no Validate impl; callers build Client with it directly.
+    // std Duration has no Validate impl, but the type guarantees validity.
     #[config(skip_validate)]
     pub(crate) experimental_http2_keep_alive_timeout: Option<Duration>,
 }
@@ -56,8 +56,8 @@ pub(crate) struct HttpClientConfig {
 #[buildstructor::buildstructor]
 impl HttpClientConfig {
     /// An omitted or `None` `pool_idle_timeout` gets the 15s default, including through
-    /// `and_pool_idle_timeout(None)`. To disable idle eviction, construct `Client` directly with
-    /// `pool_idle_timeout: None`.
+    /// `and_pool_idle_timeout(None)`. To disable idle eviction, just use struct initialization
+    /// syntax with `pool_idle_timeout: None`.
     #[builder]
     pub(crate) fn new(
         http2: Option<Http2Config>,
