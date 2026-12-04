@@ -346,6 +346,30 @@ telemetry:
 
   A request that is cancelled before it finishes (for example, because the client disconnected) is counted under the outcome it had when it was cancelled. If a `leader` is cancelled, its request keeps running for any `follower` waiting on it, and each keeps its own outcome. A subgraph `timeout` doesn't cancel requests: every request sharing the timed-out fetch receives its error and keeps its own outcome.
 
+## Traffic shaping
+
+<Tip>
+
+[Learn more about traffic shaping.](/graphos/routing/performance/traffic-shaping)
+
+</Tip>
+
+- `apollo.platform.qos.limits.requests` - A counter of requests that reached a subgraph or connector source `global_rate_limit`. Attributes:
+  - `limit.kind`: Always `rate`.
+  - `limit.name`: The limit the request reached: `subgraph:<subgraph name>`, or `connector_source:<subgraph name>.<source name>`.
+  - `limit.status`: `accepted` if the request was sent, or `rejected` if the rate limit turned it away (`REQUEST_RATE_LIMITED` for a subgraph, a rate limited error for a connector).
+
+## Service pools
+
+Each subgraph's, connector source's and connector's request handling is kept in a pool of instances, so that concurrent requests don't wait for one another to start. A request takes an idle instance, or makes a new one if none is idle, and returns it once the request is sent. Every pool reports these metrics, with the attribute `apollo.service_pool.name` naming the pool: `subgraph:<subgraph name>`, `connector_source:<subgraph name>.<source name>`, `connector:<connector service name>`, `plugin_endpoint` for the HTTP endpoints that plugins serve, or `connection` for the router's request pipeline, which every client request takes an instance of.
+
+- `apollo.service_pool.instance.count` - An up-down counter of the instances in the pool. Attributes:
+  - `apollo.service_pool.instance.state`: `idle` for an instance waiting in the pool, or `in_use` for one held by a request that hasn't been sent yet.
+- `apollo.service_pool.acquire.duration` - A histogram, in seconds, of the time taken to get an instance ready for a request. Attributes:
+  - `apollo.service_pool.acquire.phase`: `create` for making a new instance because none was idle, or `ready` for the wait until the instance could take the request. A long `ready` time means a plugin's service or a layer beneath the pool is holding requests back.
+- `apollo.service_pool.instance.dropped` - A counter of instances discarded instead of returned to the pool. Attributes:
+  - `apollo.service_pool.instance.drop_reason`: `full` when the pool already held as many idle instances as it keeps (eight for each CPU available to the router), `abandoned` when the request was cancelled before it was sent, or `failed` when the instance couldn't become ready.
+
 ## Limits
 
 - `apollo.router.limits.subgraph_response_size.exceeded`: A counter of subgraph responses aborted because their body exceeded the configured `http_max_response_size` limit under `limits.subgraph`.

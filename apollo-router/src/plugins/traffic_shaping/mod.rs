@@ -11,10 +11,16 @@ mod deduplication;
 mod timeout;
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::num::NonZeroU64;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use apollo_federation::connectors::runtime::http_json_transport::TransportRequest;
+use apollo_qos::rate_limit::RateLimitConfig;
+use apollo_qos::rate_limit::RateLimitKey;
+use apollo_qos::rate_limit::key::KeyFromFn;
+use governor::clock::DefaultClock;
 use http::HeaderValue;
 use http::StatusCode;
 use http::header::CONTENT_ENCODING;
@@ -24,7 +30,6 @@ use tower::ServiceBuilder;
 use tower::ServiceExt;
 use tower::limit::ConcurrencyLimitLayer;
 use tower::limit::RateLimitLayer;
-use tower::load_shed::LoadShedLayer;
 use tower::load_shed::error::Overloaded;
 use tower::timeout::TimeoutLayer;
 use tower::timeout::error::Elapsed;
@@ -40,16 +45,14 @@ use crate::configuration::shared::DnsResolutionStrategy;
 use crate::configuration::shared::default_pool_idle_timeout;
 use crate::configuration::shared::without_default;
 use crate::graphql;
-use crate::layers::DEFAULT_BUFFER_SIZE;
 use crate::layers::OptionLayer;
 use crate::layers::ServiceBuilderExt;
-use crate::layers::unconstrained_buffer::UnconstrainedBufferLayer;
-use crate::pipeline::HttpClientTarget;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginPrivate;
 use crate::services::RouterResponse;
 use crate::services::SubgraphRequest;
 use crate::services::connector;
+use crate::services::connector::request_service;
 use crate::services::http::service::Compression;
 use crate::services::router;
 use crate::services::subgraph;
@@ -323,8 +326,34 @@ impl Merge for RateLimitConf {
 // Remove this once the configuration yml changes.
 pub(crate) struct TrafficShaping {
     config: Config,
-    rate_limit_subgraphs: Mutex<HashMap<String, RateLimitLayer>>,
-    rate_limit_sources: Mutex<HashMap<String, RateLimitLayer>>,
+    rate_limit_subgraphs: Mutex<HashMap<String, TargetRateLimitLayer<subgraph::Request>>>,
+    rate_limit_sources: Mutex<HashMap<String, TargetRateLimitLayer<request_service::Request>>>,
+}
+
+/// apollo-qos's rate limit with a single key, so each layer holds one bucket that every service
+/// built from it, and every clone of those services, draws from.
+type TargetRateLimitLayer<Req> =
+    apollo_qos::rate_limit::RateLimitLayer<DefaultClock, KeyFromFn<fn(&Req) -> RateLimitKey>>;
+
+fn target_rate_limit_key<Req>(_: &Req) -> RateLimitKey {
+    static KEY: LazyLock<RateLimitKey> = LazyLock::new(|| RateLimitKey::from("target"));
+    KEY.clone()
+}
+
+/// Builds a layer for `global_rate_limit`, named `name` in apollo-qos's rate limit metrics.
+///
+/// The configuration's `capacity` per `interval` becomes a bucket of `capacity` requests that
+/// refills one request every `interval / capacity`, so the sustained rate is unchanged.
+fn target_rate_limit_layer<Req>(name: &str, conf: &RateLimitConf) -> TargetRateLimitLayer<Req> {
+    let capacity = u32::try_from(conf.capacity.get()).unwrap_or(u32::MAX);
+    let refill = (*conf.interval / capacity).max(Duration::from_nanos(1));
+    let config = RateLimitConfig {
+        period: format!("{}ns", refill.as_nanos())
+            .parse()
+            .expect("a whole number of nanoseconds is a valid duration"),
+        limit: NonZeroU32::new(capacity).expect("capacity is non-zero"),
+    };
+    TargetRateLimitLayer::with_key(name, config, target_rate_limit_key::<Req>)
 }
 
 #[async_trait::async_trait]
@@ -344,7 +373,8 @@ impl PluginPrivate for TrafficShaping {
         //  behavior.
         // The outer buffer before the first load_shed() is required for correct cooperative-
         // scheduling behaviour: without it, Tokio's budget can cause poll_ready to return
-        // Pending spuriously and the load_shed would emit false Overloaded errors.
+        // Pending spuriously and the load_shed would emit false Overloaded errors. It is the
+        // router's last buffer, and goes when ROUTER-2413 moves this rate limit to apollo-qos.
         ServiceBuilder::new()
             .buffered()
             .map_future_with_request_data(
@@ -459,12 +489,10 @@ impl TrafficShaping {
 /// A target with no traffic shaping configuration, neither its own block nor `all`, gets an
 /// identity layer from every constructor. The layers go in this order, from the outside in:
 ///
-/// 1. admission: a buffer, error responses, load shedding and rate limit (the stage places the
-///    buffer itself)
+/// 1. admission: error responses and rate limit
 /// 2. deduplication (subgraphs only)
 /// 3. timeout, which answers its own errors
 /// 4. compression
-/// 5. backpressure buffer
 ///
 /// The timeout sits below deduplication, so a request joined to an identical one in flight is
 /// bounded by that one's timeout. The [`admission`] module explains the order of the admission
@@ -484,51 +512,55 @@ impl TrafficShaping {
         )
     }
 
-    /// Returns a layer that rejects a request to `target` when the rate limit beneath it is not
-    /// ready, instead of waiting.
-    pub(crate) fn load_shed_layer(&self, target: &HttpClientTarget) -> OptionLayer<LoadShedLayer> {
-        let shaped = match target {
-            HttpClientTarget::Subgraph(name) => self.subgraph_shaping(name).is_some(),
-            HttpClientTarget::ConnectorSource(source) => {
-                self.connector_source_shaping(source).is_some()
-            }
-        };
-        option_layer(shaped.then(LoadShedLayer::new))
-    }
-
-    /// Returns the rate limit for `target`, when `global_rate_limit` is configured for it.
+    /// Returns this subgraph's rate limit, when `global_rate_limit` is configured for it.
     ///
-    /// The rate configuration is cached per target for the plugin's lifetime. Each service built
-    /// from the layer has an independent counter.
-    pub(crate) fn rate_limit_layer(
+    /// Every service built from it, and every clone of those services, draws from one bucket
+    /// for the plugin's lifetime.
+    pub(crate) fn subgraph_rate_limit_layer(
         &self,
-        target: &HttpClientTarget,
-    ) -> OptionLayer<RateLimitLayer> {
-        let (rate_limits, key, conf) = match target {
-            HttpClientTarget::Subgraph(name) => (
-                &self.rate_limit_subgraphs,
-                name,
-                self.subgraph_shaping(name)
-                    .and_then(|shaping| shaping.global_rate_limit),
-            ),
-            HttpClientTarget::ConnectorSource(source) => (
-                &self.rate_limit_sources,
-                source,
-                self.connector_source_shaping(source)
-                    .and_then(|shaping| shaping.global_rate_limit),
-            ),
-        };
-        option_layer(conf.map(|conf| {
-            rate_limits
-                .lock()
-                .entry(key.to_string())
-                .or_insert_with(|| RateLimitLayer::new(conf.capacity.into(), *conf.interval))
-                .clone()
-        }))
+        name: &str,
+    ) -> OptionLayer<TargetRateLimitLayer<subgraph::Request>> {
+        option_layer(
+            self.subgraph_shaping(name)
+                .and_then(|shaping| shaping.global_rate_limit)
+                .map(|conf| {
+                    self.rate_limit_subgraphs
+                        .lock()
+                        .entry(name.to_string())
+                        .or_insert_with(|| {
+                            target_rate_limit_layer(&format!("subgraph:{name}"), &conf)
+                        })
+                        .clone()
+                }),
+        )
     }
 
-    /// Returns a layer that answers a request to this subgraph that load shedding rejected with a
-    /// `503`.
+    /// Returns the rate limit for this connector source, keyed by
+    /// `<subgraph name>.<source name>`, when `global_rate_limit` is configured for it.
+    ///
+    /// Every service built from it, and every clone of those services, draws from one bucket
+    /// for the plugin's lifetime.
+    pub(crate) fn connector_source_rate_limit_layer(
+        &self,
+        source: &str,
+    ) -> OptionLayer<TargetRateLimitLayer<request_service::Request>> {
+        option_layer(
+            self.connector_source_shaping(source)
+                .and_then(|shaping| shaping.global_rate_limit)
+                .map(|conf| {
+                    self.rate_limit_sources
+                        .lock()
+                        .entry(source.to_string())
+                        .or_insert_with(|| {
+                            target_rate_limit_layer(&format!("connector_source:{source}"), &conf)
+                        })
+                        .clone()
+                }),
+        )
+    }
+
+    /// Returns a layer that answers a request to this subgraph that the rate limit rejected with
+    /// a `503`.
     pub(crate) fn subgraph_error_response_layer(
         &self,
         name: &str,
@@ -589,20 +621,8 @@ impl TrafficShaping {
         )
     }
 
-    /// Returns the buffer beneath this subgraph's shaping layers, which gives the rate limit
-    /// and load shedding above it a backpressure surface.
-    pub(crate) fn subgraph_backpressure_buffer_layer(
-        &self,
-        name: &str,
-    ) -> OptionLayer<UnconstrainedBufferLayer<subgraph::Request>> {
-        option_layer(
-            self.subgraph_shaping(name)
-                .map(|_| UnconstrainedBufferLayer::new(DEFAULT_BUFFER_SIZE)),
-        )
-    }
-
     /// Returns a layer that answers a request to this connector source, keyed by
-    /// `<subgraph name>.<source name>`, that load shedding rejected with a rate-limited error.
+    /// `<subgraph name>.<source name>`, that the rate limit rejected with a rate-limited error.
     pub(crate) fn connector_source_error_response_layer(
         &self,
         source: &str,
@@ -658,18 +678,6 @@ impl TrafficShaping {
                         req
                     })
                 }),
-        )
-    }
-
-    /// Returns the buffer beneath this connector source's shaping layers, which gives the rate
-    /// limit and load shedding above it a backpressure surface.
-    pub(crate) fn connector_source_backpressure_buffer_layer(
-        &self,
-        source: &str,
-    ) -> OptionLayer<UnconstrainedBufferLayer<connector::request_service::Request>> {
-        option_layer(
-            self.connector_source_shaping(source)
-                .map(|_| UnconstrainedBufferLayer::new(DEFAULT_BUFFER_SIZE)),
         )
     }
 }

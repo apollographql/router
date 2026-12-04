@@ -13,6 +13,7 @@ use crate::spec::Schema;
 
 mod plugin_instantiation;
 mod query_parsing;
+mod service_pool;
 pub(crate) mod stage_stack;
 mod subgraph_apq;
 mod traffic_shaping;
