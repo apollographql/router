@@ -344,7 +344,7 @@ async fn authenticated_directive_without_authorization_section() {
 
         assert_eq!(
             response.data,
-            Some(json! {{ "orga": { "id": null, "creatorUser": { "id": 0, "name": "Ada", "phone": null } } }})
+            Some(json! {{ "orga": { "id": null, "creatorUser": { "id": "0", "name": "Ada", "phone": null } } }})
         );
         assert_counter!(
             "apollo.router.operations.authorization",
