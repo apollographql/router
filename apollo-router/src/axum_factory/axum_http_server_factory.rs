@@ -4,14 +4,11 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::Extension;
-use axum::middleware;
-use axum::middleware::Next;
 use axum::response::*;
 use axum::routing::get;
 use futures::channel::oneshot;
 use futures::future::join_all;
 use futures::prelude::*;
-use http::Request;
 use itertools::Itertools;
 use multimap::MultiMap;
 use once_cell::sync::Lazy;
@@ -312,7 +309,7 @@ fn main_endpoint(
         ServiceBuilder::new()
             // Telemetry layers MUST be first. This means that they will be hit first during execution of the pipeline
             // Adding layers before telemetry will cause us to lose metrics and spans.
-            .layer(middleware::from_fn(metrics_handler))
+            .map_response(metrics_handler)
             .layer(
                 TraceLayer::new_for_http().make_span_with(PropagatingMakeSpan {
                     license: license.clone(),
@@ -333,15 +330,14 @@ fn main_endpoint(
     Ok(ListenAddrAndRouter(listener, route))
 }
 
-async fn metrics_handler(request: Request<axum::body::Body>, next: Next) -> Response {
-    let resp = next.run(request).await;
+fn metrics_handler<B>(response: http::Response<B>) -> http::Response<B> {
     u64_counter!(
         "apollo.router.operations",
         "The number of graphql operations performed by the Router",
         1,
-        "http.response.status_code" = resp.status().as_u16() as i64
+        "http.response.status_code" = response.status().as_u16() as i64
     );
-    resp
+    response
 }
 
 pub(super) fn main_router(configuration: &Configuration) -> axum::Router<()> {
@@ -365,4 +361,47 @@ pub(super) fn main_router(configuration: &Configuration) -> axum::Router<()> {
     }
 
     router
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use http::Request;
+    use http::StatusCode;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn metrics_handler_records_the_response_status() {
+        async {
+            let (inner, mut handle) = tower_test::mock::pair::<Request<Body>, Response>();
+            let driver = tokio::spawn(async move {
+                let (_, respond) = handle.next_request().await.unwrap();
+                respond.send_response(
+                    http::Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(Body::empty())
+                        .unwrap(),
+                );
+            });
+
+            let response = ServiceBuilder::new()
+                .map_response(metrics_handler)
+                .service(inner)
+                .oneshot(Request::new(Body::empty()))
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            crate::plugin::test::await_mock_driver(driver).await;
+            assert_counter!(
+                "apollo.router.operations",
+                1,
+                "http.response.status_code" = 400
+            );
+        }
+        .with_metrics()
+        .await;
+    }
 }
