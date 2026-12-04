@@ -315,6 +315,8 @@ pub fn groups_decided() -> u64 {
 pub(crate) struct Work {
     /// Names [`child_position`] gathered from lists of possible types.
     pub(crate) child_types_gathered: u64,
+    /// Types [`child_position`] compared, or looked up, to keep each once.
+    pub(crate) child_types_compared: u64,
     /// Regions [`refine_type_regions`] asked a type condition to split.
     pub(crate) region_splits: u64,
     /// Types [`entries_by_region`] read of the occurrences' type conditions.
@@ -1404,28 +1406,32 @@ fn without_transparent_fragments<'doc>(
 /// the schema does not place the field at every type of `position`, which makes no claim about any
 /// condition there.
 ///
-/// The field's types at the parents are gathered first, each once, since the parents of a
-/// position usually give the field one type between them; then their possible types are joined.
+/// The field's types at the parents are kept first, each once, since the parents of a position
+/// usually give the field one type between them; then their possible types are joined, each once.
+/// Both are kept in sets, since the parents can also give the field a different type each, all of
+/// which resolve to the same objects.
 fn child_position(schema: &SchemaView<'_>, position: &[Name], field_name: &Name) -> Vec<Name> {
-    let mut field_types: Vec<&Name> = Vec::new();
+    let mut field_types: IndexSet<&Name> = IndexSet::default();
     for parent in position {
         let Some(definition) = schema.lookup_field(parent, field_name) else {
             return Vec::new();
         };
-        let field_type = definition.ty.inner_named_type();
-        if !field_types.contains(&field_type) {
-            field_types.push(field_type);
-        }
+        #[cfg(test)]
+        count(|work| work.child_types_compared += 1);
+        field_types.insert(definition.ty.inner_named_type());
     }
-    let mut child: Vec<Name> = field_types
-        .into_iter()
-        .flat_map(|field_type| schema.possible_types(field_type))
-        .cloned()
-        .collect();
-    #[cfg(test)]
-    count(|work| work.child_types_gathered += child.len() as u64);
+    let mut child: IndexSet<&Name> = IndexSet::default();
+    for field_type in field_types {
+        let possible_types = schema.possible_types(field_type);
+        #[cfg(test)]
+        count(|work| {
+            work.child_types_gathered += possible_types.len() as u64;
+            work.child_types_compared += possible_types.len() as u64;
+        });
+        child.extend(possible_types);
+    }
+    let mut child: Vec<Name> = child.into_iter().cloned().collect();
     child.sort();
-    child.dedup();
     child
 }
 

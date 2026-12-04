@@ -47,6 +47,7 @@ fn work_to_decide(schema: &ValidFederationSchema, left: &str, right: &str, inclu
     let after = work();
     Work {
         child_types_gathered: after.child_types_gathered - before.child_types_gathered,
+        child_types_compared: after.child_types_compared - before.child_types_compared,
         region_splits: after.region_splits - before.region_splits,
         occurrence_types_read: after.occurrence_types_read - before.occurrence_types_read,
         fields_extracted: after.fields_extracted - before.fields_extracted,
@@ -232,4 +233,35 @@ fn occurrences_are_read_once_whatever_the_assignments() {
         many.occurrence_types_read <= 2 * few.occurrence_types_read,
         "{many:?} against {few:?}"
     );
+}
+
+// What it protects: a field whose type differs at each type of the position, each an interface
+// one object implements, is located by keeping each of its types and their possible types once
+// through a lookup each, so the work grows with the position and not with its square. A control
+// of changed behaviour: keeping the field's types in a list, testing each against all kept, as
+// before, compares 496 times for thirty-two types.
+#[test]
+fn a_child_position_over_many_field_types_keeps_each_once() {
+    let mut source = "type Query { items: [Item] }\n\
+                      interface Item { part: Named }\n\
+                      interface Named { name: String }\n"
+        .to_string();
+    let mut implemented = String::new();
+    for index in 0..32 {
+        source += &format!(
+            "interface K{index} implements Named {{ name: String }}\n\
+             type T{index} implements Item {{ part: K{index} }}\n"
+        );
+        implemented += &format!(" & K{index}");
+    }
+    source += &format!("type P implements Named{implemented} {{ name: String }}\n");
+    let schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(source, "schema.graphql").unwrap())
+            .unwrap();
+    let view = SchemaView::new(&schema).unwrap();
+    let before = work().child_types_compared;
+    let child = child_position(&view, &names("T", 32), &name!("part"));
+    let compared = work().child_types_compared - before;
+    assert_eq!(child, vec![name!("P")]);
+    assert!(compared <= 2 * 32, "{compared} compared");
 }
