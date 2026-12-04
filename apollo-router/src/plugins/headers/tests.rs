@@ -30,6 +30,7 @@ use tower::BoxError;
 use tower::Layer;
 use tower::ServiceBuilder;
 use tower::ServiceExt;
+use tower::util::Either;
 use tower_service::Service;
 
 use super::config::*;
@@ -1473,6 +1474,51 @@ async fn test_connector_source_with_config_uses_connector_all() {
         headers,
         HashSet::from(["x-connector-all".to_string(), "x-source".to_string()])
     );
+}
+
+#[tokio::test]
+async fn test_layer_left_out_without_operations() {
+    let harness = PluginTestHarness::<Headers>::builder()
+        .config(
+            r#"
+            headers:
+              subgraphs:
+                products:
+                  request:
+                    operations:
+                      - insert:
+                          name: "x-static"
+                          value: "static"
+              connector:
+                sources:
+                  products.api:
+                    request:
+                      operations:
+                        - insert:
+                            name: "x-static"
+                            value: "static"
+            "#,
+        )
+        .build()
+        .await
+        .expect("test harness");
+
+    assert!(matches!(
+        harness.subgraph_headers_layer("products"),
+        Either::Left(_)
+    ));
+    assert!(matches!(
+        harness.subgraph_headers_layer("reviews"),
+        Either::Right(_)
+    ));
+    assert!(matches!(
+        harness.connector_headers_layer("products.api"),
+        Either::Left(_)
+    ));
+    assert!(matches!(
+        harness.connector_headers_layer("reviews.api"),
+        Either::Right(_)
+    ));
 }
 
 async fn assert_headers(

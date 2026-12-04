@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tower::BoxError;
+use tower::util::option_layer;
 
 pub(crate) use self::config::Config;
 use self::config::Operation;
@@ -15,6 +16,7 @@ use self::layer::HeaderRules;
 pub(crate) use self::layer::HeadersLayer;
 pub(crate) use self::masking::MaskingContextLayer;
 use self::masking::merge_subgraph_masking;
+use crate::layers::OptionLayer;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginPrivate;
 
@@ -161,28 +163,30 @@ impl PluginPrivate for Headers {
 }
 
 impl Headers {
-    /// Returns a layer that applies this subgraph's header operations.
-    ///
-    /// Note: masking rules aren't installed here — they're inserted into request context
-    /// once by [`Headers::router_masking_layer`], and consumers resolve per-subgraph rules
-    /// at read time via `MaskingRulesMap::get_request(Some(name))` / `get_response(...)`.
-    pub(crate) fn subgraph_headers_layer(&self, name: &str) -> HeadersLayer {
+    /// Returns a layer that applies this subgraph's header operations, or none when it has no
+    /// operations.
+    pub(crate) fn subgraph_headers_layer(&self, name: &str) -> OptionLayer<HeadersLayer> {
         let rules = self.subgraph_rules.get(name).unwrap_or(&self.all_rules);
-        HeadersLayer::new(rules.clone())
+        headers_layer(rules)
     }
 
-    /// Returns a layer that applies this connector source's header operations (falling back
-    /// to the global connector operations if the source has none of its own).
-    pub(crate) fn connector_headers_layer(&self, source_name: &str) -> HeadersLayer {
+    /// Returns a layer that applies this connector source's header operations, or none when
+    /// there are none. Every source gets the `connector.all` operations, followed by its own
+    /// when it is listed under `connector.sources`.
+    pub(crate) fn connector_headers_layer(&self, source_name: &str) -> OptionLayer<HeadersLayer> {
         let rules = self
             .connector_source_rules
             .get(source_name)
             .unwrap_or(&self.all_connector_rules);
-        HeadersLayer::new(rules.clone())
+        headers_layer(rules)
     }
 
     /// Returns a layer that inserts a [`MaskingRulesMap`] into the request context.
     pub(crate) fn router_masking_layer(&self) -> MaskingContextLayer {
         MaskingContextLayer::new(self.masking_rules_map.clone())
     }
+}
+
+fn headers_layer(rules: &Arc<HeaderRules>) -> OptionLayer<HeadersLayer> {
+    option_layer((!rules.is_empty()).then(|| HeadersLayer::new(rules.clone())))
 }

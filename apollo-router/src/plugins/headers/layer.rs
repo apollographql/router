@@ -55,6 +55,10 @@ impl HeaderRules {
         }
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.operations.is_empty()
+    }
+
     pub(super) fn modify_subgraph_request(&self, req: &mut SubgraphRequest) {
         let mut already_propagated: HashSet<HeaderName> = HashSet::new();
 
