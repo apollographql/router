@@ -54,6 +54,7 @@ fn behind_subgraph_circuit(
 ) -> subgraph::BoxCloneService {
     plugin
         .subgraph_circuit_layer(name)
+        .expect("the subgraph is protected")
         .layer(service)
         .boxed_clone()
 }
@@ -67,6 +68,7 @@ fn behind_source_circuit(
 ) -> connector::request_service::BoxCloneService {
     plugin
         .connector_source_circuit_layer(source)
+        .expect("the source is protected")
         .layer(service)
         .boxed_clone()
 }
