@@ -701,8 +701,8 @@ pub(super) fn selections_at(
 /// to it, and a later fetch mounted there reproduces each as the same selection; inclusion reads
 /// equal selections as one, so kept, the copies would only double with every fetch along a chain
 /// at one site. Copies differing in anything else, a guard included, are all kept, in order.
-/// The set hashes a copy by its head alone ([`DistinctCopy`]) and compares copies whole, so it
-/// keeps exactly the copies a set of whole selections keeps.
+/// The set hashes a copy by its head ([`DistinctCopy`]) and compares copies whole, so it keeps
+/// exactly the copies a set of whole selections keeps.
 #[allow(clippy::too_many_arguments)]
 fn selections_under_key(
     schema: &ValidFederationSchema,
@@ -779,34 +779,62 @@ fn selections_under_key(
     out.into_iter().map(|copy| copy.0).collect()
 }
 
-/// A reproduced copy as [`selections_under_key`] keeps it once: hashed by its head alone, its name,
-/// alias or type condition and the sizes of what it holds, and compared whole. Equal copies have
-/// equal heads, so they hash alike and the set keeps exactly the copies it would keep hashing them
-/// whole; what changes is that no hash descends into a copy's selections, its arguments' values or
-/// its field definition, which a whole hash reads at every level of every copy.
+/// A reproduced copy as [`selections_under_key`] keeps it once: hashed by its head and compared
+/// whole. The head is what the copy is at its own level, its name, alias or type condition, its
+/// arguments, as a field's own hash takes them regardless of order, and its directives, with the
+/// name, alias or type condition of each selection it holds. Equal copies have equal heads, so they
+/// hash alike and the set keeps exactly the copies it would keep hashing them whole; what changes
+/// is that no hash descends below a copy's own selections or into its field definition, which a
+/// whole hash reads at every level of every copy. Copies that differ at their own level, as
+/// fetches of one field with different arguments or under different conditions leave them, hash
+/// apart, so keeping them is not a comparison of each with every other.
 struct DistinctCopy(Selection);
 
 impl std::hash::Hash for DistinctCopy {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        match &self.0 {
+        let held = match &self.0 {
             Selection::Field(field) => {
                 0u8.hash(state);
                 field.name.hash(state);
                 field.alias.hash(state);
+                // Arguments compare as a set, so they hash as one: the field's own hash combines
+                // them the same way.
                 field.arguments.len().hash(state);
-                field.directives.len().hash(state);
-                field.selection_set.selections.len().hash(state);
+                field
+                    .arguments
+                    .iter()
+                    .map(|argument| {
+                        let mut hasher = std::hash::DefaultHasher::new();
+                        argument.hash(&mut hasher);
+                        std::hash::Hasher::finish(&hasher)
+                    })
+                    .fold(0u64, |combined, hashed| combined ^ hashed)
+                    .hash(state);
+                field.directives.hash(state);
+                &field.selection_set.selections
             }
             Selection::InlineFragment(fragment) => {
                 1u8.hash(state);
                 fragment.type_condition.hash(state);
-                fragment.directives.len().hash(state);
-                fragment.selection_set.selections.len().hash(state);
+                fragment.directives.hash(state);
+                &fragment.selection_set.selections
             }
             Selection::FragmentSpread(spread) => {
                 2u8.hash(state);
                 spread.fragment_name.hash(state);
-                spread.directives.len().hash(state);
+                spread.directives.hash(state);
+                return;
+            }
+        };
+        held.len().hash(state);
+        for selection in held {
+            match selection {
+                Selection::Field(field) => {
+                    field.name.hash(state);
+                    field.alias.hash(state);
+                }
+                Selection::InlineFragment(fragment) => fragment.type_condition.hash(state),
+                Selection::FragmentSpread(spread) => spread.fragment_name.hash(state),
             }
         }
     }
@@ -814,6 +842,8 @@ impl std::hash::Hash for DistinctCopy {
 
 impl PartialEq for DistinctCopy {
     fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        cost_tests::COPIES_COMPARED.with(|compared| compared.set(compared.get() + 1));
         self.0 == other.0
     }
 }
@@ -1440,6 +1470,8 @@ mod cost_tests {
     thread_local! {
         /// Lists of a type's possible types [`possible_types`] built on this thread.
         pub(super) static TYPE_LISTS_BUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// Reproduced copies [`DistinctCopy`] compared whole on this thread.
+        pub(super) static COPIES_COMPARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 
     const DEEP: &str = r#"
@@ -1644,5 +1676,73 @@ mod cost_tests {
                 );
             }
         }
+    }
+
+    const CALLS: &str = r#"
+        type Query { t(i: Int): T }
+        type T { id: ID name: String }
+    "#;
+
+    /// The copies of `t` that mounting `name` at `t` reproduces from a buffer of the fetches
+    /// `operations`, each parsed apart, and the whole comparisons keeping each once cost.
+    fn mounted_at_t(operations: &[String]) -> (usize, u64) {
+        let schema = ValidFederationSchema::new(
+            Schema::parse_and_validate(CALLS, "schema.graphql").unwrap(),
+        )
+        .unwrap();
+        let available: Vec<Selection> = operations
+            .iter()
+            .flat_map(|operation| {
+                ExecutableDocument::parse_and_validate(schema.schema(), operation, "op.graphql")
+                    .unwrap()
+                    .operations
+                    .get(None)
+                    .unwrap()
+                    .selection_set
+                    .selections
+                    .clone()
+            })
+            .collect();
+        let path = [FetchDataPathElement::Key(name!("t"), None)];
+        let name = first(&schema, "{ t { name } }");
+        let Selection::Field(t) = &name else {
+            unreachable!("`t` is a field")
+        };
+        let before = COPIES_COMPARED.with(|compared| compared.get());
+        let mounted = selections_at(
+            &schema,
+            &available,
+            None,
+            &path,
+            &t.selection_set.selections,
+        );
+        (
+            mounted.len(),
+            COPIES_COMPARED.with(|compared| compared.get()) - before,
+        )
+    }
+
+    // What it protects: copies of one field that differ in their arguments or their directives,
+    // as fetches of one field with different arguments, or under different conditions, leave
+    // them, hash apart, so keeping each once compares few of them whole with another, and only
+    // where the hash table's short tags collide. A control of changed behaviour: hashing a copy by
+    // its name and the sizes of what it holds, as before, gives them one hash, and keeping
+    // thirty-two compares each with all before it, 496 times.
+    #[test]
+    fn copies_differing_in_their_arguments_or_directives_are_not_compared() {
+        let by_argument: Vec<String> = (0..32)
+            .map(|index| format!("{{ t(i: {index}) {{ id }} }}"))
+            .collect();
+        let (kept, compared) = mounted_at_t(&by_argument);
+        assert_eq!(kept, 32);
+        assert!(compared < 32, "{compared} comparisons");
+        let by_condition: Vec<String> = (0..32)
+            .map(|index| {
+                format!("query($v{index}: Boolean!) {{ t @include(if: $v{index}) {{ id }} }}")
+            })
+            .collect();
+        let (kept, compared) = mounted_at_t(&by_condition);
+        assert_eq!(kept, 32);
+        assert!(compared < 32, "{compared} comparisons");
     }
 }
