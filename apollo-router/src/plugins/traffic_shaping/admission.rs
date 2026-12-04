@@ -1,16 +1,9 @@
 //! The layers that decide whether a request to a subgraph or connector source goes ahead.
 //!
-//! Admission has four parts, from the outside in: a buffer, the error responses, load shedding
-//! and the rate limit. Their order matters:
-//!
-//! - The rate limit rejects a request over the limit itself, and every clone of the service
-//!   shares its bucket.
-//! - Load shedding rejects a request when the service beneath it is not ready, such as when
-//!   the buffer beneath traffic shaping is full.
-//! - The buffer above load shedding polls readiness unconstrained, so Tokio's cooperative
-//!   scheduling is not mistaken for overload.
-//! - The error responses must sit above both: they turn the rate limit's rejection and load
-//!   shedding's [`Overloaded`] error into a rate-limited response.
+//! Admission has three parts, from the outside in: a buffer, the error responses and the rate
+//! limit. The rate limit rejects a request over the limit itself, and every clone of the
+//! service shares its bucket. The error responses must sit above it, to turn its rejection into
+//! a rate-limited response.
 //!
 //! The subgraph and connector request stages place each part separately. Their timeouts answer
 //! their own errors.
@@ -23,7 +16,6 @@ use tower::Layer;
 use tower::Service;
 use tower::ServiceBuilder;
 use tower::ServiceExt as _;
-use tower::load_shed::error::Overloaded;
 use tower::util::BoxCloneService;
 
 use super::rate_limit_error;
@@ -60,7 +52,7 @@ where
                 |(ctx, subgraph_name), future| async {
                     let response: Result<SubgraphResponse, BoxError> = future.await;
                     match response {
-                        Err(err) if err.is::<Overloaded>() || is_rate_limited(&err) => {
+                        Err(err) if is_rate_limited(&err) => {
                             // TODO add metrics
                             Ok(SubgraphResponse::error_builder()
                                 .status_code(StatusCode::SERVICE_UNAVAILABLE)
@@ -104,7 +96,7 @@ where
                 |(context, response_key, subgraph_name), future| async {
                     let response: Result<request_service::Response, BoxError> = future.await;
                     match response {
-                        Err(err) if err.is::<Overloaded>() || is_rate_limited(&err) => {
+                        Err(err) if is_rate_limited(&err) => {
                             Ok(request_service::Response::error_new(
                                 context,
                                 subgraph_name,
@@ -128,8 +120,8 @@ mod tests {
     use http::StatusCode;
     use tower::BoxError;
     use tower::Layer;
+    use tower::Service;
     use tower::ServiceExt;
-    use tower::load_shed::error::Overloaded;
     use tower::timeout::error::Elapsed;
 
     use super::ConnectorSourceErrorResponseLayer;
@@ -154,13 +146,28 @@ mod tests {
             .await
     }
 
+    /// The error apollo-qos's rate limit rejects a request with.
+    fn rate_limited() -> BoxError {
+        let config = apollo_qos::rate_limit::RateLimitConfig {
+            period: "1h".parse().unwrap(),
+            limit: std::num::NonZeroU32::MIN,
+        };
+        let mut limited =
+            apollo_qos::rate_limit::RateLimitLayer::with_key("test", config, |_: &()| Some("key"))
+                .layer(tower::service_fn(|()| async { Ok::<_, BoxError>(()) }));
+        futures::executor::block_on(async {
+            limited.ready().await.unwrap().call(()).await.unwrap();
+            limited.ready().await.unwrap().call(()).await.unwrap_err()
+        })
+    }
+
     fn error_code(response: &SubgraphResponse) -> Option<String> {
         response.response.body().errors.first()?.extension_code()
     }
 
     #[tokio::test]
-    async fn overload_becomes_rate_limited() {
-        let response = respond_to(|| Overloaded::new().into()).await.unwrap();
+    async fn rate_limit_rejection_becomes_rate_limited() {
+        let response = respond_to(rate_limited).await.unwrap();
         assert_eq!(response.response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             error_code(&response).as_deref(),
@@ -194,10 +201,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn source_overload_becomes_rate_limited() {
-        let response = source_responds_to(|| Overloaded::new().into())
-            .await
-            .unwrap();
+    async fn source_rate_limit_rejection_becomes_rate_limited() {
+        let response = source_responds_to(rate_limited).await.unwrap();
         assert!(matches!(
             response.transport_outcome,
             TransportOutcome::Error(Error::RateLimited)

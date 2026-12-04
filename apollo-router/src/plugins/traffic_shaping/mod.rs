@@ -30,7 +30,6 @@ use tower::ServiceBuilder;
 use tower::ServiceExt;
 use tower::limit::ConcurrencyLimitLayer;
 use tower::limit::RateLimitLayer;
-use tower::load_shed::LoadShedLayer;
 use tower::load_shed::error::Overloaded;
 use tower::timeout::TimeoutLayer;
 use tower::timeout::error::Elapsed;
@@ -46,11 +45,8 @@ use crate::configuration::shared::DnsResolutionStrategy;
 use crate::configuration::shared::default_pool_idle_timeout;
 use crate::configuration::shared::without_default;
 use crate::graphql;
-use crate::layers::DEFAULT_BUFFER_SIZE;
 use crate::layers::OptionLayer;
 use crate::layers::ServiceBuilderExt;
-use crate::layers::unconstrained_buffer::UnconstrainedBufferLayer;
-use crate::pipeline::HttpClientTarget;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginPrivate;
 use crate::services::RouterResponse;
@@ -492,12 +488,10 @@ impl TrafficShaping {
 /// A target with no traffic shaping configuration, neither its own block nor `all`, gets an
 /// identity layer from every constructor. The layers go in this order, from the outside in:
 ///
-/// 1. admission: a buffer, error responses, load shedding and rate limit (the stage places the
-///    buffer itself)
+/// 1. admission: a buffer, error responses and rate limit (the stage places the buffer itself)
 /// 2. deduplication (subgraphs only)
 /// 3. timeout, which answers its own errors
 /// 4. compression
-/// 5. backpressure buffer
 ///
 /// The timeout sits below deduplication, so a request joined to an identical one in flight is
 /// bounded by that one's timeout. The [`admission`] module explains the order of the admission
@@ -515,18 +509,6 @@ impl TrafficShaping {
             self.config.connector.all.as_ref(),
             self.config.connector.sources.get(source),
         )
-    }
-
-    /// Returns a layer that rejects a request to `target` when the rate limit beneath it is not
-    /// ready, instead of waiting.
-    pub(crate) fn load_shed_layer(&self, target: &HttpClientTarget) -> OptionLayer<LoadShedLayer> {
-        let shaped = match target {
-            HttpClientTarget::Subgraph(name) => self.subgraph_shaping(name).is_some(),
-            HttpClientTarget::ConnectorSource(source) => {
-                self.connector_source_shaping(source).is_some()
-            }
-        };
-        option_layer(shaped.then(LoadShedLayer::new))
     }
 
     /// Returns this subgraph's rate limit, when `global_rate_limit` is configured for it.
@@ -576,8 +558,8 @@ impl TrafficShaping {
         )
     }
 
-    /// Returns a layer that answers a request to this subgraph that the rate limit or load
-    /// shedding rejected with a `503`.
+    /// Returns a layer that answers a request to this subgraph that the rate limit rejected with
+    /// a `503`.
     pub(crate) fn subgraph_error_response_layer(
         &self,
         name: &str,
@@ -638,21 +620,8 @@ impl TrafficShaping {
         )
     }
 
-    /// Returns the buffer beneath this subgraph's shaping layers, which gives the rate limit
-    /// and load shedding above it a backpressure surface.
-    pub(crate) fn subgraph_backpressure_buffer_layer(
-        &self,
-        name: &str,
-    ) -> OptionLayer<UnconstrainedBufferLayer<subgraph::Request>> {
-        option_layer(
-            self.subgraph_shaping(name)
-                .map(|_| UnconstrainedBufferLayer::new(DEFAULT_BUFFER_SIZE)),
-        )
-    }
-
     /// Returns a layer that answers a request to this connector source, keyed by
-    /// `<subgraph name>.<source name>`, that the rate limit or load shedding rejected with a
-    /// rate-limited error.
+    /// `<subgraph name>.<source name>`, that the rate limit rejected with a rate-limited error.
     pub(crate) fn connector_source_error_response_layer(
         &self,
         source: &str,
@@ -708,18 +677,6 @@ impl TrafficShaping {
                         req
                     })
                 }),
-        )
-    }
-
-    /// Returns the buffer beneath this connector source's shaping layers, which gives the rate
-    /// limit and load shedding above it a backpressure surface.
-    pub(crate) fn connector_source_backpressure_buffer_layer(
-        &self,
-        source: &str,
-    ) -> OptionLayer<UnconstrainedBufferLayer<connector::request_service::Request>> {
-        option_layer(
-            self.connector_source_shaping(source)
-                .map(|_| UnconstrainedBufferLayer::new(DEFAULT_BUFFER_SIZE)),
         )
     }
 }
