@@ -16,6 +16,7 @@ use crate::cache::storage::connect_redis;
 use crate::configuration::Configuration;
 use crate::plugin::DynPlugin;
 use crate::plugin::PluginInit;
+use crate::plugin::PluginState;
 use crate::plugin::PluginStates;
 use crate::plugins::telemetry::reload::otel::apollo_opentelemetry_initialized;
 use crate::plugins::traffic_shaping::APOLLO_TRAFFIC_SHAPING;
@@ -48,7 +49,7 @@ pub(super) async fn acquire(
     previous_config: Option<Arc<Configuration>>,
     previous_states: Option<&PluginStates>,
     extra_plugins: Option<Vec<(String, Box<dyn DynPlugin>)>>,
-    bootstrap_telemetry_plugin: Option<Box<dyn DynPlugin>>,
+    bootstrap_telemetry_plugin: Option<(Box<dyn DynPlugin>, PluginState)>,
 ) -> Result<Acquired, BoxError> {
     let (query_planner, subgraph_schemas) = create_query_planner(schema, configuration)?;
 
@@ -108,7 +109,7 @@ pub(super) async fn maybe_bootstrap_telemetry(
     configuration: &Configuration,
     schema: &Schema,
     previous_config: Option<&Configuration>,
-) -> Result<Option<Box<dyn DynPlugin>>, BoxError> {
+) -> Result<Option<(Box<dyn DynPlugin>, PluginState)>, BoxError> {
     let plugin_registry = &*crate::plugin::PLUGINS;
     let mut initial_telemetry_plugin = None;
 
@@ -121,7 +122,8 @@ pub(super) async fn maybe_bootstrap_telemetry(
     {
         // No previous config: this branch only runs on first boot (`previous_config`
         // is `None` per the guard above).
-        let telemetry_init = PluginInit::router_builder()
+        let state = factory.new_state(None);
+        let mut telemetry_init = PluginInit::router_builder()
             .config(())
             .schema(schema)
             .notify(configuration.notify.clone())
@@ -129,6 +131,7 @@ pub(super) async fn maybe_bootstrap_telemetry(
             .and_original_config_yaml(configuration.raw_yaml.clone())
             .build()
             .with_config(plugin_config.clone(), None);
+        telemetry_init.state = Some(state.clone());
 
         match factory.create_from_config(telemetry_init).await {
             Ok(plugin) => {
@@ -138,7 +141,7 @@ pub(super) async fn maybe_bootstrap_telemetry(
                 {
                     telemetry.activate();
                 }
-                initial_telemetry_plugin = Some(plugin);
+                initial_telemetry_plugin = Some((plugin, state));
             }
             Err(e) => return Err(e),
         }

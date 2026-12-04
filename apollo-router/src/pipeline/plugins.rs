@@ -16,6 +16,7 @@ use crate::plugin::DynPlugin;
 use crate::plugin::PluginConfig;
 use crate::plugin::PluginFactory;
 use crate::plugin::PluginInit;
+use crate::plugin::PluginState;
 use crate::plugin::PluginStates;
 use crate::plugins::telemetry::reload::otel::apollo_opentelemetry_initialized;
 use crate::query_planner::SubgraphSchemas;
@@ -33,7 +34,7 @@ pub(crate) async fn create_plugins(
     configuration: &Configuration,
     schema: &Schema,
     subgraph_schemas: Arc<SubgraphSchemas>,
-    initial_telemetry_plugin: Option<Box<dyn DynPlugin>>,
+    initial_telemetry_plugin: Option<(Box<dyn DynPlugin>, PluginState)>,
     extra_plugins: Option<Vec<(String, Box<dyn DynPlugin>)>>,
     previous_config: Option<Arc<Configuration>>,
     previous_states: Option<&PluginStates>,
@@ -106,7 +107,10 @@ pub(crate) async fn create_plugins(
                 // router service, so telemetry records the rejection.
                 registrar.add_mandatory("telemetry").await;
             }
-            Some(plugin) => {
+            Some((plugin, state)) => {
+                let _ = registrar
+                    .plugin_states
+                    .insert("apollo.telemetry".to_string(), state);
                 let _ = registrar
                     .plugin_instances
                     .insert("apollo.telemetry".to_string(), plugin);

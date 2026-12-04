@@ -87,6 +87,7 @@ The rules follow from that:
 - A reload that fails drops its clones, so the running pipeline's state is untouched, and the next attempt clones it again. `new()` can therefore read, reset or rewrite its copy freely.
 - The running pipeline keeps serving while the new one activates, assembles and warms up. What it learns after its state was cloned doesn't reach the new pipeline.
 - A plugin the reload doesn't build has no state in the new pipeline, so it starts from `Default` when a later reload builds it again.
+- Every plugin the router builds gets a state its pipeline keeps, including the telemetry instance activated early on first boot. `PluginInit::state` panics when an init has no state, unless it came from `PluginInit::fake_builder` in a unit test.
 - The telemetry plugin's `activate` can install new meter providers after plugins are built, so a `State` holds no telemetry instruments; a plugin creates them when it builds its service stacks.
 
 `pipeline/tests/plugin_state.rs` covers these with a test plugin that counts its builds in its state and carries a value it learned while serving.

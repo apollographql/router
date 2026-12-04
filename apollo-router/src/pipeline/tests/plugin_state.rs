@@ -10,6 +10,7 @@ use crate::configuration::Configuration;
 use crate::pipeline::Pipeline;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginPrivate;
+use crate::plugins::test::PluginTestHarness;
 use crate::router_factory::PipelineFactory;
 use crate::router_factory::RouterServiceFactory;
 use crate::spec::Schema;
@@ -176,4 +177,15 @@ async fn a_plugin_not_built_on_a_reload_drops_its_state() {
 
     assert_eq!(builds(&without), None);
     assert_eq!(builds(&with_again), Some(1));
+}
+
+#[tokio::test]
+async fn the_test_harness_builds_a_stateful_plugin_with_a_fresh_state() {
+    let plugin = PluginTestHarness::<CountsBuilds>::builder()
+        .schema(include_str!("../../testdata/supergraph.graphql"))
+        .build()
+        .await
+        .expect("the harness builds the plugin");
+
+    assert_eq!(plugin.state.builds.load(Ordering::Relaxed), 1);
 }

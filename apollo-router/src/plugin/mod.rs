@@ -161,6 +161,9 @@ pub struct PluginInit<T> {
 
     /// This plugin's state; read it with [`state`](Self::state).
     pub(crate) state: Option<PluginState>,
+
+    /// Built with [`fake_builder`](Self::fake_builder), outside any pipeline.
+    fake: bool,
 }
 
 impl<T> PluginInit<T>
@@ -208,6 +211,7 @@ where
             full_config,
             raw_yaml: original_config_yaml,
             state: None,
+            fake: false,
         }
     }
 
@@ -245,6 +249,7 @@ where
             full_config,
             raw_yaml: original_config_yaml,
             state: None,
+            fake: false,
         }
     }
 
@@ -283,6 +288,7 @@ where
             full_config,
             raw_yaml: original_config_yaml,
             state: None,
+            fake: false,
         })
     }
 
@@ -319,6 +325,7 @@ where
             full_config,
             raw_yaml: original_config_yaml,
             state: None,
+            fake: true,
         }
     }
 }
@@ -348,6 +355,7 @@ impl<T> PluginInit<T> {
             full_config: self.full_config.clone(),
             raw_yaml: self.raw_yaml.clone(),
             state: None,
+            fake: self.fake,
         }
     }
 
@@ -355,7 +363,8 @@ impl<T> PluginInit<T> {
     /// pipeline holds; otherwise `S::default()`.
     ///
     /// # Panics
-    /// Panics when `S` isn't the plugin's own [`State`](PluginPrivate::State) type.
+    /// Panics when `S` isn't the plugin's own [`State`](PluginPrivate::State) type, or when
+    /// no state was set and this init wasn't built with [`fake_builder`](Self::fake_builder).
     // Only test plugins keep state so far.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn state<S: Default + Send + Sync + 'static>(&self) -> Arc<S> {
@@ -364,7 +373,11 @@ impl<T> PluginInit<T> {
                 .clone()
                 .downcast()
                 .expect("a plugin's state is always built as its own State type"),
-            None => Arc::default(),
+            // Nothing keeps the state of a plugin a unit test builds outside a pipeline.
+            None if self.fake => Arc::default(),
+            None => panic!(
+                "this plugin was built without a state: build it in a pipeline, or with `PluginInit::fake_builder` in a unit test"
+            ),
         }
     }
 
@@ -384,6 +397,7 @@ impl<T> PluginInit<T> {
             full_config: self.full_config,
             raw_yaml: self.raw_yaml,
             state: self.state,
+            fake: self.fake,
         })
     }
 }
@@ -1354,5 +1368,27 @@ mod tests {
             .create_instance_without_schema(&Value::Null)
             .await
             .expect("a null section is a valid `()` config");
+    }
+
+    #[test]
+    fn a_fake_init_without_a_state_reads_the_default() {
+        let init = PluginInit::fake_builder().config(()).build();
+
+        assert_eq!(*init.with_config((), None).state::<u32>(), 0);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "this plugin was built without a state: build it in a pipeline, or with `PluginInit::fake_builder` in a unit test"
+    )]
+    fn an_init_without_a_state_panics_outside_unit_tests() {
+        let init = PluginInit::builder()
+            .config(())
+            .supergraph_sdl(Arc::default())
+            .supergraph_schema_id(Arc::default())
+            .notify(Notify::for_tests())
+            .build();
+
+        init.state::<u32>();
     }
 }
