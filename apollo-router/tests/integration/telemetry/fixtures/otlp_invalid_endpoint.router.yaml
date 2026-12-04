@@ -5,6 +5,7 @@ telemetry:
         service_name: router
       otlp:
         enabled: true
+        protocol: http
         endpoint: ${env.TEST_CONFIG_COLLECTOR_ENDPOINT}
         batch_processor:
           scheduled_delay: 1s

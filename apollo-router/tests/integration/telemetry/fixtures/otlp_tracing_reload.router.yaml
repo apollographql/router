@@ -1,4 +1,7 @@
 telemetry:
+  apollo:
+    otlp_tracing_protocol: http
+    otlp_metrics_protocol: http
   exporters:
     tracing:
       response_trace_id:

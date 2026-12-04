@@ -5,9 +5,9 @@ use tower::BoxError;
 
 use crate::metrics::aggregation::MeterProviderType;
 use crate::plugins::telemetry::config::Conf;
-use crate::plugins::telemetry::metrics::BlockingSafeTokioRuntime;
 use crate::plugins::telemetry::metrics::NamedMetricExporter;
 use crate::plugins::telemetry::metrics::RetryMetricExporter;
+use crate::plugins::telemetry::metrics::TelemetryRuntime;
 use crate::plugins::telemetry::otlp::Protocol;
 use crate::plugins::telemetry::otlp::TelemetryDataKind;
 use crate::plugins::telemetry::otlp::no_retries;
@@ -37,7 +37,7 @@ impl MetricsConfigurator for super::super::otlp::Config {
         );
         builder.with_reader(
             MeterProviderType::Public,
-            PeriodicReader::builder(named_exporter, BlockingSafeTokioRuntime::new_for_metrics())
+            PeriodicReader::builder(named_exporter, TelemetryRuntime::new_for_metrics())
                 .with_interval(*config.batch_processor.scheduled_delay)
                 .build(),
         );
