@@ -434,7 +434,7 @@ impl TrafficShaping {
     pub(crate) fn subgraph_client_config(
         &self,
         service_name: &str,
-    ) -> crate::configuration::shared::Client {
+    ) -> crate::configuration::shared::HttpClientConfig {
         Self::merge_config(
             self.config.all.as_ref(),
             self.config.subgraphs.get(service_name),
@@ -446,7 +446,7 @@ impl TrafficShaping {
     pub(crate) fn connector_client_config(
         &self,
         source_name: &str,
-    ) -> crate::configuration::shared::Client {
+    ) -> crate::configuration::shared::HttpClientConfig {
         let source_config = self.config.connector.sources.get(source_name).cloned();
         Self::merge_config(self.config.connector.all.as_ref(), source_config.as_ref())
             .map(Into::into)
@@ -674,7 +674,7 @@ impl TrafficShaping {
     }
 }
 
-impl From<Shaping> for crate::configuration::shared::Client {
+impl From<Shaping> for crate::configuration::shared::HttpClientConfig {
     fn from(shaping: Shaping) -> Self {
         Self {
             http2: shaping.http2.unwrap_or_default(),
@@ -692,7 +692,7 @@ impl From<Shaping> for crate::configuration::shared::Client {
     }
 }
 
-impl From<ConnectorShaping> for crate::configuration::shared::Client {
+impl From<ConnectorShaping> for crate::configuration::shared::HttpClientConfig {
     fn from(shaping: ConnectorShaping) -> Self {
         Self {
             http2: shaping.experimental_http2.unwrap_or_default(),
@@ -1057,7 +1057,7 @@ mod test {
 
         assert_eq!(
             shaping_config.subgraph_client_config("products"),
-            crate::configuration::shared::Client {
+            crate::configuration::shared::HttpClientConfig {
                 http2: Http2Config::Enable,
                 dns_resolution_strategy: Some(DnsResolutionStrategy::Ipv6ThenIpv4),
                 pool_idle_timeout: default_pool_idle_timeout(),
@@ -1066,7 +1066,7 @@ mod test {
         );
         assert_eq!(
             shaping_config.subgraph_client_config("reviews"),
-            crate::configuration::shared::Client {
+            crate::configuration::shared::HttpClientConfig {
                 http2: Http2Config::Disable,
                 dns_resolution_strategy: Some(DnsResolutionStrategy::Ipv4Only),
                 pool_idle_timeout: default_pool_idle_timeout(),
@@ -1075,7 +1075,7 @@ mod test {
         );
         assert_eq!(
             shaping_config.subgraph_client_config("this_doesnt_exist"),
-            crate::configuration::shared::Client {
+            crate::configuration::shared::HttpClientConfig {
                 http2: Http2Config::Disable,
                 dns_resolution_strategy: Some(DnsResolutionStrategy::Ipv6Only),
                 pool_idle_timeout: default_pool_idle_timeout(),

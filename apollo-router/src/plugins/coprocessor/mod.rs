@@ -28,7 +28,7 @@ use tower::timeout::TimeoutLayer;
 use tower::util::MapFutureLayer;
 
 use crate::Context;
-use crate::configuration::shared::Client;
+use crate::configuration::shared::HttpClientConfig;
 use crate::error::Error;
 use crate::graphql;
 use crate::json_ext::Value;
@@ -505,7 +505,7 @@ struct Conf {
     /// The url you'd like to offload processing to (can be overridden per-stage). Supports HTTP/HTTPS (http://127.0.0.1:8081/urlpath) and Unix Domain Socket (unix:///path/to/socket) URLs
     #[config(required)]
     url: String,
-    client: Option<Client>,
+    client: Option<HttpClientConfig>,
     /// The timeout for external requests
     #[schemars(with = "String", default = "default_timeout")]
     #[config(default = default_timeout().into())]
