@@ -35,17 +35,33 @@ use crate::services::connector;
 /// The header rules for one subgraph or connector source, in the order they apply.
 pub(super) struct HeaderRules {
     operations: Vec<Operation>,
+    /// Whether a rule reads the request body, which must then be converted to JSON.
+    reads_body: bool,
+    propagates: bool,
 }
 
 impl HeaderRules {
     pub(super) fn new(operations: Vec<Operation>) -> Self {
-        Self { operations }
+        let reads_body = operations
+            .iter()
+            .any(|operation| matches!(operation, Operation::Insert(Insert::FromBody(_))));
+        let propagates = operations
+            .iter()
+            .any(|operation| matches!(operation, Operation::Propagate(_)));
+        Self {
+            operations,
+            reads_body,
+            propagates,
+        }
     }
 
     pub(super) fn modify_subgraph_request(&self, req: &mut SubgraphRequest) {
         let mut already_propagated: HashSet<String> = HashSet::new();
 
-        let body_to_value = serde_json_bytes::value::to_value(req.supergraph_request.body()).ok();
+        let body = self
+            .reads_body
+            .then(|| serde_json_bytes::value::to_value(req.supergraph_request.body()).ok())
+            .flatten();
         let supergraph_headers = req.supergraph_request.headers();
         let context = &req.context;
         let headers_mut = req.subgraph_request.headers_mut();
@@ -54,7 +70,7 @@ impl HeaderRules {
             operation.process_header_rules(
                 &mut already_propagated,
                 supergraph_headers,
-                &body_to_value,
+                &body,
                 context,
                 headers_mut,
                 None,
@@ -68,21 +84,27 @@ impl HeaderRules {
         let TransportRequest::Http(ref mut http_request) = req.transport_request else {
             return;
         };
-        let body_to_value = serde_json::from_str(http_request.inner.body()).ok();
+        let body = self
+            .reads_body
+            .then(|| serde_json::from_str(http_request.inner.body()).ok())
+            .flatten();
         let supergraph_headers = req.supergraph_request.headers();
         let context = &req.context;
-        // We need to know what headers were added prior to this processing to that we can properly override as needed
-        let existing_headers = http_request.inner.headers().clone();
+        // Propagation replaces headers the connector set itself, but not ones an earlier rule
+        // inserted, so it needs the headers as they were before any rule ran.
+        let existing_headers = self
+            .propagates
+            .then(|| http_request.inner.headers().clone());
         let headers_mut = http_request.inner.headers_mut();
 
         for operation in &self.operations {
             operation.process_header_rules(
                 &mut already_propagated,
                 supergraph_headers,
-                &body_to_value,
+                &body,
                 context,
                 headers_mut,
-                Some(&existing_headers),
+                existing_headers.as_ref(),
             );
         }
     }
