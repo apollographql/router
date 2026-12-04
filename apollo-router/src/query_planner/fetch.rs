@@ -8,6 +8,7 @@ use apollo_federation::query_plan::requires_selection;
 use apollo_federation::query_plan::serializable_document::SerializableDocument;
 use apollo_federation::schema::AccessControlDirectiveNames;
 use indexmap::IndexMap;
+use indexmap::IndexSet;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::sync::broadcast::Sender;
@@ -305,8 +306,10 @@ impl Variables {
                 if let Value::Object(arguments) = &arguments {
                     variables.extend(arguments.clone());
                 }
-                let (values, inverted_paths): (Vec<Value>, Vec<Vec<Path>>) =
-                    entities.into_iter().unzip();
+                let (values, inverted_paths): (Vec<Value>, Vec<Vec<Path>>) = entities
+                    .into_iter()
+                    .map(|(value, paths)| (value, paths.into_iter().collect()))
+                    .unzip();
                 variables.insert("representations", Value::Array(values));
                 let variables = Variables {
                     variables,
@@ -333,7 +336,7 @@ impl Variables {
 }
 
 /// Each entity's representation, with the paths of the entities it stands for.
-pub(crate) type Entities = IndexMap<Value, Vec<Path>>;
+pub(crate) type Entities = IndexMap<Value, IndexSet<Path>>;
 
 /// Entities by the values of the context arguments they read, as an object of argument names to
 /// values. Entities of a fetch that reads no context are in one group under an empty object.
@@ -375,7 +378,7 @@ pub(crate) fn collect_entities(
         // Overlapping paths reach the same entity more than once, and it keeps one copy of each
         // place so its data and errors land there once.
         if !paths.contains(path) {
-            paths.push(path.clone());
+            paths.insert(path.clone());
         }
     });
 }
@@ -1824,6 +1827,48 @@ mod tests {
                 ],
                 vec![Path(vec![key("t"), index(1)])],
             ],
+        );
+    }
+
+    /// An entity repeated through a list costs the same for each place it appears, so the time
+    /// to collect it grows with the list. A list 16 times longer stays well under the 256 times
+    /// a quadratic collection would take.
+    #[test]
+    fn collecting_a_repeated_entity_grows_with_the_list() {
+        let schema = test_schema();
+        let requires = make_requires();
+        let path = Path(vec![key("t"), flatten()]);
+        let collect = |n| {
+            let data = json!({ "t": vec![json!({ "__typename": "T", "id": "1" }); n] });
+            let mut timings: Vec<_> = (0..3)
+                .map(|_| {
+                    let mut groups = EntityGroups::default();
+                    let start = std::time::Instant::now();
+                    collect_entities(
+                        &mut groups,
+                        &requires,
+                        &None,
+                        &data,
+                        &path,
+                        &schema,
+                        &|_| None,
+                        None,
+                    );
+                    let elapsed = start.elapsed();
+                    let entities = groups.values().next().expect("one group");
+                    let paths = entities.values().next().expect("one entity");
+                    assert_eq!(paths.len(), n);
+                    elapsed
+                })
+                .collect();
+            timings.sort();
+            timings[1]
+        };
+        let short = collect(512);
+        let long = collect(8192);
+        assert!(
+            long < short * 64,
+            "512 entities: {short:?}, 8192 entities: {long:?}"
         );
     }
 }
