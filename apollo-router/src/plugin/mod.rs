@@ -365,8 +365,6 @@ impl<T> PluginInit<T> {
     /// # Panics
     /// Panics when `S` isn't the plugin's own [`State`](PluginPrivate::State) type, or when
     /// no state was set and this init wasn't built with [`fake_builder`](Self::fake_builder).
-    // Only test plugins keep state so far.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn state<S: Default + Send + Sync + 'static>(&self) -> Arc<S> {
         match &self.state {
             Some(state) => state

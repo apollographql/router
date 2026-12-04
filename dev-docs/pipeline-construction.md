@@ -84,6 +84,7 @@ Every reload builds new plugin instances, so a plugin that must keep something a
 The rules follow from that:
 
 - `clone()` must return an independent copy, so the running pipeline and the one being built never share state. A derived `Clone` on a state holding `Arc<Mutex<_>>` shares the handle; such a state implements `Clone` by copying what is inside.
+- The circuit breaker's `CircuitStore` is the one exception: its clone shares the circuit handles, because a circuit can't be copied. It changes circuits only in `activate()`, after which nothing can fail the build.
 - A reload that fails drops its clones, so the running pipeline's state is untouched, and the next attempt clones it again. `new()` can therefore read, reset or rewrite its copy freely.
 - The running pipeline keeps serving while the new one activates, assembles and warms up. What it learns after its state was cloned doesn't reach the new pipeline.
 - A plugin the reload doesn't build has no state in the new pipeline, so it starts from `Default` when a later reload builds it again.

@@ -26,6 +26,7 @@ use crate::plugin;
 use crate::plugin::DynPlugin;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginPrivate;
+use crate::plugin::PluginState;
 use crate::plugins::subscription::notification::Notify;
 use crate::query_planner::QueryPlannerService;
 use crate::services::execution;
@@ -92,6 +93,7 @@ impl<T: Into<Box<dyn DynPlugin + 'static>> + 'static> PluginTestHarness<T> {
     pub(crate) async fn new<'a, 'b>(
         config: Option<&'b str>,
         schema: Option<&'a str>,
+        state: Option<PluginState>,
     ) -> Result<Self, BoxError> {
         let factory = crate::plugin::plugins()
             .find(|factory| factory.type_id == TypeId::of::<T>())
@@ -135,7 +137,7 @@ impl<T: Into<Box<dyn DynPlugin + 'static>> + 'static> PluginTestHarness<T> {
                 .and_full_config(full_config)
                 .build()
         };
-        plugin_init.state = Some(factory.new_state(None));
+        plugin_init.state = Some(state.unwrap_or_else(|| factory.new_state(None)));
 
         let plugin = factory.create_instance(plugin_init).await?;
 
