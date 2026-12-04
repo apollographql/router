@@ -260,7 +260,7 @@ fn http_client(
         name,
         &Configuration::default(),
         &rustls::RootCertStore::empty(),
-        crate::configuration::shared::Client::default(),
+        crate::configuration::shared::HttpClientConfig::default(),
         &mut http::service::DnsResolverCache::default(),
     )
     .unwrap();
