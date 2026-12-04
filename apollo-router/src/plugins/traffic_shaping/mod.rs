@@ -12,22 +12,33 @@ mod timeout;
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::task::Context;
+use std::task::Poll;
 use std::time::Duration;
 
+use apollo_configuration::ErrorCollector;
 use apollo_federation::connectors::runtime::http_json_transport::TransportRequest;
+use apollo_qos::rate_limit::FixedWindowRateLimitConfig;
+use apollo_qos::rate_limit::RateLimitKey;
+use apollo_qos::rate_limit::RateLimitLayer as QosRateLimitLayer;
+use apollo_qos::rate_limit::is_rate_limited;
+use futures::future::BoxFuture;
 use http::HeaderValue;
 use http::StatusCode;
 use http::header::CONTENT_ENCODING;
 use parking_lot::Mutex;
+use tokio::sync::Semaphore;
 use tower::BoxError;
+use tower::Layer;
+use tower::Service;
 use tower::ServiceBuilder;
 use tower::ServiceExt;
-use tower::limit::ConcurrencyLimitLayer;
 use tower::limit::RateLimitLayer;
 use tower::load_shed::LoadShedLayer;
-use tower::load_shed::error::Overloaded;
 use tower::timeout::TimeoutLayer;
 use tower::timeout::error::Elapsed;
+use tower::util::Either;
 use tower::util::MapRequestLayer;
 use tower::util::option_layer;
 
@@ -42,7 +53,6 @@ use crate::configuration::shared::without_default;
 use crate::graphql;
 use crate::layers::DEFAULT_BUFFER_SIZE;
 use crate::layers::OptionLayer;
-use crate::layers::ServiceBuilderExt;
 use crate::layers::unconstrained_buffer::UnconstrainedBufferLayer;
 use crate::pipeline::HttpClientTarget;
 use crate::plugin::PluginInit;
@@ -266,7 +276,7 @@ impl Merge for ConnectorShaping {
     }
 }
 
-#[apollo_configuration::configuration]
+#[apollo_configuration::configuration(validate = validate_router_shaping)]
 #[derive(PartialEq)]
 struct RouterShaping {
     /// The global concurrency limit
@@ -277,6 +287,26 @@ struct RouterShaping {
     #[schemars(with = "String", default)]
     /// Enable timeout for incoming requests
     timeout: Option<apollo_configuration::types::Duration>,
+}
+
+fn validate_router_shaping(config: &RouterShaping, mut errors: ErrorCollector<'_>) {
+    if let Some(limit) = &config.global_rate_limit
+        && limit.interval.is_zero()
+    {
+        errors
+            .nest("global_rate_limit")
+            .nest("interval")
+            .report_simple("traffic_shaping.router.global_rate_limit.interval must be positive");
+    }
+    if config
+        .concurrency_limit
+        .is_some_and(|limit| limit > Semaphore::MAX_PERMITS)
+    {
+        errors.nest("concurrency_limit").report_simple(format!(
+            "traffic_shaping.router.concurrency_limit must be at most {}",
+            Semaphore::MAX_PERMITS
+        ));
+    }
 }
 
 #[apollo_configuration::configuration]
@@ -323,6 +353,7 @@ impl Merge for RateLimitConf {
 // Remove this once the configuration yml changes.
 pub(crate) struct TrafficShaping {
     config: Config,
+    router_rate_limit: Option<FixedWindowRateLimitConfig>,
     rate_limit_subgraphs: Mutex<HashMap<String, RateLimitLayer>>,
     rate_limit_sources: Mutex<HashMap<String, RateLimitLayer>>,
 }
@@ -332,93 +363,107 @@ impl PluginPrivate for TrafficShaping {
     type Config = Config;
 
     async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+        let config = apollo_configuration::validate(init.config)
+            .map_err(apollo_configuration::ConfigError::ValidationError)?;
+        let router_rate_limit = config
+            .router
+            .as_ref()
+            .and_then(|router| router.global_rate_limit.as_ref())
+            .map(|limit| FixedWindowRateLimitConfig::new(limit.capacity, *limit.interval))
+            .transpose()?;
         Ok(Self {
-            config: init.config,
+            config,
+            router_rate_limit,
             rate_limit_subgraphs: Mutex::new(HashMap::new()),
             rate_limit_sources: Mutex::new(HashMap::new()),
         })
     }
 
     fn router_service(&self, service: router::BoxCloneService) -> router::BoxCloneService {
-        // NB: consider each triplet (map_future_with_request_data, load_shed, layer) as a unit of
-        //  behavior.
-        // The outer buffer before the first load_shed() is required for correct cooperative-
-        // scheduling behaviour: without it, Tokio's budget can cause poll_ready to return
-        // Pending spuriously and the load_shed would emit false Overloaded errors.
-        ServiceBuilder::new()
-            .buffered()
-            .map_future_with_request_data(
-                |req: &router::Request| req.context.clone(),
-                move |ctx, future| async {
-                    let response: Result<RouterResponse, BoxError> = future.await;
-                    if matches!(response, Err(ref err) if err.is::<Elapsed>()) {
-                        Ok(RouterResponse::error_builder()
-                            .status_code(StatusCode::GATEWAY_TIMEOUT)
-                            .error(gateway_timeout_error())
-                            .context(ctx)
-                            .build()
-                            .expect("should build overloaded response"))
-                    } else {
-                        response
-                    }
-                },
+        let router = self.config.router.as_ref();
+        let timeout = router
+            .and_then(|config| config.timeout.as_deref().copied())
+            .unwrap_or(DEFAULT_TIMEOUT);
+        let permits = router
+            .and_then(|config| config.concurrency_limit)
+            .map(|limit| Arc::new(Semaphore::new(limit)));
+        let rate = self.router_rate_limit.map(|config| {
+            let key = RateLimitKey::from("router");
+            QosRateLimitLayer::with_fixed_window_key(
+                "router",
+                config,
+                move |_: &router::Request| key.clone(),
             )
-            .load_shed()
-            .layer(TimeoutLayer::new(
-                self.config
-                    .router
-                    .as_ref()
-                    .and_then(|r| r.timeout.as_deref().copied())
-                    .unwrap_or(DEFAULT_TIMEOUT),
-            ))
-            .map_future_with_request_data(
-                |req: &router::Request| req.context.clone(),
-                move |ctx, future| async {
-                    let response: Result<RouterResponse, BoxError> = future.await;
-                    if matches!(response, Err(ref err) if err.is::<Overloaded>()) {
-                        Ok(RouterResponse::error_builder()
-                            .status_code(StatusCode::SERVICE_UNAVAILABLE)
-                            .error(concurrency_limit_error())
-                            .context(ctx)
-                            .build()
-                            .expect("should build overloaded response"))
-                    } else {
-                        response
-                    }
-                },
+        });
+        let service = if permits.is_some() || rate.is_some() {
+            // Apply admission before waiting for the pipeline to become ready.
+            Either::Left(
+                ServiceBuilder::new()
+                    .option_layer(rate)
+                    .service_fn(move |request| {
+                        let response = service.clone().oneshot(request);
+                        async move { Ok::<_, BoxError>(response.await) }
+                    }),
             )
-            .load_shed()
-            .option_layer(self.config.router.as_ref().and_then(|router| {
-                router
-                    .concurrency_limit
-                    .as_ref()
-                    .map(|limit| ConcurrencyLimitLayer::new(*limit))
-            }))
-            .map_future_with_request_data(
-                |req: &router::Request| req.context.clone(),
-                move |ctx, future| async {
-                    let response: Result<RouterResponse, BoxError> = future.await;
-                    if matches!(response, Err(ref err) if err.is::<Overloaded>()) {
-                        Ok(RouterResponse::error_builder()
-                            .status_code(StatusCode::SERVICE_UNAVAILABLE)
-                            .error(rate_limit_error())
-                            .context(ctx)
-                            .build()
-                            .expect("should build overloaded response"))
-                    } else {
-                        response
+        } else {
+            Either::Right(service.map_result(Ok::<_, BoxError>))
+        };
+        RouterAdmission {
+            inner: TimeoutLayer::new(timeout).layer(service),
+            permits,
+        }
+        .boxed_clone()
+    }
+}
+
+#[derive(Clone)]
+struct RouterAdmission<S> {
+    inner: S,
+    permits: Option<Arc<Semaphore>>,
+}
+
+impl<S> Service<router::Request> for RouterAdmission<S>
+where
+    S: Service<router::Request, Response = router::ServiceResult, Error = BoxError>,
+    S::Future: Send + 'static,
+{
+    type Response = RouterResponse;
+    type Error = BoxError;
+    type Future = BoxFuture<'static, router::ServiceResult>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: router::Request) -> Self::Future {
+        let context = request.context.clone();
+        let admitted = self
+            .permits
+            .as_ref()
+            .map(|permits| permits.clone().try_acquire_owned())
+            .transpose()
+            .map(|permit| (permit, self.inner.call(request)));
+        Box::pin(async move {
+            let (status, error) = match admitted {
+                Err(_) => (StatusCode::SERVICE_UNAVAILABLE, concurrency_limit_error()),
+                // The wrapped result preserves errors returned by the pipeline itself.
+                Ok((_permit, future)) => match future.await {
+                    Ok(response) => return response,
+                    Err(err) if is_rate_limited(err.as_ref()) => {
+                        (StatusCode::SERVICE_UNAVAILABLE, rate_limit_error())
                     }
+                    Err(err) if err.is::<Elapsed>() => {
+                        (StatusCode::GATEWAY_TIMEOUT, gateway_timeout_error())
+                    }
+                    Err(err) => return Err(err),
                 },
-            )
-            .load_shed()
-            .option_layer(self.config.router.as_ref().and_then(|router| {
-                router
-                    .global_rate_limit
-                    .as_ref()
-                    .map(|limit| RateLimitLayer::new(limit.capacity.into(), *limit.interval))
-            }))
-            .service(service)
-            .boxed_clone()
+            };
+            RouterResponse::error_builder()
+                .status_code(status)
+                .error(error)
+                .context(context)
+                .build()
+        })
     }
 }
 
@@ -742,6 +787,8 @@ register_private_plugin!("apollo", "traffic_shaping", TrafficShaping, mandatory)
 #[cfg(test)]
 mod test {
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     use bytes::Bytes;
     use maplit::hashmap;
@@ -1229,6 +1276,361 @@ mod test {
             .unwrap();
         assert_eq!(StatusCode::OK, response.response.status());
         crate::plugin::test::await_mock_driver(driver).await;
+    }
+
+    async fn router_shaping_service(
+        config: Config,
+        inner: router::BoxCloneService,
+    ) -> Result<router::BoxCloneService, BoxError> {
+        let plugin = TrafficShaping::new(PluginInit::fake_builder().config(config).build()).await?;
+        Ok(DynPlugin::router_service(&plugin, inner))
+    }
+
+    async fn admit_mock_request(
+        service: &router::BoxCloneService,
+        handle: &mut tower_test::mock::Handle<RouterRequest, RouterResponse>,
+    ) -> Result<
+        (
+            BoxFuture<'static, router::ServiceResult>,
+            tower_test::mock::SendResponse<RouterResponse>,
+        ),
+        BoxError,
+    > {
+        let mut response = service
+            .clone()
+            .ready()
+            .await?
+            .call(RouterRequest::fake_builder().build()?);
+        assert!(futures::poll!(response.as_mut()).is_pending());
+        let (_, reply) = tokio::time::timeout(Duration::from_secs(2), handle.next_request())
+            .await?
+            .ok_or("mock did not receive request")?;
+        Ok((response, reply))
+    }
+
+    async fn assert_router_rejection(
+        response: RouterResponse,
+        status: StatusCode,
+        code: &str,
+    ) -> Result<(), BoxError> {
+        assert_eq!(response.response.status(), status);
+        let body: serde_json::Value =
+            serde_json::from_slice(&router::body::into_bytes(response.response).await?)?;
+        assert_eq!(body["errors"][0]["extensions"]["code"], code, "{body}");
+        Ok(())
+    }
+
+    #[derive(Clone)]
+    struct CooperativeReadiness {
+        inner: router::BoxCloneService,
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl Service<router::Request> for CooperativeReadiness {
+        type Response = RouterResponse;
+        type Error = BoxError;
+        type Future = BoxFuture<'static, router::ServiceResult>;
+
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            std::task::ready!(tokio::task::coop::poll_proceed(cx)).made_progress();
+            self.inner.poll_ready(cx)
+        }
+
+        fn call(&mut self, request: router::Request) -> Self::Future {
+            self.inner.call(request)
+        }
+    }
+
+    #[tokio::test]
+    async fn it_router_admission_respects_readiness() -> Result<(), BoxError> {
+        for yaml in [
+            "{}",
+            "router: {}",
+            "router: {timeout: 5s}",
+            "router: {concurrency_limit: 1}",
+            "router: {global_rate_limit: {capacity: 1, interval: 1min}}",
+            "router: {concurrency_limit: 1, global_rate_limit: {capacity: 1, interval: 1min}}",
+        ] {
+            let (mock, mut handle) = tower_test::mock::pair::<RouterRequest, RouterResponse>();
+            handle.allow(0);
+            let polls = Arc::new(AtomicUsize::new(0));
+            let service = router_shaping_service(
+                yaml_serde::from_str(yaml)?,
+                CooperativeReadiness {
+                    inner: mock.boxed_clone(),
+                    polls: polls.clone(),
+                }
+                .boxed_clone(),
+            )
+            .await?;
+            let request = RouterRequest::fake_builder().build()?;
+            let mut response = Box::pin(service.oneshot(request));
+            let first_polls = polls.clone();
+            let response = tokio::spawn(async move {
+                let mut first_poll = true;
+                std::future::poll_fn(|cx| {
+                    if std::mem::take(&mut first_poll) {
+                        while let Poll::Ready(budget) = tokio::task::coop::poll_proceed(cx) {
+                            budget.made_progress();
+                        }
+                        let result = response.as_mut().poll(cx);
+                        assert!(result.is_pending(), "{yaml}");
+                        assert_eq!(first_polls.load(Ordering::Relaxed), 1, "{yaml}");
+                        result
+                    } else {
+                        response.as_mut().poll(cx)
+                    }
+                })
+                .await
+            });
+            // Wait for both the budget yield and the mock's own readiness wait.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while polls.load(Ordering::Relaxed) < 2 && !response.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            assert!(!response.is_finished(), "{yaml}");
+            handle.allow(1);
+            let (_, reply) = tokio::time::timeout(Duration::from_secs(2), handle.next_request())
+                .await?
+                .ok_or("mock did not receive the admitted request")?;
+            reply.send_response(
+                RouterResponse::fake_builder()
+                    .data(json!({ "ok": true }))
+                    .build()?,
+            );
+            let response = response.await??;
+            assert_eq!(response.response.status(), StatusCode::OK, "{yaml}");
+            let body: serde_json::Value =
+                serde_json::from_slice(&router::body::into_bytes(response.response).await?)?;
+            assert_eq!(body["data"]["ok"], true, "{yaml}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn it_router_admission_releases_permit() -> Result<(), BoxError> {
+        let (mock, mut handle) = tower_test::mock::pair::<RouterRequest, RouterResponse>();
+        let config = yaml_serde::from_str(
+            "router: {concurrency_limit: 2, timeout: 1s, global_rate_limit: {capacity: 5, interval: 1min}}",
+        )?;
+        let service = router_shaping_service(config, mock.boxed_clone()).await?;
+        let (mut first, first_reply) = admit_mock_request(&service, &mut handle).await?;
+        let (_second, _second_reply) = admit_mock_request(&service, &mut handle).await?;
+        assert_router_rejection(
+            service
+                .clone()
+                .oneshot(RouterRequest::fake_builder().build()?)
+                .await?,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "REQUEST_CONCURRENCY_LIMITED",
+        )
+        .await?;
+
+        let mut streaming = RouterResponse::fake_builder().build()?;
+        *streaming.response.body_mut() =
+            router::body::from_result_stream(futures::stream::pending::<Result<Bytes, BoxError>>());
+        first_reply.send_response(streaming);
+        let streaming = first.as_mut().await?;
+        assert_eq!(streaming.response.status(), StatusCode::OK);
+
+        let (cancelled, cancelled_reply) = admit_mock_request(&service, &mut handle).await?;
+        drop(cancelled);
+        drop(cancelled_reply);
+
+        let (mut timed_out, _timed_out_reply) = admit_mock_request(&service, &mut handle).await?;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_router_rejection(
+            timed_out.as_mut().await?,
+            StatusCode::GATEWAY_TIMEOUT,
+            "GATEWAY_TIMEOUT",
+        )
+        .await?;
+        // The second call still holds its slot, so this must use the timed-out slot.
+        let (next, reply) = admit_mock_request(&service, &mut handle).await?;
+        reply.send_response(RouterResponse::fake_builder().build()?);
+        assert_eq!(next.await?.response.status(), StatusCode::OK);
+
+        // All five admissions still count, including the cancelled and timed-out calls.
+        assert_router_rejection(
+            service
+                .clone()
+                .oneshot(RouterRequest::fake_builder().build()?)
+                .await?,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "REQUEST_RATE_LIMITED",
+        )
+        .await?;
+        drop(streaming);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn it_router_admission_checks_concurrency_before_rate() -> Result<(), BoxError> {
+        let (mock, mut handle) = tower_test::mock::pair::<RouterRequest, RouterResponse>();
+        let config = yaml_serde::from_str(
+            "router: {concurrency_limit: 1, global_rate_limit: {capacity: 1, interval: 1min}}",
+        )?;
+        let service = router_shaping_service(config, mock.boxed_clone()).await?;
+        let (first, reply) = admit_mock_request(&service, &mut handle).await?;
+        let context = crate::Context::new();
+        context.insert("admission-test", true)?;
+        let request = RouterRequest::fake_builder()
+            .context(context.clone())
+            .build()?;
+        let rejected = service.clone().oneshot(request).await?;
+        assert_eq!(
+            rejected.context.get::<_, bool>("admission-test")?,
+            Some(true)
+        );
+        assert_router_rejection(
+            rejected,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "REQUEST_CONCURRENCY_LIMITED",
+        )
+        .await?;
+        reply.send_response(RouterResponse::fake_builder().build()?);
+        assert_eq!(first.await?.response.status(), StatusCode::OK);
+        handle.allow(0);
+        for _ in 0..2 {
+            let request = RouterRequest::fake_builder()
+                .context(context.clone())
+                .build()?;
+            let rejected = service.clone().oneshot(request).await?;
+            assert_eq!(
+                rejected.context.get::<_, bool>("admission-test")?,
+                Some(true)
+            );
+            assert_router_rejection(
+                rejected,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "REQUEST_RATE_LIMITED",
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn it_router_admission_preserves_pipeline_results() -> Result<(), BoxError> {
+        let (mock, mut handle) = tower_test::mock::pair::<RouterRequest, RouterResponse>();
+        let config = yaml_serde::from_str(
+            "router: {concurrency_limit: 1, global_rate_limit: {capacity: 2, interval: 1min}}",
+        )?;
+        let service = router_shaping_service(config, mock.boxed_clone()).await?;
+        let (failure, reply) = admit_mock_request(&service, &mut handle).await?;
+        reply.send_error(Elapsed::new());
+        let error = failure.await.expect_err("pipeline error must propagate");
+        assert!(error.is::<Elapsed>());
+
+        let (response, reply) = admit_mock_request(&service, &mut handle).await?;
+        reply.send_response(
+            RouterResponse::fake_builder()
+                .status_code(StatusCode::TOO_MANY_REQUESTS)
+                .build()?,
+        );
+        assert_eq!(
+            response.await?.response.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_router_rejection(
+            service
+                .oneshot(RouterRequest::fake_builder().build()?)
+                .await?,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "REQUEST_RATE_LIMITED",
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn parse_shaping_config(yaml: &str) -> Result<Config, BoxError> {
+        let config: Configuration = yaml.parse()?;
+        config
+            .apollo_plugins
+            .get(APOLLO_TRAFFIC_SHAPING)
+            .ok_or("missing shaping config")?
+            .config
+            .typed()
+    }
+
+    #[tokio::test]
+    async fn it_router_rate_config_boundaries() -> Result<(), BoxError> {
+        let inner =
+            tower::service_fn(|_: RouterRequest| async { RouterResponse::fake_builder().build() })
+                .boxed_clone();
+        for (capacity, interval, duration) in [
+            (10, "5s", Duration::from_secs(5)),
+            (4_294_967_297, "1ns", Duration::from_nanos(1)),
+            (u64::MAX, "1s", Duration::from_secs(1)),
+            (1, "18446744074s", Duration::from_secs(18_446_744_074)),
+        ] {
+            let yaml = format!(
+                "traffic_shaping:\n  router:\n    global_rate_limit: {{capacity: {capacity}, interval: {interval}}}"
+            );
+            let config = parse_shaping_config(&yaml)?;
+            let rate = config
+                .router
+                .as_ref()
+                .and_then(|router| router.global_rate_limit.as_ref())
+                .ok_or("missing rate config")?;
+            assert_eq!(rate.capacity.get(), capacity);
+            assert_eq!(*rate.interval, duration);
+            let service = router_shaping_service(config, inner.clone()).await?;
+            assert_eq!(
+                service
+                    .oneshot(RouterRequest::fake_builder().build()?)
+                    .await?
+                    .response
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        let error = "traffic_shaping: {router: {global_rate_limit: {capacity: 1, interval: 0s}}}"
+            .parse::<Configuration>()
+            .expect_err("zero interval should fail validation");
+        assert!(matches!(
+            error,
+            crate::configuration::ConfigurationError::ApolloConfiguration(message)
+                if message.contains("traffic_shaping.router.global_rate_limit.interval")
+        ));
+        for rate in [
+            "{capacity: 0, interval: 1s}",
+            "{capacity: 18446744073709551616, interval: 1s}",
+            "{interval: 1s}",
+            "{capacity: 1}",
+            "{capacity: 1, interval: invalid}",
+        ] {
+            let yaml = format!("traffic_shaping: {{router: {{global_rate_limit: {rate}}}}}");
+            assert!(yaml.parse::<Configuration>().is_err(), "{yaml}");
+        }
+        let max = Semaphore::MAX_PERMITS;
+        for (limit, status) in [(0, StatusCode::SERVICE_UNAVAILABLE), (max, StatusCode::OK)] {
+            let yaml = format!("traffic_shaping: {{router: {{concurrency_limit: {limit}}}}}");
+            let service =
+                router_shaping_service(parse_shaping_config(&yaml)?, inner.clone()).await?;
+            let response = service
+                .oneshot(RouterRequest::fake_builder().build()?)
+                .await?;
+            if limit == 0 {
+                assert_router_rejection(response, status, "REQUEST_CONCURRENCY_LIMITED").await?;
+            } else {
+                assert_eq!(response.response.status(), status);
+            }
+        }
+        let excess = max + 1;
+        let yaml = format!("traffic_shaping: {{router: {{concurrency_limit: {excess}}}}}");
+        let error = yaml
+            .parse::<Configuration>()
+            .expect_err("limit above semaphore capacity");
+        assert!(matches!(
+            error,
+            crate::configuration::ConfigurationError::ApolloConfiguration(message)
+                if message.contains("traffic_shaping.router.concurrency_limit")
+        ));
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread")]
