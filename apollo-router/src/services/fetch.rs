@@ -1,5 +1,6 @@
 //! Fetch request and response types.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde_json_bytes::Value;
@@ -13,6 +14,7 @@ use crate::error::FetchError;
 use crate::graphql::Request as GraphQLRequest;
 use crate::json_ext::Path;
 use crate::plugins::subscription::SubscriptionConfig;
+use crate::query_planner::batch_operation::BatchMember;
 use crate::query_planner::fetch::FetchNode;
 use crate::query_planner::fetch::Variables;
 use crate::query_planner::subscription::SubscriptionHandle;
@@ -32,42 +34,30 @@ pub(crate) enum Request {
 
 pub(crate) type Response = (Value, Vec<Error>);
 
-#[non_exhaustive]
+/// One subgraph request for the fetches in `fetches`, all to the same subgraph. More than one
+/// go out in the operation their batch members share.
 pub(crate) struct FetchRequest {
     pub(crate) context: Context,
-    pub(crate) fetch_node: FetchNode,
     pub(crate) supergraph_request: Arc<http::Request<GraphQLRequest>>,
-    pub(crate) variables: Variables,
-    pub(crate) current_dir: Path,
+    pub(crate) fetches: Vec<FetchWithVariables>,
     /// Whether this fetch is part of the deferred portion of an `@defer` query
     /// plan. Propagated to `subgraph::Request` so telemetry selectors can split
     /// primary vs deferred fetches.
     pub(crate) is_deferred: bool,
 }
 
-#[buildstructor::buildstructor]
-impl FetchRequest {
-    /// This is the constructor (or builder) to use when constructing a fetch Request.
-    ///
-    /// Required parameters are required in non-testing code to create a Request.
-    #[builder(visibility = "pub")]
-    fn new(
-        context: Context,
-        fetch_node: FetchNode,
-        supergraph_request: Arc<http::Request<GraphQLRequest>>,
-        variables: Variables,
-        current_dir: Path,
-        is_deferred: bool,
-    ) -> Self {
-        Self {
-            context,
-            fetch_node,
-            supergraph_request,
-            variables,
-            current_dir,
-            is_deferred,
-        }
-    }
+/// A fetch a request sends, with its variables under its own names.
+pub(crate) struct FetchWithVariables {
+    pub(crate) fetch_node: FetchNode,
+    pub(crate) variables: Variables,
+    /// The paths the fetch merges at that have something to fetch. An entity fetch reports
+    /// errors that name no entity at each of them.
+    pub(crate) paths: Vec<Path>,
+    /// The representations each of `paths` reached, as positions in `variables`. Paths with type
+    /// conditions over the same list can't tell their entities apart by path alone.
+    pub(crate) entity_ranges: Vec<Range<usize>>,
+    /// The fetch's part of the operation it shares with the other fetches of its request.
+    pub(crate) batch_member: Option<Arc<BatchMember>>,
 }
 
 // XXX(@goto-bus-stop): The information represented by this request should be internal to the

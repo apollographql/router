@@ -1546,6 +1546,7 @@ mod test {
             id: SubgraphRequestId(String::new()),
             is_deferred_fetch: false,
             is_aliased_entities_fetch: false,
+            fetch_batch: None,
         };
 
         let call = tokio::spawn(service.ready().await?.call(req));
@@ -1951,6 +1952,7 @@ mod test {
             id: SubgraphRequestId(String::new()),
             is_deferred_fetch: false,
             is_aliased_entities_fetch: false,
+            fetch_batch: None,
         };
         HeadersService::<tower_test::mock::Mock<SubgraphRequest, SubgraphResponse>>::modify_subgraph_request(&service.operations, &mut request);
         let headers = request
@@ -2024,6 +2026,7 @@ mod test {
             id: SubgraphRequestId(String::new()),
             is_deferred_fetch: false,
             is_aliased_entities_fetch: false,
+            fetch_batch: None,
         };
         HeadersService::<tower_test::mock::Mock<SubgraphRequest, SubgraphResponse>>::modify_subgraph_request(&service.operations, &mut request);
         let headers = request
@@ -2107,6 +2110,7 @@ mod test {
             id: SubgraphRequestId(String::new()),
             is_deferred_fetch: false,
             is_aliased_entities_fetch: false,
+            fetch_batch: None,
         }
     }
 

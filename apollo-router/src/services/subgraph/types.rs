@@ -36,6 +36,8 @@ use crate::plugins::authentication::subgraph::SigningParamsConfig;
 use crate::plugins::authorization::CacheKeyMetadata;
 use crate::plugins::batching::BatchQuery;
 use crate::plugins::response_cache::cache_control::CacheControl;
+use crate::query_planner::batch_operation::BatchMember;
+use crate::query_planner::batch_operation::join;
 use crate::query_planner::fetch::OperationKind;
 use crate::spec::QueryHash;
 
@@ -50,6 +52,11 @@ impl Display for SubgraphRequestId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)
     }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct FetchBatch {
+    pub(crate) sent: Vec<Arc<BatchMember>>,
 }
 
 assert_impl_all!(Request: Send);
@@ -91,6 +98,8 @@ pub struct Request {
     /// rely on the plain `_entities` / `representations` request and response shape (such as
     /// response caching) must skip such requests.
     pub(crate) is_aliased_entities_fetch: bool,
+    /// The fetches of the query plan the request sends together, as one shared operation.
+    pub(crate) fetch_batch: Option<Arc<FetchBatch>>,
 }
 
 #[buildstructor::buildstructor]
@@ -124,6 +133,7 @@ impl Request {
             id: SubgraphRequestId::new(),
             is_deferred_fetch: false,
             is_aliased_entities_fetch: false,
+            fetch_batch: None,
         }
     }
 
@@ -228,6 +238,7 @@ impl Clone for Request {
             id: self.id.clone(),
             is_deferred_fetch: self.is_deferred_fetch,
             is_aliased_entities_fetch: self.is_aliased_entities_fetch,
+            fetch_batch: self.fetch_batch.clone(),
         }
     }
 }
@@ -453,6 +464,45 @@ impl Response {
 }
 
 impl Request {
+    /// Makes this the request for `sent`, given `variables` under their names in the operation
+    /// the fetches share. They go out in the operation their batch members make, and the request
+    /// carries their batch. Fails when `sent` is empty, as there is no operation to send.
+    pub(crate) fn send_fetches(
+        &mut self,
+        sent: Vec<Arc<BatchMember>>,
+        variables: Object,
+    ) -> Result<(), &'static str> {
+        let (Some(first), Some(document)) =
+            (sent.first(), join(sent.iter().map(|member| &**member)))
+        else {
+            return Err("a batch has no member to send");
+        };
+        let first = first.fetch.clone();
+        let body = self.subgraph_request.body_mut();
+        debug_assert!(
+            document.operations.iter().all(|operation| {
+                variables.keys().all(|name| {
+                    operation
+                        .variables
+                        .iter()
+                        .any(|definition| definition.name == name.as_str())
+                })
+            }),
+            "a variable sent with a batch is defined by its operation"
+        );
+        body.query = Some(document.serialize().no_indent().to_string());
+        body.operation_name = first.operation_name.as_deref().map(str::to_string);
+        body.variables = variables;
+        self.executable_document = Some(Arc::new(document));
+        // Client batching identifies a fetch by its hash, and a batch by its first member.
+        self.query_hash = first.schema_aware_hash.clone();
+        self.authorization = Arc::new(CacheKeyMetadata::combined(
+            sent.iter().map(|member| &*member.fetch.authorization),
+        ));
+        self.fetch_batch = Some(Arc::new(FetchBatch { sent }));
+        Ok(())
+    }
+
     pub(crate) fn to_sha256(
         &self,
         ignored_headers: &HashSet<String>,
@@ -975,5 +1025,12 @@ mod tests {
             req_b.to_sha256(&ignored_headers, false),
             "two requests with the same headers in different insertion orders must hash identically"
         );
+    }
+
+    #[test]
+    fn sending_no_fetches_fails() {
+        let mut request = Request::fake_builder().build();
+        assert!(request.send_fetches(Vec::new(), Object::new()).is_err());
+        assert!(request.fetch_batch.is_none());
     }
 }
