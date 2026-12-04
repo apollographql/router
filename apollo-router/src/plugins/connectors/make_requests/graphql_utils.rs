@@ -64,9 +64,13 @@ pub(super) fn argument_value_to_json(
             )
             .ok_or_else(|| BoxError::from("Failed to parse float"))?,
         )),
-        Value::Int(i) => Ok(JSONValue::Number(Number::from(
-            i.try_to_i32().map_err(|_| "Failed to parse int")?,
-        ))),
+        // Validation already holds `Int` to 32 bits, but `ID` and custom scalars accept
+        // integers of any size.
+        Value::Int(i) => Ok(JSONValue::Number(
+            i.as_str()
+                .parse::<Number>()
+                .map_err(|_| "Failed to parse int")?,
+        )),
         Value::Boolean(b) => Ok(JSONValue::Bool(*b)),
         Value::List(l) => Ok(JSONValue::Array(
             l.iter()

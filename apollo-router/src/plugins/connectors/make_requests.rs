@@ -823,6 +823,82 @@ mod tests {
     }
 
     #[test]
+    fn test_root_fields_integer_literals_above_int32() {
+        let schema = Arc::new(
+            Schema::parse_and_validate(
+                r#"
+                scalar Long
+                input Filter { id: ID }
+                type Query {
+                  c(id: ID, ids: [ID], filter: Filter, long: Long, default: ID = 3000217078): String
+                }
+                "#,
+                "./",
+            )
+            .unwrap(),
+        );
+
+        let operation = ExecutableDocument::parse_and_validate(
+            &schema,
+            r#"
+            {
+                c(id: 3000217077, ids: [3000217077], filter: { id: 3000217077 }, long: 3000217077)
+            }
+            "#
+            .to_string(),
+            "./",
+        )
+        .unwrap();
+
+        let connector = Connector {
+            spec: ConnectSpec::V0_1,
+            schema_subtypes_map: Connector::subtypes_map_from_schema(&schema),
+            id: ConnectId::new(
+                "subgraph_name".into(),
+                None,
+                name!(Query),
+                name!(c),
+                None,
+                0,
+            ),
+            transport: Some(HttpJsonTransport {
+                source_template: "http://localhost/api".parse().ok(),
+                connect_template: "/path".parse().unwrap(),
+                ..Default::default()
+            }),
+            selection: JSONSelection::parse("$").unwrap(),
+            entity_resolver: None,
+            config: Default::default(),
+            max_requests: None,
+            batch_settings: None,
+            request_headers: Default::default(),
+            response_headers: Default::default(),
+            request_variable_keys: Default::default(),
+            response_variable_keys: Default::default(),
+            error_settings: Default::default(),
+            output_type: None,
+            label: "test label".into(),
+        };
+
+        // Only `Int` is limited to 32 bits, which validation already enforces.
+        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &operation, &create_test_variables(serde_json_bytes::json!({}))), @r#"
+        Ok(
+            [
+                RootField {
+                    name: "c",
+                    selection: "$",
+                    inputs: RequestInputs {
+                        args: {"id":3000217077,"ids":[3000217077],"filter":{"id":3000217077},"long":3000217077,"default":3000217078},
+                        this: {},
+                        batch: []
+                    },
+                },
+            ],
+        )
+        "#);
+    }
+
+    #[test]
     fn entities_from_request_entity() {
         let partial_sdl = r#"
         type Query {
