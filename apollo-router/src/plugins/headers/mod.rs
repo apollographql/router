@@ -54,8 +54,7 @@ impl PluginPrivate for Headers {
             .iter()
             .map(|(subgraph_name, sg_config)| {
                 let own = sg_config.request.iter().flat_map(|r| &r.operations);
-                let rules = HeaderRules::new(operations.iter().chain(own).cloned().collect());
-                (subgraph_name.clone(), Arc::new(rules))
+                (subgraph_name.clone(), global_then_own(&operations, own))
             })
             .collect();
 
@@ -76,14 +75,10 @@ impl PluginPrivate for Headers {
             .iter()
             .map(|(source_name, connector_config)| {
                 let own = connector_config.request.iter().flat_map(|r| &r.operations);
-                let rules = HeaderRules::new(
-                    all_connector_operations
-                        .iter()
-                        .chain(own)
-                        .cloned()
-                        .collect(),
-                );
-                (source_name.clone(), Arc::new(rules))
+                (
+                    source_name.clone(),
+                    global_then_own(&all_connector_operations, own),
+                )
             })
             .collect();
 
@@ -185,6 +180,15 @@ impl Headers {
     pub(crate) fn router_masking_layer(&self) -> MaskingContextLayer {
         MaskingContextLayer::new(self.masking_rules_map.clone())
     }
+}
+
+fn global_then_own<'a>(
+    global: &'a [Operation],
+    own: impl IntoIterator<Item = &'a Operation>,
+) -> Arc<HeaderRules> {
+    Arc::new(HeaderRules::new(
+        global.iter().chain(own).cloned().collect(),
+    ))
 }
 
 fn headers_layer(rules: &Arc<HeaderRules>) -> OptionLayer<HeadersLayer> {

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::task::Context;
@@ -60,31 +61,20 @@ impl HeaderRules {
     }
 
     pub(super) fn modify_subgraph_request(&self, req: &mut SubgraphRequest) {
-        let mut already_propagated: HashSet<HeaderName> = HashSet::new();
-
         let body = self
             .reads_body
             .then(|| serde_json_bytes::value::to_value(req.supergraph_request.body()).ok())
             .flatten();
-        let supergraph_headers = req.supergraph_request.headers();
-        let context = &req.context;
-        let headers_mut = req.subgraph_request.headers_mut();
-
-        for operation in &self.operations {
-            operation.process_header_rules(
-                &mut already_propagated,
-                supergraph_headers,
-                &body,
-                context,
-                headers_mut,
-                None,
-            );
-        }
+        let inputs = RuleInputs {
+            client_headers: req.supergraph_request.headers(),
+            body: body.as_ref(),
+            context: &req.context,
+            original_headers: None,
+        };
+        self.apply(&inputs, req.subgraph_request.headers_mut());
     }
 
     pub(super) fn modify_connector_request(&self, req: &mut connector::request_service::Request) {
-        let mut already_propagated: HashSet<HeaderName> = HashSet::new();
-
         let TransportRequest::Http(ref mut http_request) = req.transport_request else {
             return;
         };
@@ -92,26 +82,40 @@ impl HeaderRules {
             .reads_body
             .then(|| serde_json::from_str(http_request.inner.body()).ok())
             .flatten();
-        let supergraph_headers = req.supergraph_request.headers();
-        let context = &req.context;
         // Propagation replaces headers the connector set itself, but not ones an earlier rule
         // inserted, so it needs the headers as they were before any rule ran.
-        let existing_headers = self
+        let original_headers = self
             .propagates
             .then(|| http_request.inner.headers().clone());
-        let headers_mut = http_request.inner.headers_mut();
+        let inputs = RuleInputs {
+            client_headers: req.supergraph_request.headers(),
+            body: body.as_ref(),
+            context: &req.context,
+            original_headers: original_headers.as_ref(),
+        };
+        self.apply(&inputs, http_request.inner.headers_mut());
+    }
 
+    fn apply(&self, inputs: &RuleInputs<'_>, headers: &mut HeaderMap) {
+        let mut already_propagated = HashSet::new();
         for operation in &self.operations {
-            operation.process_header_rules(
-                &mut already_propagated,
-                supergraph_headers,
-                &body,
-                context,
-                headers_mut,
-                existing_headers.as_ref(),
-            );
+            match operation {
+                Operation::Insert(insert) => insert.apply(inputs, headers),
+                Operation::Remove(remove) => remove.apply(headers),
+                Operation::Propagate(propagate) => {
+                    propagate.apply(inputs, &mut already_propagated, headers)
+                }
+            }
         }
     }
+}
+
+struct RuleInputs<'a> {
+    client_headers: &'a HeaderMap,
+    body: Option<&'a Value>,
+    context: &'a crate::Context,
+    /// The request's headers before any rule ran; present only when a rule propagates.
+    original_headers: Option<&'a HeaderMap>,
 }
 
 pub(crate) struct HeadersLayer {
@@ -199,51 +203,22 @@ where
     }
 }
 
-impl Operation {
-    fn process_header_rules(
-        &self,
-        already_propagated: &mut HashSet<HeaderName>,
-        supergraph_headers: &HeaderMap,
-        body_to_value: &Option<Value>,
-        context: &crate::Context,
-        headers_mut: &mut HeaderMap,
-        existing_headers: Option<&HeaderMap>,
-    ) {
-        match self {
-            Operation::Insert(insert) => {
-                insert.process_header_rules(body_to_value, context, headers_mut)
-            }
-            Operation::Remove(remove) => remove.process_header_rules(headers_mut),
-            Operation::Propagate(propagate) => propagate.process_header_rules(
-                already_propagated,
-                supergraph_headers,
-                headers_mut,
-                existing_headers,
-            ),
-        }
-    }
-}
-
 impl Insert {
-    fn process_header_rules(
-        &self,
-        body_to_value: &Option<Value>,
-        context: &crate::Context,
-        headers_mut: &mut HeaderMap,
-    ) {
+    fn apply(&self, inputs: &RuleInputs<'_>, headers: &mut HeaderMap) {
         match self {
             Insert::Static(insert_static) => {
-                headers_mut.insert(&insert_static.name, insert_static.value.unredact().clone());
+                headers.insert(&insert_static.name, insert_static.value.unredact().clone());
             }
             Insert::FromContext(insert_from_context) => {
-                if let Some(val) = context
+                if let Some(val) = inputs
+                    .context
                     .get::<_, String>(&insert_from_context.from_context)
                     .ok()
                     .flatten()
                 {
                     match HeaderValue::from_str(&val) {
                         Ok(header_value) => {
-                            headers_mut.insert(&insert_from_context.name, header_value);
+                            headers.insert(&insert_from_context.name, header_value);
                         }
                         Err(err) => {
                             tracing::error!(
@@ -256,31 +231,28 @@ impl Insert {
                 }
             }
             Insert::FromBody(from_body) => {
-                if let Some(body_to_value) = &body_to_value {
-                    let output = from_body.path.find(body_to_value);
-                    if let serde_json_bytes::Value::Null = output {
-                        if let Some(default_val) = &from_body.default {
-                            headers_mut.insert(&from_body.name, default_val.unredact().clone());
-                        }
-                    } else {
-                        let header_value = if let serde_json_bytes::Value::String(val_str) = output
-                        {
-                            val_str.as_str().to_string()
-                        } else {
-                            output.to_string()
-                        };
-                        match HeaderValue::from_str(&header_value) {
-                            Ok(header_value) => {
-                                headers_mut.insert(&from_body.name, header_value);
-                            }
-                            Err(err) => {
-                                let header_name = &from_body.name;
-                                tracing::error!(%header_name, ?err, "cannot convert from the body into a header value for header name");
-                            }
-                        }
+                let found = inputs
+                    .body
+                    .map(|body| from_body.path.find(body))
+                    .filter(|value| !value.is_null());
+                let Some(found) = found else {
+                    if let Some(default) = &from_body.default {
+                        headers.insert(&from_body.name, default.unredact().clone());
                     }
-                } else if let Some(default_val) = &from_body.default {
-                    headers_mut.insert(&from_body.name, default_val.unredact().clone());
+                    return;
+                };
+                let text = match &found {
+                    Value::String(text) => Cow::Borrowed(text.as_str()),
+                    other => Cow::Owned(other.to_string()),
+                };
+                match HeaderValue::from_str(&text) {
+                    Ok(header_value) => {
+                        headers.insert(&from_body.name, header_value);
+                    }
+                    Err(err) => {
+                        let header_name = &from_body.name;
+                        tracing::error!(%header_name, ?err, "cannot convert from the body into a header value for header name");
+                    }
                 }
             }
         }
@@ -288,13 +260,13 @@ impl Insert {
 }
 
 impl Remove {
-    fn process_header_rules(&self, headers_mut: &mut HeaderMap) {
+    fn apply(&self, headers: &mut HeaderMap) {
         match self {
             Remove::Named(name) => {
-                headers_mut.remove(name);
+                headers.remove(name);
             }
             Remove::Matching(matching) => {
-                let new_headers = headers_mut
+                *headers = headers
                     .drain()
                     .filter_map(|(name, value)| {
                         name.and_then(|name| {
@@ -303,83 +275,71 @@ impl Remove {
                         })
                     })
                     .collect();
-
-                let _ = std::mem::replace(headers_mut, new_headers);
             }
         }
     }
 }
 
 impl Propagate {
-    fn process_header_rules(
+    fn apply(
         &self,
+        inputs: &RuleInputs<'_>,
         already_propagated: &mut HashSet<HeaderName>,
-        supergraph_headers: &HeaderMap,
-        headers_mut: &mut HeaderMap,
-        existing_headers: Option<&HeaderMap>,
+        headers: &mut HeaderMap,
     ) {
-        let existed = |name: &HeaderName| existing_headers.is_some_and(|h| h.contains_key(name));
         match self {
             Propagate::Named {
                 named,
                 rename,
                 default,
             } => {
-                let target_header = rename.as_ref().unwrap_or(named);
-                if !already_propagated.contains(target_header) {
-                    // If the header was already added previously by some other
-                    // method (e.g Connectors), remove it first before propagating
-                    // the value from the client request. This allows us to use
-                    // `.append` instead of `.insert` to handle multiple headers.
-                    //
-                    // Note: Rhai and Coprocessor plugins run after this plugin,
-                    // so this will not remove headers added there.
-                    if existed(target_header) {
-                        headers_mut.remove(target_header);
-                    }
-
-                    let mut values = supergraph_headers.get_all(named).iter().peekable();
-                    if values.peek().is_none() {
-                        if let Some(default) = default {
-                            headers_mut.append(target_header, default.unredact().clone());
-                            already_propagated.insert(target_header.clone());
-                        }
-                    } else {
-                        for value in values {
-                            headers_mut.append(target_header, value.clone());
-                        }
-                        already_propagated.insert(target_header.clone());
-                    }
+                let target = rename.as_ref().unwrap_or(named);
+                if already_propagated.contains(target) {
+                    return;
                 }
+                clear_original_header(inputs, target, headers);
+                let mut values = inputs.client_headers.get_all(named).iter().peekable();
+                if values.peek().is_some() {
+                    for value in values {
+                        headers.append(target, value.clone());
+                    }
+                } else if let Some(default) = default {
+                    headers.append(target, default.unredact().clone());
+                } else {
+                    return;
+                }
+                already_propagated.insert(target.clone());
             }
             Propagate::Matching { matching } => {
-                supergraph_headers
+                let matched = inputs
+                    .client_headers
                     .iter()
                     .filter(|(name, _)| {
                         !RESERVED_HEADERS.contains(*name) && matching.is_match(name.as_str())
                     })
-                    .chunk_by(|(name, _)| *name)
-                    .into_iter()
-                    .for_each(|(name, headers)| {
-                        if !already_propagated.contains(name) {
-                            // If the header was already added previously by some other
-                            // method (e.g Connectors), remove it first before propagating
-                            // the value from the client request. This allows us to use
-                            // `.append` instead of `.insert` to handle multiple headers.
-                            //
-                            // Note: Rhai and Coprocessor plugins run after this plugin,
-                            // so this will not remove headers added there.
-                            if existed(name) {
-                                headers_mut.remove(name);
-                            }
-
-                            headers.for_each(|(_, value)| {
-                                headers_mut.append(name, value.clone());
-                            });
-                            already_propagated.insert(name.clone());
-                        }
-                    });
+                    .chunk_by(|(name, _)| *name);
+                for (name, values) in &matched {
+                    if already_propagated.contains(name) {
+                        continue;
+                    }
+                    clear_original_header(inputs, name, headers);
+                    for (_, value) in values {
+                        headers.append(name, value.clone());
+                    }
+                    already_propagated.insert(name.clone());
+                }
             }
         }
+    }
+}
+
+/// Removes `name` if the request carried it before any rule ran (a connector sets some headers
+/// itself), so propagation replaces it rather than appending to it.
+fn clear_original_header(inputs: &RuleInputs<'_>, name: &HeaderName, headers: &mut HeaderMap) {
+    if inputs
+        .original_headers
+        .is_some_and(|original| original.contains_key(name))
+    {
+        headers.remove(name);
     }
 }
