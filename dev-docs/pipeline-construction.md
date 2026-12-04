@@ -26,6 +26,8 @@ sequenceDiagram
         BP->>BP: PersistedQueryExpander::new (manifest fetch)
     end
 
+    BP->>BP: pass_on_states (each previous plugin hands over its state, its successor inherits it)
+
     rect rgba(110, 90, 220, 0.15)
         Note over BP: Activate — the point of no return, infallible
         BP->>BP: plugin activate() hooks
@@ -46,7 +48,7 @@ sequenceDiagram
     BP-->>SM: Pipeline (router service, plugins, cache handle, pipeline handle)
 ```
 
-The state machine holds the returned `Pipeline` across reloads: it implements `RouterFactory` (per-request `create()`, `web_endpoints()`, `pipeline_handle()`) and supplies the previous configuration and in-memory query-plan cache when the next reload builds its successor.
+The state machine holds the returned `Pipeline` across reloads: it implements `RouterFactory` (per-request `create()`, `web_endpoints()`, `pipeline_handle()`) and supplies the previous configuration, in-memory query-plan cache and plugins when the next reload builds its successor.
 
 ### Why the split is sound
 
@@ -76,6 +78,22 @@ Construction is slow enough to need its own observability — a reload blocks on
 
 - **Spans.** `prepare_pipeline` covers everything before activation, with per-step spans inside it (`query_planner_creation`, `plugins` with one child span per plugin, `http_client_inputs`, `query_plan_redis_connect`, `apq_redis_connect`, `persisted_queries_manifest`); `activate` has its own span; `apply_pipeline` covers everything after, containing `supergraph_creation` and `warmup`. A slow reload decomposes directly: a stalled Redis connect, a slow persisted-query manifest fetch, and a long warmup each show up as their own span. `maybe_bootstrap_telemetry` runs before any span is created, so on first boot every construction span is created against the real tracer provider and exports as one connected trace. The span tree is pinned by a snapshot test in `pipeline/tests.rs`.
 - **Duration metrics.** `apollo.router.query_planning.warmup.duration` (histogram) for warmup, and `apollo.router.schema.load.duration` (histogram) for the schema parse that precedes construction in `try_start`. `apollo.router.lifecycle.query_planner.init` counts planner-initialization attempts with success/error attributes.
+
+### Plugin state across reloads
+
+Every reload builds new plugin instances, so a plugin that must keep something across reloads, such as a circuit's failure history, hands it to its successor. `PluginPrivate` declares the type as `State` (`()` for the stateless plugins) and has two hooks, both infallible:
+
+- `hand_over_state` runs on the previous pipeline's instance, on a reload, after acquire and before activate. The previous pipeline is still serving, so the state includes what the plugin learned up to that point; anything it learns while the new pipeline warms up carries over only through shared handles.
+- `inherit_state` then receives that state on the new instance.
+
+The rules follow from where those calls sit:
+
+- Only a plugin both pipelines build passes its state on. A plugin the reload doesn't build is not in the new pipeline, so its state is gone by the reload after.
+- A reload that fails during acquire calls neither hook; the state machine keeps the previous pipeline, and the next reload asks it for its state again. Nothing after `inherit_state` can fail the build. Restarting the HTTP server afterwards can still fail, but that failure stops the router rather than being retried.
+- The previous pipeline keeps serving until the state machine swaps in the new one, so a `State` holding shared handles (an `Arc` to a circuit, say) is used by both pipelines during warm-up.
+- The telemetry plugin's `activate` can install new meter providers after `inherit_state`, so a `State` holds no telemetry instruments; a plugin creates them when it builds its service stacks.
+
+`pipeline/tests/plugin_state.rs` covers these with a test plugin that counts how many times its state was inherited and carries a value it learned while serving.
 
 ### Plugin ordering
 

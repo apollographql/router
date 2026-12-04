@@ -40,19 +40,22 @@
 //!   their gauges in their constructors; constructing them after the meter-provider swap
 //!   binds those gauges to the provider that serves this pipeline.
 //!
+//! Between acquire and activate, on a reload, each plugin inherits the state its instance
+//! in the previous pipeline hands over.
+//!
 //! After assemble, [`Pipeline::warm_up`] populates the query-plan cache — from a sample
 //! of the previous pipeline's cache on a reload, and from persisted queries when
 //! configured — before [`build_pipeline`] returns the pipeline to serve traffic.
 //!
 //! # Hot reload
 //!
-//! On a reload, [`build_pipeline`] receives the previous pipeline's configuration and
-//! in-memory query-plan cache. The telemetry bootstrap is skipped — the global tracer and
-//! meter providers from first boot stay installed until the telemetry plugin's
-//! `activate()` swaps in new ones — and warm-up draws its queries from the previous
-//! cache. Plugin instantiation, planner creation, Redis connects, and stack assembly all
-//! run from scratch, so the old pipeline keeps serving unchanged until the state machine
-//! swaps the new one in.
+//! On a reload, [`build_pipeline`] receives the previous pipeline's configuration,
+//! in-memory query-plan cache and plugins. The telemetry bootstrap is skipped — the
+//! global tracer and meter providers from first boot stay installed until the telemetry
+//! plugin's `activate()` swaps in new ones — and warm-up draws its queries from the
+//! previous cache. Plugin instantiation, planner creation, Redis connects, and stack
+//! assembly all run from scratch, so the old pipeline keeps serving unchanged until the
+//! state machine swaps the new one in.
 //!
 //! Plugin construction order (and with it, hook order at every stack above) is defined
 //! once, in [`plugins`] ([`create_plugins`]).
@@ -117,14 +120,16 @@ pub(crate) mod tests;
 /// Builds a serving pipeline from configuration and schema.
 ///
 /// Runs the acquire, activate, and assemble phases the module docs describe. On a hot
-/// reload, pass the previous pipeline's configuration and in-memory query-plan cache.
-/// `build_pipeline` then skips the early telemetry activation, and warm-up replays a
+/// reload, pass the previous pipeline's configuration, in-memory query-plan cache and
+/// plugins. `build_pipeline` then skips the early telemetry activation, each plugin the
+/// previous pipeline also built inherits its state, and warm-up replays a
 /// configurable sample of the previously cached queries against the new planner.
 pub(crate) async fn build_pipeline(
     configuration: Arc<Configuration>,
     schema: Arc<Schema>,
     previous_config: Option<Arc<Configuration>>,
     previous_cache: Option<InMemoryQueryPlanCache>,
+    previous_plugins: Option<Arc<Plugins>>,
     extra_plugins: Option<Vec<(String, Box<dyn DynPlugin>)>>,
 ) -> Result<Pipeline, BoxError> {
     // Bootstrap telemetry before creating any spans: on first boot the global tracer
@@ -143,6 +148,9 @@ pub(crate) async fn build_pipeline(
     .instrument(tracing::info_span!("prepare_pipeline"))
     .await?;
 
+    if let Some(previous_plugins) = previous_plugins {
+        pass_on_states(&previous_plugins, &acquired.plugins);
+    }
     activate(&acquired);
 
     async {
@@ -168,6 +176,14 @@ fn activate(acquired: &Acquired) {
             plugin.activate();
         }
     })
+}
+
+fn pass_on_states(previous: &Plugins, plugins: &Plugins) {
+    for (name, plugin) in plugins.iter() {
+        if let Some(state) = previous.get(name).and_then(|p| p.hand_over_state()) {
+            plugin.inherit_state(state);
+        }
+    }
 }
 
 /// Assembles the pipeline from the acquired resources.

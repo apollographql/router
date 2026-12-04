@@ -909,6 +909,33 @@ pub(crate) trait PluginPrivate: Send + Sync + 'static {
 
     /// The point of no return this plugin is about to go live
     fn activate(&self) {}
+
+    /// Receives the state the previous pipeline's instance of this plugin handed over.
+    ///
+    /// Called on a reload, only when the previous pipeline built this plugin and its
+    /// [`hand_over_state`](Self::hand_over_state) returned a state. It runs once every
+    /// plugin is built and before [`activate`](Self::activate), so no service stack exists
+    /// yet and nothing after it fails the pipeline build. Restarting the server afterwards
+    /// can still fail, but that failure stops the router rather than being retried. A
+    /// reload that fails before this call never makes it. The previous pipeline keeps
+    /// serving until the new one replaces it, so state shared between the two is used by
+    /// both.
+    ///
+    /// Telemetry instruments don't belong in the state: [`activate`](Self::activate) can
+    /// install new meter providers, and instruments from the previous ones stop reporting.
+    /// Create them when the service stacks are built.
+    fn inherit_state(&self, _previous: Self::State) {}
+
+    /// The state to hand to this plugin's instance in the next pipeline.
+    ///
+    /// Called on each reload that builds this plugin again, once the new pipeline's plugins
+    /// are built and before it warms up. This pipeline keeps serving until the new one
+    /// replaces it, so what it learns after this call reaches the next pipeline only through
+    /// state the two share, such as an `Arc`. A reload that fails before then doesn't call
+    /// it, and the next reload calls it again. The default hands over nothing.
+    fn hand_over_state(&self) -> Option<Self::State> {
+        None
+    }
 }
 
 #[async_trait]
@@ -1046,7 +1073,16 @@ pub(crate) trait DynPlugin: Send + Sync + 'static {
 
     /// The point of no return, this plugin is about to go live
     fn activate(&self) {}
+
+    /// Passes this plugin the state its previous instance handed over. A state of another
+    /// type is ignored.
+    fn inherit_state(&self, previous: HandedOverState);
+
+    fn hand_over_state(&self) -> Option<HandedOverState>;
 }
+
+/// A plugin's state handed from one pipeline to the next, with its type erased.
+pub(crate) type HandedOverState = Box<dyn std::any::Any + Send>;
 
 #[async_trait]
 impl<T> DynPlugin for T
@@ -1121,6 +1157,16 @@ where
 
     fn activate(&self) {
         self.activate()
+    }
+
+    fn inherit_state(&self, previous: HandedOverState) {
+        if let Ok(state) = previous.downcast::<T::State>() {
+            PluginPrivate::inherit_state(self, *state);
+        }
+    }
+
+    fn hand_over_state(&self) -> Option<HandedOverState> {
+        PluginPrivate::hand_over_state(self).map(|state| Box::new(state) as HandedOverState)
     }
 }
 
