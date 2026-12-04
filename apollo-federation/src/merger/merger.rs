@@ -1044,6 +1044,7 @@ impl Merger {
                             arguments: Vec::new(),
                             repeatable: false,
                             locations: IndexSet::default(),
+                            directives: Default::default(),
                         }),
                     )?;
                 }

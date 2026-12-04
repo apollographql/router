@@ -108,7 +108,7 @@ pub(crate) fn field(
     selection_set(
         visitor,
         field_def.ty.inner_named_type(),
-        &def.selection_set.selections,
+        def.selection_set.as_ref().map_or(&[], |s| &s.selections),
     )
 }
 

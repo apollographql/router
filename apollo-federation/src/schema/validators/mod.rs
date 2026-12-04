@@ -125,12 +125,14 @@ impl<D: DeniesAliases> SchemaFieldSetValidator<D> for DenyAliases {
         if let Some(alias) = field.alias.as_ref() {
             errors.errors.push(directive.error(alias, field));
         }
-        self.visit_selection_set(
-            field.ty().inner_named_type(),
-            &field.selection_set,
-            directive,
-            errors,
-        );
+        if let Some(selection_set) = &field.selection_set {
+            self.visit_selection_set(
+                field.ty().inner_named_type(),
+                selection_set,
+                directive,
+                errors,
+            );
+        }
     }
 }
 
@@ -157,12 +159,14 @@ impl<D: DeniesArguments> SchemaFieldSetValidator<D> for DenyFieldsWithArguments 
         if !field.definition.arguments.is_empty() {
             errors.errors.push(directive.error(parent_ty, field));
         }
-        self.visit_selection_set(
-            field.ty().inner_named_type(),
-            &field.selection_set,
-            directive,
-            errors,
-        );
+        if let Some(selection_set) = &field.selection_set {
+            self.visit_selection_set(
+                field.ty().inner_named_type(),
+                selection_set,
+                directive,
+                errors,
+            );
+        }
     }
 }
 
@@ -191,12 +195,14 @@ impl<D: DeniesDirectiveApplications> SchemaFieldSetValidator<D>
         if !field.directives.is_empty() {
             errors.errors.push(directive.error(&field.directives))
         }
-        self.visit_selection_set(
-            field.ty().inner_named_type(),
-            &field.selection_set,
-            directive,
-            errors,
-        );
+        if let Some(selection_set) = &field.selection_set {
+            self.visit_selection_set(
+                field.ty().inner_named_type(),
+                selection_set,
+                directive,
+                errors,
+            );
+        }
     }
 
     fn visit_inline_fragment(
@@ -267,8 +273,15 @@ impl<D: DeniesNonExternalLeafFields> SchemaFieldSetValidator<D> for DenyNonExter
         // PORT_NOTE: In JS, this uses a `hasExternalInParents` flag to determine if the field is external.
         // Since this logic is isolated to this one rule, we return early if we encounter an external field,
         // so we know that no parent is external if we make it to this point.
-        let is_leaf = field.selection_set.is_empty();
-        if is_leaf {
+        let selection_set = field.selection_set.as_ref().filter(|s| !s.is_empty());
+        if let Some(selection_set) = selection_set {
+            self.visit_selection_set(
+                field.ty().inner_named_type(),
+                selection_set,
+                directive,
+                errors,
+            );
+        } else {
             if self.meta.is_field_fake_external(&pos) {
                 errors
                     .errors
@@ -276,13 +289,6 @@ impl<D: DeniesNonExternalLeafFields> SchemaFieldSetValidator<D> for DenyNonExter
             } else {
                 errors.errors.push(directive.error(parent_ty, field));
             }
-        } else {
-            self.visit_selection_set(
-                field.ty().inner_named_type(),
-                &field.selection_set,
-                directive,
-                errors,
-            );
         }
     }
 }

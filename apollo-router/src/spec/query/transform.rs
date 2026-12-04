@@ -301,10 +301,14 @@ pub(crate) fn field(
     field_def: &ast::FieldDefinition,
     def: &ast::Field,
 ) -> Result<Option<ast::Field>, BoxError> {
-    let Some(selection_set) =
-        selection_set(visitor, field_def.ty.inner_named_type(), &def.selection_set)?
-    else {
-        return Ok(None);
+    let selection_set = match def
+        .selection_set
+        .as_deref()
+        .map(|set| selection_set(visitor, field_def.ty.inner_named_type(), set))
+        .transpose()?
+    {
+        Some(None) => return Ok(None),
+        selection_set => selection_set.flatten(),
     };
 
     for argument in def.arguments.iter() {
@@ -528,7 +532,9 @@ impl<'a> FragmentOrderVisitor<'a> {
     fn visit_selection_set(&mut self, selection_set: &[apollo_compiler::ast::Selection]) {
         for selection in selection_set {
             match selection {
-                ast::Selection::Field(def) => self.visit_selection_set(&def.selection_set),
+                ast::Selection::Field(def) => {
+                    self.visit_selection_set(def.selection_set.as_deref().unwrap_or_default())
+                }
                 ast::Selection::InlineFragment(def) => self.visit_selection_set(&def.selection_set),
                 ast::Selection::FragmentSpread(def) => {
                     let name = def.fragment_name.as_str().to_string();

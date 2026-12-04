@@ -376,7 +376,7 @@ fn write_selections(
     if let Some(executable::Selection::Field(field)) = selections.first()
         && field.name == "_entities"
     {
-        selections = &field.selection_set.selections
+        selections = field.selection_set.as_ref().map_or(&[], |s| &s.selections)
     }
     state.write("{")?;
 

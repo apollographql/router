@@ -134,18 +134,6 @@ async fn test_validation_error() {
           }
         },
         {
-          "message": "Field \"topProducts\" of type \"Query\" must have a selection of subfields. Did you mean \"topProducts { ... }\"?",
-          "locations": [
-            {
-              "line": 1,
-              "column": 75
-            }
-          ],
-          "extensions": {
-            "code": "GRAPHQL_VALIDATION_FAILED"
-          }
-        },
-        {
           "message": "Int cannot represent value: 5.5",
           "locations": [
             {

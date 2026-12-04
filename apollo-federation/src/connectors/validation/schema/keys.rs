@@ -166,8 +166,8 @@ fn selection_is_subset(x: &Selection, y: &Selection) -> bool {
             x.name == y.name
                 && x.alias == y.alias
                 && vec_includes_as_set(
-                    &x.selection_set.selections,
-                    &y.selection_set.selections,
+                    x.selection_set.as_ref().map_or(&[], |s| &s.selections),
+                    y.selection_set.as_ref().map_or(&[], |s| &s.selections),
                     selection_is_subset,
                 )
         }

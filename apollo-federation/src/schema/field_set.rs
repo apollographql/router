@@ -195,7 +195,9 @@ fn fix_string_enum_values_in_selection_set(
                 if fix_string_enum_values_in_directives(schema, &mut field.directives) {
                     is_modified = true;
                 }
-                if fix_string_enum_values_in_selection_set(schema, &mut field.selection_set) {
+                if let Some(selection_set) = &mut field.selection_set
+                    && fix_string_enum_values_in_selection_set(schema, selection_set)
+                {
                     is_modified = true;
                 }
             }
@@ -372,8 +374,10 @@ pub(crate) fn collect_target_fields_from_field_set(
             match selection {
                 executable::Selection::Field(field) => {
                     fields.push(parent_type_position.field(field.name.clone())?);
-                    if !field.selection_set.selections.is_empty() {
-                        stack.push(&field.selection_set);
+                    if let Some(selection_set) = &field.selection_set
+                        && !selection_set.selections.is_empty()
+                    {
+                        stack.push(selection_set);
                     }
                 }
                 executable::Selection::FragmentSpread(_) => {

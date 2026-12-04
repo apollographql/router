@@ -564,6 +564,7 @@ fn extract_subgraphs_from_fed_2_supergraph(
                     .collect::<Vec<_>>(),
                 repeatable: directive_definition.repeatable,
                 locations: executable_locations,
+                directives: Default::default(),
             }))
         })
         .collect::<Vec<_>>();
@@ -2212,13 +2213,17 @@ fn remove_non_external_leaf_fields_internal(
                         return false;
                     }
                 };
-                if field.selection_set.selections.is_empty() {
+                if field
+                    .selection_set
+                    .as_ref()
+                    .is_none_or(|s| s.selections.is_empty())
+                {
                     // An empty selection set means this is a leaf field. We would have returned
                     // earlier if this were external, so this is a non-external leaf field.
                     is_modified = true;
                     return false;
                 }
-                &mut field.make_mut().selection_set
+                field.make_mut().selection_set_mut()
             }
             executable::Selection::InlineFragment(inline_fragment) => {
                 &mut inline_fragment.make_mut().selection_set

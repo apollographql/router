@@ -430,7 +430,7 @@ mod fieldset_based_directives {
             err,
             [(
                 "KEY_INVALID_FIELDS",
-                r#"[S] On type "T", for @key(fields: ":f"): Syntax error: expected at least one Selection in Selection Set"#,
+                r#"[S] On type "T", for @key(fields: ":f"): Syntax error: expected the end of the field set"#,
             )]
         );
     }
@@ -451,10 +451,6 @@ mod fieldset_based_directives {
         assert_errors!(
             err,
             [
-                (
-                    "PROVIDES_INVALID_FIELDS",
-                    r#"[S] On field "Query.t", for @provides(fields: "{{f}}"): Syntax error: expected at least one Selection in Selection Set"#,
-                ),
                 (
                     "PROVIDES_INVALID_FIELDS",
                     r#"[S] On field "Query.t", for @provides(fields: "{{f}}"): Syntax error: expected R_CURLY, got {"#

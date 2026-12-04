@@ -153,12 +153,14 @@ impl SchemaFieldSetValidator<KeyDirective<'_>> for DenyUnionAndInterfaceFields<'
                     })
             }
         }
-        self.visit_selection_set(
-            field.ty().inner_named_type(),
-            &field.selection_set,
-            directive,
-            errors,
-        );
+        if let Some(selection_set) = &field.selection_set {
+            self.visit_selection_set(
+                field.ty().inner_named_type(),
+                selection_set,
+                directive,
+                errors,
+            );
+        }
     }
 }
 

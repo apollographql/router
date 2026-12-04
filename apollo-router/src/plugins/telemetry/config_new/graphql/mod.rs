@@ -1,6 +1,7 @@
 use apollo_compiler::ExecutableDocument;
 use apollo_compiler::ast::NamedType;
 use apollo_compiler::executable::Field;
+use apollo_federation::utils::selection_set_or_empty;
 use serde_json_bytes::Value;
 use tower::BoxError;
 
@@ -189,7 +190,7 @@ impl ResponseVisitor for GraphQLInstrumentsVisitor<'_> {
                 }
             }
             Value::Object(children) => {
-                self.visit_selections(request, variables, &field.selection_set, children);
+                self.visit_selections(request, variables, &selection_set_or_empty(field), children);
             }
             _ => {}
         }
