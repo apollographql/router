@@ -31,18 +31,19 @@ fn schema(types: usize, parts: usize, fields: usize) -> ValidFederationSchema {
         .unwrap()
 }
 
-/// What deciding that `left` includes `right` read, having decided that it does.
+/// What deciding whether `left` includes `right` read, having decided that it does or not as
+/// `included` says.
 ///
 /// The right sides below write `@include(if: true)` on what they ask for, which selects as the
 /// field does bare, so that the syntactic shortcut, which compares directives as written, leaves
 /// the comparison to the search whose work these tests count.
-fn work_to_include(schema: &ValidFederationSchema, left: &str, right: &str) -> Work {
+fn work_to_decide(schema: &ValidFederationSchema, left: &str, right: &str, included: bool) -> Work {
     let left =
         ExecutableDocument::parse_and_validate(schema.schema(), left, "left.graphql").unwrap();
     let right =
         ExecutableDocument::parse_and_validate(schema.schema(), right, "right.graphql").unwrap();
     let before = work();
-    includes(schema, &left, &right).expect("expected inclusion");
+    assert_eq!(includes(schema, &left, &right).is_ok(), included);
     let after = work();
     Work {
         child_types_gathered: after.child_types_gathered - before.child_types_gathered,
@@ -52,6 +53,11 @@ fn work_to_include(schema: &ValidFederationSchema, left: &str, right: &str) -> W
         type_lists_built: after.type_lists_built - before.type_lists_built,
         narrowings_kept: after.narrowings_kept - before.narrowings_kept,
     }
+}
+
+/// [`work_to_decide`] for a pair that is included.
+fn work_to_include(schema: &ValidFederationSchema, left: &str, right: &str) -> Work {
+    work_to_decide(schema, left, right, true)
 }
 
 fn names(prefix: &str, count: usize) -> Vec<Name> {
@@ -103,7 +109,7 @@ fn copies_under_one_type_condition_refine_the_regions_once() {
 // with those times the types of the position. A control of changed behaviour: asking each
 // occurrence at every type, as before, reads sixteen times as much for four times the types.
 #[test]
-fn occurrences_over_many_types_are_read_once_per_comparison() {
+fn occurrences_over_many_types_are_read_in_proportion_to_their_types() {
     let copies = "id ".repeat(8);
     let left = format!("{{ items {{ {copies} }} }}");
     let right = "{ items { id @include(if: true) } }";
@@ -187,4 +193,43 @@ fn a_fragment_shared_along_many_paths_keeps_what_one_path_keeps() {
     let deep = work_to_include(&schema, left, &shared(8));
     assert!(shallow.narrowings_kept > 0);
     assert_eq!(deep.narrowings_kept, shallow.narrowings_kept);
+}
+
+// What it protects: the occurrences each type region holds are found once for a response name,
+// before its Boolean assignments are enumerated, so the search reads them once whatever the number
+// of assignments. Here the right side asks for `id` unguarded and the left selects it under
+// `@skip(if: $v{k})` for each of its variables, so the search enumerates every assignment and
+// rejects the last, where all of them hold. A control of changed behaviour: finding them again at
+// each assignment, as before, reads in proportion to the assignments, four times as many for two
+// more variables.
+#[test]
+fn occurrences_are_read_once_whatever_the_assignments() {
+    let schema = schema(32, 1, 0);
+    let guarded = |variables: usize| {
+        let declared: Vec<String> = (0..variables)
+            .map(|index| format!("$v{index}: Boolean!"))
+            .collect();
+        let guards: String = (0..variables)
+            .map(|index| format!(" id @skip(if: $v{index})"))
+            .collect();
+        (
+            format!(
+                "query({}) {{ items {{ __typename{guards} }} }}",
+                declared.join(", ")
+            ),
+            format!(
+                "query({}) {{ items {{ id @include(if: true){guards} }} }}",
+                declared.join(", ")
+            ),
+        )
+    };
+    let (left, right) = guarded(3);
+    let few = work_to_decide(&schema, &left, &right, false);
+    let (left, right) = guarded(5);
+    let many = work_to_decide(&schema, &left, &right, false);
+    assert!(few.occurrence_types_read > 0);
+    assert!(
+        many.occurrence_types_read <= 2 * few.occurrence_types_read,
+        "{many:?} against {few:?}"
+    );
 }
