@@ -12,6 +12,7 @@ use apollo_compiler::executable::Selection;
 use apollo_compiler::executable::SelectionSet;
 use apollo_compiler::parser::Parser;
 use apollo_compiler::validation::Valid;
+use apollo_federation::utils::field_selections;
 use indexmap::IndexSet;
 use serde_json_bytes::Value as JsonValue;
 use tower::BoxError;
@@ -245,9 +246,7 @@ impl SizedFields {
         let leaf_count = selection_set
             .selections
             .iter()
-            .filter(|s| {
-                matches!(s, Selection::Field(f) if f.selection_set.as_ref().is_none_or(|s| s.selections.is_empty()))
-            })
+            .filter(|s| matches!(s, Selection::Field(f) if field_selections(f).is_empty()))
             .count();
         if leaf_count > 1 {
             return Err(DemandControlError::QueryParseFailure(format!(

@@ -1,7 +1,5 @@
 use std::collections::HashMap;
 
-use apollo_federation::utils::selection_set_or_empty;
-
 use crate::graphql::ResponseVisitor;
 use crate::json_ext::Object;
 use crate::plugins::telemetry::metrics::apollo::histogram::ListLengthHistogram;
@@ -75,7 +73,9 @@ impl ResponseVisitor for LocalTypeStatRecorder {
                 }
             }
             serde_json_bytes::Value::Object(children) => {
-                self.visit_selections(request, variables, &selection_set_or_empty(field), children);
+                if let Some(selection_set) = &field.selection_set {
+                    self.visit_selections(request, variables, selection_set, children);
+                }
             }
             _ => {}
         }
