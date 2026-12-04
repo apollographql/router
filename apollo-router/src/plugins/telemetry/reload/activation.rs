@@ -264,11 +264,8 @@ impl Activation {
 /// The replaced provider is shut down rather than dropped. Dropping only reaches the span
 /// processors if it is the last clone, and under traffic it is not: every span still in flight
 /// holds a strong clone of the provider it started under (`SdkSpan` -> `SdkTracer` ->
-/// `SdkTracerProvider`). Left to drop, the old provider's batch processor would keep running
-/// until the last such span closed, and the shutdown wait would happen on the thread closing it.
-/// That can occupy an async worker needed by the export loop. Spans straddling
-/// the reload are discarded as a result, which is the cost of the old provider being reliably
-/// done as of this point.
+/// `SdkTracerProvider`). Explicit shutdown drains the old provider at reload and discards any
+/// spans that end after it shuts down.
 fn swap_global_tracer_provider(
     tracer_provider: opentelemetry_sdk::trace::SdkTracerProvider,
     previous: Option<opentelemetry_sdk::trace::SdkTracerProvider>,
@@ -292,8 +289,8 @@ impl Drop for Activation {
         let meter_providers = std::mem::take(&mut self.new_meter_providers);
         let tracer_provider = self.new_trace_provider.take();
 
-        // Complete test cleanup while the runtime can still poll the tracing loop and
-        // drive the metrics reader's timers and I/O.
+        // Queuing test cleanup could let the runtime stop before polling trace export and
+        // driving the metrics reader's timers and I/O through shutdown acknowledgement.
         #[cfg(test)]
         {
             block_in_place(|| {

@@ -3,7 +3,7 @@
 //! This module provides wrappers that add exporter name context to errors:
 //! - [`NamedSpanExporter`]: Prefixes export error messages with the exporter name.
 //!
-//! See [`crate::plugins::telemetry::metrics::runtime::BlockingSafeTokioRuntime`] for trace batch
+//! See [`crate::plugins::telemetry::metrics::runtime::TelemetryRuntime`] for trace batch
 //! scheduling and channel errors.
 
 use opentelemetry_sdk::error::OTelSdkError;
