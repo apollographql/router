@@ -2,11 +2,17 @@
 //! tower stack for each pipeline stage, built infallibly from acquired resources.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use apollo_cache_memory::InMemoryConfig;
 use apollo_federation::query_plan::query_planner::QueryPlanner;
+use apollo_service_pool::PooledLayer;
+use apollo_service_pool::ServicePoolConfig;
 use indexmap::IndexMap;
+use parking_lot::Mutex;
+use tower::Layer as _;
 use tower::Service;
 use tower::ServiceBuilder;
 use tower::ServiceExt;
@@ -77,7 +83,7 @@ use crate::services::router::parse_query::ParseQueryLayer;
 use crate::services::router::service::DisplayRouterRequestLayer;
 use crate::services::router::service::RouterToSupergraphRequestLayer;
 use crate::services::router::tower_compat::APQCachingLayer;
-use crate::services::subgraph::service::BufferedSubgraphService;
+use crate::services::subgraph::service::PooledSubgraphService;
 use crate::services::supergraph;
 use crate::services::supergraph::service::SupergraphService;
 use crate::spec::Schema;
@@ -226,15 +232,15 @@ pub(crate) fn build_subgraph_service(
     http_service: http::BoxCloneService,
     plugins: &Arc<Plugins>,
     configuration: &Configuration,
-) -> BufferedSubgraphService {
+) -> PooledSubgraphService {
     let subscription_config = subscription_plugin_config(plugins).map(Arc::new);
     let apq_enabled = configuration.apq.subgraph.get(name).enabled;
 
     // The stack is boxed at three points, so no layer wraps a type that names the whole stack
     // beneath it; [`box_clone_layer`] explains why that matters. The trade-off is one boxed future
-    // per box on every fetch. The outermost box sits *inside* the per-subgraph buffer, as in
-    // [`build_connector_request_services`], so [`SubgraphServices::get`], which runs once per
-    // fetch node per request, only adds the box that erases that buffer.
+    // per box on every fetch. The outermost box sits *inside* the per-subgraph pool, so
+    // [`SubgraphServices::get`], which runs once per fetch node per request, only adds the box
+    // that erases the pool.
     let service = ServiceBuilder::new()
         .layer(box_clone_layer())
         .apply_required_plugin_layer(plugins, |p: &IncludeSubgraphErrors| {
@@ -243,12 +249,11 @@ pub(crate) fn build_subgraph_service(
         .apply_required_plugin_layer(plugins, |h: &Headers| h.subgraph_headers_layer(name))
         .apply_plugin_layer(plugins, Telemetry::instrument_subgraph_layer)
         .apply_plugin_layer(plugins, Telemetry::subgraph_ftv1_layer)
-        // Traffic shaping runs outside every plugin hook and inside telemetry, which records
-        // what it rejects. The `admission` module in traffic shaping explains the order of this
-        // buffer and the two layers after it. The timeout answers its own errors, so it
-        // doesn't depend on the layers above it.
-        .buffered()
         .layer(box_clone_layer())
+        // Traffic shaping runs outside every plugin hook and inside telemetry, which records
+        // what it rejects. The `admission` module in traffic shaping explains the order of the
+        // two layers after this box. The timeout answers its own errors, so it doesn't depend on
+        // the layers above it.
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_error_response_layer(name)
         })
@@ -282,9 +287,26 @@ pub(crate) fn build_subgraph_service(
         .layer(content_negotiation::SubgraphContentNegotiationLayer::default())
         .service(SubgraphService::new(name, http_service));
 
-    // We apply the buffered() here separately so it works on an inner BoxCloneService, which makes
-    // the type easier to name
-    ServiceBuilder::new().buffered().service(service)
+    pooled_layer(format!("subgraph:{name}")).layer(service)
+}
+
+/// A pool layer named `name`, which tells its pools apart in the `apollo.service_pool.*`
+/// metrics.
+///
+/// A pool's name must live for the rest of the process, so each distinct name is kept once and
+/// reused by every later pipeline, including those built on reload.
+fn pooled_layer(name: String) -> PooledLayer {
+    static NAMES: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Default::default);
+    let mut names = NAMES.lock();
+    let name = match names.get(name.as_str()) {
+        Some(name) => *name,
+        None => {
+            let name: &'static str = name.leak();
+            names.insert(name);
+            name
+        }
+    };
+    PooledLayer::new(name, &ServicePoolConfig::default())
 }
 
 /// Builds the full service stack for every subgraph, keyed by subgraph name.
