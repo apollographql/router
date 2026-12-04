@@ -244,7 +244,11 @@ impl Gather {
             ..
         } = response;
         let (parts, body) = response.into_parts();
-        let tags = BatchCacheTags::of(&body.extensions);
+        let entity_fetches = sent
+            .iter()
+            .filter(|member| member.fetch.kind.is_entities())
+            .count();
+        let tags = BatchCacheTags::of(&body.extensions, entity_fetches);
         let ftv1 = body.extensions.get(FTV1).cloned();
         self.keep_outcome(Outcome {
             status: parts.status,
@@ -393,13 +397,18 @@ const FTV1: &str = "ftv1";
 
 /// Cache tags a subgraph returned for a batch. They are listed by entity position or for the
 /// whole response, which in a batch does not say which member they belong to, so each member
-/// gets all of them. Invalidating a member more often than needed is safe, missing one is not.
+/// gets all of them, unless one entity fetch went out and its entities keep their own.
+/// Invalidating a member more often than needed is safe, missing one is not.
 struct BatchCacheTags {
     tags: Vec<Value>,
+    /// Each entity's own tags, kept when one entity fetch went out so they line up with its
+    /// entities.
+    per_entity: Option<Vec<Value>>,
 }
 
 impl BatchCacheTags {
-    fn of(extensions: &Object) -> Self {
+    /// The tags of a response to a batch that sent `entity_fetches` entity fetches.
+    fn of(extensions: &Object, entity_fetches: usize) -> Self {
         let per_entity = match extensions.get(GRAPHQL_RESPONSE_EXTENSION_ENTITY_CACHE_TAGS) {
             Some(Value::Array(per_entity)) => per_entity.as_slice(),
             _ => &[],
@@ -416,11 +425,21 @@ impl BatchCacheTags {
                 tags.push(tag.clone());
             }
         }
-        Self { tags }
+        let per_entity = (entity_fetches == 1).then(|| per_entity.to_vec());
+        Self { tags, per_entity }
     }
 
     fn for_entities(&self, entities: Option<&Value>) -> Object {
         let mut extensions = Object::new();
+        if let (Some(per_entity), Some(Value::Array(entities))) = (&self.per_entity, entities)
+            && per_entity.len() == entities.len()
+        {
+            extensions.insert(
+                GRAPHQL_RESPONSE_EXTENSION_ENTITY_CACHE_TAGS,
+                Value::Array(per_entity.clone()),
+            );
+            return extensions;
+        }
         if let (false, Some(Value::Array(entities))) = (self.tags.is_empty(), entities) {
             let tags = Value::Array(self.tags.clone());
             extensions.insert(
@@ -534,5 +553,44 @@ mod tests {
         });
         let fresh_for = max_age.saturating_sub(age);
         assert!((49..=50).contains(&fresh_for), "{headers:?}");
+    }
+
+    /// A batch with one entity fetch keeps each entity's own tags, since the response's list of
+    /// tags lines up with that fetch's entities alone.
+    #[test]
+    fn a_lone_entity_fetch_keeps_each_entitys_tags() {
+        let per_entity = serde_json_bytes::json!([["book-1"], ["book-2"]]);
+        let mut extensions = Object::new();
+        extensions.insert(
+            GRAPHQL_RESPONSE_EXTENSION_ENTITY_CACHE_TAGS,
+            per_entity.clone(),
+        );
+        let tags = BatchCacheTags::of(&extensions, 1);
+        let entities = serde_json_bytes::json!([{ "id": "1" }, { "id": "2" }]);
+
+        let own = tags.for_entities(Some(&entities));
+        assert_eq!(
+            own[GRAPHQL_RESPONSE_EXTENSION_ENTITY_CACHE_TAGS],
+            per_entity
+        );
+    }
+
+    /// With several entity fetches in the response, which entity a tag is for is unknown, so
+    /// each entity takes every tag.
+    #[test]
+    fn entities_of_several_fetches_take_every_tag() {
+        let mut extensions = Object::new();
+        extensions.insert(
+            GRAPHQL_RESPONSE_EXTENSION_ENTITY_CACHE_TAGS,
+            serde_json_bytes::json!([["book-1"], ["book-2"]]),
+        );
+        let tags = BatchCacheTags::of(&extensions, 2);
+        let entities = serde_json_bytes::json!([{ "id": "1" }]);
+
+        let own = tags.for_entities(Some(&entities));
+        assert_eq!(
+            own[GRAPHQL_RESPONSE_EXTENSION_ENTITY_CACHE_TAGS],
+            serde_json_bytes::json!([["book-1", "book-2"]])
+        );
     }
 }
