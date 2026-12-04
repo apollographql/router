@@ -237,13 +237,12 @@ pub(crate) struct Condition {
 }
 
 impl Condition {
-    /// Is this condition satisfied by `runtime_type` under `assignment`?
-    pub(crate) fn allows(&self, assignment: &Assignment, runtime_type: &Name) -> bool {
-        self.possible_types.contains(runtime_type)
-            && self
-                .boolean_condition
-                .iter()
-                .all(|literal| literal.allows(assignment))
+    /// Is the Boolean part of this condition satisfied under `assignment`? Which runtime types it
+    /// admits is asked of a type region as a whole (`entries_by_region`).
+    pub(crate) fn allows_under(&self, assignment: &Assignment) -> bool {
+        self.boolean_condition
+            .iter()
+            .all(|literal| literal.allows(assignment))
     }
 }
 

@@ -4,6 +4,7 @@
 //! ([`super::work`]): a count that grows with one size where it once grew with the product of two.
 //! Each names the control that fires on the work as it was.
 
+use apollo_compiler::ExecutableDocument;
 use apollo_compiler::Name;
 use apollo_compiler::name;
 use apollo_compiler::schema::Schema;
@@ -28,6 +29,26 @@ fn schema(types: usize, parts: usize, fields: usize) -> ValidFederationSchema {
     }
     ValidFederationSchema::new(Schema::parse_and_validate(source, "schema.graphql").unwrap())
         .unwrap()
+}
+
+/// What deciding that `left` includes `right` read, having decided that it does.
+///
+/// The right sides below write `@include(if: true)` on what they ask for, which selects as the
+/// field does bare, so that the syntactic shortcut, which compares directives as written, leaves
+/// the comparison to the search whose work these tests count.
+fn work_to_include(schema: &ValidFederationSchema, left: &str, right: &str) -> Work {
+    let left =
+        ExecutableDocument::parse_and_validate(schema.schema(), left, "left.graphql").unwrap();
+    let right =
+        ExecutableDocument::parse_and_validate(schema.schema(), right, "right.graphql").unwrap();
+    let before = work();
+    includes(schema, &left, &right).expect("expected inclusion");
+    let after = work();
+    Work {
+        child_types_gathered: after.child_types_gathered - before.child_types_gathered,
+        region_splits: after.region_splits - before.region_splits,
+        occurrence_types_read: after.occurrence_types_read - before.occurrence_types_read,
+    }
 }
 
 fn names(prefix: &str, count: usize) -> Vec<Name> {
@@ -57,5 +78,37 @@ fn a_child_position_gathers_each_field_type_once() {
     assert_eq!(
         child_position(&view, &position, &name!("part")),
         Vec::<Name>::new()
+    );
+}
+
+// What it protects: a response name's occurrences refine its types into regions once per
+// distinct type condition, so many copies of one fragment, as many fetches write them into one
+// buffer, split the regions as one does. A control of changed behaviour: refining by every
+// occurrence, as before, splits sixteen times as often for sixteen times the copies.
+#[test]
+fn copies_under_one_type_condition_refine_the_regions_once() {
+    let schema = schema(8, 1, 0);
+    let copies = |count: usize| format!("{{ items {{ {} }} }}", "... on T0 { id } ".repeat(count));
+    let right = "{ items { ... on T0 { id @include(if: true) } } }";
+    let few = work_to_include(&schema, &copies(4), right);
+    let many = work_to_include(&schema, &copies(64), right);
+    assert_eq!(many.region_splits, few.region_splits);
+}
+
+// What it protects: the occurrences each type region holds are found in one pass over them, and
+// the shortcuts ask them once per region, so the work grows with the occurrences' types and not
+// with those times the types of the position. A control of changed behaviour: asking each
+// occurrence at every type, as before, reads sixteen times as much for four times the types.
+#[test]
+fn occurrences_over_many_types_are_read_once_per_comparison() {
+    let copies = "id ".repeat(8);
+    let left = format!("{{ items {{ {copies} }} }}");
+    let right = "{ items { id @include(if: true) } }";
+    let narrow = work_to_include(&schema(8, 1, 0), &left, right);
+    let wide = work_to_include(&schema(32, 1, 0), &left, right);
+    assert!(narrow.occurrence_types_read > 0);
+    assert!(
+        wide.occurrence_types_read <= 4 * narrow.occurrence_types_read,
+        "{wide:?} against {narrow:?}"
     );
 }
