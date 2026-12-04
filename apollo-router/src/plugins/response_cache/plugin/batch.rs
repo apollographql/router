@@ -110,12 +110,13 @@ struct Gather {
 
 /// What the subgraph's response to a batch's misses says about the subgraph, which the layers
 /// around the cache read: the circuit breaker its status and markers, telemetry its field trace,
-/// and plugins its headers.
+/// and plugins its headers and response extensions.
 struct Outcome {
     status: http::StatusCode,
     headers: http::HeaderMap,
     extensions: http::Extensions,
-    ftv1: Option<Value>,
+    /// The extensions of the subgraph's response, including its field trace.
+    body_extensions: Object,
     /// Whether an execution error nulled the response's data, which the fetch service reads to
     /// send the other members again.
     data_nulled: bool,
@@ -230,7 +231,7 @@ impl Gather {
                     status: http::StatusCode::INTERNAL_SERVER_ERROR,
                     headers: Default::default(),
                     extensions: Default::default(),
-                    ftv1: None,
+                    body_extensions: Object::new(),
                     data_nulled: false,
                 });
                 for asked in asked {
@@ -258,7 +259,7 @@ impl Gather {
             status: parts.status,
             headers: parts.headers.clone(),
             extensions: parts.extensions.clone(),
-            ftv1: ftv1.clone(),
+            body_extensions: body.extensions.clone(),
             data_nulled: body.data == Some(Value::Null),
         });
         let members = sent.iter().map(|member| Some(&**member));
@@ -368,9 +369,7 @@ fn combine(
             *combined.status_mut() = outcome.status;
             *combined.headers_mut() = outcome.headers;
             *combined.extensions_mut() = outcome.extensions;
-            if let Some(ftv1) = outcome.ftv1 {
-                extensions.insert(FTV1, ftv1);
-            }
+            extensions = outcome.body_extensions;
         }
         None => {
             combined.extensions_mut().insert(AnsweredByRouter);
@@ -531,7 +530,7 @@ mod tests {
             status: http::StatusCode::OK,
             headers: headers.clone(),
             extensions: http::Extensions::new(),
-            ftv1: None,
+            body_extensions: Object::new(),
             data_nulled: false,
         };
 

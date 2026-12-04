@@ -9445,3 +9445,53 @@ async fn a_plugin_edit_of_a_cached_batch_goes_out() {
         "{queries:#?}"
     );
 }
+
+/// The subgraph's response extensions reach the plugins above the cache for a batch's misses, as
+/// they do for a fetch on its own.
+#[tokio::test]
+async fn a_cached_batch_keeps_the_subgraphs_extensions() {
+    let inventory = per_request(|request: &serde_json::Value| {
+        let mut response = answer_inventory(request);
+        response["extensions"] = serde_json::json!({ "subgraphNote": "from inventory" });
+        response
+    });
+    let (harness, response_cache, _storage, _subgraphs) =
+        cached_batch_harness(serde_json::json!({}), inventory).await;
+    let notes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = notes.clone();
+    let service = harness
+        .subgraph_hook(move |name, service| {
+            if name != "inventory" {
+                return service;
+            }
+            let seen = seen.clone();
+            service
+                .map_response(move |response: subgraph::Response| {
+                    let note = response
+                        .response
+                        .body()
+                        .extensions
+                        .get("subgraphNote")
+                        .cloned();
+                    seen.lock().expect("notes").push(note);
+                    response
+                })
+                .boxed_clone()
+        })
+        .extra_private_plugin(response_cache)
+        .build_supergraph()
+        .await
+        .unwrap();
+    let mut response = send_with_cache_debug(
+        &service,
+        "query Q { nested { stockCount } books { item { pages } } }",
+    )
+    .await
+    .unwrap();
+    response.next_response().await.expect("a response");
+
+    assert_eq!(
+        *notes.lock().expect("notes"),
+        [Some(serde_json_bytes::json!("from inventory"))]
+    );
+}
