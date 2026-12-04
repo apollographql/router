@@ -82,14 +82,14 @@ impl BatchOperation {
 
 /// Merges the operations of `members` into one. They must come from the same [`BatchOperation`],
 /// because their names are only unique among the members of one batch operation. The merged
-/// operation takes its type, name and directives from the first member. Panics when `members` is
+/// operation takes its type, name and directives from the first member. None when `members` is
 /// empty, since there is no operation to send.
 #[allow(dead_code, reason = "sent once flatten members execute")]
 pub(crate) fn join<'a>(
     members: impl IntoIterator<Item = &'a BatchMember>,
-) -> Valid<ExecutableDocument> {
+) -> Option<Valid<ExecutableDocument>> {
     let members: Vec<&BatchMember> = members.into_iter().collect();
-    let first = members.first().expect("a batch sends at least one member");
+    let first = members.first()?;
     let mut document = ExecutableDocument::new();
     // Members pass a client's variables through under the same name and definition, so each is
     // defined once.
@@ -120,7 +120,7 @@ pub(crate) fn join<'a>(
     });
     // Each member's part is a valid operation of the subgraph with its names tagged, so no two
     // parts collide and together they are valid too.
-    Valid::assume_valid(document)
+    Some(Valid::assume_valid(document))
 }
 
 /// A fetch's own operation, with the spreads at its top inlined so each top-level field can take
@@ -466,7 +466,7 @@ mod tests {
     /// The operation sending `members` together, checked against the schema and
     /// indented to read.
     fn joined(members: &[&Arc<BatchMember>]) -> String {
-        let operation = join(members.iter().map(|member| &***member));
+        let operation = join(members.iter().map(|member| &***member)).expect("members to join");
         let operation = operation.serialize().no_indent().to_string();
         ExecutableDocument::parse_and_validate(&schema(), &operation, "joined.graphql")
             .expect("the joined operation is valid")
@@ -521,9 +521,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "at least one member")]
-    fn joining_no_members_panics() {
-        join([]);
+    fn joining_no_members_is_none() {
+        assert!(join([]).is_none());
     }
 
     #[test]
@@ -533,7 +532,7 @@ mod tests {
             member("{ stock(warehouse: \"b\") }"),
         ];
         let members = BatchOperation::new(&members).expect("one subgraph").members;
-        let document = join(members.iter().map(|member| &**member));
+        let document = join(members.iter().map(|member| &**member)).expect("members to join");
         let query = document.serialize().no_indent().to_string();
         ExecutableDocument::parse_and_validate(&schema(), query, "joined.graphql")
             .expect("valid fetches make a valid shared operation");
@@ -552,7 +551,7 @@ mod tests {
             ),
         ];
         let members = BatchOperation::new(&members).expect("one subgraph").members;
-        let document = join(members.iter().map(|member| &**member));
+        let document = join(members.iter().map(|member| &**member)).expect("members to join");
         assert_eq!(
             document.fragments.len(),
             3,
@@ -619,7 +618,9 @@ mod tests {
         ];
         let members = BatchOperation::new(&members).expect("one subgraph").members;
 
-        let variables = defined_variables(&join(members.iter().map(|member| &**member)));
+        let variables = defined_variables(
+            &join(members.iter().map(|member| &**member)).expect("members to join"),
+        );
         assert_eq!(variables, ["warehouse"]);
     }
 
@@ -640,7 +641,9 @@ mod tests {
         ];
         let members = BatchOperation::new(&members).expect("one subgraph").members;
 
-        let variables = defined_variables(&join(members.iter().map(|member| &**member)));
+        let variables = defined_variables(
+            &join(members.iter().map(|member| &**member)).expect("members to join"),
+        );
         assert_eq!(
             variables,
             ["_representations0", "_representations1", "representations0"]
@@ -695,7 +698,7 @@ mod tests {
         ];
         let members = BatchOperation::new(&members).expect("one subgraph").members;
 
-        let operation = join([&*members[1], &*members[0]]);
+        let operation = join([&*members[1], &*members[0]]).expect("members to join");
         let operation = operation.serialize().no_indent().to_string();
         assert!(operation.starts_with("query Second {"), "{operation}");
     }

@@ -888,7 +888,8 @@ fn a_plan_prepares_the_operation_its_flattens_share() {
         .as_ref()
         .expect("the members share an operation");
     let operation =
-        query_planner::batch_operation::join(operation.members.iter().map(|member| &**member));
+        query_planner::batch_operation::join(operation.members.iter().map(|member| &**member))
+            .expect("members to join");
     assert_eq!(
         operation.serialize().no_indent().to_string(),
         "{ _r0_a: a _r1_b: b }"
