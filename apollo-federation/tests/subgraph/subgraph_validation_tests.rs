@@ -487,6 +487,88 @@ mod fieldset_based_directives {
     }
 
     #[test]
+    fn rejects_empty_subselection_in_key() {
+        let schema_str = r#"
+            type Query {
+                t: T
+            }
+
+            type T @key(fields: "id o {}") {
+                id: ID!
+                o: O
+            }
+
+            type O {
+                id: ID
+            }
+        "#;
+        let err = build_for_errors(schema_str);
+
+        assert_errors!(
+            err,
+            [(
+                "KEY_INVALID_FIELDS",
+                r#"[S] On type "T", for @key(fields: "id o {}"): Syntax error: expected at least one Selection in Selection Set"#,
+            )]
+        );
+    }
+
+    #[test]
+    fn rejects_empty_subselection_in_provides() {
+        let schema_str = r#"
+            type Query {
+                t: T @provides(fields: "o {}")
+            }
+
+            type T @key(fields: "id") {
+                id: ID!
+                o: O @external
+            }
+
+            type O {
+                id: ID
+            }
+        "#;
+        let err = build_for_errors(schema_str);
+
+        assert_errors!(
+            err,
+            [(
+                "PROVIDES_INVALID_FIELDS",
+                r#"[S] On field "Query.t", for @provides(fields: "o {}"): Syntax error: expected at least one Selection in Selection Set"#,
+            )]
+        );
+    }
+
+    #[test]
+    fn rejects_empty_subselection_in_requires() {
+        let schema_str = r#"
+            type Query {
+                t: T
+            }
+
+            type T @key(fields: "id") {
+                id: ID!
+                o: O @external
+                g: Int @requires(fields: "o {}")
+            }
+
+            type O {
+                id: ID
+            }
+        "#;
+        let err = build_for_errors(schema_str);
+
+        assert_errors!(
+            err,
+            [(
+                "REQUIRES_INVALID_FIELDS",
+                r#"[S] On field "T.g", for @requires(fields: "o {}"): Syntax error: expected at least one Selection in Selection Set"#,
+            )]
+        );
+    }
+
+    #[test]
     fn rejects_unknown_fields_in_key() {
         let schema_str = r#"
             type Query {

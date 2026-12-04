@@ -136,6 +136,68 @@ impl<D: DeniesAliases> SchemaFieldSetValidator<D> for DenyAliases {
     }
 }
 
+trait DeniesEmptySelectionSets {
+    fn error(&self, message: String) -> SingleFederationError;
+}
+
+/// GraphQL now allows `field {}` in executable documents, but an empty subselection has no
+/// meaning in a field set, so we keep rejecting it with the message the parser used to give.
+pub(crate) struct DenyEmptySelectionSets {}
+
+impl DenyEmptySelectionSets {
+    pub(crate) fn new() -> Self {
+        Self {}
+    }
+
+    fn check<D: DeniesEmptySelectionSets>(
+        selection_set: &SelectionSet,
+        directive: &D,
+        errors: &mut MultipleFederationErrors,
+    ) {
+        if selection_set.selections.is_empty() {
+            errors.errors.push(directive.error(
+                "Syntax error: expected at least one Selection in Selection Set".to_string(),
+            ));
+        }
+    }
+}
+
+impl<D: DeniesEmptySelectionSets> SchemaFieldSetValidator<D> for DenyEmptySelectionSets {
+    fn visit_field(
+        &self,
+        _parent_ty: &Name,
+        field: &Field,
+        directive: &D,
+        errors: &mut MultipleFederationErrors,
+    ) {
+        if let Some(selection_set) = &field.selection_set {
+            Self::check(selection_set, directive, errors);
+            self.visit_selection_set(
+                field.ty().inner_named_type(),
+                selection_set,
+                directive,
+                errors,
+            );
+        }
+    }
+
+    fn visit_inline_fragment(
+        &self,
+        parent_ty: &Name,
+        fragment: &InlineFragment,
+        directive: &D,
+        errors: &mut MultipleFederationErrors,
+    ) {
+        Self::check(&fragment.selection_set, directive, errors);
+        self.visit_selection_set(
+            fragment.type_condition.as_ref().unwrap_or(parent_ty),
+            &fragment.selection_set,
+            directive,
+            errors,
+        );
+    }
+}
+
 trait DeniesArguments {
     fn error(&self, parent_ty: &Name, field: &Field) -> SingleFederationError;
 }
