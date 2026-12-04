@@ -49,6 +49,7 @@ fn work_to_include(schema: &ValidFederationSchema, left: &str, right: &str) -> W
         region_splits: after.region_splits - before.region_splits,
         occurrence_types_read: after.occurrence_types_read - before.occurrence_types_read,
         fields_extracted: after.fields_extracted - before.fields_extracted,
+        type_lists_built: after.type_lists_built - before.type_lists_built,
     }
 }
 
@@ -128,4 +129,26 @@ fn a_wide_side_is_extracted_for_the_names_compared() {
     let narrow = work_to_include(&schema, &wide(4), right);
     let broad = work_to_include(&schema, &wide(64), right);
     assert_eq!(broad.fields_extracted, narrow.fields_extracted);
+}
+
+// What it protects: the copies of one field under one condition, each with a fragment on an
+// abstract type, are extracted from one shared list of types and narrowed by that fragment once,
+// so their number adds no list. A control of changed behaviour: copying the list for every
+// contribution and intersecting it again for each copy's fragment, as before, builds lists in
+// proportion to the copies.
+#[test]
+fn copies_under_an_abstract_type_share_their_types() {
+    let schema = schema(2, 32, 0);
+    let copies = |count: usize| {
+        format!(
+            "query($v: Boolean!) {{ items {{ {} }} }}",
+            "part @include(if: $v) { ... on Named { name } } ".repeat(count)
+        )
+    };
+    let right =
+        "query($v: Boolean!) { items { part @include(if: $v) { name @include(if: true) } } }";
+    let few = work_to_include(&schema, &copies(4), right);
+    let many = work_to_include(&schema, &copies(64), right);
+    assert!(few.type_lists_built > 0);
+    assert_eq!(many.type_lists_built, few.type_lists_built);
 }
