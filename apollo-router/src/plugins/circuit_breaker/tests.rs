@@ -470,18 +470,18 @@ async fn a_per_subgraph_block_stands_in_for_all_rather_than_layering_over_it() {
     .await;
 
     let products = plugin.subgraphs.named.get("products").expect("configured");
-    assert_eq!(products.consecutive_failures.get(), 2);
+    assert_eq!(products.circuit.consecutive_failures.get(), 2);
 
     // Every option `products` left out is at the apollo-qos default, not at the value `all` gave
     // it: a subgraph's own block replaces `all` instead of overriding it option by option.
-    assert_eq!(products.window_size.get(), 100);
-    assert_eq!(products.min_requests.get(), 10);
-    assert_eq!(products.failure_rate_threshold, 0.5);
-    assert_eq!(*products.open_duration, Duration::from_secs(30));
+    assert_eq!(products.circuit.window_size.get(), 100);
+    assert_eq!(products.circuit.min_requests.get(), 10);
+    assert_eq!(products.circuit.failure_rate_threshold, 0.5);
+    assert_eq!(*products.circuit.open_duration, Duration::from_secs(30));
 
     // A subgraph with no entry of its own gets `all` untouched.
-    assert_eq!(plugin.subgraphs.all.window_size.get(), 200);
-    assert_eq!(plugin.subgraphs.all.consecutive_failures.get(), 5);
+    assert_eq!(plugin.subgraphs.all.circuit.window_size.get(), 200);
+    assert_eq!(plugin.subgraphs.all.circuit.consecutive_failures.get(), 5);
 }
 
 /// Every target is protected once the plugin is configured at all, so a configuration that names
@@ -492,8 +492,8 @@ async fn a_per_subgraph_block_stands_in_for_all_rather_than_layering_over_it() {
 async fn an_empty_configuration_protects_every_target_with_the_defaults() {
     let plugin = harness("circuit_breaker: {}").await;
 
-    assert_eq!(plugin.subgraphs.all.window_size.get(), 100);
-    assert_eq!(plugin.connectors.all.window_size.get(), 100);
+    assert_eq!(plugin.subgraphs.all.circuit.window_size.get(), 100);
+    assert_eq!(plugin.connectors.all.circuit.window_size.get(), 100);
 
     // Asking for a target with no entry of its own still yields a circuit.
     let _ = plugin.subgraphs.layer("products");
@@ -520,11 +520,11 @@ async fn every_option_can_be_set_on_a_single_target() {
     .await;
 
     let products = plugin.subgraphs.named.get("products").expect("configured");
-    assert_eq!(products.failure_rate_threshold, 0.8);
-    assert_eq!(products.window_size.get(), 50);
-    assert_eq!(products.min_requests.get(), 20);
-    assert_eq!(*products.open_duration, Duration::from_secs(60));
-    assert_eq!(products.consecutive_failures.get(), 3);
+    assert_eq!(products.circuit.failure_rate_threshold, 0.8);
+    assert_eq!(products.circuit.window_size.get(), 50);
+    assert_eq!(products.circuit.min_requests.get(), 20);
+    assert_eq!(*products.circuit.open_duration, Duration::from_secs(60));
+    assert_eq!(products.circuit.consecutive_failures.get(), 3);
 }
 
 /// The router's own configuration schema carries apollo-qos's option names, so a misspelling is
@@ -564,19 +564,19 @@ async fn connector_sources_are_configured_independently_of_subgraphs() {
 
     // No subgraph configuration was given, so every subgraph is at the apollo-qos defaults rather
     // than at anything the connector block said.
-    assert_eq!(plugin.subgraphs.all.consecutive_failures.get(), 5);
+    assert_eq!(plugin.subgraphs.all.circuit.consecutive_failures.get(), 5);
 
     let source = plugin
         .connectors
         .named
         .get("products.api")
         .expect("configured");
-    assert_eq!(source.consecutive_failures.get(), 2);
-    assert_eq!(plugin.connectors.all.consecutive_failures.get(), 4);
+    assert_eq!(source.circuit.consecutive_failures.get(), 2);
+    assert_eq!(plugin.connectors.all.circuit.consecutive_failures.get(), 4);
 }
 
 /// The rule apollo-qos declares between two options stops startup, and the error sends the
-/// operator to the offending key: `circuit_breaker.subgraphs.products.min_requests`, rather than
+/// operator to the offending key, `circuit_breaker.subgraphs.products.min_requests`, rather than
 /// `reviews`' block, which is valid.
 #[test]
 fn min_requests_above_the_window_size_stops_startup_at_the_offending_key() {
@@ -3436,6 +3436,105 @@ async fn a_subgraph_and_a_source_with_the_same_key_keep_separate_circuits() {
         .expect("answered");
     assert_eq!(connector_error_code(&response), None);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+// --- switches ------------------------------------------------------------------------------
+
+/// A named entry's `enabled` is its own, never taken from `all`, which gives an "off by default,
+/// on for these" pattern.
+#[tokio::test]
+async fn a_target_turned_off_gets_no_layer() {
+    let plugin = harness(
+        r#"
+        circuit_breaker:
+          all:
+            enabled: false
+          subgraphs:
+            products:
+              consecutive_failures: 2
+          connector:
+            sources:
+              products.api:
+                enabled: false
+        "#,
+    )
+    .await;
+
+    assert!(plugin.subgraph_circuit_layer("reviews").is_none());
+    assert!(plugin.subgraph_circuit_layer("products").is_some());
+    assert!(
+        plugin
+            .connector_source_circuit_layer("products.api")
+            .is_none()
+    );
+    assert!(
+        plugin
+            .connector_source_circuit_layer("products.other")
+            .is_some()
+    );
+}
+
+/// Turning a target off drops its circuit, so turning it on again starts it closed.
+#[tokio::test(start_paused = true)]
+async fn a_target_turned_off_and_on_again_starts_closed() {
+    let config = r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+        "#;
+    let (_previous, store) = opened_products(config).await;
+
+    let (turned_off, store) = reload(
+        r#"
+        circuit_breaker:
+          subgraphs:
+            products:
+              enabled: false
+        "#,
+        &store,
+    )
+    .await;
+    assert!(turned_off.subgraph_circuit_layer("products").is_none());
+
+    let (plugin, _) = reload(config, &store).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service = products_answering(&plugin, StatusCode::OK, &calls);
+
+    assert_eq!(status_of(&service).await, StatusCode::OK);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_target_a_reload_turns_off_stops_reporting_its_state() {
+    assert_reload_releases_products(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+          subgraphs:
+            products:
+              enabled: false
+        "#,
+        &["products", "reviews"],
+    )
+    .await;
+}
+
+/// `enabled` sits beside the apollo-qos options in the same block, which still reports an error
+/// at the option's own key.
+#[test]
+fn an_error_beside_enabled_names_its_key() {
+    let yaml = r#"
+circuit_breaker:
+  subgraphs:
+    products:
+      enabled: true
+      window_size: 10
+      min_requests: 11
+"#;
+    let error = config_error(yaml);
+
+    assert_eq!(error_lines(&error, yaml), ["min_requests: 11"]);
 }
 
 // --- through the whole router --------------------------------------------------------------

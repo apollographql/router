@@ -13,9 +13,9 @@
 //!
 //! Configuring the plugin at all protects every target: a block that is left out is the
 //! apollo-qos defaults rather than an absence, so `circuit_breaker: {}` puts a default circuit in
-//! front of every subgraph and every connector source. There is no per-target switch; a
-//! deployment that wants no circuit breaking leaves the `circuit_breaker` section out, which is
-//! what keeps `create_plugins` from building this plugin in the first place.
+//! front of every subgraph and every connector source. A block with `enabled: false` leaves its
+//! targets without a circuit layer, and a top-level `enabled: false` is the same as leaving the
+//! section out: no plugin is built.
 //!
 //! ## Reloads
 //!
@@ -104,6 +104,7 @@ use tower::BoxError;
 
 use self::service::CircuitLayer;
 use self::service::Target;
+use crate::configuration::Configuration;
 use crate::graphql;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginPrivate;
@@ -124,14 +125,42 @@ mod service;
 // apollo-qos's `CircuitBreakerConfig`, so the name has to say which plugin it belongs to.
 #[schemars(rename = "CircuitBreakerPluginConfig")]
 pub(crate) struct Config {
+    /// Set to `false` to turn circuit breaking off for every subgraph and connector source, as if
+    /// this section were left out. Defaults to `true`.
+    #[config(default = true)]
+    enabled: bool,
     /// Applied to every subgraph that has no entry of its own under `subgraphs`.
-    all: CircuitBreakerConfig,
+    all: TargetConfig,
     /// Applied to specific subgraphs, in place of `all` rather than on top of it: a subgraph
     /// listed here takes its options from its own block alone, and the default for every option
     /// that block leaves out.
-    subgraphs: HashMap<String, CircuitBreakerConfig>,
+    subgraphs: HashMap<String, TargetConfig>,
     /// Applied to Apollo Connectors requests.
     connector: ConnectorConfig,
+}
+
+impl Config {
+    /// Whether `configuration` has a `circuit_breaker` section that turns circuit breaking off.
+    pub(crate) fn is_turned_off(configuration: &Configuration) -> bool {
+        configuration
+            .plugin_config("apollo.circuit_breaker")
+            .and_then(|config| config.downcast_ref::<Self>())
+            .is_some_and(|config| !config.enabled)
+    }
+}
+
+/// Circuit breaking for one target, or for every target without an entry of its own.
+#[configuration]
+// The generated JSON schema puts every definition in one namespace, so the name has to say which
+// plugin it belongs to.
+#[schemars(rename = "CircuitBreakerTargetConfig")]
+struct TargetConfig {
+    /// Set to `false` to leave the target without a circuit. A block's own `enabled` is never
+    /// taken from `all`. Defaults to `true`.
+    #[config(default = true)]
+    enabled: bool,
+    #[serde(flatten)]
+    circuit: CircuitBreakerConfig,
 }
 
 /// Configuration for circuit breaking on Apollo Connectors requests.
@@ -141,7 +170,7 @@ pub(crate) struct Config {
 #[schemars(rename = "CircuitBreakerConnectorConfig")]
 struct ConnectorConfig {
     /// Applied to every connector source that has no entry of its own under `sources`.
-    all: CircuitBreakerConfig,
+    all: TargetConfig,
     /// Applied to specific connector sources, keyed by `<subgraph name>.<source name>`, in place
     /// of `all` rather than on top of it: a source listed here takes its options from its own
     /// block alone, and the default for every option that block leaves out.
@@ -150,7 +179,7 @@ struct ConnectorConfig {
     /// the router synthesizes from the directive's position instead — `products.products_Query_products_0`
     /// for a `@connect` on `Query.products` in the `products` subgraph. Those names are not
     /// meant to be written here: configure sourceless connectors through `all`.
-    sources: HashMap<String, CircuitBreakerConfig>,
+    sources: HashMap<String, TargetConfig>,
 }
 
 /// Decides whether a response the inner service returned counts as a failure or a success for the
@@ -194,10 +223,10 @@ type CircuitMap = Arc<Mutex<HashMap<String, BuiltCircuit>>>;
 /// every one of them has to record its outcomes against the same state.
 struct Circuits<Res> {
     /// Config for targets with no entry of their own.
-    all: CircuitBreakerConfig,
+    all: TargetConfig,
     /// Config per explicitly-configured target, which stands in for `all` rather than layering
     /// over it.
-    named: HashMap<String, CircuitBreakerConfig>,
+    named: HashMap<String, TargetConfig>,
     classifier: Classifier<Res>,
     /// The running pipeline's circuits this pipeline keeps, from activation until it builds
     /// each target's layer.
@@ -209,8 +238,8 @@ struct Circuits<Res> {
 
 impl<Res> Circuits<Res> {
     fn new(
-        all: CircuitBreakerConfig,
-        named: HashMap<String, CircuitBreakerConfig>,
+        all: TargetConfig,
+        named: HashMap<String, TargetConfig>,
         classifier: Classifier<Res>,
         circuits: CircuitMap,
     ) -> Self {
@@ -223,19 +252,23 @@ impl<Res> Circuits<Res> {
         }
     }
 
-    fn config(&self, target: &str) -> &CircuitBreakerConfig {
+    fn config(&self, target: &str) -> &TargetConfig {
         self.named.get(target).unwrap_or(&self.all)
     }
 
     /// Keeps each of the running pipeline's circuits whose settings are unchanged apart from
-    /// `mode`, and applies the new `mode` to it, which reaches the running pipeline too. Every
-    /// other target is reset: it loses its circuit, which is logged, and gets a new closed one
-    /// when its layer is built.
+    /// `mode`, and applies the new `mode` to it, which reaches the running pipeline too. A target
+    /// that is turned off loses its circuit. Every other target is reset: it loses its circuit,
+    /// which is logged, and gets a new closed one when its layer is built.
     fn take_over(&self) {
         let running = std::mem::take(&mut *self.circuits.lock());
         let mut kept = self.kept.lock();
         for (target, built) in running {
-            let settings = self.config(&target);
+            let config = self.config(&target);
+            if !config.enabled {
+                continue;
+            }
+            let settings = &config.circuit;
             if !built.fits(settings) {
                 tracing::info!(
                     apollo.qos.circuit_breaker.name = %target,
@@ -258,8 +291,12 @@ impl<Res> Circuits<Res> {
     }
 
     /// The layer protecting `target`, built on the circuit it kept across the reload, or on a new
-    /// closed one.
-    fn layer(&self, target: &str) -> CircuitBreakerLayer<Classifier<Res>> {
+    /// closed one. `None` when its circuit breaking is turned off.
+    fn layer(&self, target: &str) -> Option<CircuitBreakerLayer<Classifier<Res>>> {
+        let config = self.config(target);
+        if !config.enabled {
+            return None;
+        }
         let circuit = self
             .circuits
             .lock()
@@ -268,11 +305,11 @@ impl<Res> Circuits<Res> {
                 self.kept
                     .lock()
                     .remove(target)
-                    .unwrap_or_else(|| BuiltCircuit::new(self.config(target)))
+                    .unwrap_or_else(|| BuiltCircuit::new(&config.circuit))
             })
             .circuit
             .clone();
-        CircuitBreakerLayer::new(target, circuit, self.classifier)
+        Some(CircuitBreakerLayer::new(target, circuit, self.classifier))
     }
 }
 
@@ -352,7 +389,8 @@ impl PluginPrivate for CircuitBreaker {
 }
 
 impl CircuitBreaker {
-    /// Returns a layer that puts a subgraph's service behind the circuit named after it.
+    /// Returns a layer that puts a subgraph's service behind the circuit named after it, or
+    /// `None` when the subgraph's circuit breaking is turned off.
     pub(crate) fn subgraph_circuit_layer(
         &self,
         name: &str,
@@ -360,17 +398,18 @@ impl CircuitBreaker {
         let target = SubgraphTarget {
             name: Arc::from(name),
         };
-        Some(CircuitLayer::new(self.subgraphs.layer(name), target))
+        Some(CircuitLayer::new(self.subgraphs.layer(name)?, target))
     }
 
     /// Returns a layer that puts a connector source's service behind the circuit named by its
-    /// `<subgraph name>.<source name>` key.
+    /// `<subgraph name>.<source name>` key, or `None` when the source's circuit breaking is
+    /// turned off.
     pub(crate) fn connector_source_circuit_layer(
         &self,
         source: &str,
     ) -> Option<CircuitLayer<SourceTarget>> {
         Some(CircuitLayer::new(
-            self.connectors.layer(source),
+            self.connectors.layer(source)?,
             SourceTarget,
         ))
     }
