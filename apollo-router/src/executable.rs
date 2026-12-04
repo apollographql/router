@@ -29,7 +29,8 @@ use crate::configuration::ConfigurationParser;
 use crate::configuration::RegistryOverrides;
 use crate::configuration::generate_config_schema;
 use crate::configuration::generate_upgrade;
-use crate::configuration::registry::Registry;
+use crate::configuration::registry::file_declares_graph_artifact;
+use crate::configuration::registry::resolve_environment_reference;
 use crate::metrics::meter_provider_internal;
 use crate::plugin::plugins;
 use crate::plugins::telemetry::reload::otel::init_telemetry;
@@ -265,13 +266,10 @@ impl Opt {
         }
     }
 
-    /// The graph artifact named by `APOLLO_GRAPH_ARTIFACT_REFERENCE`, resolved the same way the
-    /// configuration's `registry` section would resolve it: `APOLLO_KEY` is only required when
-    /// the reference points at an Apollo-hosted registry.
+    /// The graph artifact named by `APOLLO_GRAPH_ARTIFACT_REFERENCE`: `APOLLO_KEY` is only
+    /// required when the reference points at an Apollo-hosted registry.
     pub(crate) fn oci_config(&self) -> Result<OciConfig, anyhow::Error> {
-        Registry::default()
-            .resolve(&self.registry_overrides())?
-            .graph
+        resolve_environment_reference(&self.registry_overrides())?
             .ok_or(Self::err_require_opt("APOLLO_GRAPH_ARTIFACT_REFERENCE"))
     }
 
@@ -415,23 +413,6 @@ fn read_apollo_key_file(
     std::fs::read_to_string(&apollo_key_path)
         .map(|apollo_key| apollo_key.trim().to_string())
         .map_err(|err| anyhow!("Failed to read Apollo key file: {}", err))
-}
-
-/// Whether the configuration file at `path` declares `registry.artifacts.graph`. A cheap probe
-/// of the document, before it is parsed for real, so the schema source can be chosen at
-/// startup; anything unreadable here is reported by the real parse.
-fn config_declares_registry_graph(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_yaml::from_str::<serde_yaml::Value>(&text).ok())
-        .and_then(|document| {
-            document
-                .get("registry")?
-                .get("artifacts")?
-                .get("graph")
-                .cloned()
-        })
-        .is_some_and(|graph| !graph.is_null())
 }
 
 /// This is the main router entrypoint.
@@ -659,15 +640,21 @@ impl Executable {
         // 1. CLI --supergraph
         // 2. Env APOLLO_ROUTER_SUPERGRAPH_PATH
         // 3. Env APOLLO_ROUTER_SUPERGRAPH_URLS
-        // 4. Env APOLLO_GRAPH_ARTIFACT_REFERENCE (CLI/env only). APOLLO_KEY is only
-        //    required here when the reference points at an Apollo-hosted registry.
+        // 4. Env APOLLO_GRAPH_ARTIFACT_REFERENCE (CLI/env only, deprecated; the configuration's
+        //    `registry` section refuses to combine with it). APOLLO_KEY is only required here
+        //    when the reference points at an Apollo-hosted registry.
         // 5. `registry.artifacts.graph` in the configuration file
         // 6. Env APOLLO_KEY and APOLLO_GRAPH_REF (CLI/env only)
         let registry_graph_declared = opt.graph_artifact_reference.is_none()
             && matches!(
                 &configuration,
-                Some(ConfigurationSource::File { path, .. }) if config_declares_registry_graph(path)
+                Some(ConfigurationSource::File { path, .. }) if file_declares_graph_artifact(path)
             );
+        if opt.graph_artifact_reference.is_some() {
+            tracing::warn!(
+                "APOLLO_GRAPH_ARTIFACT_REFERENCE / --graph-artifact-reference is deprecated and will be removed in a future release; declare the artifact as registry.artifacts.graph in the configuration file instead"
+            );
+        }
         #[cfg(unix)]
         let akp = &opt.apollo_key_path;
         #[cfg(not(unix))]
@@ -934,22 +921,6 @@ fn setup_panic_handler() {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn config_declares_registry_graph_probe() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("router.yaml");
-        std::fs::write(&path, "supergraph:\n  introspection: false\n").unwrap();
-        assert!(!super::config_declares_registry_graph(&path));
-
-        // The shape the integration harness writes: a serde_json document re-serialized as YAML.
-        let document: serde_json::Value = serde_yaml::from_str(
-            "registry:\n  host: \"127.0.0.1:1\"\n  artifacts:\n    graph:\n      reference: \"test-repo:latest\"\n",
-        )
-        .unwrap();
-        std::fs::write(&path, serde_yaml::to_string(&document).unwrap()).unwrap();
-        assert!(super::config_declares_registry_graph(&path));
-    }
-
     use std::path::Path;
 
     use crate::configuration::AutomaticUpgrade;

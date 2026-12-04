@@ -83,13 +83,17 @@ A path to a file containing the [graph API key](/graphos/platform/access-managem
 </td>
 <td>
 
+<Caution>
+
+This variable is deprecated and will be removed in a future release. Declare the reference as [`registry.artifacts.graph`](/graphos/routing/configuration/yaml#registry) in `router.yaml` instead; a value that must come from the environment can be a `${env.VAR}` expansion. Setting this variable together with a `registry` section in `router.yaml` is a configuration error.
+
+</Caution>
+
 An OCI reference to a graph artifact that contains the supergraph schema. The reference can use a SHA256 digest (`@sha256:...`) or a [tag](/graphos/platform/schema-management/delivery/graph-artifacts/tags) (`:production`).
 
 Tag references require hot reload: set `APOLLO_ROUTER_HOT_RELOAD=true` or pass `--hot-reload`, or the router exits at startup. Digest references can't be used with hot reload.
 
-When you set this option, the router uses the schema from the specified graph artifact instead of Apollo Uplink. The router also fetches its entitlement from the same registry when the graph artifact manifest carries an entitlement identifier; persisted queries still come from Uplink unless the [`registry` section](/graphos/routing/configuration/yaml#registry) of `router.yaml` names a persisted-queries artifact.
-
-This variable overrides `registry.artifacts.graph` in `router.yaml` and must name the same registry as that section's `host`.
+When you set this option, the router uses the schema from the specified graph artifact instead of Apollo Uplink. The router also fetches its entitlement from the same registry when the graph artifact manifest carries an entitlement identifier; persisted queries always come from Uplink on this path.
 
 For information on finding graph artifact references, see [Graph Artifacts](/graphos/platform/schema-management/delivery/graph-artifacts/oci#find-oci-artifact-references).
 

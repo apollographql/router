@@ -2458,8 +2458,7 @@ async fn test_router_registry_config_reload_moves_the_persisted_queries_artifact
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_router_registry_config_rejects_env_reference_on_another_registry()
--> Result<(), BoxError> {
+async fn test_router_registry_config_rejects_the_environment_reference() -> Result<(), BoxError> {
     if !graph_os_enabled() {
         return Ok(());
     }
@@ -2472,8 +2471,9 @@ async fn test_router_registry_config_rejects_env_reference_on_another_registry()
         .await;
     let (_subgraphs_server, subgraph_overrides) = setup_mock_subgraphs().await;
 
-    // The environment names the mock registry while router.yaml names another host for the
-    // same slot; the two cannot be reconciled, so the configuration is refused.
+    // The deprecated environment variable cannot be combined with a `registry` section: the
+    // section's settings would silently apply to the environment reference, so the
+    // configuration is refused.
     let mut router = IntegrationTest::builder()
         .config(registry_config(
             MIN_CONFIG,
@@ -2491,7 +2491,7 @@ async fn test_router_registry_config_rejects_env_reference_on_another_registry()
 
     router.start().await;
     router
-        .wait_for_log_message("name different registries")
+        .wait_for_log_message("cannot be combined with the registry section")
         .await;
     router.assert_shutdown().await;
     Ok(())

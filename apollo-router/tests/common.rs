@@ -1113,8 +1113,8 @@ impl IntegrationTest {
 
         // A graph artifact declared in the configuration's `registry` section is a schema
         // source too (the router probes for it the same way, see
-        // `config_declares_registry_graph` in executable.rs), so the CLI arg must not
-        // override it.
+        // `file_declares_graph_artifact` in configuration/registry.rs), so the CLI arg must
+        // not override it.
         if config_declares_registry_graph(&self.test_config_location) {
             needs_supergraph_cli_arg = false;
         }

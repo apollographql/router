@@ -16,6 +16,6 @@ Every slot is a repository under one registry host and path prefix, so a pull-th
 
 The section follows configuration reloads: editing a reference while the router runs restarts only the poller it changes, so pointing `artifacts.graph` at another registry fetches that schema without a restart, and slots that did not change keep their pollers and cached state.
 
-`APOLLO_GRAPH_ARTIFACT_REFERENCE` keeps working and overrides `artifacts.graph`; when both are set they must name the same registry. The persisted-queries artifact has no environment variable and is declared here only.
+`APOLLO_GRAPH_ARTIFACT_REFERENCE` is deprecated: it keeps working while the configuration has no `registry` section, with a startup warning, and will be removed in a future release. Writing the `registry` section (any field of it) alongside the variable is a configuration error; declare the reference as `registry.artifacts.graph` instead, with a `${env.…}` expansion if the value must come from the environment. The persisted-queries artifact has no environment variable and is declared here only.
 
 By [@samaanghani](https://github.com/samaanghani) in https://github.com/apollographql/router/pull/10772
