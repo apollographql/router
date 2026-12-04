@@ -1,12 +1,16 @@
-//! The handler and middleware on the main listener's GraphQL route.
+//! The tower layers on the main listener's GraphQL route.
 
+use std::convert::Infallible;
 use std::fmt::Display;
 use std::task::Poll;
 
-use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::response::*;
+use futures::FutureExt;
+use futures::TryFutureExt;
+use futures::future::BoxFuture;
 use futures::future::Either;
+use futures::future::MapOk;
 use futures::future::Ready;
 use futures::future::ready;
 use http::HeaderValue;
@@ -18,15 +22,17 @@ use http::header::CONTENT_ENCODING;
 use http::header::CONTENT_LENGTH;
 use http_body::Body;
 use serde_json::json;
+use tower::BoxError;
 use tower::Layer;
 use tower::Service;
 use tower::ServiceExt;
+use tower_http::set_header::SetResponseHeaderLayer;
 use tracing::Instrument;
 use tracing::instrument::WithSubscriber;
 
-use super::utils::ConnectionRouterService;
 use crate::Context;
 use crate::axum_factory::compression::Compressor;
+use crate::configuration::Supergraph;
 use crate::graphql;
 use crate::plugins::telemetry::config_new::router::instruments::ResponseBodySizeRecording;
 use crate::plugins::telemetry::config_new::router::instruments::ResponseBodySizeRecordingStream;
@@ -80,18 +86,123 @@ fn method_not_allowed() -> Response {
         .expect("the status and headers are valid")
 }
 
-#[derive(Clone)]
-pub(super) struct HandlerOptions {
-    pub(super) early_cancel: bool,
-    pub(super) log_on_broken_pipe: bool,
+pub(super) fn set_content_length<B: Body>()
+-> SetResponseHeaderLayer<impl Fn(&http::Response<B>) -> Option<HeaderValue> + Clone> {
+    SetResponseHeaderLayer::if_not_present(CONTENT_LENGTH, |response: &http::Response<B>| {
+        response.body().size_hint().exact().map(HeaderValue::from)
+    })
 }
 
-pub(super) async fn handle_graphql(
-    Extension(options): Extension<HandlerOptions>,
-    Extension(service): Extension<ConnectionRouterService>,
+/// Empties the body of the response to a `HEAD` request, keeping its status and headers.
+#[derive(Clone, Copy, Default)]
+pub(super) struct StripHeadBodyLayer;
+
+impl<S> Layer<S> for StripHeadBodyLayer {
+    type Service = StripHeadBody<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        StripHeadBody { inner }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct StripHeadBody<S> {
+    inner: S,
+}
+
+impl<S, B> Service<Request<B>> for StripHeadBody<S>
+where
+    S: Service<Request<B>, Response = Response>,
+{
+    type Response = Response;
+    type Error = S::Error;
+    type Future = Either<S::Future, MapOk<S::Future, fn(Response) -> Response>>;
+
+    fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Request<B>) -> Self::Future {
+        if request.method() == Method::HEAD {
+            Either::Right(self.inner.call(request).map_ok(without_body as fn(_) -> _))
+        } else {
+            Either::Left(self.inner.call(request))
+        }
+    }
+}
+
+fn without_body(response: Response) -> Response {
+    response.map(|_| axum::body::Body::empty())
+}
+
+/// Calls the router pipeline for each HTTP request on the GraphQL route and turns its result
+/// into the HTTP response.
+///
+/// The service it produces is always ready and never fails: each request waits for the
+/// pipeline's readiness inside its own call, and a pipeline error becomes a 500 GraphQL response.
+#[derive(Clone, Copy)]
+pub(super) struct HttpToRouterRequestLayer {
+    early_cancel: bool,
+    log_on_broken_pipe: bool,
+}
+
+impl HttpToRouterRequestLayer {
+    pub(super) fn new(supergraph: &Supergraph) -> Self {
+        Self {
+            early_cancel: supergraph.early_cancel,
+            log_on_broken_pipe: supergraph.log_on_broken_pipe,
+        }
+    }
+}
+
+impl<S> Layer<S> for HttpToRouterRequestLayer {
+    type Service = HttpToRouterRequestService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        HttpToRouterRequestService {
+            inner,
+            options: *self,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct HttpToRouterRequestService<S> {
+    inner: S,
+    options: HttpToRouterRequestLayer,
+}
+
+impl<S> Service<Request<axum::body::Body>> for HttpToRouterRequestService<S>
+where
+    S: Service<router::Request, Response = router::Response, Error = BoxError>
+        + Clone
+        + Send
+        + 'static,
+    S::Future: Send,
+{
+    type Response = Response;
+    type Error = Infallible;
+    type Future = BoxFuture<'static, Result<Response, Infallible>>;
+
+    fn poll_ready(&mut self, _cx: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: Request<axum::body::Body>) -> Self::Future {
+        Box::pin(handle_graphql(self.options, self.inner.clone(), request).map(Ok))
+    }
+}
+
+async fn handle_graphql<S>(
+    options: HttpToRouterRequestLayer,
+    service: S,
     http_request: Request<axum::body::Body>,
-) -> impl IntoResponse {
-    let HandlerOptions {
+) -> Response
+where
+    S: Service<router::Request, Response = router::Response, Error = BoxError> + Send + 'static,
+    S::Future: Send,
+{
+    let HttpToRouterRequestLayer {
         early_cancel,
         log_on_broken_pipe,
     } = options;
@@ -277,6 +388,196 @@ mod tests {
             assert_eq!(response.headers()[CONTENT_LENGTH], "0");
             assert!(response.body().is_end_stream());
             crate::plugin::test::assert_no_mock_calls(handle).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn graphql_request_calls_the_pipeline_and_returns_its_response() {
+        for early_cancel in [true, false] {
+            let (pipeline, mut handle) =
+                tower_test::mock::pair::<router::Request, router::Response>();
+            let driver = tokio::spawn(async move {
+                let (request, respond) = handle.next_request().await.unwrap();
+                respond.send_response(
+                    router::Response::http_response_builder()
+                        .response(http::Response::new(router::body::from_bytes(
+                            r#"{"data":{"__typename":"Query"}}"#,
+                        )))
+                        .context(Context::new())
+                        .build()
+                        .unwrap(),
+                );
+                request.router_request.method().clone()
+            });
+            let request = Request::builder()
+                .method(Method::POST)
+                .body(axum::body::Body::empty())
+                .unwrap();
+
+            let service = ServiceBuilder::new()
+                .layer(HttpToRouterRequestLayer {
+                    early_cancel,
+                    log_on_broken_pipe: false,
+                })
+                .service(pipeline);
+            let response = service.oneshot(request).await.unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                router::body::into_bytes(response.into_body())
+                    .await
+                    .unwrap(),
+                r#"{"data":{"__typename":"Query"}}"#
+            );
+            assert_eq!(driver.await.unwrap(), Method::POST);
+        }
+    }
+
+    #[tokio::test]
+    async fn graphql_request_answers_a_pipeline_error_with_a_500() {
+        let (pipeline, mut handle) = tower_test::mock::pair::<router::Request, router::Response>();
+        let driver = tokio::spawn(async move {
+            let (_, respond) = handle.next_request().await.unwrap();
+            respond.send_error("pipeline failed");
+        });
+        let request = Request::builder()
+            .method(Method::POST)
+            .body(axum::body::Body::empty())
+            .unwrap();
+
+        let service = ServiceBuilder::new()
+            .layer(HttpToRouterRequestLayer {
+                early_cancel: true,
+                log_on_broken_pipe: false,
+            })
+            .service(pipeline);
+        let response = service.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = router::body::into_bytes(response.into_body())
+            .await
+            .unwrap();
+        let body: graphql::Response = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body.errors[0].extensions["code"], "INTERNAL_SERVER_ERROR");
+        crate::plugin::test::await_mock_driver(driver).await;
+    }
+
+    #[tokio::test]
+    async fn set_content_length_uses_the_exact_body_size() {
+        let (inner, mut handle) =
+            tower_test::mock::pair::<Request<router::Body>, http::Response<router::Body>>();
+        let driver = tokio::spawn(async move {
+            let (_, respond) = handle.next_request().await.unwrap();
+            respond.send_response(http::Response::new(router::body::from_bytes(
+                r#"{"data":{"__typename":"Query"}}"#,
+            )));
+        });
+
+        let service = ServiceBuilder::new()
+            .layer(set_content_length())
+            .service(inner);
+        let response = service
+            .oneshot(Request::new(router::body::empty()))
+            .await
+            .unwrap();
+
+        let content_length = response.headers().get(CONTENT_LENGTH).cloned();
+        let body = router::body::into_bytes(response.into_body())
+            .await
+            .unwrap();
+        assert_eq!(content_length, Some(HeaderValue::from(body.len())));
+        crate::plugin::test::await_mock_driver(driver).await;
+    }
+
+    #[tokio::test]
+    async fn set_content_length_keeps_an_existing_header() {
+        let (inner, mut handle) =
+            tower_test::mock::pair::<Request<router::Body>, http::Response<router::Body>>();
+        let driver = tokio::spawn(async move {
+            let (_, respond) = handle.next_request().await.unwrap();
+            respond.send_response(
+                http::Response::builder()
+                    .header(CONTENT_LENGTH, "7")
+                    .body(router::body::from_bytes(
+                        r#"{"data":{"__typename":"Query"}}"#,
+                    ))
+                    .unwrap(),
+            );
+        });
+
+        let service = ServiceBuilder::new()
+            .layer(set_content_length())
+            .service(inner);
+        let response = service
+            .oneshot(Request::new(router::body::empty()))
+            .await
+            .unwrap();
+
+        assert_eq!(response.headers()[CONTENT_LENGTH], "7");
+        crate::plugin::test::await_mock_driver(driver).await;
+    }
+
+    #[tokio::test]
+    async fn set_content_length_leaves_a_body_of_unknown_size_alone() {
+        let (inner, mut handle) =
+            tower_test::mock::pair::<Request<router::Body>, http::Response<router::Body>>();
+        let driver = tokio::spawn(async move {
+            let (_, respond) = handle.next_request().await.unwrap();
+            let stream = futures::stream::iter([Ok::<_, BoxError>(bytes::Bytes::from(
+                r#"{"data":{"__typename":"Query"}}"#,
+            ))]);
+            respond.send_response(http::Response::new(router::body::from_result_stream(
+                stream,
+            )));
+        });
+
+        let service = ServiceBuilder::new()
+            .layer(set_content_length())
+            .service(inner);
+        let response = service
+            .oneshot(Request::new(router::body::empty()))
+            .await
+            .unwrap();
+
+        assert!(!response.headers().contains_key(CONTENT_LENGTH));
+        crate::plugin::test::await_mock_driver(driver).await;
+    }
+
+    #[tokio::test]
+    async fn strip_head_body_empties_only_head_responses() {
+        for (method, expected_body) in [
+            (Method::HEAD, ""),
+            (Method::GET, r#"{"data":{"__typename":"Query"}}"#),
+        ] {
+            let (inner, mut handle) =
+                tower_test::mock::pair::<Request<axum::body::Body>, Response>();
+            let driver = tokio::spawn(async move {
+                let (_, respond) = handle.next_request().await.unwrap();
+                respond.send_response(
+                    http::Response::builder()
+                        .header(CONTENT_LENGTH, "31")
+                        .body(axum::body::Body::from(r#"{"data":{"__typename":"Query"}}"#))
+                        .unwrap(),
+                );
+            });
+            let request = Request::builder()
+                .method(method)
+                .body(axum::body::Body::empty())
+                .unwrap();
+
+            let service = ServiceBuilder::new()
+                .layer(StripHeadBodyLayer)
+                .service(inner);
+            let response = service.oneshot(request).await.unwrap();
+
+            assert_eq!(response.headers()[CONTENT_LENGTH], "31");
+            assert_eq!(
+                router::body::into_bytes(response.into_body())
+                    .await
+                    .unwrap(),
+                expected_body
+            );
+            crate::plugin::test::await_mock_driver(driver).await;
         }
     }
 

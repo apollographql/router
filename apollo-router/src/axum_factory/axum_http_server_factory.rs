@@ -3,8 +3,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::Extension;
-use axum::handler::Handler;
 use axum::response::*;
 use futures::channel::oneshot;
 use futures::future::join_all;
@@ -17,19 +15,20 @@ use regex::Regex;
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
-use tower::Layer;
 use tower::ServiceBuilder;
 use tower_http::trace::TraceLayer;
 
 use super::ListenAddrAndRouter;
-use super::graphql_route::HandlerOptions;
+use super::graphql_route::HttpToRouterRequestLayer;
 use super::graphql_route::MethodCheckLayer;
-use super::graphql_route::handle_graphql;
+use super::graphql_route::StripHeadBodyLayer;
+use super::graphql_route::set_content_length;
 use super::listeners::ListenersAndRouters;
 use super::listeners::endpoint_router;
 use super::listeners::ensure_endpoints_consistency;
 use super::listeners::ensure_listenaddrs_consistency;
 use super::listeners::extra_endpoints;
+use super::utils::ConnectionRouterService;
 use super::utils::PropagatingMakeSpan;
 use super::utils::connection_router_service;
 use crate::axum_factory::Endpoint;
@@ -64,6 +63,7 @@ impl AxumHttpServerFactory {
 
 pub(crate) fn make_axum_router(
     configuration: &Configuration,
+    pipeline: ConnectionRouterService,
     mut endpoints: MultiMap<ListenAddr, Endpoint>,
     plugins: &Plugins,
     license: Arc<LicenseState>,
@@ -74,6 +74,7 @@ pub(crate) fn make_axum_router(
 
     let mut main_endpoint = main_endpoint(
         configuration,
+        pipeline,
         endpoints
             .remove(&configuration.supergraph.listen)
             .unwrap_or_default(),
@@ -113,10 +114,9 @@ impl HttpServerFactory for AxumHttpServerFactory {
     {
         Box::pin(async move {
             let pipeline_handle = service_factory.pipeline_handle();
-            // Built once per reload; connections clone it cheaply.
-            let router_service = connection_router_service(service_factory.create());
             let all_routers = make_axum_router(
                 &configuration,
+                connection_router_service(service_factory.create()),
                 extra_endpoints,
                 &service_factory.plugins(),
                 license,
@@ -179,7 +179,6 @@ impl HttpServerFactory for AxumHttpServerFactory {
             let (main_server, main_shutdown_sender) = serve_router_on_listen_addr(
                 all_routers.main.1,
                 pipeline_handle.clone(),
-                Some(router_service),
                 actual_main_listen_address.clone(),
                 main_listener,
                 configuration.clone(),
@@ -220,9 +219,6 @@ impl HttpServerFactory for AxumHttpServerFactory {
                         let (server, shutdown_sender) = serve_router_on_listen_addr(
                             router,
                             pipeline_handle.clone(),
-                            // Extra listeners (health check, metrics, ...) never serve
-                            // GraphQL requests, so they have no need for a router service.
-                            None,
                             listen_addr.clone(),
                             listener,
                             configuration.clone(),
@@ -290,6 +286,7 @@ impl HttpServerFactory for AxumHttpServerFactory {
 
 fn main_endpoint(
     configuration: &Configuration,
+    pipeline: ConnectionRouterService,
     endpoints_on_main_listener: Vec<Endpoint>,
     plugins: &Plugins,
     license: Arc<LicenseState>,
@@ -307,7 +304,7 @@ fn main_endpoint(
         .gzip(true)
         .deflate(true);
 
-    let main_route = main_router(configuration).layer(
+    let main_route = main_router(configuration, pipeline).layer(
         ServiceBuilder::new()
             // Telemetry layers MUST be first. This means that they will be hit first during execution of the pipeline
             // Adding layers before telemetry will cause us to lose metrics and spans.
@@ -342,8 +339,16 @@ fn metrics_handler<B>(response: http::Response<B>) -> http::Response<B> {
     response
 }
 
-pub(super) fn main_router(configuration: &Configuration) -> axum::Router<()> {
-    let graphql_route = MethodCheckLayer.layer(handle_graphql.with_state(()));
+fn main_router(
+    configuration: &Configuration,
+    pipeline: ConnectionRouterService,
+) -> axum::Router<()> {
+    let graphql_route = ServiceBuilder::new()
+        .layer(MethodCheckLayer)
+        .layer(StripHeadBodyLayer)
+        .layer(set_content_length())
+        .layer(HttpToRouterRequestLayer::new(&configuration.supergraph))
+        .service(pipeline);
     let mut router = Router::new().route_service(
         &configuration.supergraph.sanitized_path(),
         graphql_route.clone(),
@@ -353,10 +358,6 @@ pub(super) fn main_router(configuration: &Configuration) -> axum::Router<()> {
         router = router.route_service("/", graphql_route);
     }
 
-    router = router.route_layer(Extension(HandlerOptions {
-        early_cancel: configuration.supergraph.early_cancel,
-        log_on_broken_pipe: configuration.supergraph.log_on_broken_pipe,
-    }));
     #[cfg(all(feature = "global-allocator", not(feature = "dhat-heap"), unix))]
     {
         router =
