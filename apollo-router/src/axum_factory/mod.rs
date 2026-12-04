@@ -3,12 +3,13 @@ pub(crate) mod axum_http_server_factory;
 pub(crate) mod compression;
 pub(crate) mod connection_handle;
 mod endpoint;
+mod graphql_route;
 mod listeners;
 #[cfg(test)]
 pub(crate) mod tests;
 pub(crate) mod utils;
 
 pub(crate) use axum_http_server_factory::AxumHttpServerFactory;
-pub(crate) use axum_http_server_factory::CanceledRequest;
 pub use endpoint::Endpoint;
+pub(crate) use graphql_route::CanceledRequest;
 pub(crate) use listeners::ListenAddrAndRouter;
