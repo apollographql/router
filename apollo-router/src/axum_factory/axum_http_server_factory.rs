@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::Extension;
+use axum::handler::Handler;
 use axum::response::*;
-use axum::routing::get;
 use futures::channel::oneshot;
 use futures::future::join_all;
 use futures::prelude::*;
@@ -17,11 +17,13 @@ use regex::Regex;
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
+use tower::Layer;
 use tower::ServiceBuilder;
 use tower_http::trace::TraceLayer;
 
 use super::ListenAddrAndRouter;
 use super::graphql_route::HandlerOptions;
+use super::graphql_route::MethodCheckLayer;
 use super::graphql_route::handle_graphql;
 use super::listeners::ListenersAndRouters;
 use super::listeners::endpoint_router;
@@ -341,13 +343,14 @@ fn metrics_handler<B>(response: http::Response<B>) -> http::Response<B> {
 }
 
 pub(super) fn main_router(configuration: &Configuration) -> axum::Router<()> {
-    let mut router = Router::new().route(
+    let graphql_route = MethodCheckLayer.layer(handle_graphql.with_state(()));
+    let mut router = Router::new().route_service(
         &configuration.supergraph.sanitized_path(),
-        get(handle_graphql).post(handle_graphql),
+        graphql_route.clone(),
     );
 
     if BARE_WILDCARD_PATH_REGEX.is_match(configuration.supergraph.path.as_str()) {
-        router = router.route("/", get(handle_graphql).post(handle_graphql));
+        router = router.route_service("/", graphql_route);
     }
 
     router = router.route_layer(Extension(HandlerOptions {
