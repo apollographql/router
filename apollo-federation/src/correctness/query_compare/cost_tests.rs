@@ -48,6 +48,7 @@ fn work_to_include(schema: &ValidFederationSchema, left: &str, right: &str) -> W
         child_types_gathered: after.child_types_gathered - before.child_types_gathered,
         region_splits: after.region_splits - before.region_splits,
         occurrence_types_read: after.occurrence_types_read - before.occurrence_types_read,
+        fields_extracted: after.fields_extracted - before.fields_extracted,
     }
 }
 
@@ -111,4 +112,20 @@ fn occurrences_over_many_types_are_read_once_per_comparison() {
         wide.occurrence_types_read <= 4 * narrow.occurrence_types_read,
         "{wide:?} against {narrow:?}"
     );
+}
+
+// What it protects: the side compared against is extracted for the response names the other
+// produces, so a buffer of many fields compared with the one a fetch needs extracts that one. A
+// control of changed behaviour: extracting every field, as before, extracts sixty more.
+#[test]
+fn a_wide_side_is_extracted_for_the_names_compared() {
+    let schema = schema(2, 1, 64);
+    let wide = |width: usize| {
+        let fields: String = (0..width).map(|index| format!(" a{index}")).collect();
+        format!("{{ items {{ id{fields} }} }}")
+    };
+    let right = "{ items { id @include(if: true) } }";
+    let narrow = work_to_include(&schema, &wide(4), right);
+    let broad = work_to_include(&schema, &wide(64), right);
+    assert_eq!(broad.fields_extracted, narrow.fields_extracted);
 }
