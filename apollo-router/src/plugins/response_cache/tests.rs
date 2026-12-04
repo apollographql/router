@@ -52,6 +52,11 @@ use crate::plugins::response_cache::storage::CacheStorage;
 use crate::plugins::response_cache::storage::Document;
 use crate::plugins::response_cache::storage::redis::Config;
 use crate::plugins::response_cache::storage::redis::Storage;
+use crate::query_planner::batch_test_support::BATCH_SUPERGRAPH;
+use crate::query_planner::batch_test_support::answer_inventory;
+use crate::query_planner::batch_test_support::batch_harness;
+use crate::query_planner::batch_test_support::inventory_requests;
+use crate::query_planner::batch_test_support::per_request;
 use crate::router_factory::PipelineFactory;
 use crate::router_factory::RouterFactory;
 use crate::router_factory::RouterServiceFactory;
@@ -8853,20 +8858,21 @@ async fn entity_error_without_index_in_path_on_partial_cache_hit() {
     "#);
 }
 
-/// An entity fetch whose entities read different `@fromContext` values goes out as one group per
-/// value, which the cache can't key yet. The response cache leaves it alone while caching the root
-/// fetch in Redis as usual. Nothing here spells out the
-/// planned operations, so the test follows the planner's output.
+/// An entity fetch that reads context goes out once per group of entities that read the same
+/// values, and the cache keys each group's entities with the values it was sent. The same entity
+/// under two parents with different context values is two cache entries, so one parent's value
+/// is never served for the other. Nothing here spells out the planned operations, so the test
+/// follows the planner's output.
 #[tokio::test]
-async fn context_entity_fetch_bypasses_cache_end_to_end() {
+async fn context_entity_fetch_keys_each_context_value_end_to_end() {
     const SCHEMA_SET_CONTEXT: &str =
         include_str!("../../../tests/fixtures/set_context/supergraph.graphql");
     let valid_schema = ValidFederationSchema::new(
         Schema::parse_and_validate(SCHEMA_SET_CONTEXT, "test.graphql").unwrap(),
     )
     .unwrap();
-    // `U.field` takes its argument from the enclosing `T.prop` through `@fromContext`. The two
-    // `T`s have different `prop`s, so the fetch for `field` sends one group per `U`.
+    // `U.field` takes its argument from the enclosing `T.prop` through `@fromContext`. Both `T`s
+    // hold the same `U` but have different `prop`s, so `U` 3 is fetched once per `prop`.
     let query = "query QueryLL { tList { id uList { field } } }";
     let subgraphs = serde_json::json!({
         "Subgraph1": {
@@ -8882,13 +8888,12 @@ async fn context_entity_fetch_bypasses_cache_end_to_end() {
                         "__typename": "T",
                         "id": "2",
                         "prop": "prop value 2",
-                        "uList": [{ "__typename": "U", "id": "4" }]
+                        "uList": [{ "__typename": "U", "id": "3" }]
                     }
                 ]
             },
             "entities": [
-                { "__typename": "U", "id": "3", "field": 3456 },
-                { "__typename": "U", "id": "4", "field": 222 }
+                { "__typename": "U", "id": "3", "field": 3456 }
             ],
             "headers": { "cache-control": "public" },
         },
@@ -8946,22 +8951,34 @@ async fn context_entity_fetch_bypasses_cache_end_to_end() {
         .unwrap();
     let mut response = service.oneshot(request).await.unwrap();
 
-    // The cache handled the root `tList` fetch and nothing else: the entity fetch left
-    // no entry behind.
+    // The cache handled the root `tList` fetch and `U` 3 once for each context value, under two
+    // different keys.
     let cache_keys = get_cache_keys_context(&response).expect("missing cache keys");
     let handled: Vec<_> = cache_keys
         .iter()
         .map(|entry| (&entry.kind, &entry.source))
         .collect();
+    let u3 = CacheEntryKind::Entity {
+        typename: "U".to_string(),
+        entity_key: serde_json_bytes::json!({ "id": "3" })
+            .as_object()
+            .expect("an entity key is an object")
+            .clone(),
+    };
     assert_eq!(
         handled,
-        [(
-            &CacheEntryKind::RootFields {
-                root_fields: vec!["tList".to_string()]
-            },
-            &CacheKeySource::Subgraph
-        )]
+        [
+            (
+                &CacheEntryKind::RootFields {
+                    root_fields: vec!["tList".to_string()]
+                },
+                &CacheKeySource::Subgraph
+            ),
+            (&u3, &CacheKeySource::Subgraph),
+            (&u3, &CacheKeySource::Subgraph),
+        ]
     );
+    assert_ne!(cache_keys[1].key, cache_keys[2].key);
 
     let response = response.next_response().await.unwrap();
     assert!(response.errors.is_empty(), "{:?}", response.errors);
@@ -8970,20 +8987,511 @@ async fn context_entity_fetch_bypasses_cache_end_to_end() {
         Some(serde_json_bytes::json!({
             "tList": [
                 { "id": "1", "uList": [{ "field": 3456 }] },
-                { "id": "2", "uList": [{ "field": 222 }] }
+                { "id": "2", "uList": [{ "field": 3456 }] }
             ]
         }))
     );
 
-    // Once the root fetch is stored, Redis holds its document and the cache tag indexes that
-    // point at it, and nothing for the entities: no `U` document, keyed by representation, and no
-    // `U` cache tag index.
     wait_for_cache(&storage, expected_cached_keys(&cache_keys)).await;
     let keys = storage.all_keys_in_namespace_for_test().await.unwrap();
-    assert!(keys.contains(&cache_keys[0].key), "{keys:?}");
+    for entry in &cache_keys {
+        assert!(
+            keys.contains(&entry.key),
+            "{} missing from {keys:?}",
+            entry.key
+        );
+    }
+}
+
+/// Answers inventory: item 1 fails its pages, item 2 has minutes, item 4 has pages, and the stock
+/// count comes with an error naming no field. Each item has its own cache tag.
+fn answer_tagged_inventory(request: &serde_json::Value) -> serde_json::Value {
+    let Some(representations) = request["variables"]["representations"].as_array() else {
+        return serde_json::json!({
+            "data": { "stockCount": 7 },
+            "errors": [{ "message": "stock is an estimate" }],
+        });
+    };
+    let mut entities = Vec::new();
+    let mut errors = Vec::new();
+    let mut tags = Vec::new();
+    for (index, representation) in representations.iter().enumerate() {
+        let id = representation["id"].as_str().expect("an item id");
+        tags.push(serde_json::json!([format!("item-{id}")]));
+        entities.push(match id {
+            "2" => serde_json::json!({ "__typename": "Item", "minutes": 90 }),
+            "4" => serde_json::json!({ "__typename": "Item", "pages": 10 }),
+            _ => {
+                let path = serde_json::json!(["_entities", index, "pages"]);
+                errors.push(serde_json::json!({ "message": "no pages", "path": path }));
+                serde_json::json!({ "__typename": "Item", "pages": null })
+            }
+        });
+    }
+    serde_json::json!({
+        "data": { "_entities": entities },
+        "errors": errors,
+        "extensions": { "apolloEntityCacheTags": tags },
+    })
+}
+
+/// A router over catalog and inventory with inventory's responses cached, and the cache's storage.
+/// The cache is the caller's to add, so it can place hooks around it.
+async fn cached_batch_harness(
+    configuration: serde_json::Value,
+    inventory: impl wiremock::Respond + 'static,
+) -> (TestHarness<'static>, ResponseCache, Storage, MockServer) {
+    let (harness, subgraphs) = batch_harness(None, configuration, inventory).await;
+    let (drop_tx, drop_rx) = tokio::sync::broadcast::channel(2);
+    let storage = Storage::new(&Config::test(false, &Uuid::new_v4().to_string()), drop_rx)
+        .await
+        .unwrap();
+    let cached = |enabled: bool| Subgraph {
+        enabled: enabled.into(),
+        ..Default::default()
+    };
+    let response_cache = ResponseCache::for_test(
+        storage.clone(),
+        create_subgraph_conf(HashMap::from([
+            ("inventory".to_string(), cached(true)),
+            ("catalog".to_string(), cached(false)),
+        ])),
+        ValidFederationSchema::new(Schema::parse_and_validate(BATCH_SUPERGRAPH, "schema").unwrap())
+            .unwrap(),
+        false,
+        drop_tx,
+        true,
+    )
+    .await
+    .unwrap();
+    (harness, response_cache, storage, subgraphs)
+}
+
+fn send_with_cache_debug(
+    service: &supergraph::BoxCloneService,
+    query: &str,
+) -> impl Future<Output = Result<supergraph::Response, tower::BoxError>> {
+    let request = supergraph::Request::fake_builder()
+        .query(query)
+        .header(
+            HeaderName::from_static(CACHE_DEBUG_HEADER_NAME),
+            HeaderValue::from_static("true"),
+        )
+        .build()
+        .unwrap();
+    service.clone().oneshot(request)
+}
+
+const FULL: &str =
+    "query Full { nested { stockCount } books { item { pages } } films { item { minutes } } }";
+
+/// A query's inventory fetches go out together through the cache to a subgraph that takes
+/// batches of requests. The members the cache can't answer go as one array, each as the request
+/// it would be on its own, and each member's response is cached and reaches the client as its
+/// fetch on its own would.
+#[tokio::test]
+async fn a_batch_sends_its_misses_as_requests_and_caches_each_member_end_to_end() {
+    let (harness, response_cache, storage, subgraphs) = cached_batch_harness(
+        serde_json::json!({
+            "batching": {
+                "enabled": true,
+                "mode": "batch_http_link",
+                "subgraph": { "subgraphs": { "inventory": { "enabled": true } } },
+            },
+            "supergraph": { "query_planning": { "incremental_planner": { "enabled": true } } },
+        }),
+        per_request(answer_tagged_inventory),
+    )
+    .await;
+    let service = harness
+        .extra_private_plugin(response_cache)
+        .build_supergraph()
+        .await
+        .unwrap();
+
+    // The same operation name gives the films' fetch the name, and so the cache key, it has below.
+    let warm = send_with_cache_debug(&service, "query Full { films { item { minutes } } }")
+        .await
+        .unwrap();
+    let warm_keys = get_cache_keys_context(&warm).expect("cache keys");
+    wait_for_cache(&storage, expected_cached_keys(&warm_keys)).await;
+    let mut response = send_with_cache_debug(&service, FULL).await.unwrap();
+
+    let mut sent = inventory_requests(&subgraphs).await.into_iter();
+    let batch = sent.nth(1).expect("the full query's request");
+    assert_eq!(
+        batch,
+        serde_json::json!([
+            {
+                "query": "query Full__inventory__2($representations: [_Any!]!) { _entities(representations: $representations) { ... on Item { pages } } }",
+                "operationName": "Full__inventory__2",
+                "variables": { "representations": [
+                    { "id": "1", "__typename": "Item" },
+                    { "id": "4", "__typename": "Item" },
+                ] },
+            },
+            {
+                "query": "query Full__inventory__3 { stockCount }",
+                "operationName": "Full__inventory__3",
+            },
+        ])
+    );
+    assert_eq!(sent.next(), None);
+
+    let hits = response
+        .context
+        .get::<_, CacheSubgraph>(CacheMetricContextKey::new("inventory".to_string()))
+        .unwrap()
+        .expect("inventory's cache hits");
+    let hits: HashMap<_, _> = hits
+        .0
+        .into_iter()
+        .map(|(typename, counts)| (typename, (counts.hit, counts.miss)))
+        .collect();
+    assert_eq!(
+        hits,
+        HashMap::from([("Item".to_string(), (1, 2)), ("Query".to_string(), (0, 1))])
+    );
+
+    let cache_keys = get_cache_keys_context(&response).expect("cache keys");
+    let body = response.next_response().await.expect("a response");
+    assert_eq!(
+        body.data,
+        Some(serde_json_bytes::json!({
+            "nested": { "stockCount": 7 },
+            "books": [{ "item": { "pages": null } }, { "item": { "pages": 10 } }],
+            "films": [{ "item": { "minutes": 90 } }],
+        }))
+    );
+    // Each error reaches the client once, where its fetch on its own would put it: a root
+    // fetch's error naming no field at the fetch's path.
+    let errors: Vec<_> = body
+        .errors
+        .iter()
+        .map(|error| {
+            assert_eq!(
+                error
+                    .extensions
+                    .keys()
+                    .map(|key| key.as_str())
+                    .collect::<Vec<_>>(),
+                ["service"]
+            );
+            (
+                error.message.as_str(),
+                error.path.as_ref().map(ToString::to_string),
+            )
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            ("no pages", Some("/books/0/item/pages".to_string())),
+            ("stock is an estimate", Some("/nested".to_string())),
+        ]
+    );
+
+    // Each member's entities without errors are cached, with the cache tag their response gave.
+    // The pages of item 1 and the stock count came with errors, so they are not.
+    let stored = cache_keys.iter().filter(|entry| entry.should_store);
+    wait_for_cache(&storage, stored.map(|entry| entry.key.clone()).collect()).await;
+    let keys = storage.all_keys_in_namespace_for_test().await.unwrap();
+    for entry in warm_keys.iter().chain(&cache_keys) {
+        assert_eq!(keys.contains(&entry.key), entry.should_store, "{entry:?}");
+    }
+    for tag in ["item-2", "item-4"] {
+        let tag_key = format!(":cache-tag:subgraph-inventory:key-{tag}");
+        assert!(keys.iter().any(|key| key.ends_with(&tag_key)), "{keys:?}");
+    }
+}
+
+/// How inventory answers in [`a_batchs_response_keeps_the_subgraph_outcome`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum InventoryMode {
+    Answer,
+    /// A 503 status with a field trace.
+    Unavailable,
+    /// The request fails.
+    Fail,
+}
+
+/// What the layers around the cache read from a batch's response: a batch the cache answered in
+/// full is the router's answer, which the circuit breaker does not count; a partly cached batch
+/// carries the subgraph's status, field trace and headers; and when the request for the misses
+/// fails, a root member's error is its own and the response is a failure.
+#[tokio::test]
+async fn a_batchs_response_keeps_the_subgraph_outcome() {
+    let mode = Arc::new(std::sync::Mutex::new(InventoryMode::Answer));
+    let current = mode.clone();
+    let answer = per_request(answer_inventory);
+    let inventory = move |request: &wiremock::Request| {
+        if *current.lock().unwrap() != InventoryMode::Unavailable {
+            return answer(request).insert_header("x-subgraph", "inventory");
+        }
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        let mut body = answer_inventory(&body);
+        body["extensions"] = serde_json::json!({ "ftv1": "trace" });
+        ResponseTemplate::new(503)
+            .insert_header("x-subgraph", "inventory")
+            .insert_header("cache-control", "public, max-age=60")
+            .set_body_json(body)
+    };
+    let (harness, response_cache, storage, _subgraphs) =
+        cached_batch_harness(serde_json::json!({}), inventory).await;
+    // What the layers outside the cache see of each response for inventory.
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let failing = mode.clone();
+    let service = harness
+        .subgraph_hook(move |name, service| {
+            let record = record.clone();
+            if name != "inventory" {
+                return service;
+            }
+            service
+                .map_response(move |response: subgraph::Response| {
+                    let errors: Vec<_> = response.response.body().errors.iter().map(|error| {
+                        let member = error.extensions.get(crate::query_planner::batch_operation::MEMBER_EXTENSION);
+                        let path = error.path.as_ref().map(ToString::to_string);
+                        format!("{} at {path:?} for {member:?}", error.message)
+                    }).collect();
+                    record.lock().unwrap().push(serde_json::json!({
+                        "answered_by_router": response.response.extensions().get::<crate::services::http::AnsweredByRouter>().is_some(),
+                        "status": response.response.status().as_u16(),
+                        "ftv1": response.response.body().extensions.get("ftv1"),
+                        "x-subgraph": response.response.headers().get("x-subgraph").map(|value| value.to_str().unwrap()),
+                        "errors": errors,
+                    }));
+                    response
+                })
+                .boxed_clone()
+        })
+        .extra_private_plugin(response_cache)
+        .subgraph_hook(move |name, service| {
+            let failing = failing.clone();
+            if name != "inventory" {
+                return service;
+            }
+            tower::service_fn(move |request: subgraph::Request| {
+                let fail = *failing.lock().unwrap() == InventoryMode::Fail;
+                let service = service.clone();
+                async move {
+                    if fail {
+                        return Err("connection refused".into());
+                    }
+                    service.oneshot(request).await
+                }
+            })
+            .boxed_clone()
+        })
+        .build_supergraph()
+        .await
+        .unwrap();
+    let warm = send_with_cache_debug(&service, "query Full { films { item { minutes } } }")
+        .await
+        .unwrap();
+    wait_for_cache(
+        &storage,
+        expected_cached_keys(&get_cache_keys_context(&warm).unwrap()),
+    )
+    .await;
+
+    for next in [
+        InventoryMode::Fail,
+        InventoryMode::Unavailable,
+        InventoryMode::Answer,
+        InventoryMode::Answer,
+    ] {
+        *mode.lock().unwrap() = next;
+        let response = send_with_cache_debug(&service, FULL).await.unwrap();
+        if next == InventoryMode::Answer {
+            let keys = get_cache_keys_context(&response).unwrap();
+            wait_for_cache(&storage, expected_cached_keys(&keys)).await;
+        }
+    }
+
+    insta::assert_json_snapshot!(seen.lock().unwrap().clone(), @r###"
+    [
+      {
+        "answered_by_router": false,
+        "status": 200,
+        "ftv1": null,
+        "x-subgraph": "inventory",
+        "errors": []
+      },
+      {
+        "answered_by_router": false,
+        "status": 500,
+        "ftv1": null,
+        "x-subgraph": null,
+        "errors": [
+          "HTTP fetch failed: connection refused at Some(\"/_entities1/0\") for None",
+          "HTTP fetch failed: connection refused at Some(\"/_entities1/1\") for None",
+          "HTTP fetch failed: connection refused at None for Some(String(\"_r2_stockCount\"))"
+        ]
+      },
+      {
+        "answered_by_router": false,
+        "status": 503,
+        "ftv1": "trace",
+        "x-subgraph": "inventory",
+        "errors": [
+          "HTTP fetch failed: 503: Service Unavailable at None for Some(String(\"_entities1\"))",
+          "HTTP fetch failed: 503: Service Unavailable at None for Some(String(\"_r2_stockCount\"))"
+        ]
+      },
+      {
+        "answered_by_router": false,
+        "status": 200,
+        "ftv1": null,
+        "x-subgraph": "inventory",
+        "errors": []
+      },
+      {
+        "answered_by_router": true,
+        "status": 200,
+        "ftv1": null,
+        "x-subgraph": null,
+        "errors": []
+      }
+    ]
+    "###);
+}
+
+/// A member that nulls the response to a batch's misses leaves the batch's data null, so the
+/// fetch service still sends its batch-mates again.
+#[tokio::test]
+async fn a_cached_batch_resends_the_members_another_one_nulled() {
+    let inventory = per_request(|request: &serde_json::Value| {
+        let query = request["query"].as_str().expect("a query");
+        let entities = query
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .find(|token| token.starts_with("_entities") && token.len() > "_entities".len());
+        match entities {
+            Some(key) if query.contains("stockCount") => serde_json::json!({
+                "data": null,
+                "errors": [{ "message": "inventory is down", "path": [key] }],
+            }),
+            _ => answer_inventory(request),
+        }
+    });
+    let (harness, response_cache, _storage, subgraphs) =
+        cached_batch_harness(serde_json::json!({}), inventory).await;
+    let service = harness
+        .extra_private_plugin(response_cache)
+        .build_supergraph()
+        .await
+        .unwrap();
+    let mut response = send_with_cache_debug(
+        &service,
+        "query Q { nested { stockCount } books { item { pages } } }",
+    )
+    .await
+    .unwrap();
+    let body = response.next_response().await.expect("a response");
+    let requests = subgraphs.received_requests().await.expect("requests");
+    let inventory_requests = requests
+        .iter()
+        .filter(|request| request.url.path() == "/inventory")
+        .count();
+
+    assert_eq!(inventory_requests, 2);
+    let data = body.data.expect("data");
+    assert_eq!(data["nested"]["stockCount"], 7);
+}
+
+/// A plugin that runs before the cache and edits a batch's shared operation gets its edit sent,
+/// as it would without the cache.
+#[tokio::test]
+async fn a_plugin_edit_of_a_cached_batch_goes_out() {
+    let (harness, response_cache, _storage, subgraphs) =
+        cached_batch_harness(serde_json::json!({}), per_request(answer_inventory)).await;
+    let service = harness
+        .subgraph_hook(|name, service| {
+            if name != "inventory" {
+                return service;
+            }
+            service
+                .map_request(|mut request: subgraph::Request| {
+                    let body = request.subgraph_request.body_mut();
+                    let query = body.query.as_mut().expect("a query");
+                    *query = query.replace(": stockCount", ": stockCount @skip(if: true)");
+                    request
+                })
+                .boxed_clone()
+        })
+        .extra_private_plugin(response_cache)
+        .build_supergraph()
+        .await
+        .unwrap();
+    let mut response = send_with_cache_debug(
+        &service,
+        "query Q { nested { stockCount } books { item { pages } } }",
+    )
+    .await
+    .unwrap();
+    response.next_response().await.expect("a response");
+
+    let requests = subgraphs.received_requests().await.expect("requests");
+    let queries: Vec<_> = requests
+        .iter()
+        .filter(|request| request.url.path() == "/inventory")
+        .map(|request| String::from_utf8_lossy(&request.body).to_string())
+        .collect();
     assert!(
-        keys.iter()
-            .all(|key| !key.contains(":representation:") && !key.ends_with(":type:U")),
-        "the cache must not store the entity fetch, but Redis holds {keys:?}"
+        queries
+            .iter()
+            .any(|query| query.contains("stockCount @skip(if: true)")),
+        "{queries:#?}"
+    );
+}
+
+/// The subgraph's response extensions reach the plugins above the cache for a batch's misses, as
+/// they do for a fetch on its own.
+#[tokio::test]
+async fn a_cached_batch_keeps_the_subgraphs_extensions() {
+    let inventory = per_request(|request: &serde_json::Value| {
+        let mut response = answer_inventory(request);
+        response["extensions"] = serde_json::json!({ "subgraphNote": "from inventory" });
+        response
+    });
+    let (harness, response_cache, _storage, _subgraphs) =
+        cached_batch_harness(serde_json::json!({}), inventory).await;
+    let notes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = notes.clone();
+    let service = harness
+        .subgraph_hook(move |name, service| {
+            if name != "inventory" {
+                return service;
+            }
+            let seen = seen.clone();
+            service
+                .map_response(move |response: subgraph::Response| {
+                    let note = response
+                        .response
+                        .body()
+                        .extensions
+                        .get("subgraphNote")
+                        .cloned();
+                    seen.lock().expect("notes").push(note);
+                    response
+                })
+                .boxed_clone()
+        })
+        .extra_private_plugin(response_cache)
+        .build_supergraph()
+        .await
+        .unwrap();
+    let mut response = send_with_cache_debug(
+        &service,
+        "query Q { nested { stockCount } books { item { pages } } }",
+    )
+    .await
+    .unwrap();
+    response.next_response().await.expect("a response");
+
+    assert_eq!(
+        *notes.lock().expect("notes"),
+        [Some(serde_json_bytes::json!("from inventory"))]
     );
 }

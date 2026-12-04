@@ -102,6 +102,8 @@ use crate::spec::TYPENAME;
 use crate::uplink::license_enforcement::AllowedFeature;
 use crate::uplink::license_enforcement::LicensedSetting;
 
+mod batch;
+
 /// Change this key if you introduce a breaking change in response caching algorithm to make sure it won't take the previous entries
 pub(crate) const RESPONSE_CACHE_VERSION: &str = "1.2";
 pub(crate) const CACHE_TAG_DIRECTIVE_NAME: &str = "federation__cacheTag";
@@ -455,6 +457,45 @@ pub(crate) struct CacheSubgraph(pub(crate) HashMap<String, CacheHitMiss>);
 pub(crate) struct CacheHitMiss {
     pub(crate) hit: usize,
     pub(crate) miss: usize,
+}
+
+/// How a lookup puts its cache hits and misses on the context, where telemetry reads them.
+#[derive(Clone, Copy)]
+enum RecordHits {
+    No,
+    /// The request is a subgraph request of its own.
+    Replace,
+    /// The request is one fetch of a batch. The batch's fetches share its context, so they add up.
+    Add,
+}
+
+impl RecordHits {
+    fn for_request(request: &subgraph::Request) -> Self {
+        match request.fetch_batch {
+            Some(_) => Self::Add,
+            None => Self::Replace,
+        }
+    }
+
+    fn record(self, context: &Context, subgraph_name: &str, hits: HashMap<String, CacheHitMiss>) {
+        let key = CacheMetricContextKey::new(subgraph_name.to_string());
+        match self {
+            Self::No => {}
+            Self::Replace => {
+                let _ = context.insert(key, CacheSubgraph(hits));
+            }
+            Self::Add => {
+                let _ = context.upsert(key, |CacheSubgraph(mut all)| {
+                    for (typename, counts) in hits {
+                        let total = all.entry(typename).or_default();
+                        total.hit += counts.hit;
+                        total.miss += counts.miss;
+                    }
+                    CacheSubgraph(all)
+                });
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -1482,13 +1523,6 @@ impl CacheService {
         if request.is_part_of_batch() {
             return self.service.call(request).await;
         }
-        // A request for several fetches, or for a fetch whose entities read different context
-        // values, renames the fetches' fields and variables, which the cache can't key. Bypass
-        // the cache for it until it can key each fetch on its own.
-        if request.fetch_batch.is_some() {
-            return self.service.call(request).await;
-        }
-
         // [RFC 9111](https://datatracker.ietf.org/doc/html/rfc9111):
         //  * no-store: allows serving response from cache, but prohibits storing response in cache
         //  * no-cache: prohibits serving response from cache, but allows storing response in cache
@@ -1532,6 +1566,26 @@ impl CacheService {
             None
         };
 
+        // A plugin that changed a batch's shared operation sends the one request it changed, so
+        // its members can't be answered or stored as the fetches they are on their own.
+        if let Some(fetch_batch) = request.fetch_batch.clone() {
+            if !fetch_batch.is_sent_by(request.subgraph_request.body()) {
+                return self.service.call(request).await;
+            }
+            return self
+                .call_service_for_fetch_batch(request, fetch_batch, storage, cache_control)
+                .await;
+        }
+        self.call_cached(request, storage, cache_control).await
+    }
+
+    /// Looks a subgraph request up in the cache, and stores what the subgraph returns for it.
+    async fn call_cached(
+        self,
+        request: subgraph::Request,
+        storage: Storage,
+        cache_control: Option<CacheControl>,
+    ) -> Result<subgraph::Response, BoxError> {
         let private_id = self.get_private_id(&request.context);
         // Knowing if there's a private_id or not will differentiate the hash because for a same query it can be both public and private depending if we have private_id set or not
         let private_query_key = PrivateQueryKey {
@@ -1646,6 +1700,7 @@ impl CacheService {
             return self.service.call(request).await;
         }
 
+        let record_hits = RecordHits::for_request(&request);
         let mut cache_hit: HashMap<String, CacheHitMiss> = HashMap::new();
         match cache_lookup_root(
             self.name.clone(),
@@ -1678,10 +1733,7 @@ impl CacheService {
                     DEFAULT_ROOT_FIELD_TYPE_NAME.to_string(),
                     CacheHitMiss { hit: 1, miss: 0 },
                 );
-                let _ = response.context.insert(
-                    CacheMetricContextKey::new(response.subgraph_name.clone()),
-                    CacheSubgraph(cache_hit),
-                );
+                record_hits.record(&response.context, &response.subgraph_name, cache_hit);
 
                 Ok(response.answered_by_router())
             }
@@ -1695,10 +1747,7 @@ impl CacheService {
                     DEFAULT_ROOT_FIELD_TYPE_NAME.to_string(),
                     CacheHitMiss { hit: 0, miss: 1 },
                 );
-                let _ = request.context.insert(
-                    CacheMetricContextKey::new(request.subgraph_name.clone()),
-                    CacheSubgraph(cache_hit),
-                );
+                record_hits.record(&request.context, &request.subgraph_name, cache_hit);
 
                 // stash a few pieces of the request to use for debugging later
                 let mut root_operation_fields: Vec<String> = Vec::new();
@@ -2482,6 +2531,13 @@ async fn cache_lookup_entities(
         }
     };
 
+    // When no-cache is set, skip recording cache metrics: the cache was not consulted so
+    // registering every entity as a miss would produce misleading telemetry data.
+    let record_hits = if is_no_cache {
+        RecordHits::No
+    } else {
+        RecordHits::for_request(&request)
+    };
     let body = request.subgraph_request.body_mut();
 
     let representations = body
@@ -2489,8 +2545,6 @@ async fn cache_lookup_entities(
         .get_mut(REPRESENTATIONS)
         .and_then(|value| value.as_array_mut())
         .expect("we already checked that representations exist");
-    // When no-cache is set, skip recording cache metrics: the cache was not consulted so
-    // registering every entity as a miss would produce misleading telemetry data.
 
     // remove from representations the entities we already obtained from the cache
     let (new_representations, cache_result, cache_control) = filter_representations(
@@ -2500,7 +2554,7 @@ async fn cache_lookup_entities(
         cache_metadata,
         cache_result,
         &request.context,
-        !is_no_cache,
+        record_hits,
     )?;
 
     // Surface cache tags from every usable hit on the supergraph response aggregator. This
@@ -3389,7 +3443,7 @@ fn filter_representations(
     keys: Vec<CacheMetadata>,
     mut cache_result: Vec<Option<CacheEntry>>,
     context: &Context,
-    record_metrics: bool,
+    record_hits: RecordHits,
 ) -> Result<(Vec<Value>, Vec<IntermediateResult>, Option<CacheControl>), BoxError> {
     let mut new_representations: Vec<Value> = Vec::new();
     let mut result = Vec::new();
@@ -3463,12 +3517,7 @@ fn filter_representations(
         save_original_cache_control(subgraph_req_id.clone(), context, non_updated_cache_control);
     }
 
-    if record_metrics {
-        let _ = context.insert(
-            CacheMetricContextKey::new(subgraph_name.to_string()),
-            CacheSubgraph(cache_hit),
-        );
-    }
+    record_hits.record(context, subgraph_name, cache_hit);
 
     Ok((new_representations, result, cache_control))
 }

@@ -29,21 +29,23 @@ pub(super) struct RequestBatch {
     requests: Vec<graphql::Request>,
 }
 
-impl RequestBatch {
-    /// Whether `body` still sends `batch`'s shared operation, in full or by its persisted query
-    /// hash. A plugin that changed the operation keeps the one request it changed.
-    pub(super) fn still_sends(batch: &FetchBatch, body: &graphql::Request) -> bool {
+impl FetchBatch {
+    /// Whether `body` still sends this batch's shared operation, in full or by its persisted
+    /// query hash. A plugin that changed the operation keeps the one request it changed.
+    pub(crate) fn is_sent_by(&self, body: &graphql::Request) -> bool {
         match body.query.as_deref() {
-            Some(query) => query == batch.query,
+            Some(query) => query == self.query,
             None => body
                 .extensions
                 .get(PERSISTED_QUERY_KEY)
                 .and_then(|persisted| persisted.get(HASH_KEY))
                 .and_then(Value::as_str)
-                .is_some_and(|hash| hash == calculate_hash_for_query(&batch.query)),
+                .is_some_and(|hash| hash == calculate_hash_for_query(&self.query)),
         }
     }
+}
 
+impl RequestBatch {
     /// The requests `batch` goes out as: each fetch's own operation, with its variables under
     /// their own names. Each request carries its full operation, so automatic persisted queries
     /// do not apply to a batch of requests: a hash on the body is of the shared operation, which

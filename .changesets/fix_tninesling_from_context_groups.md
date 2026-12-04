@@ -4,4 +4,6 @@ An entity fetch whose entities read different `@fromContext` values no longer ge
 
 When every entity reads the same values, the subgraph receives the fetch's own operation, as before.
 
+Response caching now caches these fetches instead of passing them through. Each group is looked up and stored as the fetch it would be on its own, with its context values in the cache key, so an entity cached under one context value is never served for another.
+
 By [@tninesling](https://github.com/tninesling)
