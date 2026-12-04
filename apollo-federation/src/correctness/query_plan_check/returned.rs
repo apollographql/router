@@ -39,11 +39,13 @@ use super::ComparisonError;
 use super::ENTITIES_FIELD_NAME;
 use super::fetch_operation;
 use super::representation::SchemaTypeLookup;
+use super::requires;
 use super::selections::apply_output_renamers;
 use crate::correctness::response_shape_compare::PathConstraint;
 use crate::correctness::response_shape_compare::PossibleTypes;
 use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::FetchNode;
+use crate::query_plan::FlattenNode;
 use crate::query_plan::PlanNode;
 use crate::query_plan::QueryPlan;
 use crate::query_plan::TopLevelPlanNode;
@@ -150,7 +152,7 @@ impl ReturnedTypes {
                     types.map(|types| Arc::new(IndexSet::from_iter(types))),
                 )
             });
-            let (holders, object_types, selections) = if fetch.requires.is_empty() {
+            let (holders, object_types, selections) = if requires(fetch).is_empty() {
                 let supergraph_root = supergraph_schema
                     .schema()
                     .root_operation(fetch.operation_kind)
@@ -598,7 +600,7 @@ fn intersect_types(one: Option<Vec<Name>>, other: Option<Vec<Name>>) -> Option<V
 /// conditions admit.
 fn requires_types(supergraph_types: &SchemaTypeLookup<'_>, fetch: &FetchNode) -> Vec<Name> {
     let mut types: Vec<Name> = Vec::new();
-    for entry in &fetch.requires {
+    for entry in requires(fetch) {
         if let crate::query_plan::requires_selection::Selection::InlineFragment(fragment) = entry
             && let Some(type_condition) = &fragment.type_condition
         {
@@ -635,11 +637,7 @@ fn fetches_at(plan: &QueryPlan) -> Vec<(Vec<FetchDataPathElement>, &FetchNode)> 
             PlanNode::Fetch(fetch) => out.push((path.to_vec(), fetch)),
             PlanNode::Sequence(sequence) => sequence.nodes.iter().for_each(|n| walk(path, n, out)),
             PlanNode::Parallel(parallel) => parallel.nodes.iter().for_each(|n| walk(path, n, out)),
-            PlanNode::Flatten(flatten) => {
-                let mut extended = path.to_vec();
-                extended.extend(flatten.path.iter().cloned());
-                walk(&extended, &flatten.node, out)
-            }
+            PlanNode::Flatten(flatten) => members(path, flatten, out),
             PlanNode::Defer(defer) => {
                 defer.primary.node.iter().for_each(|n| walk(path, n, out));
                 defer
@@ -651,6 +649,22 @@ fn fetches_at(plan: &QueryPlan) -> Vec<(Vec<FetchDataPathElement>, &FetchNode)> 
             PlanNode::Condition(node) => {
                 node.if_clause.iter().for_each(|n| walk(path, n, out));
                 node.else_clause.iter().for_each(|n| walk(path, n, out));
+            }
+        }
+    }
+
+    /// Each member's fetch at each of its paths, as the head's checker reads a flatten of several
+    /// as the fetches it batches.
+    fn members<'a>(
+        path: &[FetchDataPathElement],
+        flatten: &'a FlattenNode,
+        out: &mut Vec<(Vec<FetchDataPathElement>, &'a FetchNode)>,
+    ) {
+        for member in &flatten.members {
+            for member_path in &member.paths {
+                let mut extended = path.to_vec();
+                extended.extend(member_path.iter().cloned());
+                out.push((extended, &member.fetch));
             }
         }
     }
@@ -672,7 +686,7 @@ fn fetches_at(plan: &QueryPlan) -> Vec<(Vec<FetchDataPathElement>, &FetchNode)> 
         Some(TopLevelPlanNode::Parallel(node)) => {
             node.nodes.iter().for_each(|n| walk(&[], n, &mut out))
         }
-        Some(TopLevelPlanNode::Flatten(node)) => walk(&node.path, &node.node, &mut out),
+        Some(TopLevelPlanNode::Flatten(node)) => members(&[], node, &mut out),
         Some(TopLevelPlanNode::Defer(node)) => {
             node.primary
                 .node

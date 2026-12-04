@@ -961,7 +961,7 @@ pub(super) fn check_context_rewrites(
     // it can read. The two differ only inside a deferred block.
     let positions = fetch_positions(schema, root_type, available, path, requires_types);
     for variable in &variables {
-        let shared = context_shared_levels(path, &fetch.context_rewrites, variable);
+        let shared = context_shared_levels(path, context_rewrites, variable);
         for position in &positions {
             let mut running = condition.to_vec();
             running.extend(position.condition.iter().cloned());
@@ -981,7 +981,7 @@ pub(super) fn check_context_rewrites(
                     if !context_variable_targeted(
                         schema,
                         path,
-                        &fetch.context_rewrites,
+                        context_rewrites,
                         &runtime_types,
                         variable,
                     ) {
@@ -993,7 +993,7 @@ pub(super) fn check_context_rewrites(
                         returned,
                         path,
                         readable,
-                        &fetch.context_rewrites,
+                        context_rewrites,
                         &runtime_types,
                         variable,
                     );
@@ -1421,7 +1421,7 @@ pub(super) fn check_context_declared(
         let Some(variable) = &found.variable else {
             continue;
         };
-        for rewrite in site.fetch.context_rewrites.iter() {
+        for rewrite in site.fetch.kind.context_rewrites().iter() {
             let FetchDataRewrite::KeyRenamer(renamer) = rewrite.as_ref() else {
                 continue;
             };
@@ -1564,7 +1564,7 @@ fn check_owed_values_targeted(
                     && !context_variable_targeted(
                         site.schema,
                         site.path,
-                        &site.fetch.context_rewrites,
+                        site.fetch.kind.context_rewrites(),
                         &runtime_types,
                         variable,
                     )

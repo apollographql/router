@@ -203,8 +203,8 @@ use super::response_shape_compare::ComparisonError;
 use crate::compat::coerce_executable_values_for_comparison;
 use crate::correctness::CheckerOptions;
 use crate::query_plan::DeferredDependency;
-use crate::query_plan::EntitySelection;
 use crate::query_plan::FetchDataPathElement;
+use crate::query_plan::FetchDataRewrite;
 use crate::query_plan::FetchNode;
 use crate::query_plan::ParallelNode;
 use crate::query_plan::PlanNode;
@@ -436,12 +436,16 @@ fn condition_variables(plan: &QueryPlan) -> IndexSet<Name> {
                 }
             }
         }
-        fetch.requires.iter().for_each(|entry| collect(entry, out));
+        requires(fetch).iter().for_each(|entry| collect(entry, out));
     }
 
     fn walk(node: &PlanNode, out: &mut IndexSet<Name>) {
         match node {
             PlanNode::Fetch(fetch) => entry_variables(fetch, out),
+            PlanNode::Flatten(flatten) => flatten
+                .members
+                .iter()
+                .for_each(|member| entry_variables(&member.fetch, out)),
             PlanNode::Sequence(sequence) => sequence.nodes.iter().for_each(|n| walk(n, out)),
             PlanNode::Parallel(parallel) => parallel.nodes.iter().for_each(|n| walk(n, out)),
             PlanNode::Defer(defer) => {
@@ -468,6 +472,10 @@ fn condition_variables(plan: &QueryPlan) -> IndexSet<Name> {
             subscription.rest.iter().for_each(|n| walk(n, &mut out));
         }
         Some(TopLevelPlanNode::Fetch(fetch)) => entry_variables(fetch, &mut out),
+        Some(TopLevelPlanNode::Flatten(flatten)) => flatten
+            .members
+            .iter()
+            .for_each(|member| entry_variables(&member.fetch, &mut out)),
         Some(TopLevelPlanNode::Sequence(node)) => {
             node.nodes.iter().for_each(|n| walk(n, &mut out));
         }
@@ -739,7 +747,7 @@ impl<'a> Checker<'a> {
         } else {
             Vec::new()
         };
-        let selected = if fetch.requires.is_empty() {
+        let selected = if requires(fetch).is_empty() {
             check_root_fetch_uses_no_context(fetch, &uses)?;
             narrowed
         } else {
@@ -753,7 +761,7 @@ impl<'a> Checker<'a> {
                 readable,
             )?;
             restrict_to_entries(
-                &fetch.requires,
+                requires(fetch),
                 &require_types(fetch)?,
                 entity_body(fetch, &narrowed)?,
             )
@@ -764,7 +772,7 @@ impl<'a> Checker<'a> {
         // in this order.
         // The renames start at the operation's root type for a root fetch; an entity fetch's
         // types come from its entries' fragments.
-        let root_type = if fetch.requires.is_empty() {
+        let root_type = if requires(fetch).is_empty() {
             self.supergraph_schema
                 .schema()
                 .root_operation(fetch.operation_kind)
@@ -942,7 +950,7 @@ impl Checker<'_> {
         let cases = entity_cases(fetch, entity_body)?;
         let require_types = require_types(fetch)?;
         let mut entries = Vec::with_capacity(require_types.len());
-        for (item, require_type) in fetch.requires.iter().zip(&require_types) {
+        for (item, require_type) in requires(fetch).iter().zip(&require_types) {
             let reading = |reading| -> Result<Selection, ComparisonError> {
                 let mut selections = entry_selections(
                     self.supergraph_schema,
@@ -1173,7 +1181,7 @@ impl Checker<'_> {
             .collect();
         for object_type in object_types {
             let Some(sent) =
-                sent_typename(self.supergraph_schema, &fetch.input_rewrites, object_type)
+                sent_typename(self.supergraph_schema, input_rewrites(fetch), object_type)
             else {
                 return Err(fail(format!(
                     "entity case `{entity_type}`: a `{object_type}` is sent with a `__typename` \
@@ -1434,7 +1442,7 @@ impl Checker<'_> {
         let renamed = apply_key_renamers(
             self.supergraph_schema,
             type_filter_meets,
-            &fetch.input_rewrites,
+            input_rewrites(fetch),
             vec![entry.as_read.clone()],
         );
         if same_keys(&renamed, as_sent) {
@@ -1464,7 +1472,7 @@ fn typename_inspected_paths(
 }
 
 /// An entity fetch's `requires`, and nothing for a root fetch.
-fn requires(fetch: &FetchNode) -> &[requires_selection::Selection] {
+pub(super) fn requires(fetch: &FetchNode) -> &[requires_selection::Selection] {
     fetch
         .kind
         .entity_selection()
@@ -1472,7 +1480,7 @@ fn requires(fetch: &FetchNode) -> &[requires_selection::Selection] {
 }
 
 /// The rewrites applied to what an entity fetch sends, and nothing for a root fetch.
-fn input_rewrites(fetch: &FetchNode) -> &[Arc<FetchDataRewrite>] {
+pub(super) fn input_rewrites(fetch: &FetchNode) -> &[Arc<FetchDataRewrite>] {
     fetch
         .kind
         .entity_selection()
