@@ -114,6 +114,25 @@ value, or union member with `@inaccessible` without these hints.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10888>
 
+### Validate `@requires` argument values against the subgraphs resolving the field ([PR #10986](https://github.com/apollographql/router/pull/10986))
+
+A `@requires` field set can pass literal arguments, such as
+`items(filter: { secret: 1 })`. The query planner sends those literals to the
+subgraph resolving the field, but composition only validated them against the
+supergraph. An `@inaccessible` input object field or enum value that only some
+subgraphs define is kept in the supergraph, so composition accepted a
+`@requires` that the planner then failed on. If the input field or enum value
+was not `@inaccessible`, composition failed with an internal error.
+
+The same internal error was hit when a resolving subgraph requires an input
+field the literal omits, or does not accept a `null` the literal passes.
+
+Composition now reports `REQUIRES_INVALID_FIELDS` and names the subgraphs that
+cannot accept the value. Subgraphs where the field is `@external` are not
+checked, since the planner never sends the value there.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10986>
+
 ### Error on fields provided by multiple `@interfaceObject`s ([PR #10323](https://github.com/apollographql/router/pull/10323))
 
 When an implementation type is missing a field that several of its interfaces

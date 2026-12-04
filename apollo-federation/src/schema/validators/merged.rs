@@ -1,11 +1,22 @@
 use std::sync::LazyLock;
 
 use apollo_compiler::Name;
+use apollo_compiler::Node;
+use apollo_compiler::Schema;
+use apollo_compiler::ast::Argument;
+use apollo_compiler::ast::InputValueDefinition;
+use apollo_compiler::ast::Type;
+use apollo_compiler::ast::Value;
+use apollo_compiler::executable::Field;
 use apollo_compiler::executable::FieldSet;
+use apollo_compiler::executable::Selection;
+use apollo_compiler::executable::SelectionSet;
 use apollo_compiler::schema::Directive;
 use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::schema::FieldDefinition;
+use apollo_compiler::schema::InputObjectType;
 use apollo_compiler::validation::Valid;
+use indexmap::IndexSet;
 use itertools::Itertools;
 use regex::Regex;
 
@@ -18,6 +29,7 @@ use crate::error::Locations;
 use crate::error::SingleFederationError;
 use crate::schema::FederationSchema;
 use crate::schema::position::CompositeTypeDefinitionPosition;
+use crate::schema::position::FieldDefinitionPosition;
 use crate::schema::position::InterfaceTypeDefinitionPosition;
 use crate::schema::position::ObjectFieldDefinitionPosition;
 use crate::schema::position::ObjectOrInterfaceTypeDefinitionPosition;
@@ -145,6 +157,19 @@ pub(crate) fn validate_merged_schema(
                 .metadata()
                 .federation_spec_definition()
                 .requires_directive_arguments(requires_directive)?;
+            // The supergraph check would either accept the value (an @inaccessible input field or
+            // enum value is kept in the supergraph) or reject it with an error that does not name
+            // the subgraph causing it.
+            let reported_argument_value_errors = validate_requires_argument_values(
+                supergraph_schema,
+                subgraph,
+                parent_field_pos,
+                requires_directive,
+                &requires_directive_locations,
+                requires_arguments.fields,
+                subgraphs,
+                errors,
+            )?;
             // The type should exist in the supergraph schema. There are a few types we don't merge,
             // but those are from specific link/core features and they shouldn't have @requires. In
             // fact, if we were to not merge a type with a @requires, this would essentially mean
@@ -283,6 +308,11 @@ pub(crate) fn validate_merged_schema(
                     )?;
                     continue;
                 }
+                // The argument value checks above already explained why the field set is invalid
+                // in the supergraph.
+                if reported_argument_value_errors {
+                    continue;
+                }
                 bail!(
                     "Unexpected error throw by {} when evaluated on supergraph: {}",
                     requires_directive,
@@ -292,6 +322,439 @@ pub(crate) fn validate_merged_schema(
         }
     }
     Ok(())
+}
+
+/// Where a value in a `@requires` argument literal sits: directly in the argument or in an input
+/// object field.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ValueOwner {
+    Argument,
+    InputField { type_name: Name, field_name: Name },
+}
+
+/// A part of a `@requires` argument literal that a subgraph cannot accept.
+#[derive(PartialEq, Eq, Hash)]
+enum ArgumentValueIssue {
+    UndefinedInputField {
+        type_name: Name,
+        field_name: Name,
+    },
+    UndefinedEnumValue {
+        type_name: Name,
+        value: Name,
+    },
+    MissingRequiredInputField {
+        type_name: Name,
+        field_name: Name,
+    },
+    /// `list_depth` is the number of list types between the owner's type and the null.
+    Null {
+        owner: ValueOwner,
+        list_depth: usize,
+    },
+}
+
+impl ArgumentValueIssue {
+    /// The locations of the definitions in `subgraph` that cause this issue, or `None` when
+    /// `subgraph` accepts the value. `argument_definition` is the argument's definition in
+    /// `subgraph`, if it defines the field.
+    fn locations_in(
+        &self,
+        subgraph: &Subgraph<Validated>,
+        argument_definition: Option<&Node<InputValueDefinition>>,
+    ) -> Option<Locations> {
+        let schema = subgraph.schema().schema();
+        let input_object = |type_name: &Name| match schema.types.get(type_name) {
+            Some(ExtendedType::InputObject(ty)) => Some(ty),
+            _ => None,
+        };
+        match self {
+            ArgumentValueIssue::UndefinedInputField {
+                type_name,
+                field_name,
+            } => input_object(type_name)
+                .filter(|ty| !ty.fields.contains_key(field_name))
+                .map(|ty| subgraph.node_locations(ty)),
+            ArgumentValueIssue::UndefinedEnumValue { type_name, value } => {
+                match schema.types.get(type_name) {
+                    Some(ExtendedType::Enum(ty)) if !ty.values.contains_key(value) => {
+                        Some(subgraph.node_locations(ty))
+                    }
+                    _ => None,
+                }
+            }
+            ArgumentValueIssue::MissingRequiredInputField {
+                type_name,
+                field_name,
+            } => input_object(type_name)
+                .and_then(|ty| ty.fields.get(field_name))
+                .filter(|field| field.is_required())
+                .map(|field| subgraph.node_locations(field)),
+            ArgumentValueIssue::Null { owner, list_depth } => {
+                let definition = match owner {
+                    ValueOwner::Argument => argument_definition,
+                    ValueOwner::InputField {
+                        type_name,
+                        field_name,
+                    } => input_object(type_name).and_then(|ty| ty.fields.get(field_name)),
+                }?;
+                is_non_null_at_depth(&definition.ty, *list_depth)
+                    .then(|| subgraph.node_locations(definition))
+            }
+        }
+    }
+
+    fn message(
+        &self,
+        type_name: &str,
+        field_name: &str,
+        argument_name: &str,
+        incompatible_subgraphs: &str,
+    ) -> String {
+        let in_argument =
+            format!("in argument \"{argument_name}\" of field \"{type_name}.{field_name}\"");
+        match self {
+            ArgumentValueIssue::UndefinedInputField {
+                type_name: input_type_name,
+                field_name: input_field_name,
+            } => format!(
+                "cannot provide a value for input field \"{input_type_name}.{input_field_name}\" {in_argument} as \"{input_type_name}.{input_field_name}\" is not defined in {incompatible_subgraphs}",
+            ),
+            ArgumentValueIssue::UndefinedEnumValue {
+                type_name: enum_type_name,
+                value,
+            } => format!(
+                "cannot provide enum value \"{enum_type_name}.{value}\" {in_argument} as \"{enum_type_name}.{value}\" is not defined in {incompatible_subgraphs}",
+            ),
+            ArgumentValueIssue::MissingRequiredInputField {
+                type_name: input_type_name,
+                field_name: input_field_name,
+            } => format!(
+                "no value provided for input field \"{input_type_name}.{input_field_name}\" {in_argument} but a value is mandatory as \"{input_type_name}.{input_field_name}\" is required in {incompatible_subgraphs}",
+            ),
+            ArgumentValueIssue::Null { owner, list_depth } => {
+                let (target, subject) = match owner {
+                    ValueOwner::Argument => (
+                        format!(
+                            "argument \"{argument_name}\" of field \"{type_name}.{field_name}\""
+                        ),
+                        format!("argument \"{argument_name}\""),
+                    ),
+                    ValueOwner::InputField {
+                        type_name: input_type_name,
+                        field_name: input_field_name,
+                    } => (
+                        format!(
+                            "input field \"{input_type_name}.{input_field_name}\" {in_argument}"
+                        ),
+                        format!("\"{input_type_name}.{input_field_name}\""),
+                    ),
+                };
+                if *list_depth == 0 {
+                    format!(
+                        "cannot provide null for {target} as {subject} is non-nullable in {incompatible_subgraphs}",
+                    )
+                } else {
+                    format!(
+                        "cannot provide null for a list item of {target} as list items of {subject} are non-nullable in {incompatible_subgraphs}",
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn is_non_null_at_depth(ty: &Type, list_depth: usize) -> bool {
+    let mut ty = ty;
+    for _ in 0..list_depth {
+        if !ty.is_list() {
+            return false;
+        }
+        ty = ty.item_type();
+    }
+    ty.is_non_null()
+}
+
+/// Reports parts of the `@requires` argument literals that a subgraph cannot accept. Each literal
+/// is sent as is to a subgraph resolving the field, so it has to be valid there and not just in
+/// the supergraph. Returns whether any error was reported.
+#[allow(clippy::too_many_arguments)]
+fn validate_requires_argument_values(
+    supergraph_schema: &FederationSchema,
+    subgraph: &Subgraph<Validated>,
+    parent_field_pos: &ObjectFieldDefinitionPosition,
+    requires_directive: &Directive,
+    requires_directive_locations: &Locations,
+    fields: &str,
+    subgraphs: &[Subgraph<Validated>],
+    errors: &mut Vec<CompositionError>,
+) -> Result<bool, FederationError> {
+    // Not validated, since the field set can be valid only against the supergraph, for example
+    // with a fragment on a type that implements the interface in another subgraph. Subgraph
+    // validation already rejected field sets that do not build against the subgraph.
+    let Ok(field_set) = FieldSet::parse(
+        Valid::assume_valid_ref(subgraph.schema().schema()),
+        parent_field_pos.type_name.clone(),
+        fields,
+        "field_set.graphql",
+    ) else {
+        return Ok(false);
+    };
+    let mut fields_with_arguments = Vec::new();
+    collect_fields_with_arguments(&field_set.selection_set, &mut fields_with_arguments);
+
+    let mut reported = false;
+    for (type_name, field) in fields_with_arguments {
+        for argument in &field.arguments {
+            let other_subgraphs = subgraphs
+                .iter()
+                .filter(|other_subgraph| other_subgraph.name != subgraph.name)
+                .map(|other_subgraph| {
+                    let field_argument =
+                        field_argument(other_subgraph, type_name, &field.name, &argument.name);
+                    (other_subgraph, field_argument)
+                })
+                .collect::<Vec<_>>();
+            let issues = argument_value_issues(
+                supergraph_schema,
+                type_name,
+                field,
+                argument,
+                &other_subgraphs,
+            );
+            for issue in issues {
+                let mut locations = requires_directive_locations.clone();
+                let mut incompatible_subgraph_names = Vec::new();
+                for (other_subgraph, field_argument) in &other_subgraphs {
+                    let argument_definition =
+                        field_argument.as_ref().map(|(_, definition)| *definition);
+                    if let Some(other_locations) =
+                        issue.locations_in(other_subgraph, argument_definition)
+                    {
+                        locations.extend(other_locations);
+                        incompatible_subgraph_names.push(other_subgraph.name.to_string());
+                    }
+                }
+                // No subgraph explains the issue, so leave it to the supergraph check.
+                if incompatible_subgraph_names.is_empty() {
+                    continue;
+                }
+                errors.push(CompositionError::SubgraphError {
+                    subgraph: subgraph.name.to_string(),
+                    error: SingleFederationError::RequiresInvalidFields {
+                        coordinate: parent_field_pos.to_string(),
+                        application: requires_directive.to_string(),
+                        message: issue.message(
+                            type_name,
+                            &field.name,
+                            &argument.name,
+                            &human_readable_subgraph_names(incompatible_subgraph_names.iter()),
+                        ),
+                    },
+                    locations,
+                });
+                reported = true;
+            }
+        }
+    }
+    Ok(reported)
+}
+
+/// The issues with `argument`'s value in the subgraphs resolving the field and in the supergraph.
+fn argument_value_issues(
+    supergraph_schema: &FederationSchema,
+    type_name: &Name,
+    field: &Field,
+    argument: &Argument,
+    other_subgraphs: &[(&Subgraph<Validated>, Option<FieldArgument>)],
+) -> IndexSet<ArgumentValueIssue> {
+    let mut issues = IndexSet::default();
+    // The supergraph check reports a null for a non-null argument as a missing required argument.
+    if argument.value.is_null() {
+        return issues;
+    }
+    for (other_subgraph, field_argument) in other_subgraphs {
+        // A missing argument is reported by the supergraph check.
+        let Some((field_pos, argument_definition)) = field_argument else {
+            continue;
+        };
+        // The query planner never sends the value to a subgraph where the field is external.
+        if other_subgraph
+            .metadata()
+            .external_metadata()
+            .is_external(field_pos)
+        {
+            continue;
+        }
+        collect_argument_value_issues(
+            other_subgraph.schema().schema(),
+            &argument_definition.ty,
+            &ValueOwner::Argument,
+            0,
+            &argument.value,
+            &mut issues,
+        );
+    }
+    // Input types are also merged from subgraphs that do not resolve the field, so the supergraph
+    // can reject a value that every resolving subgraph accepts.
+    let supergraph_argument = supergraph_schema
+        .schema()
+        .type_field(type_name, &field.name)
+        .ok()
+        .and_then(|definition| definition.argument_by_name(&argument.name));
+    if let Some(argument_definition) = supergraph_argument {
+        collect_argument_value_issues(
+            supergraph_schema.schema(),
+            &argument_definition.ty,
+            &ValueOwner::Argument,
+            0,
+            &argument.value,
+            &mut issues,
+        );
+    }
+    issues
+}
+
+type FieldArgument<'a> = (FieldDefinitionPosition, &'a Node<InputValueDefinition>);
+
+/// The position of the field in `subgraph` and its definition of the argument.
+fn field_argument<'a>(
+    subgraph: &'a Subgraph<Validated>,
+    type_name: &Name,
+    field_name: &Name,
+    argument_name: &Name,
+) -> Option<FieldArgument<'a>> {
+    let type_pos: ObjectOrInterfaceTypeDefinitionPosition = subgraph
+        .schema()
+        .get_type(type_name)
+        .ok()?
+        .try_into()
+        .ok()?;
+    let field_pos = type_pos.field(field_name.clone());
+    let argument_definition = field_pos
+        .try_get(subgraph.schema().schema())?
+        .argument_by_name(argument_name)?;
+    Some((field_pos.into(), argument_definition))
+}
+
+fn collect_fields_with_arguments<'a>(
+    selection_set: &'a SelectionSet,
+    out: &mut Vec<(&'a Name, &'a Field)>,
+) {
+    for selection in &selection_set.selections {
+        match selection {
+            Selection::Field(field) => {
+                if !field.arguments.is_empty() {
+                    out.push((&selection_set.ty, field));
+                }
+                collect_fields_with_arguments(&field.selection_set, out);
+            }
+            Selection::InlineFragment(fragment) => {
+                collect_fields_with_arguments(&fragment.selection_set, out);
+            }
+            // Field sets cannot contain named fragments.
+            Selection::FragmentSpread(_) => {}
+        }
+    }
+}
+
+/// Walks `value` as a value of type `ty` in `schema` and collects what `schema` does not accept.
+/// Does not descend into an undefined input field, since its type is unknown in `schema`.
+fn collect_argument_value_issues(
+    schema: &Schema,
+    ty: &Type,
+    owner: &ValueOwner,
+    list_depth: usize,
+    value: &Value,
+    out: &mut IndexSet<ArgumentValueIssue>,
+) {
+    match value {
+        Value::Null => {
+            if ty.is_non_null() {
+                out.insert(ArgumentValueIssue::Null {
+                    owner: owner.clone(),
+                    list_depth,
+                });
+            }
+        }
+        Value::List(items) if ty.is_list() => {
+            for item in items {
+                collect_argument_value_issues(
+                    schema,
+                    ty.item_type(),
+                    owner,
+                    list_depth + 1,
+                    item,
+                    out,
+                );
+            }
+        }
+        // Input coercion accepts a single value for a list.
+        _ if ty.is_list() => {
+            collect_argument_value_issues(
+                schema,
+                ty.item_type(),
+                owner,
+                list_depth + 1,
+                value,
+                out,
+            );
+        }
+        Value::Object(fields) => {
+            if let Some(ExtendedType::InputObject(input_type)) =
+                schema.types.get(ty.inner_named_type())
+            {
+                collect_input_object_value_issues(schema, input_type, fields, out);
+            }
+        }
+        Value::Enum(enum_value) => match schema.types.get(ty.inner_named_type()) {
+            Some(ExtendedType::Enum(enum_type)) if !enum_type.values.contains_key(enum_value) => {
+                out.insert(ArgumentValueIssue::UndefinedEnumValue {
+                    type_name: enum_type.name.clone(),
+                    value: enum_value.clone(),
+                });
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn collect_input_object_value_issues(
+    schema: &Schema,
+    input_type: &InputObjectType,
+    fields: &[(Name, Node<Value>)],
+    out: &mut IndexSet<ArgumentValueIssue>,
+) {
+    for (field_name, field_value) in fields {
+        match input_type.fields.get(field_name) {
+            Some(field_definition) => collect_argument_value_issues(
+                schema,
+                &field_definition.ty,
+                &ValueOwner::InputField {
+                    type_name: input_type.name.clone(),
+                    field_name: field_name.clone(),
+                },
+                0,
+                field_value,
+                out,
+            ),
+            None => {
+                out.insert(ArgumentValueIssue::UndefinedInputField {
+                    type_name: input_type.name.clone(),
+                    field_name: field_name.clone(),
+                });
+            }
+        }
+    }
+    for (field_name, field_definition) in &input_type.fields {
+        if field_definition.is_required() && !fields.iter().any(|(name, _)| name == field_name) {
+            out.insert(ArgumentValueIssue::MissingRequiredInputField {
+                type_name: input_type.name.clone(),
+                field_name: field_name.clone(),
+            });
+        }
+    }
 }
 
 // This matches the error message for `DiagnosticData::UndefinedArgument` as defined in
