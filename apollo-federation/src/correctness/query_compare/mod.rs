@@ -324,6 +324,8 @@ pub(crate) struct Work {
     pub(crate) fields_extracted: u64,
     /// Lists of possible types extraction built: its starting list, and one per narrowing.
     pub(crate) type_lists_built: u64,
+    /// Narrowings and lists of types one extraction keeps until it ends.
+    pub(crate) narrowings_kept: u64,
 }
 
 #[cfg(test)]
