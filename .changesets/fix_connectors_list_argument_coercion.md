@@ -1,0 +1,7 @@
+### Connectors coerce variables before building `$args`
+
+Connectors read variable values as the client sent them, without GraphQL input coercion. A single value passed for a list type was not wrapped in a list, so `$ids: [ID]` given `1` reached `$args.ids` as `1` instead of `[1]`. Default values on operation variables were not applied, so `query($id: ID = 1)` without a value for `$id` reached `$args.id` as `null`.
+
+Connectors now coerce variables against the operation's variable definitions before building `$args`. Single values are wrapped in a list for each list level of the variable type, including inside input objects, and variable defaults are applied. Inline values were already coerced.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in https://github.com/apollographql/router/pull/10984

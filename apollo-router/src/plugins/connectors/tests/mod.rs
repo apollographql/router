@@ -1260,6 +1260,68 @@ async fn test_id_argument_above_int32() {
 }
 
 #[tokio::test]
+async fn test_variables_are_coerced() {
+    for (argument_type, query, variables, expected_username) in [
+        (
+            "[ID]",
+            "mutation($name: [ID]) { createUser(name: $name) { success } }",
+            serde_json_bytes::json!({ "name": 4 }),
+            serde_json::json!([4]),
+        ),
+        (
+            "[ID]",
+            "mutation($name: [ID] = 4) { createUser(name: $name) { success } }",
+            serde_json_bytes::json!({}),
+            serde_json::json!([4]),
+        ),
+        (
+            "ID",
+            "mutation($name: ID = 4) { createUser(name: $name) { success } }",
+            serde_json_bytes::json!({}),
+            serde_json::json!(4),
+        ),
+    ] {
+        let schema = MUTATION_SCHEMA.replace(
+            "createUser(name: String!)",
+            &format!("createUser(name: {argument_type})"),
+        );
+        let mock_server = MockServer::start().await;
+        mock_api::create_user().mount(&mock_server).await;
+
+        let response = execute(
+            &schema,
+            &mock_server.uri(),
+            query,
+            variables
+                .as_object()
+                .expect("variables should be an object")
+                .clone(),
+            None,
+            |_| {},
+        )
+        .await;
+
+        assert_eq!(
+            response,
+            serde_json::json!({ "data": { "createUser": { "success": true } } }),
+            "{query}"
+        );
+        req_asserts::matches(
+            &mock_server
+                .received_requests()
+                .await
+                .expect("mock server should record requests"),
+            vec![
+                Matcher::new()
+                    .method("POST")
+                    .body(serde_json::json!({ "username": expected_username }))
+                    .path("/user"),
+            ],
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_mutation_empty_body() {
     let mock_server = MockServer::start().await;
     Mock::given(method("POST"))
