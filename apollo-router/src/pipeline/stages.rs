@@ -259,7 +259,9 @@ pub(crate) fn build_subgraph_service(
             t.subgraph_error_response_layer(name)
         })
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| t.load_shed_layer(&target))
-        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| t.rate_limit_layer(&target))
+        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
+            t.subgraph_rate_limit_layer(name)
+        })
         .layer(box_layer())
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_deduplication_layer(name)
@@ -340,7 +342,7 @@ pub(crate) fn build_connector_request_services(
                     t.load_shed_layer(&target)
                 })
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-                    t.rate_limit_layer(&target)
+                    t.connector_source_rate_limit_layer(&source)
                 })
                 // The operation's `max_requests` is admission too: a request over it is never sent,
                 // so no plugin hook sees it.

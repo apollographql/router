@@ -1031,7 +1031,7 @@ async fn a_request_the_rate_limit_sheds_is_not_recorded() {
     let service = placed_subgraph(
         serde_json::json!({ "all": { "consecutive_failures": 2, "open_duration": "1h" } }),
         serde_json::json!({
-            "all": { "global_rate_limit": { "capacity": 1, "interval": "10s" } }
+            "all": { "global_rate_limit": { "capacity": 1, "interval": "500ms" } }
         }),
         target.subgraph(Duration::ZERO),
     )
@@ -1055,7 +1055,8 @@ async fn a_request_the_rate_limit_sheds_is_not_recorded() {
         "a failure counted for the shed request would have opened the circuit"
     );
 
-    tokio::time::advance(Duration::from_secs(10)).await;
+    // The rate limit refills on the real clock, not Tokio's.
+    std::thread::sleep(Duration::from_millis(500));
     let response = call().await.expect("the subgraph answered");
     assert_eq!(
         response.response.status(),
@@ -1065,7 +1066,8 @@ async fn a_request_the_rate_limit_sheds_is_not_recorded() {
 
     // The two failures were consecutive, so the circuit is open: a success recorded for the shed
     // request in between would have kept it closed.
-    tokio::time::advance(Duration::from_secs(10)).await;
+    // The rate limit refills on the real clock, not Tokio's.
+    std::thread::sleep(Duration::from_millis(500));
     let response = call().await.expect("the circuit answered");
     assert_eq!(
         subgraph_error_code(&response).as_deref(),
@@ -1082,7 +1084,7 @@ async fn a_request_the_rate_limit_sheds_does_not_take_the_recovery_probe() {
     let service = placed_subgraph(
         serde_json::json!({ "all": { "consecutive_failures": 1, "open_duration": "10s" } }),
         serde_json::json!({
-            "all": { "global_rate_limit": { "capacity": 1, "interval": "15s" } }
+            "all": { "global_rate_limit": { "capacity": 1, "interval": "500ms" } }
         }),
         target.subgraph(Duration::ZERO),
     )
@@ -1096,7 +1098,7 @@ async fn a_request_the_rate_limit_sheds_does_not_take_the_recovery_probe() {
     // Fails, and opens the circuit for ten seconds.
     call().await.expect("the subgraph answered");
 
-    // The circuit is ready for a probe, but the rate limit is still spent until fifteen seconds.
+    // The circuit is ready for a probe, but the rate limit is still spent.
     tokio::time::advance(Duration::from_secs(11)).await;
     let response = call().await.expect("the rate limit answered");
     assert_eq!(
@@ -1108,6 +1110,8 @@ async fn a_request_the_rate_limit_sheds_does_not_take_the_recovery_probe() {
     // twenty-one seconds.
     target.set(StatusCode::OK);
     tokio::time::advance(Duration::from_secs(5)).await;
+    // The rate limit refills on the real clock, not Tokio's.
+    std::thread::sleep(Duration::from_millis(500));
     let response = call().await.expect("the probe was answered");
     assert_eq!(response.response.status(), StatusCode::OK);
     assert_eq!(target.calls(), 2, "the probe reached the subgraph");
@@ -2564,7 +2568,7 @@ async fn a_connector_request_the_rate_limit_sheds_is_not_recorded() {
             "connector": { "all": { "consecutive_failures": 2, "open_duration": "1h" } }
         }),
         serde_json::json!({
-            "connector": { "all": { "global_rate_limit": { "capacity": 1, "interval": "10s" } } }
+            "connector": { "all": { "global_rate_limit": { "capacity": 1, "interval": "500ms" } } }
         }),
         target.source(),
     )
@@ -2578,11 +2582,13 @@ async fn a_connector_request_the_rate_limit_sheds_is_not_recorded() {
         TransportOutcome::Error(Error::RateLimited)
     ));
 
-    tokio::time::advance(Duration::from_secs(10)).await;
+    // The rate limit refills on the real clock, not Tokio's.
+    std::thread::sleep(Duration::from_millis(500));
     call().await.expect("the source answered");
     assert_eq!(target.calls(), 2);
 
-    tokio::time::advance(Duration::from_secs(10)).await;
+    // The rate limit refills on the real clock, not Tokio's.
+    std::thread::sleep(Duration::from_millis(500));
     let response = call().await.expect("the circuit answered");
     assert_eq!(
         connector_error_code(&response),

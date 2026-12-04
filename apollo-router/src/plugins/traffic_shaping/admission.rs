@@ -3,18 +3,19 @@
 //! Admission has four parts, from the outside in: a buffer, the error responses, load shedding
 //! and the rate limit. Their order matters:
 //!
-//! - Load shedding must sit directly above the rate limit, with no buffer between them, so it
-//!   rejects a request as soon as the limit is reached instead of queueing it.
+//! - The rate limit rejects a request over the limit itself, and every clone of the service
+//!   shares its bucket.
+//! - Load shedding rejects a request when the service beneath it is not ready, such as when
+//!   the buffer beneath traffic shaping is full.
 //! - The buffer above load shedding polls readiness unconstrained, so Tokio's cooperative
-//!   scheduling is not mistaken for overload. It also lets the layers above clone the service
-//!   while every clone shares one rate limit.
-//! - The error responses must sit above load shedding: they turn its [`Overloaded`] error into
-//!   a GraphQL response. This can't move into the rate limit, which only waits; it is load
-//!   shedding that turns the wait into an error.
+//!   scheduling is not mistaken for overload.
+//! - The error responses must sit above both: they turn the rate limit's rejection and load
+//!   shedding's [`Overloaded`] error into a rate-limited response.
 //!
 //! The subgraph and connector request stages place each part separately. Their timeouts answer
 //! their own errors.
 
+use apollo_errors::HeapErrorExt as _;
 use apollo_federation::connectors::runtime::errors::Error;
 use http::StatusCode;
 use tower::BoxError;
@@ -30,6 +31,14 @@ use crate::layers::ServiceBuilderExt as _;
 use crate::services::SubgraphResponse;
 use crate::services::connector::request_service;
 use crate::services::subgraph;
+
+/// Whether `err` is the rate limit's rejection.
+///
+/// apollo-qos doesn't export its error type, so the rejection is recognised by the HTTP status
+/// that apollo-qos registers for it.
+fn is_rate_limited(err: &BoxError) -> bool {
+    err.http_status() == StatusCode::TOO_MANY_REQUESTS
+}
 
 /// Layer type for [`TrafficShaping::subgraph_error_response_layer`](super::TrafficShaping::subgraph_error_response_layer).
 pub(crate) struct SubgraphErrorResponseLayer;
@@ -48,7 +57,7 @@ where
                 |(ctx, subgraph_name), future| async {
                     let response: Result<SubgraphResponse, BoxError> = future.await;
                     match response {
-                        Err(err) if err.is::<Overloaded>() => {
+                        Err(err) if err.is::<Overloaded>() || is_rate_limited(&err) => {
                             // TODO add metrics
                             Ok(SubgraphResponse::error_builder()
                                 .status_code(StatusCode::SERVICE_UNAVAILABLE)
@@ -91,7 +100,7 @@ where
                 |(context, response_key, subgraph_name), future| async {
                     let response: Result<request_service::Response, BoxError> = future.await;
                     match response {
-                        Err(err) if err.is::<Overloaded>() => {
+                        Err(err) if err.is::<Overloaded>() || is_rate_limited(&err) => {
                             Ok(request_service::Response::error_new(
                                 context,
                                 subgraph_name,

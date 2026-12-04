@@ -346,6 +346,19 @@ telemetry:
 
   A request that is cancelled before it finishes (for example, because the client disconnected) is counted under the outcome it had when it was cancelled. If a `leader` is cancelled, its request keeps running for any `follower` waiting on it, and each keeps its own outcome. A subgraph `timeout` doesn't cancel requests: every request sharing the timed-out fetch receives its error and keeps its own outcome.
 
+## Traffic shaping
+
+<Tip>
+
+[Learn more about traffic shaping.](/graphos/routing/performance/traffic-shaping)
+
+</Tip>
+
+- `apollo.platform.qos.limits.requests` - A counter of requests that reached a subgraph or connector source `global_rate_limit`. Attributes:
+  - `limit.kind`: Always `rate`.
+  - `limit.name`: The limit the request reached: `subgraph:<subgraph name>`, or `connector_source:<subgraph name>.<source name>`.
+  - `limit.status`: `accepted` if the request was sent, or `rejected` if the rate limit turned it away (`REQUEST_RATE_LIMITED` for a subgraph, a rate limited error for a connector).
+
 ## Limits
 
 - `apollo.router.limits.subgraph_response_size.exceeded`: A counter of subgraph responses aborted because their body exceeded the configured `http_max_response_size` limit under `limits.subgraph`.
