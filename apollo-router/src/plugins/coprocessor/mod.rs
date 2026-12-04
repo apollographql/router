@@ -189,6 +189,7 @@ type HTTPClientService = tower::timeout::Timeout<crate::services::http::HttpClie
 #[async_trait::async_trait]
 impl PluginPrivate for CoprocessorPlugin<HTTPClientService> {
     type Config = Conf;
+    type State = ();
 
     fn licensed_features(
         _config: &Self::Config,

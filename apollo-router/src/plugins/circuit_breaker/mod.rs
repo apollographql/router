@@ -190,6 +190,7 @@ pub(crate) struct CircuitBreaker {
 #[async_trait::async_trait]
 impl PluginPrivate for CircuitBreaker {
     type Config = Config;
+    type State = ();
 
     async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
         let config = init.config;

@@ -500,6 +500,7 @@ impl DemandControl {
 #[async_trait::async_trait]
 impl PluginPrivate for DemandControl {
     type Config = DemandControlConfig;
+    type State = ();
 
     fn licensed_features(
         config: &Self::Config,

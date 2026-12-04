@@ -324,6 +324,7 @@ impl LimitsPlugin {
 #[async_trait]
 impl PluginPrivate for LimitsPlugin {
     type Config = Config;
+    type State = ();
 
     fn licensed_features(
         config: &Self::Config,

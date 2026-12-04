@@ -805,6 +805,10 @@ pub(crate) trait PluginPrivate: Send + Sync + 'static {
     /// this section. The config is then passed to [`Plugin::new`] as part of [`PluginInit`].
     type Config: Configuration + Clone + Send + Sync + 'static;
 
+    /// The state this plugin hands to its successor when the router reloads.
+    /// Use `()` for a plugin that keeps nothing across reloads.
+    type State: Send + 'static;
+
     const HIDDEN_FROM_CONFIG_JSON_SCHEMA: bool = false;
 
     /// The settings in `config` that need a license feature, when the router serves
@@ -913,6 +917,7 @@ where
     P: PluginUnstable,
 {
     type Config = <P as PluginUnstable>::Config;
+    type State = ();
 
     async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError>
     where

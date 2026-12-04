@@ -1208,6 +1208,7 @@ mod plugin_loading {
     #[async_trait::async_trait]
     impl PluginPrivate for TestPlugin {
         type Config = ();
+        type State = ();
 
         fn http_client_service(
             &self,

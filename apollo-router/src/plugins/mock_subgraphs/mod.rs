@@ -115,6 +115,7 @@ struct MockSubgraphsPlugin {
 #[async_trait::async_trait]
 impl PluginPrivate for MockSubgraphsPlugin {
     type Config = Config;
+    type State = ();
 
     const HIDDEN_FROM_CONFIG_JSON_SCHEMA: bool = true;
 

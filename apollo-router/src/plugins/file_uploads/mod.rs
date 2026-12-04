@@ -58,6 +58,7 @@ register_private_plugin!("apollo", "preview_file_uploads", FileUploadsPlugin);
 #[async_trait::async_trait]
 impl PluginPrivate for FileUploadsPlugin {
     type Config = FileUploadsConfig;
+    type State = ();
 
     async fn new(init: PluginInit<Self::Config>) -> std::result::Result<Self, BoxError> {
         let config = init.config;

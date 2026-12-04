@@ -268,6 +268,7 @@ pub(crate) fn default_listen_addr() -> ListenAddr {
 #[async_trait::async_trait]
 impl PluginPrivate for Subscription {
     type Config = SubscriptionConfig;
+    type State = ();
 
     fn licensed_features(
         config: &Self::Config,

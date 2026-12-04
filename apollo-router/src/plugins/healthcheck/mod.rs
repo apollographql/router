@@ -148,6 +148,7 @@ struct HealthCheck {
 #[async_trait::async_trait]
 impl PluginPrivate for HealthCheck {
     type Config = Config;
+    type State = ();
 
     async fn new(mut init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
         init.config.path = normalize_path(init.config.path);

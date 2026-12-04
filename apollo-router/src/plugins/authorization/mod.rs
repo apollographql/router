@@ -599,6 +599,7 @@ impl AuthorizationPlugin {
 #[async_trait::async_trait]
 impl PluginPrivate for AuthorizationPlugin {
     type Config = Conf;
+    type State = ();
 
     fn licensed_features(
         config: &Self::Config,

@@ -25,6 +25,7 @@ pub(crate) struct BatchingPlugin {
 #[async_trait::async_trait]
 impl PluginPrivate for BatchingPlugin {
     type Config = config::BatchingConfig;
+    type State = ();
 
     fn licensed_features(
         config: &Self::Config,
