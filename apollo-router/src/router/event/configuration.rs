@@ -9,7 +9,6 @@ use futures::prelude::*;
 
 use crate::Configuration;
 use crate::configuration::ConfigurationParser;
-use crate::configuration::RegistryOverrides;
 use crate::router::Event;
 use crate::router::Event::NoMoreConfiguration;
 use crate::router::Event::RhaiReload;
@@ -59,24 +58,20 @@ impl ConfigurationSource {
     /// parsed as a file would be, so command-line and environment overrides and `--dev` apply.
     pub(crate) fn empty_document_stream(
         uplink_config: Option<UplinkConfig>,
-        registry_overrides: RegistryOverrides,
+        apollo_key: Option<String>,
     ) -> impl Stream<Item = Event> {
-        Self::parse_empty_document(
-            ConfigurationParser::new(),
-            uplink_config,
-            registry_overrides,
-        )
+        Self::parse_empty_document(ConfigurationParser::new(), uplink_config, apollo_key)
     }
 
     fn parse_empty_document(
         parser: Result<ConfigurationParser, crate::configuration::ConfigurationError>,
         uplink_config: Option<UplinkConfig>,
-        registry_overrides: RegistryOverrides,
+        apollo_key: Option<String>,
     ) -> impl Stream<Item = Event> {
         match parser.and_then(|mut parser| parser.parse("")) {
             Ok(mut configuration) => {
                 configuration.uplink = uplink_config;
-                match configuration.resolve_registry(&registry_overrides) {
+                match configuration.resolve_registry(apollo_key.as_deref()) {
                     Ok(()) => stream::iter(vec![UpdateConfiguration(Arc::new(configuration))]),
                     Err(err) => {
                         tracing::error!("{}", err);
@@ -95,12 +90,12 @@ impl ConfigurationSource {
     pub(crate) fn into_stream(
         self,
         uplink_config: Option<UplinkConfig>,
-        registry_overrides: RegistryOverrides,
+        apollo_key: Option<String>,
     ) -> impl Stream<Item = Event> {
         match self {
             ConfigurationSource::Static(mut instance) => {
                 instance.uplink = uplink_config;
-                match instance.resolve_registry(&registry_overrides) {
+                match instance.resolve_registry(apollo_key.as_deref()) {
                     Ok(()) => stream::iter(vec![UpdateConfiguration(instance.into())]).boxed(),
                     Err(err) => {
                         tracing::error!("{}", err);
@@ -111,7 +106,7 @@ impl ConfigurationSource {
             ConfigurationSource::Stream(stream) => stream
                 .filter_map(move |mut c| {
                     c.uplink = uplink_config.clone();
-                    future::ready(match c.resolve_registry(&registry_overrides) {
+                    future::ready(match c.resolve_registry(apollo_key.as_deref()) {
                         Ok(()) => Some(UpdateConfiguration(Arc::new(c))),
                         Err(err) => {
                             tracing::error!("{}", err);
@@ -144,7 +139,7 @@ impl ConfigurationSource {
                                     move |(mut watcher, mut parser, mut first)| {
                                         let path = path.clone();
                                         let uplink_config = uplink_config.clone();
-                                        let registry_overrides = registry_overrides.clone();
+                                        let apollo_key = apollo_key.clone();
                                         async move {
                                             loop {
                                                 watcher.next().await?;
@@ -158,7 +153,7 @@ impl ConfigurationSource {
                                                         configuration.uplink =
                                                             uplink_config.clone();
                                                         match configuration
-                                                            .resolve_registry(&registry_overrides)
+                                                            .resolve_registry(apollo_key.as_deref())
                                                         {
                                                             Ok(()) => {
                                                                 first = false;
@@ -218,7 +213,7 @@ impl ConfigurationSource {
                                 }
                             } else {
                                 configuration.uplink = uplink_config.clone();
-                                match configuration.resolve_registry(&registry_overrides) {
+                                match configuration.resolve_registry(apollo_key.as_deref()) {
                                     Ok(()) => stream::once(future::ready(UpdateConfiguration(
                                         Arc::new(configuration),
                                     )))

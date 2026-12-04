@@ -28,7 +28,6 @@ use tracing_futures::WithSubscriber;
 
 use crate::axum_factory::AxumHttpServerFactory;
 use crate::configuration::ListenAddr;
-use crate::configuration::RegistryOverrides;
 use crate::orbiter::OrbiterPipelineFactory;
 use crate::router::event::registry::drive_from_configuration;
 use crate::router::event::reload::ReloadableEventStream;
@@ -103,10 +102,10 @@ impl RouterHttpServer {
     ///   Optional.
     ///   Specifies the Uplink configuration options.
     ///
-    /// * `.registry_overrides(impl Into<RegistryOverrides>)`
+    /// * `.apollo_key(String)`
     ///   Optional.
-    ///   The CLI and environment inputs the configuration's `registry` section is resolved
-    ///   against (the graph artifact reference, the Apollo key, hot reload).
+    ///   The Apollo graph API key (`APOLLO_KEY`) the configuration's `registry` section
+    ///   authenticates with; the one input the section needs that cannot live in `router.yaml`.
     ///
     /// * `.shutdown(impl Into<`[`ShutdownSource`]`>)`
     ///   Optional.
@@ -134,7 +133,7 @@ impl RouterHttpServer {
         license: Option<LicenseSource>,
         shutdown: Option<ShutdownSource>,
         uplink: Option<UplinkConfig>,
-        registry_overrides: Option<RegistryOverrides>,
+        apollo_key: Option<String>,
         is_telemetry_disabled: Option<bool>,
     ) -> RouterHttpServer {
         let (shutdown_sender, shutdown_receiver) = oneshot::channel::<()>();
@@ -143,7 +142,7 @@ impl RouterHttpServer {
             configuration,
             schema,
             uplink,
-            registry_overrides.unwrap_or_default(),
+            apollo_key,
             license.unwrap_or_default(),
             shutdown_receiver,
         );
@@ -237,17 +236,13 @@ fn generate_event_stream(
     configuration: Option<ConfigurationSource>,
     schema: SchemaSource,
     uplink_config: Option<UplinkConfig>,
-    registry_overrides: RegistryOverrides,
+    apollo_key: Option<String>,
     license: LicenseSource,
     shutdown_receiver: oneshot::Receiver<()>,
 ) -> impl Stream<Item = Event> {
     let configuration = match configuration {
-        Some(source) => source
-            .into_stream(uplink_config, registry_overrides)
-            .boxed(),
-        None => {
-            ConfigurationSource::empty_document_stream(uplink_config, registry_overrides).boxed()
-        }
+        Some(source) => source.into_stream(uplink_config, apollo_key).boxed(),
+        None => ConfigurationSource::empty_document_stream(uplink_config, apollo_key).boxed(),
     };
     // Sources declared in the configuration's `registry` section are driven off the
     // configuration events themselves, so editing the section restarts their pollers.
