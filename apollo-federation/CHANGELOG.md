@@ -103,7 +103,7 @@ By [@tninesling](https://github.com/tninesling) in <https://github.com/apollogra
 
 ## 🐛 Fixes
 
-### Validate `@requires` argument values against the subgraphs resolving the field ([PR #XXXXX](https://github.com/apollographql/router/pull/XXXXX))
+### Validate `@requires` argument values against the subgraphs resolving the field ([PR #10986](https://github.com/apollographql/router/pull/10986))
 
 A `@requires` field set can pass literal arguments, such as
 `items(filter: { secret: 1 })`. The query planner sends those literals to the
@@ -116,7 +116,7 @@ was not `@inaccessible`, composition failed with an internal error.
 Composition now reports `REQUIRES_INVALID_FIELDS` and names the subgraphs that
 do not define the input field or enum value.
 
-By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/XXXXX>
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10986>
 
 ### Error on fields provided by multiple `@interfaceObject`s ([PR #10323](https://github.com/apollographql/router/pull/10323))
 
