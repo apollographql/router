@@ -66,6 +66,8 @@ use super::representation::SchemaTypeLookup;
 use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::FetchDataRewrite;
 use crate::schema::ValidFederationSchema;
+use crate::schema::position::CompositeTypeDefinitionPosition;
+use crate::schema::position::ObjectTypeDefinitionPosition;
 use crate::utils::field_selections;
 
 //==================================================================================================
@@ -428,6 +430,8 @@ fn type_condition_admits(
 /// The object types a type name grounds to, sorted. Empty if the schema does not declare it, or it
 /// is not composite.
 pub(super) fn possible_types(schema: &ValidFederationSchema, type_name: &Name) -> Vec<Name> {
+    #[cfg(test)]
+    cost_tests::TYPE_LISTS_BUILT.with(|built| built.set(built.get() + 1));
     let Ok(position) = schema.get_type(type_name) else {
         return Vec::new();
     };
@@ -483,6 +487,10 @@ pub(super) fn admitted_types(schema: &ValidFederationSchema, guards: &[Name]) ->
 }
 
 /// Is `object_name` one of the runtime types of `type_name`?
+///
+/// Asked of the sets the schema keeps, an interface's implementing objects and a union's members,
+/// rather than of a copy of them ([`ValidFederationSchema::possible_runtime_types`]), which costs
+/// a set built per question; the mounting walk asks it of every fragment it passes.
 pub(super) fn type_includes_object(
     schema: &ValidFederationSchema,
     type_name: &Name,
@@ -491,13 +499,63 @@ pub(super) fn type_includes_object(
     let Ok(position) = schema.get_type(type_name) else {
         return false;
     };
-    let Ok(composite) = position.try_into() else {
+    let Ok(composite) = CompositeTypeDefinitionPosition::try_from(position) else {
         return false;
     };
-    schema
-        .possible_runtime_types(composite)
-        .map(|types| types.iter().any(|ty| ty.type_name == *object_name))
-        .unwrap_or(false)
+    match composite {
+        CompositeTypeDefinitionPosition::Object(object) => object.type_name == *object_name,
+        CompositeTypeDefinitionPosition::Interface(interface) => schema
+            .referencers()
+            .get_interface_type(&interface.type_name)
+            .is_ok_and(|referencers| {
+                referencers
+                    .object_types
+                    .contains(&ObjectTypeDefinitionPosition {
+                        type_name: object_name.clone(),
+                    })
+            }),
+        CompositeTypeDefinitionPosition::Union(union) => {
+            union.get(schema.schema()).is_ok_and(|union| {
+                union
+                    .members
+                    .iter()
+                    .any(|member| member.as_str() == object_name.as_str())
+            })
+        }
+    }
+}
+
+/// Does `holds` hold of every runtime type of `type_name`, as [`possible_types`] lists them? It
+/// holds of none where that list is empty. Asked of the sets the schema keeps, as
+/// [`type_includes_object`] asks.
+fn holds_of_every_possible_type(
+    schema: &ValidFederationSchema,
+    type_name: &Name,
+    holds: impl Fn(&Name) -> bool,
+) -> bool {
+    let Ok(position) = schema.get_type(type_name) else {
+        return true;
+    };
+    let Ok(composite) = CompositeTypeDefinitionPosition::try_from(position) else {
+        return true;
+    };
+    match composite {
+        CompositeTypeDefinitionPosition::Object(object) => holds(&object.type_name),
+        CompositeTypeDefinitionPosition::Interface(interface) => schema
+            .referencers()
+            .get_interface_type(&interface.type_name)
+            .map_or(true, |referencers| {
+                referencers
+                    .object_types
+                    .iter()
+                    .all(|object| holds(&object.type_name))
+            }),
+        CompositeTypeDefinitionPosition::Union(union) => {
+            union.get(schema.schema()).map_or(true, |union| {
+                union.members.iter().all(|member| holds(member))
+            })
+        }
+    }
 }
 
 /// Is `type_name` an object type of the schema?
@@ -525,14 +583,15 @@ fn pending_inside(
     let Some(fragment_type) = fragment_type else {
         return Some(type_names.to_vec());
     };
-    let reached = possible_types(schema, fragment_type);
-    if reached.iter().all(|ty| type_names.contains(ty)) {
+    // What the fragment reaches is asked of the schema type by type rather than listed: the walk
+    // asks this of every fragment it passes, and an abstract type can reach hundreds.
+    if holds_of_every_possible_type(schema, fragment_type, |ty| type_names.contains(ty)) {
         None
     } else {
         Some(
             type_names
                 .iter()
-                .filter(|ty| reached.contains(ty))
+                .filter(|ty| type_includes_object(schema, fragment_type, ty))
                 .cloned()
                 .collect(),
         )
@@ -1505,11 +1564,17 @@ mod tests {
 }
 
 #[cfg(test)]
-mod distinct_copy_tests {
+mod cost_tests {
     use apollo_compiler::ExecutableDocument;
+    use apollo_compiler::name;
     use apollo_compiler::schema::Schema;
 
     use super::*;
+
+    thread_local! {
+        /// Lists of a type's possible types [`possible_types`] built on this thread.
+        pub(super) static TYPE_LISTS_BUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
 
     const DEEP: &str = r#"
         type Query { a: A }
@@ -1591,5 +1656,121 @@ mod distinct_copy_tests {
             by_head.into_iter().map(|copy| copy.0).collect::<Vec<_>>(),
             whole.into_iter().collect::<Vec<_>>()
         );
+    }
+
+    const OWNERS: &str = r#"
+        type Query { t: I! s: Item }
+        interface I { u: U }
+        interface Named { u: U }
+        type A implements I & Named { u: U }
+        type B implements I & Named { u: U }
+        type C implements I { u: U }
+        type U { id: ID }
+        union Item = A | C
+    "#;
+
+    fn owners() -> ValidFederationSchema {
+        ValidFederationSchema::new(Schema::parse_and_validate(OWNERS, "schema.graphql").unwrap())
+            .unwrap()
+    }
+
+    // What it protects: mounting under a path condition through fragments on abstract types asks
+    // the schema whether each fragment reaches each type the condition names, and builds no list
+    // of the types a fragment reaches, however many fragments there are. A control of changed
+    // behaviour: listing them for each fragment, as the walk did, builds one per fragment.
+    #[test]
+    fn mounting_through_fragments_on_an_interface_builds_no_type_list() {
+        let schema = owners();
+        let fragments = "... on I { u { id } } ".repeat(16);
+        let available = ExecutableDocument::parse_and_validate(
+            schema.schema(),
+            format!("{{ t {{ {fragments} }} }}"),
+            "op.graphql",
+        )
+        .unwrap()
+        .operations
+        .get(None)
+        .unwrap()
+        .selection_set
+        .selections
+        .clone();
+        let path = [
+            FetchDataPathElement::Key(name!("t"), Some(vec![name!("A"), name!("B")])),
+            FetchDataPathElement::Key(name!("u"), None),
+        ];
+        let id = first(&schema, "{ t { u { id } } }");
+        let Selection::Field(t) = &id else {
+            unreachable!("`t` is a field")
+        };
+        let Selection::Field(u) = &field_selections(t)[0] else {
+            unreachable!("`u` is a field")
+        };
+        let before = TYPE_LISTS_BUILT.with(|built| built.get());
+        let mounted = selections_at(&schema, &available, None, &path, field_selections(u));
+        assert_eq!(TYPE_LISTS_BUILT.with(|built| built.get()) - before, 0);
+        assert!(!mounted.is_empty());
+    }
+
+    // What it protects: asked of the schema's own sets, whether a type reaches an object, and what a
+    // path condition leaves inside a fragment, are what the list of the type's possible types says.
+    // A control of preserved behaviour: the answers are compared with ones computed from the list,
+    // over objects, interfaces, a union, a scalar and an undeclared name.
+    #[test]
+    fn type_membership_is_what_the_possible_types_list_says() {
+        let schema = owners();
+        let types = [
+            name!("Query"),
+            name!("I"),
+            name!("Named"),
+            name!("A"),
+            name!("B"),
+            name!("C"),
+            name!("U"),
+            name!("Item"),
+            name!("ID"),
+            name!("Missing"),
+        ];
+        for type_name in &types {
+            let listed = possible_types(&schema, type_name);
+            for object_name in &types {
+                assert_eq!(
+                    type_includes_object(&schema, type_name, object_name),
+                    listed.contains(object_name),
+                    "{type_name} reaching {object_name}"
+                );
+            }
+        }
+        let conditions = [
+            vec![name!("A")],
+            vec![name!("A"), name!("B")],
+            vec![name!("B"), name!("C"), name!("Missing")],
+            vec![],
+        ];
+        for pending in &conditions {
+            for fragment_type in types.iter().map(Some).chain([None]) {
+                let expected = match fragment_type {
+                    None => Some(pending.clone()),
+                    Some(fragment_type) => {
+                        let reached = possible_types(&schema, fragment_type);
+                        if reached.iter().all(|ty| pending.contains(ty)) {
+                            None
+                        } else {
+                            Some(
+                                pending
+                                    .iter()
+                                    .filter(|ty| reached.contains(ty))
+                                    .cloned()
+                                    .collect(),
+                            )
+                        }
+                    }
+                };
+                assert_eq!(
+                    pending_inside(&schema, Some(pending), fragment_type),
+                    expected,
+                    "{pending:?} inside {fragment_type:?}"
+                );
+            }
+        }
     }
 }
