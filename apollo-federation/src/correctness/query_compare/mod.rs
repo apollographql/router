@@ -551,6 +551,47 @@ fn entries_by_region<'a, 'doc>(
     by_region
 }
 
+/// A response name's type regions with the occurrences of each side every region holds
+/// ([`entries_by_region`]), found once when the name is compared: every shortcut, and every
+/// assignment the search enumerates, reads them here. The occurrences a region holds do not depend
+/// on an assignment, which decides only which of them are active.
+struct RegionOccurrences<'a, 'doc> {
+    regions: &'a [Vec<Name>],
+    left: Vec<Vec<&'a ConditionedField<'doc>>>,
+    right: Vec<Vec<&'a ConditionedField<'doc>>>,
+}
+
+impl<'a, 'doc> RegionOccurrences<'a, 'doc> {
+    fn of(
+        regions: &'a [Vec<Name>],
+        left: &'a GuardedFieldGroup<'doc>,
+        right: &'a GuardedFieldGroup<'doc>,
+    ) -> Self {
+        RegionOccurrences {
+            regions,
+            left: entries_by_region(left, regions),
+            right: entries_by_region(right, regions),
+        }
+    }
+
+    /// Each region, with the occurrences of the left side and of the right side it holds.
+    fn each(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &'a Vec<Name>,
+            &[&'a ConditionedField<'doc>],
+            &[&'a ConditionedField<'doc>],
+        ),
+    > {
+        self.regions
+            .iter()
+            .zip(&self.left)
+            .zip(&self.right)
+            .map(|((region, left), right)| (region, left.as_slice(), right.as_slice()))
+    }
+}
+
 //==================================================================================================
 // Child obligations
 
@@ -797,6 +838,7 @@ fn guarded_field_groups_include<T: PathConstraint>(
             }
         };
         let regions = guarded_field_group_type_regions(schema, &parent_region, left, right);
+        let regions = RegionOccurrences::of(&regions, left, right);
 
         // The local shortcuts are witnesses, not obligations: when one succeeds the group is
         // settled, and when none does the general search produces the explanation.
@@ -869,16 +911,12 @@ fn group_symbolically_includes<T: PathConstraint>(
     assignment: &Assignment,
     left: &GuardedFieldGroup<'_>,
     right: &GuardedFieldGroup<'_>,
-    regions: &[Vec<Name>],
+    regions: &RegionOccurrences<'_, '_>,
 ) -> bool {
     if left.response_name != right.response_name {
         return false;
     }
-    let left_by_region = entries_by_region(left, regions);
-    let right_by_region = entries_by_region(right, regions);
-    for ((region, left_entries), right_entries) in
-        regions.iter().zip(&left_by_region).zip(&right_by_region)
-    {
+    for (region, left_entries, right_entries) in regions.each() {
         // Every type in a region satisfies the same conditions, so the first one stands for all.
         let Some(runtime_type) = region.first() else {
             continue;
@@ -1003,7 +1041,7 @@ fn group_includes_under_assignments<T: PathConstraint>(
     remaining_variables: &[Name],
     left: &GuardedFieldGroup<'_>,
     right: &GuardedFieldGroup<'_>,
-    regions: &[Vec<Name>],
+    regions: &RegionOccurrences<'_, '_>,
 ) -> Result<(), ComparisonError> {
     let Some((variable, rest)) = remaining_variables.split_first() else {
         return group_includes_for_regions(
@@ -1058,13 +1096,9 @@ fn group_includes_for_regions<T: PathConstraint>(
     assignment: &Assignment,
     left: &GuardedFieldGroup<'_>,
     right: &GuardedFieldGroup<'_>,
-    regions: &[Vec<Name>],
+    regions: &RegionOccurrences<'_, '_>,
 ) -> Result<(), ComparisonError> {
-    let left_by_region = entries_by_region(left, regions);
-    let right_by_region = entries_by_region(right, regions);
-    for ((region, left_entries), right_entries) in
-        regions.iter().zip(&left_by_region).zip(&right_by_region)
-    {
+    for (region, left_entries, right_entries) in regions.each() {
         // Every type in a region satisfies exactly the same conditions, so the first one stands
         // for all of them when deciding which occurrences are active.
         let Some(runtime_type) = region.first() else {
@@ -1157,7 +1191,7 @@ fn group_locally_includes(
     fixed_parent_type: Option<&Name>,
     left: &GuardedFieldGroup<'_>,
     right: &GuardedFieldGroup<'_>,
-    regions: &[Vec<Name>],
+    regions: &RegionOccurrences<'_, '_>,
 ) -> bool {
     scalar_field_includes(schema, fixed_parent_type, left, right, regions)
         || composite_field_includes(schema, fixed_parent_type, left, right, regions)
@@ -1168,25 +1202,19 @@ fn scalar_field_includes(
     fixed_parent_type: Option<&Name>,
     left: &GuardedFieldGroup<'_>,
     right: &GuardedFieldGroup<'_>,
-    regions: &[Vec<Name>],
+    regions: &RegionOccurrences<'_, '_>,
 ) -> bool {
-    let left_by_region = entries_by_region(left, regions);
-    let right_by_region = entries_by_region(right, regions);
-    regions
-        .iter()
-        .zip(&left_by_region)
-        .zip(&right_by_region)
-        .all(|((region, left_entries), right_entries)| {
-            scalar_field_includes_in_region(
-                schema,
-                fixed_parent_type,
-                region,
-                left,
-                right,
-                left_entries,
-                right_entries,
-            )
-        })
+    regions.each().all(|(region, left_entries, right_entries)| {
+        scalar_field_includes_in_region(
+            schema,
+            fixed_parent_type,
+            region,
+            left,
+            right,
+            left_entries,
+            right_entries,
+        )
+    })
 }
 
 /// The scalar shortcut at every runtime type of `region`, one of the regions `left` and `right`
@@ -1246,25 +1274,19 @@ fn composite_field_includes(
     fixed_parent_type: Option<&Name>,
     left: &GuardedFieldGroup<'_>,
     right: &GuardedFieldGroup<'_>,
-    regions: &[Vec<Name>],
+    regions: &RegionOccurrences<'_, '_>,
 ) -> bool {
-    let left_by_region = entries_by_region(left, regions);
-    let right_by_region = entries_by_region(right, regions);
-    regions
-        .iter()
-        .zip(&left_by_region)
-        .zip(&right_by_region)
-        .all(|((region, left_entries), right_entries)| {
-            composite_field_includes_in_region(
-                schema,
-                fixed_parent_type,
-                region,
-                left,
-                right,
-                left_entries,
-                right_entries,
-            )
-        })
+    regions.each().all(|(region, left_entries, right_entries)| {
+        composite_field_includes_in_region(
+            schema,
+            fixed_parent_type,
+            region,
+            left,
+            right,
+            left_entries,
+            right_entries,
+        )
+    })
 }
 
 /// The composite shortcut at every runtime type of `region`, asked as
