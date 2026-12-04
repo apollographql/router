@@ -1,15 +1,16 @@
-//! The operation a flatten's members share when they go to their subgraph together.
+//! Sends several fetches to one subgraph as a single GraphQL operation.
 //!
-//! Each member's part of the operation is prepared once per plan, with its names tagged with its
-//! position `i` in the flatten so no two parts collide. Member `i`
+//! A flatten node's fetches (its members) all go to the same subgraph. To send them in one
+//! request, each member's operation is rewritten so its names cannot clash with another
+//! member's, and the rewritten operations are then merged. The member at position `i` in the
+//! flatten
 //!
 //! - aliases `_entities` as `_entities{i}` and other top-level fields as `_r{i}_{field}`,
 //! - renames `$representations` to `$representations{i}`,
 //! - renames each fragment to `{fragment}__{i}`.
 //!
-//! A request joins the parts of the members it sends into one document, so nothing is parsed
-//! per request. The flatten node keeps its parts, prepared when its members' operations are
-//! parsed.
+//! The rewrite runs once per plan and is kept on the flatten node. Each request only merges the
+//! rewritten operations of the members it sends, with [`join`], so nothing is parsed per request.
 
 use std::sync::Arc;
 
@@ -34,13 +35,13 @@ pub(crate) struct Renamed {
     pub(crate) shared: Arc<str>,
 }
 
-/// The operation a flatten's members share, as each member's part of it.
+/// The rewritten operation of each member of a flatten, ready to be merged with [`join`].
 #[derive(Debug, PartialEq)]
 pub(crate) struct BatchOperation {
     pub(crate) members: Vec<Arc<BatchMember>>,
 }
 
-/// One member's part of the operation its flatten shares.
+/// One member's operation, rewritten so it can be merged with the other members' operations.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BatchMember {
     own: Arc<OwnOperation>,
@@ -54,9 +55,9 @@ pub(crate) struct BatchMember {
 }
 
 impl BatchOperation {
-    /// Each member's part of an operation shared by all of them. The planner only puts fetches
-    /// to one subgraph with one operation type in a flatten together. None when a member's
-    /// operation was not parsed, or when a member reads context.
+    /// Rewrites each member's operation so any of them can be merged. The planner only puts
+    /// fetches to one subgraph with one operation type in a flatten together. None when a
+    /// member's operation was not parsed, or when a member reads context.
     pub(crate) fn new(members: &[FlattenMember]) -> Option<Self> {
         // A contextual argument is named after the context, not the fetch, so two members reading
         // it would share one variable while needing different values.
@@ -79,17 +80,17 @@ impl BatchOperation {
     }
 }
 
-/// The operation that sends `members` together. Its type, name and directives are the first
-/// member's.
+/// Merges the operations of `members` into one. They must come from the same [`BatchOperation`],
+/// because their names are only unique among the members of one batch operation. The merged
+/// operation takes its type, name and directives from the first member. Panics when `members` is
+/// empty, since there is no operation to send.
 #[allow(dead_code, reason = "sent once flatten members execute")]
 pub(crate) fn join<'a>(
     members: impl IntoIterator<Item = &'a BatchMember>,
 ) -> Valid<ExecutableDocument> {
     let members: Vec<&BatchMember> = members.into_iter().collect();
+    let first = members.first().expect("a batch sends at least one member");
     let mut document = ExecutableDocument::new();
-    let Some(first) = members.first() else {
-        return Valid::assume_valid(document);
-    };
     // Members pass a client's variables through under the same name and definition, so each is
     // defined once.
     let mut definitions: IndexMap<&str, &Node<executable::VariableDefinition>> =
@@ -517,6 +518,12 @@ mod tests {
           weight
         }
         "###);
+    }
+
+    #[test]
+    #[should_panic(expected = "at least one member")]
+    fn joining_no_members_panics() {
+        join([]);
     }
 
     #[test]
