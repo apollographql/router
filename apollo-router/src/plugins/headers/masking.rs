@@ -1,9 +1,8 @@
 use std::sync::Arc;
+use std::task::Context;
+use std::task::Poll;
 
-use tower::BoxError;
 use tower::Layer;
-use tower::ServiceBuilder;
-use tower::ServiceExt;
 use tower_service::Service;
 
 use crate::services::router;
@@ -56,7 +55,7 @@ pub(super) fn merge_subgraph_masking(
     }
 }
 
-/// Layer type for [`Headers::router_masking_layer`].
+/// Puts the header masking rules into each router request's context.
 pub(crate) struct MaskingContextLayer {
     masking_rules_map: Arc<crate::services::header_masking::MaskingRulesMap>,
 }
@@ -69,27 +68,39 @@ impl MaskingContextLayer {
     }
 }
 
-impl<S> Layer<S> for MaskingContextLayer
-where
-    S: Service<router::Request, Response = router::Response, Error = BoxError>
-        + Clone
-        + Send
-        + 'static,
-    S::Future: Send + 'static,
-{
-    type Service = router::BoxCloneService;
+impl<S> Layer<S> for MaskingContextLayer {
+    type Service = MaskingContextService<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        let masking_rules_map = self.masking_rules_map.clone();
+        MaskingContextService {
+            inner,
+            masking_rules_map: self.masking_rules_map.clone(),
+        }
+    }
+}
 
-        ServiceBuilder::new()
-            .map_request(move |req: router::Request| {
-                req.context.extensions().with_lock(|lock| {
-                    lock.insert(masking_rules_map.clone());
-                });
-                req
-            })
-            .service(inner)
-            .boxed_clone()
+#[derive(Clone)]
+pub(crate) struct MaskingContextService<S> {
+    inner: S,
+    masking_rules_map: Arc<crate::services::header_masking::MaskingRulesMap>,
+}
+
+impl<S> Service<router::Request> for MaskingContextService<S>
+where
+    S: Service<router::Request>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: router::Request) -> Self::Future {
+        req.context.extensions().with_lock(|lock| {
+            lock.insert(self.masking_rules_map.clone());
+        });
+        self.inner.call(req)
     }
 }

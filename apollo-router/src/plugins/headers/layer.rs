@@ -4,7 +4,6 @@ use std::task::Context;
 use std::task::Poll;
 
 use apollo_federation::connectors::runtime::http_json_transport::TransportRequest;
-use futures::future::BoxFuture;
 use http::HeaderMap;
 use http::HeaderValue;
 use http::header::ACCEPT;
@@ -84,51 +83,37 @@ static RESERVED_HEADERS: [HeaderName; 14] = [
 
 impl<S> Service<SubgraphRequest> for HeadersService<S>
 where
-    S: Service<SubgraphRequest> + Clone + Send + 'static,
-    S::Future: Send + 'static,
+    S: Service<SubgraphRequest>,
 {
     type Response = S::Response;
     type Error = S::Error;
-    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+    type Future = S::Future;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
     fn call(&mut self, mut req: SubgraphRequest) -> Self::Future {
-        let inner = self.inner.clone();
-        let mut inner = std::mem::replace(&mut self.inner, inner);
-        let operations = self.operations.clone();
-
-        Box::pin(async move {
-            Self::modify_subgraph_request(&operations, &mut req);
-            inner.call(req).await
-        })
+        Self::modify_subgraph_request(&self.operations, &mut req);
+        self.inner.call(req)
     }
 }
 
 impl<S> Service<connector::request_service::Request> for HeadersService<S>
 where
-    S: Service<connector::request_service::Request> + Clone + Send + 'static,
-    S::Future: Send + 'static,
+    S: Service<connector::request_service::Request>,
 {
     type Response = S::Response;
     type Error = S::Error;
-    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+    type Future = S::Future;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
     fn call(&mut self, mut req: connector::request_service::Request) -> Self::Future {
-        let inner = self.inner.clone();
-        let mut inner = std::mem::replace(&mut self.inner, inner);
-        let operations = self.operations.clone();
-
-        Box::pin(async move {
-            Self::modify_connector_request(&operations, &mut req);
-            inner.call(req).await
-        })
+        Self::modify_connector_request(&self.operations, &mut req);
+        self.inner.call(req)
     }
 }
 
