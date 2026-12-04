@@ -2300,7 +2300,7 @@ expression: "&schema"
     },
     "ConnectorHeadersConfiguration": {
       "additionalProperties": false,
-      "description": "Configuration for connectors (no masking - inherits from parent subgraph)",
+      "description": "Header rules for connector sources. Masking follows each source's subgraph.",
       "properties": {
         "all": {
           "anyOf": [
@@ -2311,13 +2311,13 @@ expression: "&schema"
               "type": "null"
             }
           ],
-          "description": "Options applying to all sources across all subgraphs"
+          "description": "Header rules for every connector source. A source listed under `sources` gets these rules first, then its own."
         },
         "sources": {
           "additionalProperties": {
             "$ref": "#/$defs/ConnectorHeadersLocation"
           },
-          "description": "Map of subgraph_name.connector_source_name to configuration",
+          "description": "Header rules for individual connector sources, keyed by `<subgraph name>.<source name>`. These apply after the `connector.all` rules.",
           "type": "object"
         }
       },
@@ -2325,7 +2325,7 @@ expression: "&schema"
     },
     "ConnectorHeadersLocation": {
       "additionalProperties": false,
-      "description": "Configuration for connector headers at a specific location\nConnectors only have request operations - masking is inherited from parent subgraph",
+      "description": "Header rules for a connector source.",
       "properties": {
         "request": {
           "anyOf": [
@@ -2336,7 +2336,7 @@ expression: "&schema"
               "type": "null"
             }
           ],
-          "description": "Request-side propagate/insert/remove operations"
+          "description": "Rules for the headers sent to the connector source."
         }
       },
       "type": "object"
@@ -2406,10 +2406,9 @@ expression: "&schema"
     },
     "ConnectorRequestHeadersLocation": {
       "additionalProperties": false,
-      "description": "Request-side connector header configuration. Mirrors the wrapped\n`operations:` shape used by `HeadersLocation`, so connector config doesn't\ndrift from regular subgraph config.",
       "properties": {
         "operations": {
-          "description": "Propagate/Insert/Remove operations",
+          "description": "Header rules, applied in order. A `remove` only affects headers already set, so put it after the rules that add the header. When two `propagate` rules send the same header, only the first takes effect.",
           "items": {
             "$ref": "#/$defs/Operation"
           },
@@ -5461,7 +5460,7 @@ expression: "&schema"
     },
     "GlobalHeadersConfiguration": {
       "additionalProperties": false,
-      "description": "Per-subgraph (or global) header configuration. Request configuration covers\npropagation + masking; response configuration covers masking only.",
+      "description": "Header rules and masking for one subgraph, or for all of them.",
       "properties": {
         "request": {
           "anyOf": [
@@ -5472,7 +5471,7 @@ expression: "&schema"
               "type": "null"
             }
           ],
-          "description": "Request configuration (operations and masking)"
+          "description": "Rules for the headers sent to the subgraph, and which of them to mask in logs and telemetry."
         },
         "response": {
           "anyOf": [
@@ -5483,7 +5482,7 @@ expression: "&schema"
               "type": "null"
             }
           ],
-          "description": "Response configuration (masking only)"
+          "description": "Which subgraph response headers to mask in logs and telemetry."
         }
       },
       "type": "object"
@@ -5703,7 +5702,7 @@ expression: "&schema"
     },
     "HeadersConfig": {
       "additionalProperties": false,
-      "description": "Configuration for header propagation and masking",
+      "description": "Which headers the router sends to subgraphs and connectors, and which header values it hides in logs and telemetry.",
       "properties": {
         "all": {
           "anyOf": [
@@ -5714,17 +5713,17 @@ expression: "&schema"
               "type": "null"
             }
           ],
-          "description": "Rules to apply to all subgraphs (global defaults)"
+          "description": "Header rules for every subgraph. A subgraph listed under `subgraphs` gets these rules first, then its own."
         },
         "connector": {
           "$ref": "#/$defs/ConnectorHeadersConfiguration",
-          "description": "Rules for connectors"
+          "description": "Header rules for requests to connector sources."
         },
         "subgraphs": {
           "additionalProperties": {
             "$ref": "#/$defs/GlobalHeadersConfiguration"
           },
-          "description": "Rules for specific subgraphs",
+          "description": "Header rules for individual subgraphs, keyed by subgraph name.",
           "type": "object"
         }
       },
@@ -5732,7 +5731,6 @@ expression: "&schema"
     },
     "HeadersLocation": {
       "additionalProperties": false,
-      "description": "Request-side header configuration: propagation operations + optional masking.",
       "properties": {
         "masking": {
           "anyOf": [
@@ -5744,10 +5742,10 @@ expression: "&schema"
             }
           ],
           "default": null,
-          "description": "Header masking configuration applied to request headers in logs/telemetry."
+          "description": "Which request header values to replace with a placeholder in logs and telemetry."
         },
         "operations": {
-          "description": "Propagate/Insert/Remove operations",
+          "description": "Header rules, applied in order. A `remove` only affects headers already set, so put it after the rules that add the header. When two `propagate` rules send the same header, only the first takes effect.",
           "items": {
             "$ref": "#/$defs/Operation"
           },
@@ -6036,36 +6034,36 @@ expression: "&schema"
       "anyOf": [
         {
           "$ref": "#/$defs/InsertStatic",
-          "description": "Insert static header"
+          "description": "Set a header to a fixed value."
         },
         {
           "$ref": "#/$defs/InsertFromContext",
-          "description": "Insert header with a value coming from context key (works only for a string in the context)"
+          "description": "Set a header from a request context entry. The entry must be a string."
         },
         {
           "$ref": "#/$defs/InsertFromBody",
-          "description": "Insert header with a value coming from body"
+          "description": "Set a header from a value in the request body: the client's GraphQL request for a subgraph, or the body the router sends to a connector source."
         }
       ],
-      "description": "Insert header"
+      "description": "Add a header that the router sets, rather than one the client sent."
     },
     "InsertFromBody": {
       "additionalProperties": false,
-      "description": "Insert header with a value coming from body",
+      "description": "Set a header from a value in the request body: the client's GraphQL request for a subgraph, or the body the router sends to a connector source.",
       "properties": {
         "default": {
-          "description": "The default if the path in the body did not resolve to an element",
+          "description": "The value to use when `path` finds nothing.",
           "type": [
             "string",
             "null"
           ]
         },
         "name": {
-          "description": "The target header name",
+          "description": "The header to set.",
           "type": "string"
         },
         "path": {
-          "description": "The path in the request body",
+          "description": "A JSONPath into the request body, such as `$.operationName` for a subgraph.",
           "type": "string"
         }
       },
@@ -6077,14 +6075,14 @@ expression: "&schema"
     },
     "InsertFromContext": {
       "additionalProperties": false,
-      "description": "Insert header with a value coming from context key",
+      "description": "Set a header from a request context entry. The entry must be a string.",
       "properties": {
         "from_context": {
-          "description": "Specify context key to fetch value",
+          "description": "The context key to read the value from.",
           "type": "string"
         },
         "name": {
-          "description": "Specify header name",
+          "description": "The header to set.",
           "type": "string"
         }
       },
@@ -6096,14 +6094,14 @@ expression: "&schema"
     },
     "InsertStatic": {
       "additionalProperties": false,
-      "description": "Insert static header",
+      "description": "Set a header to a fixed value.",
       "properties": {
         "name": {
-          "description": "The name of the header",
+          "description": "The header to set.",
           "type": "string"
         },
         "value": {
-          "description": "The value for the header",
+          "description": "The header's value.",
           "type": "string"
         }
       },
@@ -7399,21 +7397,21 @@ expression: "&schema"
       "anyOf": [
         {
           "additionalProperties": false,
-          "description": "Propagate header given a header name",
+          "description": "Send one named client header.",
           "properties": {
             "default": {
-              "description": "Default value for the header.",
+              "description": "The value to send when the client didn't send the header.",
               "type": [
                 "string",
                 "null"
               ]
             },
             "named": {
-              "description": "The source header name",
+              "description": "The client header to send.",
               "type": "string"
             },
             "rename": {
-              "description": "An optional target header name",
+              "description": "Send the header under this name instead.",
               "type": [
                 "string",
                 "null"
@@ -7427,11 +7425,11 @@ expression: "&schema"
         },
         {
           "additionalProperties": false,
-          "description": "Propagate header given a regex to match header name",
+          "description": "Send every client header whose name matches a regex.",
           "properties": {
             "matching": {
               "default": null,
-              "description": "The regex on header name",
+              "description": "Send every client header whose name matches this regex, except hop-by-hop headers and `Content-Type`, `Content-Length`, `Content-Encoding`, `Host`, `Accept` and `Accept-Encoding`.",
               "type": "string"
             }
           },
@@ -7441,7 +7439,7 @@ expression: "&schema"
           "type": "object"
         }
       ],
-      "description": "Propagate header"
+      "description": "Send a header from the client's request on to the subgraph or connector source."
     },
     "Propagation": {
       "additionalProperties": false,
@@ -7949,15 +7947,15 @@ expression: "&schema"
       "type": "object"
     },
     "Remove": {
-      "description": "Remove header",
+      "description": "Stop a header from being sent to the subgraph or connector source.",
       "oneOf": [
         {
           "additionalProperties": false,
-          "description": "Remove a header given a header name",
+          "description": "Remove one named header.",
           "properties": {
             "named": {
               "default": null,
-              "description": "Remove a header given a header name",
+              "description": "The name of the header to remove.",
               "type": "string"
             }
           },
@@ -7968,11 +7966,11 @@ expression: "&schema"
         },
         {
           "additionalProperties": false,
-          "description": "Remove a header given a regex matching header name",
+          "description": "Remove every header whose name matches a regex.",
           "properties": {
             "matching": {
               "default": null,
-              "description": "Remove a header given a regex matching against the header name",
+              "description": "Remove every header whose name matches this regex, except `Content-Type`, `Content-Length`, `Content-Encoding`, `Host`, `Accept`, `Accept-Encoding` and hop-by-hop headers.",
               "type": "string"
             }
           },
@@ -8016,7 +8014,6 @@ expression: "&schema"
     },
     "ResponseHeadersLocation": {
       "additionalProperties": false,
-      "description": "Response-side header configuration. Response propagation isn't a router\nfeature, so only masking is configurable here.",
       "properties": {
         "masking": {
           "anyOf": [
@@ -8028,7 +8025,7 @@ expression: "&schema"
             }
           ],
           "default": null,
-          "description": "Header masking configuration applied to response headers in logs/telemetry."
+          "description": "Which response header values to replace with a placeholder in logs and telemetry."
         }
       },
       "type": "object"

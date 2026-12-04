@@ -25,18 +25,13 @@ pub(super) fn merge_subgraph_masking(
     use crate::configuration::header_masking_config::HeaderMaskingConfig;
     use crate::configuration::header_masking_config::default_sensitive_headers;
 
-    // A subgraph fully opts out with `enabled: false`.
     if !sg.enabled {
         return sg.clone();
     }
 
     let sensitive_headers = if sg.replace_defaults {
-        // Authoritative: mask exactly the subgraph's list for this subgraph.
         sg.sensitive_headers.clone()
     } else {
-        // Extend the inherited list. Fall back to the built-in defaults when
-        // global masking is disabled so a subgraph that opts *in* still gets
-        // the fail-secure list.
         let mut headers = if global.enabled {
             global.effective_sensitive_headers()
         } else {

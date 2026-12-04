@@ -145,11 +145,8 @@ pub(crate) struct HeadersService<S> {
     rules: Arc<HeaderRules>,
 }
 
-// Headers from https://datatracker.ietf.org/doc/html/rfc2616#section-13.5.1
-// These are not propagated by default using a regex match as they will not make sense for the
-// second hop.
-// In addition because our requests are not regular proxy requests content-type, content-length
-// and host are also in the exclude list.
+// Hop-by-hop headers (RFC 2616 section 13.5.1), plus the headers the router sets for its own
+// request. `propagate.matching` never sends them and `remove.matching` never removes them.
 static RESERVED_HEADERS: [HeaderName; 14] = [
     CONNECTION,
     PROXY_AUTHENTICATE,

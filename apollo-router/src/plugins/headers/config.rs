@@ -15,43 +15,32 @@ use crate::plugin::serde::deserialize_option_redacted_header_value;
 use crate::plugin::serde::deserialize_redacted_header_value;
 use crate::plugin::serde::deserialize_regex;
 
-/// Request-side header configuration: propagation operations + optional masking.
 #[apollo_configuration::configuration]
 pub(super) struct HeadersLocation {
-    /// Propagate/Insert/Remove operations
-    // Operation can't take the configuration attribute: its from-body insert holds a JsonPathInst,
-    // which has no Debug impl for the macro's derive, nor a Validate impl.
+    /// Header rules, applied in order. A `remove` only affects headers already set, so put it after the rules that add the header. When two `propagate` rules send the same header, only the first takes effect.
     #[config(skip_validate)]
     pub(super) operations: Vec<Operation>,
 
-    /// Header masking configuration applied to request headers in logs/telemetry.
+    /// Which request header values to replace with a placeholder in logs and telemetry.
     pub(super) masking: Option<crate::configuration::header_masking_config::HeaderMaskingConfig>,
 }
 
-/// Response-side header configuration. Response propagation isn't a router
-/// feature, so only masking is configurable here.
 #[apollo_configuration::configuration]
 pub(super) struct ResponseHeadersLocation {
-    /// Header masking configuration applied to response headers in logs/telemetry.
+    /// Which response header values to replace with a placeholder in logs and telemetry.
     pub(super) masking: Option<crate::configuration::header_masking_config::HeaderMaskingConfig>,
 }
 
-/// Configuration for connector headers at a specific location
-/// Connectors only have request operations - masking is inherited from parent subgraph
+/// Header rules for a connector source.
 #[apollo_configuration::configuration]
 pub(super) struct ConnectorHeadersLocation {
-    /// Request-side propagate/insert/remove operations
+    /// Rules for the headers sent to the connector source.
     pub(super) request: Option<ConnectorRequestHeadersLocation>,
 }
 
-/// Request-side connector header configuration. Mirrors the wrapped
-/// `operations:` shape used by `HeadersLocation`, so connector config doesn't
-/// drift from regular subgraph config.
 #[apollo_configuration::configuration]
 pub(super) struct ConnectorRequestHeadersLocation {
-    /// Propagate/Insert/Remove operations
-    // Operation can't take the configuration attribute: its from-body insert holds a JsonPathInst,
-    // which has no Debug impl for the macro's derive, nor a Validate impl.
+    /// Header rules, applied in order. A `remove` only affects headers already set, so put it after the rules that add the header. When two `propagate` rules send the same header, only the first takes effect.
     #[config(skip_validate)]
     pub(super) operations: Vec<Operation>,
 }
@@ -64,51 +53,51 @@ pub(super) enum Operation {
     Propagate(Propagate),
 }
 
-schemar_fn!(remove_named, String, "Remove a header given a header name");
+schemar_fn!(remove_named, String, "The name of the header to remove.");
 schemar_fn!(
     remove_matching,
     String,
-    "Remove a header given a regex matching against the header name"
+    "Remove every header whose name matches this regex, except `Content-Type`, `Content-Length`, `Content-Encoding`, `Host`, `Accept`, `Accept-Encoding` and hop-by-hop headers."
 );
 
 #[derive(Clone, Debug, JsonSchema, Deserialize)]
 #[serde(rename_all = "snake_case")]
-/// Remove header
+/// Stop a header from being sent to the subgraph or connector source.
 pub(super) enum Remove {
     #[schemars(schema_with = "remove_named")]
     #[serde(deserialize_with = "deserialize_header_name")]
-    /// Remove a header given a header name
+    /// Remove one named header.
     Named(HeaderName),
 
     #[schemars(schema_with = "remove_matching")]
     #[serde(deserialize_with = "deserialize_regex")]
-    /// Remove a header given a regex matching header name
+    /// Remove every header whose name matches a regex.
     Matching(Regex),
 }
 
 #[derive(Clone, Debug, JsonSchema, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 #[serde(untagged)]
-/// Insert header
+/// Add a header that the router sets, rather than one the client sent.
 pub(super) enum Insert {
-    /// Insert static header
+    /// Set a header to a fixed value.
     Static(InsertStatic),
-    /// Insert header with a value coming from context key (works only for a string in the context)
+    /// Set a header from a request context entry. The entry must be a string.
     FromContext(InsertFromContext),
-    /// Insert header with a value coming from body
+    /// Set a header from a value in the request body: the client's GraphQL request for a subgraph, or the body the router sends to a connector source.
     FromBody(InsertFromBody),
 }
 
 #[derive(Clone, Debug, JsonSchema, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-/// Insert static header
+/// Set a header to a fixed value.
 pub(super) struct InsertStatic {
-    /// The name of the header
+    /// The header to set.
     #[schemars(with = "String")]
     #[serde(deserialize_with = "deserialize_header_name")]
     pub(super) name: HeaderName,
 
-    /// The value for the header
+    /// The header's value.
     #[schemars(with = "String")]
     #[serde(deserialize_with = "deserialize_redacted_header_value")]
     pub(super) value: Redacted<HeaderValue>,
@@ -116,31 +105,31 @@ pub(super) struct InsertStatic {
 
 #[derive(Clone, Debug, JsonSchema, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-/// Insert header with a value coming from context key
+/// Set a header from a request context entry. The entry must be a string.
 pub(super) struct InsertFromContext {
     #[schemars(with = "String")]
     #[serde(deserialize_with = "deserialize_header_name")]
-    /// Specify header name
+    /// The header to set.
     pub(super) name: HeaderName,
-    /// Specify context key to fetch value
+    /// The context key to read the value from.
     pub(super) from_context: String,
 }
 
 #[derive(Clone, JsonSchema, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-/// Insert header with a value coming from body
+/// Set a header from a value in the request body: the client's GraphQL request for a subgraph, or the body the router sends to a connector source.
 pub(super) struct InsertFromBody {
-    /// The target header name
+    /// The header to set.
     #[schemars(with = "String")]
     #[serde(deserialize_with = "deserialize_header_name")]
     pub(super) name: HeaderName,
 
-    /// The path in the request body
+    /// A JSONPath into the request body, such as `$.operationName` for a subgraph.
     #[schemars(with = "String")]
     #[serde(deserialize_with = "deserialize_jsonpath")]
     pub(super) path: JsonPathInst,
 
-    /// The default if the path in the body did not resolve to an element
+    /// The value to use when `path` finds nothing.
     #[schemars(with = "Option<String>", default)]
     #[serde(deserialize_with = "deserialize_option_redacted_header_value", default)]
     pub(super) default: Option<Redacted<HeaderValue>>,
@@ -159,72 +148,71 @@ impl std::fmt::Debug for InsertFromBody {
 schemar_fn!(
     propagate_matching,
     String,
-    "Remove a header given a regex matching header name"
+    "Send every client header whose name matches this regex, except hop-by-hop headers and `Content-Type`, `Content-Length`, `Content-Encoding`, `Host`, `Accept` and `Accept-Encoding`."
 );
 
 #[derive(Clone, Debug, JsonSchema, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 #[serde(untagged)]
-/// Propagate header
+/// Send a header from the client's request on to the subgraph or connector source.
 pub(super) enum Propagate {
-    /// Propagate header given a header name
+    /// Send one named client header.
     Named {
-        /// The source header name
+        /// The client header to send.
         #[schemars(with = "String")]
         #[serde(deserialize_with = "deserialize_header_name")]
         named: HeaderName,
 
-        /// An optional target header name
+        /// Send the header under this name instead.
         #[schemars(with = "Option<String>", default)]
         #[serde(deserialize_with = "deserialize_option_header_name", default)]
         rename: Option<HeaderName>,
 
-        /// Default value for the header.
+        /// The value to send when the client didn't send the header.
         #[schemars(with = "Option<String>", default)]
         #[serde(deserialize_with = "deserialize_option_redacted_header_value", default)]
         default: Option<Redacted<HeaderValue>>,
     },
-    /// Propagate header given a regex to match header name
+    /// Send every client header whose name matches a regex.
     Matching {
-        /// The regex on header name
+        /// Send every client header whose name matches this regex, except hop-by-hop headers and `Content-Type`, `Content-Length`, `Content-Encoding`, `Host`, `Accept` and `Accept-Encoding`.
         #[schemars(schema_with = "propagate_matching")]
         #[serde(deserialize_with = "deserialize_regex")]
         matching: Regex,
     },
 }
 
-/// Configuration for connectors (no masking - inherits from parent subgraph)
+/// Header rules for connector sources. Masking follows each source's subgraph.
 #[apollo_configuration::configuration]
 pub(super) struct ConnectorHeadersConfiguration {
-    /// Options applying to all sources across all subgraphs
+    /// Header rules for every connector source. A source listed under `sources` gets these rules first, then its own.
     pub(super) all: Option<ConnectorHeadersLocation>,
 
-    /// Map of subgraph_name.connector_source_name to configuration
+    /// Header rules for individual connector sources, keyed by `<subgraph name>.<source name>`. These apply after the `connector.all` rules.
     pub(super) sources: HashMap<String, ConnectorHeadersLocation>,
 }
 
-/// Per-subgraph (or global) header configuration. Request configuration covers
-/// propagation + masking; response configuration covers masking only.
+/// Header rules and masking for one subgraph, or for all of them.
 #[apollo_configuration::configuration]
 pub(super) struct GlobalHeadersConfiguration {
-    /// Request configuration (operations and masking)
+    /// Rules for the headers sent to the subgraph, and which of them to mask in logs and telemetry.
     pub(super) request: Option<HeadersLocation>,
 
-    /// Response configuration (masking only)
+    /// Which subgraph response headers to mask in logs and telemetry.
     pub(super) response: Option<ResponseHeadersLocation>,
 }
 
-/// Configuration for header propagation and masking
+/// Which headers the router sends to subgraphs and connectors, and which header values it hides in logs and telemetry.
 #[apollo_configuration::configuration]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "HeadersConfig")]
 pub(crate) struct Config {
-    /// Rules to apply to all subgraphs (global defaults)
+    /// Header rules for every subgraph. A subgraph listed under `subgraphs` gets these rules first, then its own.
     pub(super) all: Option<GlobalHeadersConfiguration>,
 
-    /// Rules for specific subgraphs
+    /// Header rules for individual subgraphs, keyed by subgraph name.
     pub(super) subgraphs: HashMap<String, GlobalHeadersConfiguration>,
 
-    /// Rules for connectors
+    /// Header rules for requests to connector sources.
     pub(super) connector: ConnectorHeadersConfiguration,
 }
