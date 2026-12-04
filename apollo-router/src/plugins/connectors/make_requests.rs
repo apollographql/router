@@ -835,7 +835,7 @@ mod tests {
                 "#,
                 "./",
             )
-            .unwrap(),
+            .expect("test schema should be valid"),
         );
 
         let operation = ExecutableDocument::parse_and_validate(
@@ -848,7 +848,7 @@ mod tests {
             .to_string(),
             "./",
         )
-        .unwrap();
+        .expect("test operation should be valid");
 
         let connector = Connector {
             spec: ConnectSpec::V0_1,
@@ -863,10 +863,10 @@ mod tests {
             ),
             transport: Some(HttpJsonTransport {
                 source_template: "http://localhost/api".parse().ok(),
-                connect_template: "/path".parse().unwrap(),
+                connect_template: "/path".parse().expect("URL template should parse"),
                 ..Default::default()
             }),
-            selection: JSONSelection::parse("$").unwrap(),
+            selection: JSONSelection::parse("$").expect("selection should parse"),
             entity_resolver: None,
             config: Default::default(),
             max_requests: None,

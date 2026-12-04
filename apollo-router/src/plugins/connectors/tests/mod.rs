@@ -1230,7 +1230,10 @@ async fn test_id_argument_above_int32() {
             &schema,
             &mock_server.uri(),
             query,
-            variables.as_object().unwrap().clone(),
+            variables
+                .as_object()
+                .expect("variables should be an object")
+                .clone(),
             None,
             |_| {},
         )
@@ -1242,7 +1245,10 @@ async fn test_id_argument_above_int32() {
             "{query}"
         );
         req_asserts::matches(
-            &mock_server.received_requests().await.unwrap(),
+            &mock_server
+                .received_requests()
+                .await
+                .expect("mock server should record requests"),
             vec![
                 Matcher::new()
                     .method("POST")
