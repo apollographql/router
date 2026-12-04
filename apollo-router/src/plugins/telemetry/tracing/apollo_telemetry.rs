@@ -587,6 +587,33 @@ pub(crate) fn encode_ftv1_trace(trace: &proto::reports::Trace) -> String {
     BASE64_STANDARD.encode(trace.encode_to_vec())
 }
 
+/// One trace for several operations sent in one request: every root field and root error of
+/// each, from the earliest start to the latest end. None when a trace doesn't decode.
+pub(crate) fn merge_ftv1_traces<'a>(traces: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut traces = traces.into_iter().map(decode_ftv1_trace);
+    let mut merged = traces.next()??;
+    for trace in traces {
+        let trace = trace?;
+        let at =
+            |time: &Option<prost_types::Timestamp>| time.as_ref().map(|t| (t.seconds, t.nanos));
+        if trace.start_time.is_some()
+            && (merged.start_time.is_none() || at(&trace.start_time) < at(&merged.start_time))
+        {
+            merged.start_time = trace.start_time;
+        }
+        if at(&trace.end_time) > at(&merged.end_time) {
+            merged.end_time = trace.end_time;
+        }
+        merged.duration_ns = merged.duration_ns.max(trace.duration_ns);
+        if let Some(root) = trace.root {
+            let merged_root = merged.root.get_or_insert_with(Default::default);
+            merged_root.child.extend(root.child);
+            merged_root.error.extend(root.error);
+        }
+    }
+    Some(encode_ftv1_trace(&merged))
+}
+
 #[cfg(test)]
 mod test {
     use opentelemetry::Value;
@@ -607,6 +634,46 @@ mod test {
             extract_string(&Value::String("hi".into())),
             Some("hi".to_string())
         );
+    }
+
+    #[test]
+    fn a_merged_trace_spans_every_trace() {
+        use prost_types::Timestamp;
+
+        use super::decode_ftv1_trace;
+        use super::merge_ftv1_traces;
+        use crate::plugins::telemetry::apollo_exporter::proto::reports::trace::node::Id;
+
+        let trace = |start: i64, end: i64, field: &str| {
+            encode_ftv1_trace(&Trace {
+                start_time: Some(Timestamp {
+                    seconds: start,
+                    nanos: 0,
+                }),
+                end_time: Some(Timestamp {
+                    seconds: end,
+                    nanos: 0,
+                }),
+                duration_ns: ((end - start) * 1_000_000_000) as u64,
+                root: Some(Node {
+                    child: vec![Node {
+                        id: Some(Id::ResponseName(field.to_string())),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        let (late, early) = (trace(2, 3, "b"), trace(1, 4, "a"));
+
+        let merged = merge_ftv1_traces([late.as_str(), early.as_str()]).expect("valid traces");
+        let merged = decode_ftv1_trace(&merged).expect("a trace");
+        assert_eq!(merged.start_time.expect("a start").seconds, 1);
+        assert_eq!(merged.end_time.expect("an end").seconds, 4);
+        assert_eq!(merged.duration_ns, 3_000_000_000);
+        assert_eq!(merged.root.expect("a root").child.len(), 2);
+        assert!(merge_ftv1_traces([late.as_str(), "not a trace"]).is_none());
     }
 
     #[test]

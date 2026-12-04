@@ -57,6 +57,8 @@ impl Display for SubgraphRequestId {
 #[derive(Debug, PartialEq)]
 pub(crate) struct FetchBatch {
     pub(crate) sent: Vec<Arc<BatchMember>>,
+    /// The shared operation the request went out with, to tell whether a plugin changed it.
+    pub(crate) query: String,
 }
 
 assert_impl_all!(Request: Send);
@@ -482,7 +484,8 @@ impl Request {
             }),
             "a variable sent with a batch is defined by its operation"
         );
-        body.query = Some(document.serialize().no_indent().to_string());
+        let query = document.serialize().no_indent().to_string();
+        body.query = Some(query.clone());
         body.operation_name = first.operation_name.as_deref().map(str::to_string);
         body.variables = variables;
         self.executable_document = Some(Arc::new(document));
@@ -491,7 +494,7 @@ impl Request {
         self.authorization = Arc::new(CacheKeyMetadata::combined(
             sent.iter().map(|member| &*member.fetch.authorization),
         ));
-        self.fetch_batch = Some(Arc::new(FetchBatch { sent }));
+        self.fetch_batch = Some(Arc::new(FetchBatch { sent, query }));
         Ok(())
     }
 

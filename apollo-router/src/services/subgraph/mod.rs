@@ -6,6 +6,7 @@
 //! - `http`: low-level HTTP client utilities (TLS config, response parsing) used by `service`.
 
 pub(crate) mod http;
+mod request_batch;
 pub(crate) mod service;
 mod types;
 

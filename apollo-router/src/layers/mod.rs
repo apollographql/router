@@ -539,7 +539,7 @@ pub(crate) trait InternalServiceBuilderExt<L>: Sized {
 }
 
 /// Find the single instance of plugin type `P` in the registry, if it was built.
-fn find_plugin<P: PluginPrivate>(plugins: &Plugins) -> Option<&P> {
+pub(crate) fn find_plugin<P: PluginPrivate>(plugins: &Plugins) -> Option<&P> {
     plugins
         .values()
         .find_map(|plugin| plugin.as_any().downcast_ref::<P>())

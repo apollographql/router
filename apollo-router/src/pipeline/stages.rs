@@ -230,6 +230,8 @@ pub(crate) fn build_subgraph_service(
 ) -> BufferedSubgraphService {
     let subscription_config = subscription_plugin_config(plugins).map(Arc::new);
     let apq_enabled = configuration.apq.subgraph.get(name).enabled;
+    let request_batches = crate::layers::find_plugin::<BatchingPlugin>(plugins)
+        .is_some_and(|batching| batching.takes_request_batches(name));
     let target = HttpClientTarget::Subgraph(name.into());
 
     // The stack is boxed at three points, so no layer wraps a type that names the whole stack
@@ -288,7 +290,7 @@ pub(crate) fn build_subgraph_service(
         ))
         .layer(SubgraphApqLayer::new(apq_enabled))
         .layer(content_negotiation::SubgraphContentNegotiationLayer::default())
-        .service(SubgraphService::new(name, http_service));
+        .service(SubgraphService::new(name, http_service).with_request_batches(request_batches));
 
     // We apply the buffered() here separately so it works on an inner BoxCloneService, which makes
     // the type easier to name

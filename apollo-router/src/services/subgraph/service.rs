@@ -17,10 +17,12 @@ use tracing::Instrument;
 
 use super::http::get_uri_details;
 use super::http::http_response_to_graphql_response;
+use super::request_batch::RequestBatch;
 use crate::error::FetchError;
 use crate::graphql;
 use crate::json_ext::Object;
 use crate::layers::unconstrained_buffer::UnconstrainedBuffer;
+use crate::plugins::batching::BatchQuery;
 use crate::plugins::limits::response_size_limit::ResponseSizeLimitError;
 use crate::plugins::telemetry::config_new::events::log_event;
 use crate::plugins::telemetry::config_new::events::log_subgraph_request_event;
@@ -42,6 +44,9 @@ use crate::services::subgraph;
 pub(crate) struct SubgraphService {
     inner: crate::services::http::BoxCloneService,
     service: Arc<String>,
+    /// Whether the subgraph takes batches of requests, which the fetches of a batch are then
+    /// sent as.
+    request_batches: bool,
 }
 
 impl SubgraphService {
@@ -53,7 +58,13 @@ impl SubgraphService {
         Self {
             inner,
             service: Arc::new(name),
+            request_batches: false,
         }
+    }
+
+    pub(crate) fn with_request_batches(mut self, request_batches: bool) -> Self {
+        self.request_batches = request_batches;
+        self
     }
 }
 
@@ -68,11 +79,12 @@ impl tower::Service<SubgraphRequest> for SubgraphService {
 
     fn call(&mut self, request: SubgraphRequest) -> Self::Future {
         let service_name = self.service.clone();
+        let request_batches = self.request_batches;
 
         let fresh_client = self.inner.clone();
         let inner = std::mem::replace(&mut self.inner, fresh_client);
 
-        Box::pin(async move { call_http(request, inner, &service_name).await })
+        Box::pin(async move { call_http(request, inner, &service_name, request_batches).await })
     }
 }
 
@@ -81,6 +93,7 @@ async fn call_http(
     request: SubgraphRequest,
     mut client: crate::services::http::BoxCloneService,
     service_name: &str,
+    request_batches: bool,
 ) -> Result<SubgraphResponse, BoxError> {
     let subgraph_request_event = request
         .context
@@ -99,6 +112,7 @@ async fn call_http(
         context,
         id: subgraph_request_id,
         query_hash,
+        fetch_batch,
         ..
     } = request;
 
@@ -115,7 +129,16 @@ async fn call_http(
         .as_deref()
         .unwrap_or_default()
         .to_owned();
-    let body = serde_json::to_string(&body)?;
+    // A request joining a client batch goes out as one of that batch's requests, so it keeps the
+    // shared operation, as does one whose operation a plugin changed.
+    let request_batch = fetch_batch
+        .filter(|batch| RequestBatch::still_sends(batch, &body))
+        .filter(|_| request_batches && BatchQuery::joined_by(&context, service_name).is_none())
+        .map(|batch| RequestBatch::new(batch, &body));
+    let body = match &request_batch {
+        Some(batch) => batch.body()?,
+        None => serde_json::to_string(&body)?,
+    };
     tracing::debug!("our JSON body: {body:?}");
     let request = http::Request::from_parts(parts, router::body::from_bytes(body));
 
@@ -303,7 +326,10 @@ async fn call_http(
         });
     }
 
-    let graphql_response = http_response_to_graphql_response(service_name, body, &parts);
+    let graphql_response = match &request_batch {
+        Some(batch) => batch.response(service_name, body, &parts),
+        None => http_response_to_graphql_response(service_name, body, &parts),
+    };
 
     let resp = http::Response::from_parts(parts, graphql_response);
     Ok(SubgraphResponse::new_from_response(
