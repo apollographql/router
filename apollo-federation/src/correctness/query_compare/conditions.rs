@@ -14,6 +14,9 @@
 //! inherited condition its `filter` and re-canonicalization steps are the identity, so they are
 //! specialized away here.
 
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use apollo_compiler::Name;
 use apollo_compiler::ast;
 use apollo_compiler::collections::IndexSet;
@@ -232,8 +235,10 @@ impl std::fmt::Display for Assignment {
 /// The cumulative type and Boolean condition under which a selection is active.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Condition {
-    /// The runtime object types still admitted at this point, in schema order.
-    pub(crate) possible_types: Vec<Name>,
+    /// The runtime object types still admitted at this point, in schema order. Shared, since every
+    /// field extracted under one fragment carries the same types and a field's directives never
+    /// change them: copied, they cost a name per type for every field and every boundary.
+    pub(crate) possible_types: Rc<[Name]>,
     pub(crate) boolean_condition: BooleanCondition,
 }
 
@@ -309,16 +314,52 @@ fn condition_under_type(
     schema: &SchemaView<'_>,
     start: &Condition,
     type_name: &Name,
+    narrowings: &mut Narrowings,
 ) -> Option<Condition> {
-    let possible_types =
-        intersect_possible_types(&start.possible_types, schema.possible_types(type_name));
-    if possible_types.is_empty() {
-        return None;
-    }
+    let possible_types = narrowings
+        .0
+        .entry((SameList(start.possible_types.clone()), type_name.clone()))
+        .or_insert_with(|| {
+            #[cfg(test)]
+            super::count(|work| work.type_lists_built += 1);
+            let possible_types =
+                intersect_possible_types(&start.possible_types, schema.possible_types(type_name));
+            (!possible_types.is_empty()).then(|| possible_types.into())
+        })
+        .clone()?;
     Some(Condition {
         possible_types,
         boolean_condition: start.boolean_condition.clone(),
     })
+}
+
+/// The narrowings [`condition_under_type`] has made in one extraction, by the list of types it
+/// started from and the type condition it narrowed by.
+///
+/// Every contribution an extraction reads starts from one shared list of types, and so does every
+/// field inside one fragment, so the same fragment met in each of many contributions, as copies of
+/// one field written by many fetches are, narrows the same list by the same type each time. Kept
+/// here it is intersected once; intersecting two lists of a few hundred types each time costs their
+/// product. A list is told apart by where it is held, which the key holding it keeps from being
+/// reused while the narrowings last, so the result is exactly the one intersecting gives.
+#[derive(Default)]
+struct Narrowings(HashMap<(SameList, Name), Option<Rc<[Name]>>>);
+
+/// A list of types, equal only to itself.
+struct SameList(Rc<[Name]>);
+
+impl PartialEq for SameList {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SameList {}
+
+impl std::hash::Hash for SameList {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Rc::as_ptr(&self.0).cast::<Name>().hash(state);
+    }
 }
 
 /// Narrows `start` by a set of Boolean literals. `None` when they contradict what is already
@@ -397,13 +438,16 @@ fn extract_selection<'doc>(
     current: &Condition,
     selection: &'doc Selection,
     kept: Option<&IndexSet<&Name>>,
+    narrowings: &mut Narrowings,
     out: &mut Vec<ConditionedField<'doc>>,
 ) -> Result<(), ComparisonError> {
     if let Some(view) = fragment_view(selection, fragments)? {
         let mut condition = current.clone();
         // A fragment expands to its type condition first, then its directives.
         if let Some(type_condition) = view.type_condition {
-            let Some(narrowed) = condition_under_type(schema, &condition, type_condition) else {
+            let Some(narrowed) =
+                condition_under_type(schema, &condition, type_condition, narrowings)
+            else {
                 return Ok(());
             };
             condition = narrowed;
@@ -417,7 +461,7 @@ fn extract_selection<'doc>(
         // Terminates because a valid document has no fragment reference cycles, so resolving a
         // spread always descends into strictly less remaining syntax.
         for nested in view.selections {
-            extract_selection(schema, fragments, &narrowed, nested, kept, out)?;
+            extract_selection(schema, fragments, &narrowed, nested, kept, narrowings, out)?;
         }
         return Ok(());
     }
@@ -446,10 +490,11 @@ fn extract_fields<'doc>(
     current: &Condition,
     selections: &[&'doc Selection],
     kept: Option<&IndexSet<&Name>>,
+    narrowings: &mut Narrowings,
     out: &mut Vec<ConditionedField<'doc>>,
 ) -> Result<(), ComparisonError> {
     selections.iter().try_for_each(|selection| {
-        extract_selection(schema, fragments, current, selection, kept, out)
+        extract_selection(schema, fragments, current, selection, kept, narrowings, out)
     })
 }
 
@@ -476,12 +521,23 @@ pub(crate) fn of_selection_set<'doc>(
     selections: &[&'doc Selection],
     kept: Option<&IndexSet<&Name>>,
 ) -> Result<Vec<ConditionedField<'doc>>, ComparisonError> {
+    #[cfg(test)]
+    super::count(|work| work.type_lists_built += 1);
     let root = Condition {
-        possible_types: schema.possible_types(parent_type).to_vec(),
+        possible_types: schema.possible_types(parent_type).into(),
         boolean_condition: Vec::new(),
     };
     let mut out = Vec::new();
-    extract_fields(schema, fragments, &root, selections, kept, &mut out)?;
+    let mut narrowings = Narrowings::default();
+    extract_fields(
+        schema,
+        fragments,
+        &root,
+        selections,
+        kept,
+        &mut narrowings,
+        &mut out,
+    )?;
     Ok(out)
 }
 
@@ -503,12 +559,24 @@ pub(crate) fn of_type_region_under<'doc>(
     kept: Option<&IndexSet<&Name>>,
 ) -> Result<Vec<ConditionedField<'doc>>, ComparisonError> {
     let mut out = Vec::new();
+    let mut narrowings = Narrowings::default();
+    let region: Rc<[Name]> = region.into();
+    #[cfg(test)]
+    super::count(|work| work.type_lists_built += 1);
     for (inherited, selections) in contributions {
         let root = Condition {
-            possible_types: region.to_vec(),
+            possible_types: region.clone(),
             boolean_condition: inherited.clone(),
         };
-        extract_fields(schema, fragments, &root, selections, kept, &mut out)?;
+        extract_fields(
+            schema,
+            fragments,
+            &root,
+            selections,
+            kept,
+            &mut narrowings,
+            &mut out,
+        )?;
     }
     Ok(out)
 }
@@ -523,11 +591,22 @@ pub(crate) fn of_type_region<'doc>(
     selections: &[&'doc Selection],
     kept: Option<&IndexSet<&Name>>,
 ) -> Result<Vec<ConditionedField<'doc>>, ComparisonError> {
+    #[cfg(test)]
+    super::count(|work| work.type_lists_built += 1);
     let root = Condition {
-        possible_types: region.to_vec(),
+        possible_types: region.into(),
         boolean_condition: Vec::new(),
     };
     let mut out = Vec::new();
-    extract_fields(schema, fragments, &root, selections, kept, &mut out)?;
+    let mut narrowings = Narrowings::default();
+    extract_fields(
+        schema,
+        fragments,
+        &root,
+        selections,
+        kept,
+        &mut narrowings,
+        &mut out,
+    )?;
     Ok(out)
 }

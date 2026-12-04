@@ -321,6 +321,8 @@ pub(crate) struct Work {
     pub(crate) occurrence_types_read: u64,
     /// Fields extraction gave a condition to.
     pub(crate) fields_extracted: u64,
+    /// Lists of possible types extraction built: its starting list, and one per narrowing.
+    pub(crate) type_lists_built: u64,
 }
 
 #[cfg(test)]
