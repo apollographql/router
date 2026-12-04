@@ -3350,3 +3350,55 @@ async fn a_failed_member_reports_each_type_conditioned_entity_once() {
         response.errors
     );
 }
+
+#[test]
+fn a_batch_member_keeps_the_authorization_of_its_fetch() {
+    use apollo_federation::schema::AccessControlDirectiveNames;
+    use apollo_federation::schema::ValidFederationSchema;
+
+    use crate::plugins::authorization::CacheKeyMetadata;
+
+    let schema = apollo_compiler::Schema::parse_and_validate(
+        "directive @authenticated on FIELD_DEFINITION
+         type Query { stock: Int @authenticated restock: Int }",
+        "schema.graphql",
+    )
+    .expect("valid schema");
+    let schemas = [(
+        "inventory".to_string(),
+        super::HashedSubgraphSchema::new(
+            ValidFederationSchema::new(schema.clone()).expect("valid federation schema"),
+        ),
+    )]
+    .into_iter()
+    .collect();
+    let mut plan: PlanNode = serde_json::from_value(serde_json::json!({
+        "kind": "Flatten",
+        "members": [
+            inventory_member(serde_json::json!([["warehouse"]]), "{ stock }", &[]),
+            inventory_member(serde_json::json!([["depot"]]), "{ restock }", &[]),
+        ],
+    }))
+    .expect("a valid plan");
+    plan.init_parsed_operations_and_hash_subqueries(&schemas)
+        .expect("valid operations");
+    plan.extract_authorization_metadata(
+        &schema,
+        &AccessControlDirectiveNames {
+            authenticated: Some(name!("authenticated")),
+            ..Default::default()
+        },
+        &CacheKeyMetadata {
+            is_authenticated: true,
+            ..Default::default()
+        },
+    );
+    let PlanNode::Flatten(flatten) = plan else {
+        panic!("a flatten");
+    };
+    assert!(flatten.members[0].fetch.authorization.is_authenticated);
+    let batch = flatten.batch_operation.expect("a shared operation");
+    for (member, batched) in flatten.members.iter().zip(&batch.members) {
+        assert_eq!(batched.fetch.authorization, member.fetch.authorization);
+    }
+}

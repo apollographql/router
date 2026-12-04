@@ -558,6 +558,9 @@ impl PlanNode {
                         .fetch
                         .extract_authorization_metadata(schema, directives, key);
                 }
+                // The shared operation copies each fetch, so it is prepared again to carry the
+                // authorization the response cache keys on.
+                flatten.prepare_batch_operation();
             }
             PlanNode::Defer {
                 primary, deferred, ..
