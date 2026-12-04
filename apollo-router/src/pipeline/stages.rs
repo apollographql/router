@@ -486,7 +486,7 @@ fn build_connector_services(
 
         let service = ConnectorService {
             _schema: schema.clone(),
-            _subgraph_schemas: subgraph_schemas.clone(),
+            subgraph_schemas: subgraph_schemas.clone(),
             _subscription_config: subscription_config.clone(),
             connector: connector.clone(),
             connector_request_service,
