@@ -15,11 +15,14 @@ use crate::error::FetchError;
 use crate::graphql;
 use crate::json_ext::Object;
 use crate::json_ext::Value;
+use crate::plugins::telemetry::tracing::apollo_telemetry::merge_ftv1_traces;
 use crate::query_planner::batch_operation::BatchMember;
 use crate::services::layers::apq::calculate_hash_for_query;
 use crate::services::layers::apq::subgraph::HASH_KEY;
 use crate::services::layers::apq::subgraph::PERSISTED_QUERY_KEY;
 use crate::services::layers::content_negotiation::get_graphql_content_type;
+
+const FTV1: &str = "ftv1";
 
 pub(super) struct RequestBatch {
     batch: Arc<FetchBatch>,
@@ -116,9 +119,14 @@ fn shared<'a>(
 ) -> graphql::Response {
     let mut data = Object::new();
     let mut merged = graphql::Response::builder().build();
+    let mut traces = Vec::new();
     for (member, response) in responses {
         let extensions = member.merge_into(response, &mut data, &mut merged.errors);
         for (name, value) in extensions {
+            if name.as_str() == FTV1 {
+                traces.extend(value.as_str().map(str::to_string));
+                continue;
+            }
             match (merged.extensions.entry(name), value) {
                 // A list, such as the cache tags, holds something from every fetch.
                 (Entry::Occupied(mut entry), Value::Array(more)) => {
@@ -132,6 +140,16 @@ fn shared<'a>(
                 }
             }
         }
+    }
+    // Each fetch's field trace is merged into one, as a subgraph tracing the shared operation
+    // would send.
+    let trace = match traces.as_slice() {
+        [] => None,
+        [trace] => Some(trace.clone()),
+        traces => merge_ftv1_traces(traces.iter().map(String::as_str)),
+    };
+    if let Some(trace) = trace {
+        merged.extensions.insert(FTV1, Value::from(trace));
     }
     if !data.is_empty() {
         merged.data = Some(Value::Object(data));
@@ -355,5 +373,91 @@ mod tests {
         };
         let query = request["query"].as_str().expect("one request, not a batch");
         assert!(query.contains("stockCount @skip(if: true)"), "{query}");
+    }
+
+    /// Each fetch's field trace is kept, so field statistics cover every member of the batch.
+    #[tokio::test]
+    async fn every_fetchs_field_trace_is_kept() {
+        use std::sync::Mutex;
+
+        use tower::ServiceExt;
+
+        use crate::plugins::telemetry::apollo_exporter::proto::reports::Trace;
+        use crate::plugins::telemetry::apollo_exporter::proto::reports::trace::Node;
+        use crate::plugins::telemetry::apollo_exporter::proto::reports::trace::node::Id;
+        use crate::plugins::telemetry::tracing::apollo_telemetry::decode_ftv1_trace;
+        use crate::plugins::telemetry::tracing::apollo_telemetry::encode_ftv1_trace;
+        use crate::services::subgraph;
+
+        let traced = per_request(|request: &serde_json::Value| {
+            let mut response = answer_inventory(request);
+            let field = response["data"]
+                .as_object()
+                .and_then(|data| data.keys().next().cloned())
+                .expect("one field per request");
+            let trace = Trace {
+                root: Some(Node {
+                    child: vec![Node {
+                        id: Some(Id::ResponseName(field)),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            response["extensions"] = json!({ "ftv1": encode_ftv1_trace(&trace) });
+            response
+        });
+        let configuration = json!({
+            "batching": {
+                "enabled": true,
+                "mode": "batch_http_link",
+                "subgraph": { "subgraphs": { "inventory": { "enabled": true } } },
+            },
+            "supergraph": { "query_planning": { "incremental_planner": { "enabled": true } } },
+        });
+        let (harness, _subgraphs) = batch_harness(None, configuration, traced).await;
+        let traces = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = traces.clone();
+        let service = harness
+            .subgraph_hook(move |name, service| {
+                if name != "inventory" {
+                    return service;
+                }
+                let seen = seen.clone();
+                service
+                    .map_response(move |response: subgraph::Response| {
+                        if let Some(ftv1) = response.response.body().extensions.get("ftv1") {
+                            seen.lock()
+                                .expect("traces")
+                                .push(ftv1.as_str().expect("a string").to_string());
+                        }
+                        response
+                    })
+                    .boxed_clone()
+            })
+            .build_supergraph()
+            .await
+            .expect("a router");
+        let query = "{ nested { stockCount } books { item { pages } } films { item { minutes } } }";
+        first_response(send(&service, query, json!({})).await).await;
+
+        let traces = traces.lock().expect("traces");
+        let [trace] = traces.as_slice() else {
+            panic!("one trace for the batch: {traces:?}");
+        };
+        let trace = decode_ftv1_trace(trace).expect("a field trace");
+        let mut fields: Vec<_> = trace
+            .root
+            .expect("a root")
+            .child
+            .into_iter()
+            .filter_map(|node| match node.id {
+                Some(Id::ResponseName(name)) => Some(name),
+                _ => None,
+            })
+            .collect();
+        fields.sort();
+        assert_eq!(fields, ["_entities", "_entities", "stockCount"]);
     }
 }
