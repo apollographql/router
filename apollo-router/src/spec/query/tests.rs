@@ -1266,11 +1266,7 @@ fn reformat_response_expected_types() {
                 "b": null,
                 "e": null,
                 "u": null,
-                // FIXME(@goto-bus-stop): this should be null, but we do not
-                // validate ID values today
-                "id": {
-                    "test": "test",
-                },
+                "id": null,
                 "l": null
             },
         }})
@@ -1293,6 +1289,11 @@ fn reformat_response_expected_types() {
             {
                 "message": "Invalid value found for the type Boolean",
                 "path": ["get", "b"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["get", "id"],
                 "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
             },
         /* FIXME(@TylerBloom): This, per the spec, *is* expected. However, persently, the router
@@ -1607,38 +1608,31 @@ fn reformat_response_expected_id() {
             "g": ["s"],
         }))
         .expected(json!({
-            // Note technically IDs should always be represented as a String in JSON,
-            // though the value returned from a field can be either Int or String.
-            // We do not coerce the acceptable types to strings today.
+            // IDs are serialized as strings, though a field can return either an Int or a String.
             "a": "1234",
             "b": "ABCD",
-            "c": 1234,
-            // FIXME(@goto-bus-stop): We should coerce this to string "1234" (without .0),
-            // but we don't do so today
-            "d": 1234.0,
-            // FIXME(@goto-bus-stop): We should null out all these values,
-            // but we don't validate IDs today
-            "e": false,
-            "f": 1234.5678,
-            "g": ["s"],
+            "c": "1234",
+            "d": "1234",
+            "e": null,
+            "f": null,
+            "g": null,
         }))
         .expected_errors(json!([
-            // FIXME(@goto-bus-stop): we should expect these errors:
-            // {
-            //     "message": "Invalid value found for field Query.e",
-            //     "path": ["e"],
-            //     "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
-            // },
-            // {
-            //     "message": "Invalid value found for field Query.f",
-            //     "path": ["f"],
-            //     "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
-            // },
-            // {
-            //     "message": "Invalid value found for field Query.g",
-            //     "path": ["g"],
-            //     "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
-            // },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["e"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["f"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["g"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
         ]))
         .test();
 }
