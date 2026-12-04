@@ -21,10 +21,9 @@ fn root_fetch(subgraph: &str, operation: &str) -> String {
             "subgraph_name": "{subgraph}",
             "variable_usages": [],
             "operation_document": "{operation}",
+            "fetch_kind": {{ "kind": "Root" }},
             "operation_kind": "query",
-            "input_rewrites": [],
-            "output_rewrites": [],
-            "context_rewrites": []
+            "output_rewrites": []
         }} }}"#
     )
 }
@@ -50,26 +49,29 @@ fn entity_fetch(
         (", $contextual: String", r#""contextual""#)
     };
     format!(
-        r#"{{ "Flatten": {{
-            "path": [{path}],
-            "node": {{ "Fetch": {{
+        r#"{{ "Flatten": {{ "members": [{{
+            "paths": [[{path}]],
+            "fetch": {{
                 "subgraph_name": "{subgraph}",
                 "variable_usages": [{usages}],
-                "requires": [{{
-                    "kind": "InlineFragment",
-                    "typeCondition": "{entity}",
-                    "selections": [
-                        {{ "kind": "Field", "name": "__typename" }},
-                        {{ "kind": "Field", "name": "id" }}
-                    ]
-                }}],
+                "fetch_kind": {{
+                    "kind": "Entities",
+                    "requires": [{{
+                        "kind": "InlineFragment",
+                        "typeCondition": "{entity}",
+                        "selections": [
+                            {{ "kind": "Field", "name": "__typename" }},
+                            {{ "kind": "Field", "name": "id" }}
+                        ]
+                    }}],
+                    "input_rewrites": {input_rewrites},
+                    "context_rewrites": [{}]
+                }},
                 "operation_document": "query($representations: [_Any!]!{variables}) {{ _entities(representations: $representations) {{ ... on {entity} {{ {selection} }} }} }}",
                 "operation_kind": "query",
-                "input_rewrites": {input_rewrites},
-                "output_rewrites": [],
-                "context_rewrites": [{}]
-            }} }}
-        }} }}"#,
+                "output_rewrites": []
+            }}
+        }}] }} }}"#,
         context_rewrites.join(", ")
     )
 }

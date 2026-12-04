@@ -139,25 +139,27 @@ fn plan(fixture: &Fixture, fetched: &str, entries: &[String], cases: &str) -> Qu
             {{ "Fetch": {{
                 "subgraph_name": "one",
                 "variable_usages": {one_usages},
+                "fetch_kind": {{ "kind": "Root" }},
                 "operation_document": "{one_operation}",
                 "operation_kind": "query",
-                "input_rewrites": [],
-                "output_rewrites": [],
-                "context_rewrites": []
+                "output_rewrites": []
             }} }},
-            {{ "Flatten": {{
-                "path": [{{ "Key": ["t", null] }}],
-                "node": {{ "Fetch": {{
+            {{ "Flatten": {{ "members": [{{
+                "paths": [[{{ "Key": ["t", null] }}]],
+                "fetch": {{
                     "subgraph_name": "two",
                     "variable_usages": {two_usages},
-                    "requires": [{entries}],
+                    "fetch_kind": {{
+                        "kind": "Entities",
+                        "requires": [{entries}],
+                        "input_rewrites": [],
+                        "context_rewrites": []
+                    }},
                     "operation_document": "{two_operation}",
                     "operation_kind": "query",
-                    "input_rewrites": [],
-                    "output_rewrites": [],
-                    "context_rewrites": []
-                }} }}
-            }} }}
+                    "output_rewrites": []
+                }}
+            }}] }} }}
         ] }} }}"#
     ))
 }
@@ -212,13 +214,16 @@ fn copied_rewrites_checked(rewrites: &[String]) -> (Result<(), String>, bool) {
             "subgraph_name": "projection",
             "id": null,
             "variable_usages": [],
-            "requires": [{}],
+            "fetch_kind": {{
+                "kind": "Entities",
+                "requires": [{}],
+                "input_rewrites": [{}],
+                "context_rewrites": []
+            }},
             "operation_document": "",
             "operation_name": null,
             "operation_kind": "query",
-            "input_rewrites": [{}],
-            "output_rewrites": [],
-            "context_rewrites": []
+            "output_rewrites": []
         }}"#,
         entry(&with_key(&[input("u")])),
         rewrites.join(", ")
@@ -434,18 +439,24 @@ fn untyped_conditioned_nested_entry_is_rejected() {
 
 /// A fetch to `one` selecting `{ t { __typename id } }` at the root, with `requires` or without.
 fn root_fetch_plan(requires: &[String]) -> String {
+    // A fetch with entries is an entity fetch in the plan's types, and one without is a root fetch.
+    let kind = if requires.is_empty() {
+        r#"{ "kind": "Root" }"#.to_string()
+    } else {
+        format!(
+            r#"{{ "kind": "Entities", "requires": [{}], "input_rewrites": [], "context_rewrites": [] }}"#,
+            requires.join(", ")
+        )
+    };
     format!(
         r#"{{ "Fetch": {{
             "subgraph_name": "one",
             "variable_usages": [],
-            "requires": [{}],
+            "fetch_kind": {kind},
             "operation_document": "{{ t {{ __typename id }} }}",
             "operation_kind": "query",
-            "input_rewrites": [],
-            "output_rewrites": [],
-            "context_rewrites": []
-        }} }}"#,
-        requires.join(", ")
+            "output_rewrites": []
+        }} }}"#
     )
 }
 

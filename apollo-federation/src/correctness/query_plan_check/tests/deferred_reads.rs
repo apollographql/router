@@ -21,11 +21,10 @@ fn fetch(subgraph: &str, operation: &str) -> Value {
     json!({ "Fetch": {
         "subgraph_name": subgraph,
         "variable_usages": [],
+        "fetch_kind": { "kind": "Root" },
         "operation_document": operation,
         "operation_kind": "query",
-        "input_rewrites": [],
-        "output_rewrites": [],
-        "context_rewrites": []
+        "output_rewrites": []
     } })
 }
 
@@ -53,15 +52,18 @@ fn entity_fetch(subgraph: &str, entries: Vec<Value>, cases: &str) -> Value {
     json!({ "Fetch": {
         "subgraph_name": subgraph,
         "variable_usages": [],
-        "requires": entries,
+        "fetch_kind": {
+            "kind": "Entities",
+            "requires": entries,
+            "input_rewrites": [],
+            "context_rewrites": []
+        },
         "operation_document": format!(
             "query($representations: [_Any!]!) \
              {{ _entities(representations: $representations) {{ {cases} }} }}"
         ),
         "operation_kind": "query",
-        "input_rewrites": [],
-        "output_rewrites": [],
-        "context_rewrites": []
+        "output_rewrites": []
     } })
 }
 
@@ -74,7 +76,7 @@ fn flatten(path: &str, node: Value) -> Value {
             None => json!({ "Key": [element, null] }),
         })
         .collect();
-    json!({ "Flatten": { "path": path, "node": node } })
+    json!({ "Flatten": { "members": [{ "paths": [path], "fetch": node["Fetch"] }] } })
 }
 
 fn sequence(nodes: Vec<Value>) -> Value {
@@ -392,22 +394,25 @@ fn info_from_right() -> Value {
         json!({ "Fetch": {
             "subgraph_name": "consumer",
             "variable_usages": ["contextualArgument_1_0"],
-            "requires": [entry("A", fields(&["__typename", "id"]))],
+            "fetch_kind": {
+                "kind": "Entities",
+                "requires": [entry("A", fields(&["__typename", "id"]))],
+                "input_rewrites": [],
+                "context_rewrites": [{ "KeyRenamer": {
+                    "path": [
+                        "Parent",
+                        { "TypenameEquals": "Setter" },
+                        { "Key": ["right", null] },
+                        { "Key": ["val", null] }
+                    ],
+                    "rename_key_to": "contextualArgument_1_0"
+                } }]
+            },
             "operation_document": "query($representations: [_Any!]!, $contextualArgument_1_0: \
                 String) { _entities(representations: $representations) { ... on A { \
                 info(c: $contextualArgument_1_0) } } }",
             "operation_kind": "query",
-            "input_rewrites": [],
-            "output_rewrites": [],
-            "context_rewrites": [{ "KeyRenamer": {
-                "path": [
-                    "Parent",
-                    { "TypenameEquals": "Setter" },
-                    { "Key": ["right", null] },
-                    { "Key": ["val", null] }
-                ],
-                "rename_key_to": "contextualArgument_1_0"
-            } }]
+            "output_rewrites": []
         } }),
     )
 }

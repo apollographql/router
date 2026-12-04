@@ -71,25 +71,27 @@ fn cost_checked(
         { "Fetch": {
             "subgraph_name": "sched",
             "variable_usages": [],
+            "fetch_kind": { "kind": "Root" },
             "operation_document": format!("{{ products {{ __typename id event {{ __typename {fetched} }} }} }}"),
             "operation_kind": "query",
-            "input_rewrites": [],
-            "output_rewrites": output_rewrites,
-            "context_rewrites": []
+            "output_rewrites": output_rewrites
         } },
-        { "Flatten": {
-            "path": [key("products"), { "AnyIndex": null }],
-            "node": { "Fetch": {
+        { "Flatten": { "members": [{
+            "paths": [[key("products"), { "AnyIndex": null }]],
+            "fetch": {
                 "subgraph_name": "req",
                 "variable_usages": [],
-                "requires": [entry],
+                "fetch_kind": {
+                    "kind": "Entities",
+                    "requires": [entry],
+                    "input_rewrites": input_rewrites,
+                    "context_rewrites": []
+                },
                 "operation_document": "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on Product { cost } } }",
                 "operation_kind": "query",
-                "input_rewrites": input_rewrites,
-                "output_rewrites": [],
-                "context_rewrites": []
-            } }
-        } }
+                "output_rewrites": []
+            }
+        }] } }
     ] } });
     fixture.check(&fixture.written_plan(&plan.to_string()), operation)
 }

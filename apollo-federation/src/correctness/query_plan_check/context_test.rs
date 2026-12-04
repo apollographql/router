@@ -266,7 +266,11 @@ fn context_met_given(
         subgraph_name: "s".into(),
         id: None,
         variable_usages: Vec::new(),
-        requires: Vec::new(),
+        kind: FetchKind::Entities(EntitySelection {
+            requires: Vec::new(),
+            input_rewrites: Default::default(),
+            context_rewrites: rewrites,
+        }),
         operation_document: SerializableDocument::from_parsed(Arc::new(operation)),
         operation_name: None,
         operation_kind: executable::OperationType::Query,

@@ -28,11 +28,10 @@ fn fetch(subgraph: &str, operation: &str) -> Value {
     json!({ "Fetch": {
         "subgraph_name": subgraph,
         "variable_usages": [],
+        "fetch_kind": { "kind": "Root" },
         "operation_document": operation,
         "operation_kind": "query",
-        "input_rewrites": [],
-        "output_rewrites": [],
-        "context_rewrites": []
+        "output_rewrites": []
     } })
 }
 
@@ -41,15 +40,18 @@ fn entity_fetch(subgraph: &str, entries: Vec<Value>, cases: &str) -> Value {
     json!({ "Fetch": {
         "subgraph_name": subgraph,
         "variable_usages": [],
-        "requires": entries,
+        "fetch_kind": {
+            "kind": "Entities",
+            "requires": entries,
+            "input_rewrites": [],
+            "context_rewrites": []
+        },
         "operation_document": format!(
             "query($representations: [_Any!]!) \
              {{ _entities(representations: $representations) {{ {cases} }} }}"
         ),
         "operation_kind": "query",
-        "input_rewrites": [],
-        "output_rewrites": [],
-        "context_rewrites": []
+        "output_rewrites": []
     } })
 }
 
@@ -119,7 +121,7 @@ fn flatten(path: &str, node: Value) -> Value {
             }
         })
         .collect();
-    json!({ "Flatten": { "path": path, "node": node } })
+    json!({ "Flatten": { "members": [{ "paths": [path], "fetch": node["Fetch"] }] } })
 }
 
 fn sequence(nodes: Vec<Value>) -> Value {
@@ -514,7 +516,8 @@ fn related_checked(operation: &str) -> Result<(), CorrectnessError> {
         vec![entry("A", "__typename id"), entry("B", "__typename id")],
         "... on Thing { related { __typename id } }",
     );
-    extra["Fetch"]["input_rewrites"] = json!(["A", "B"].map(|type_name| json!({ "ValueSetter": {
+    extra["Fetch"]["fetch_kind"]["input_rewrites"] =
+        json!(["A", "B"].map(|type_name| json!({ "ValueSetter": {
         "path": [{ "TypenameEquals": type_name }, { "Key": ["__typename", null] }],
         "set_value_to": "Thing"
     } })));
@@ -660,7 +663,7 @@ fn interface_object_entries_checked(extra_types: &[&str]) -> Result<(), Correctn
         vec![entry("HolderA", "__typename id")],
         &format!("... on Holder {{ {} }}", card_item(extra_types)),
     );
-    extra["Fetch"]["input_rewrites"] = json!([{ "ValueSetter": {
+    extra["Fetch"]["fetch_kind"]["input_rewrites"] = json!([{ "ValueSetter": {
         "path": [{ "TypenameEquals": "HolderA" }, { "Key": ["__typename", null] }],
         "set_value_to": "Holder"
     } }]);
@@ -1076,18 +1079,21 @@ fn check_rows_reading(contribute_b: bool, contextual: bool) -> Result<(), Correc
             json!({ "Fetch": {
                 "subgraph_name": "consumer",
                 "variable_usages": ["ctx"],
-                "requires": [entry("A", "__typename id"), entry("B", "__typename id")],
+                "fetch_kind": {
+                    "kind": "Entities",
+                    "requires": [entry("A", "__typename id"), entry("B", "__typename id")],
+                    "input_rewrites": [],
+                    "context_rewrites": [
+                        { "KeyRenamer": { "path": [{ "Key": ["datum", null] }], "rename_key_to": "ctx" } }
+                    ]
+                },
                 "operation_document":
                     "query($representations: [_Any!]!, $ctx: String) \
                      { _entities(representations: $representations) \
                      { ... on A { cell { contextual(input: $ctx) } } \
                      ... on B { cell { contextual(input: $ctx) } } } }",
                 "operation_kind": "query",
-                "input_rewrites": [],
-                "output_rewrites": [],
-                "context_rewrites": [
-                    { "KeyRenamer": { "path": [{ "Key": ["datum", null] }], "rename_key_to": "ctx" } }
-                ]
+                "output_rewrites": []
             } }),
         ));
         return check(

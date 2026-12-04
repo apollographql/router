@@ -112,19 +112,40 @@ fn operation(body: &str) -> String {
     }
 }
 
+/// A fetch to `subgraph`: a root fetch where `requires` is empty, which carries no rewrites, and an
+/// entity fetch otherwise.
 fn fetch(subgraph: &str, requires: &str, input_rewrites: &str, operation: &str) -> String {
+    let kind = if requires == "[]" {
+        assert!(
+            input_rewrites.is_empty(),
+            "a root fetch carries no rewrites"
+        );
+        r#"{ "kind": "Root" }"#.to_string()
+    } else {
+        format!(
+            r#"{{
+                "kind": "Entities",
+                "requires": {requires},
+                "input_rewrites": [{input_rewrites}],
+                "context_rewrites": []
+            }}"#
+        )
+    };
     format!(
         r#"{{ "Fetch": {{
             "subgraph_name": "{subgraph}",
             "variable_usages": [],
-            "requires": {requires},
+            "fetch_kind": {kind},
             "operation_document": "{operation}",
             "operation_kind": "query",
-            "input_rewrites": [{input_rewrites}],
-            "output_rewrites": [],
-            "context_rewrites": []
+            "output_rewrites": []
         }} }}"#
     )
+}
+
+/// A fetch written by [`fetch`] as a flatten's member writes it.
+fn member(fetch: String) -> String {
+    serde_json::from_str::<serde_json::Value>(&fetch).expect("a fetch")["Fetch"].to_string()
 }
 
 /// The fetch to `one` selecting `fetched` under `t`.
@@ -152,11 +173,11 @@ fn entity_fetch_at_t(
     );
     let requires = serde_json::to_string(entries).unwrap();
     format!(
-        r#"{{ "Flatten": {{
-            "path": [{{ "Key": ["t", null] }}],
-            "node": {}
-        }} }}"#,
-        fetch(subgraph, &requires, input_rewrites, &entities)
+        r#"{{ "Flatten": {{ "members": [{{
+            "paths": [[{{ "Key": ["t", null] }}]],
+            "fetch": {}
+        }}] }} }}"#,
+        member(fetch(subgraph, &requires, input_rewrites, &entities))
     )
 }
 
@@ -724,13 +745,13 @@ fn keyed_checked(subgraph: &str, b_key: &str) -> Result<(), CorrectnessError> {
     let plan = fixture.written_plan(&format!(
         r#"{{ "Sequence": {{ "nodes": [
             {},
-            {{ "Flatten": {{
-                "path": [{{ "Key": ["items", null] }}, {{ "AnyIndex": null }}],
-                "node": {}
-            }} }}
+            {{ "Flatten": {{ "members": [{{
+                "paths": [[{{ "Key": ["items", null] }}, {{ "AnyIndex": null }}]],
+                "fetch": {}
+            }}] }} }}
         ] }} }}"#,
         fetch("one", "[]", "", "{ items { __typename id sku } }"),
-        fetch(
+        member(fetch(
             subgraph,
             &requires,
             r#"{ "ValueSetter": {
@@ -739,7 +760,7 @@ fn keyed_checked(subgraph: &str, b_key: &str) -> Result<(), CorrectnessError> {
             } }"#,
             "query($representations: [_Any!]!) \
              { _entities(representations: $representations) { ... on I { __typename } } }",
-        ),
+        )),
     ));
     fixture.check(&plan, "{ items { __typename } }")
 }
@@ -839,18 +860,18 @@ fn an_entry_on_an_object_the_subgraph_resolves_no_entity_of_is_rejected() {
     let plan = fixture.written_plan(&format!(
         r#"{{ "Sequence": {{ "nodes": [
             {},
-            {{ "Flatten": {{
-                "path": [{{ "Key": ["t", null] }}, {{ "Key": ["u", null] }}],
-                "node": {}
-            }} }}
+            {{ "Flatten": {{ "members": [{{
+                "paths": [[{{ "Key": ["t", null] }}, {{ "Key": ["u", null] }}]],
+                "fetch": {}
+            }}] }} }}
         ] }} }}"#,
         fetch_t("__typename id u { left }"),
-        fetch(
+        member(fetch(
             "two",
             &serde_json::to_string(&entries).unwrap(),
             "",
             entities
-        ),
+        )),
     ));
     assert_rejected(
         fixture.check(&plan, "{ t { u { left } } }"),
@@ -1018,15 +1039,15 @@ fn world_plan(
     fixture.written_plan(&format!(
         r#"{{ "Sequence": {{ "nodes": [
             {},
-            {{ "Flatten": {{ "path": [{{ "Key": ["{parent}", null] }}], "node": {} }} }}
+            {{ "Flatten": {{ "members": [{{ "paths": [[{{ "Key": ["{parent}", null] }}]], "fetch": {} }}] }} }}
         ] }} }}"#,
         fetch("Subgraph1", "[]", "", root_operation),
-        fetch(
+        member(fetch(
             "Subgraph2",
             &serde_json::to_string(entries).unwrap(),
             "",
             &entities
-        ),
+        )),
     ))
 }
 
