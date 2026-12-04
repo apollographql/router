@@ -24,7 +24,7 @@ use tower::Service;
 use tower::ServiceBuilder;
 use tower::ServiceExt as _;
 use tower::load_shed::error::Overloaded;
-use tower::util::BoxService;
+use tower::util::BoxCloneService;
 
 use super::rate_limit_error;
 use crate::layers::ServiceBuilderExt as _;
@@ -45,10 +45,13 @@ pub(crate) struct SubgraphErrorResponseLayer;
 
 impl<S> Layer<S> for SubgraphErrorResponseLayer
 where
-    S: Service<subgraph::Request, Response = subgraph::Response, Error = BoxError> + Send + 'static,
+    S: Service<subgraph::Request, Response = subgraph::Response, Error = BoxError>
+        + Clone
+        + Send
+        + 'static,
     S::Future: Send + 'static,
 {
-    type Service = BoxService<subgraph::Request, subgraph::Response, BoxError>;
+    type Service = BoxCloneService<subgraph::Request, subgraph::Response, BoxError>;
 
     fn layer(&self, inner: S) -> Self::Service {
         ServiceBuilder::new()
@@ -71,7 +74,7 @@ where
                 },
             )
             .service(inner)
-            .boxed()
+            .boxed_clone()
     }
 }
 
@@ -81,11 +84,12 @@ pub(crate) struct ConnectorSourceErrorResponseLayer;
 impl<S> Layer<S> for ConnectorSourceErrorResponseLayer
 where
     S: Service<request_service::Request, Response = request_service::Response, Error = BoxError>
+        + Clone
         + Send
         + 'static,
     S::Future: Send + 'static,
 {
-    type Service = BoxService<request_service::Request, request_service::Response, BoxError>;
+    type Service = BoxCloneService<request_service::Request, request_service::Response, BoxError>;
 
     fn layer(&self, inner: S) -> Self::Service {
         ServiceBuilder::new()
@@ -114,7 +118,7 @@ where
                 },
             )
             .service(inner)
-            .boxed()
+            .boxed_clone()
     }
 }
 
@@ -136,11 +140,9 @@ mod tests {
     use crate::services::connector::request_service::TransportOutcome;
 
     /// The response the error-response layer gives when the service beneath it fails with `error`.
-    async fn respond_to(error: BoxError) -> Result<SubgraphResponse, BoxError> {
-        let mut error = Some(error);
-        let failing = tower::service_fn(move |_: SubgraphRequest| {
-            let error = error.take().expect("called once");
-            async move { Err::<SubgraphResponse, _>(error) }
+    async fn respond_to(error: fn() -> BoxError) -> Result<SubgraphResponse, BoxError> {
+        let failing = tower::service_fn(move |_: SubgraphRequest| async move {
+            Err::<SubgraphResponse, _>(error())
         });
         SubgraphErrorResponseLayer
             .layer(failing)
@@ -158,7 +160,7 @@ mod tests {
 
     #[tokio::test]
     async fn overload_becomes_rate_limited() {
-        let response = respond_to(Overloaded::new().into()).await.unwrap();
+        let response = respond_to(|| Overloaded::new().into()).await.unwrap();
         assert_eq!(response.response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             error_code(&response).as_deref(),
@@ -168,20 +170,22 @@ mod tests {
 
     #[tokio::test]
     async fn other_errors_pass_through() {
-        let error = respond_to("connection refused".into()).await.unwrap_err();
+        let error = respond_to(|| "connection refused".into())
+            .await
+            .unwrap_err();
         assert_eq!(error.to_string(), "connection refused");
         // The subgraph timeout answers its own errors.
-        let error = respond_to(Elapsed::new().into()).await.unwrap_err();
+        let error = respond_to(|| Elapsed::new().into()).await.unwrap_err();
         assert!(error.is::<Elapsed>());
     }
 
     /// The response the connector source error-response layer gives when the service beneath it
     /// fails with `error`.
-    async fn source_responds_to(error: BoxError) -> Result<request_service::Response, BoxError> {
-        let mut error = Some(error);
-        let failing = tower::service_fn(move |_: request_service::Request| {
-            let error = error.take().expect("called once");
-            async move { Err::<request_service::Response, _>(error) }
+    async fn source_responds_to(
+        error: fn() -> BoxError,
+    ) -> Result<request_service::Response, BoxError> {
+        let failing = tower::service_fn(move |_: request_service::Request| async move {
+            Err::<request_service::Response, _>(error())
         });
         ConnectorSourceErrorResponseLayer
             .layer(failing)
@@ -191,7 +195,9 @@ mod tests {
 
     #[tokio::test]
     async fn source_overload_becomes_rate_limited() {
-        let response = source_responds_to(Overloaded::new().into()).await.unwrap();
+        let response = source_responds_to(|| Overloaded::new().into())
+            .await
+            .unwrap();
         assert!(matches!(
             response.transport_outcome,
             TransportOutcome::Error(Error::RateLimited)
@@ -200,12 +206,14 @@ mod tests {
 
     #[tokio::test]
     async fn other_source_errors_pass_through() {
-        let error = source_responds_to("connection refused".into())
+        let error = source_responds_to(|| "connection refused".into())
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "connection refused");
         // The connector source timeout answers its own errors.
-        let error = source_responds_to(Elapsed::new().into()).await.unwrap_err();
+        let error = source_responds_to(|| Elapsed::new().into())
+            .await
+            .unwrap_err();
         assert!(error.is::<Elapsed>());
     }
 }

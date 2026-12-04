@@ -13,7 +13,6 @@ use tower::ServiceExt;
 use tower::layer::LayerFn;
 use tower::layer::layer_fn;
 use tower::util::BoxCloneService;
-use tower::util::BoxService;
 
 use super::acquire::HttpClientInputsMaps;
 use crate::Configuration;
@@ -233,7 +232,7 @@ pub(crate) fn build_subgraph_service(
     let target = HttpClientTarget::Subgraph(name.into());
 
     // The stack is boxed at three points, so no layer wraps a type that names the whole stack
-    // beneath it; [`box_layer`] explains why that matters. The trade-off is one boxed future
+    // beneath it; [`box_clone_layer`] explains why that matters. The trade-off is one boxed future
     // per box on every fetch. The outermost box sits *inside* the per-subgraph buffer, as in
     // [`build_connector_request_services`], so [`SubgraphServices::get`], which runs once per
     // fetch node per request, only adds the box that erases that buffer.
@@ -247,14 +246,10 @@ pub(crate) fn build_subgraph_service(
         .apply_plugin_layer(plugins, Telemetry::subgraph_ftv1_layer)
         // Traffic shaping runs outside every plugin hook and inside telemetry, which records
         // what it rejects. The `admission` module in traffic shaping explains the order of this
-        // buffer and the three layers after it. The buffer is placed even without shaping
-        // configuration: the rate limit can't be cloned, and the telemetry layers need a
-        // service they can clone. The timeout answers its own errors, so it doesn't depend on
-        // the layers above it.
+        // buffer and the three layers after it. The timeout answers its own errors, so it
+        // doesn't depend on the layers above it.
         .buffered()
-        // The rate limit can't be cloned, so neither box beneath this buffer needs `Clone`; the
-        // buffer is what makes the stack cloneable again.
-        .layer(box_layer())
+        .layer(box_clone_layer())
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_error_response_layer(name)
         })
@@ -262,7 +257,7 @@ pub(crate) fn build_subgraph_service(
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_rate_limit_layer(name)
         })
-        .layer(box_layer())
+        .layer(box_clone_layer())
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_deduplication_layer(name)
         })
@@ -334,7 +329,7 @@ pub(crate) fn build_connector_request_services(
                 })
                 .apply_plugin_layer(plugins, Telemetry::instrument_connector_layer)
                 .buffered()
-                .layer(box_layer())
+                .layer(box_clone_layer())
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
                     t.connector_source_error_response_layer(&source)
                 })
@@ -347,7 +342,7 @@ pub(crate) fn build_connector_request_services(
                 // The operation's `max_requests` is admission too: a request over it is never sent,
                 // so no plugin hook sees it.
                 .layer(RequestLimitLayer)
-                .layer(box_layer())
+                .layer(box_clone_layer())
                 .apply_plugin_layer(plugins, |c: &CircuitBreaker| {
                     c.connector_source_circuit_layer(&source)
                 })
@@ -374,36 +369,19 @@ pub(crate) fn build_connector_request_services(
     }
 }
 
-/// The longest type name a service may have where [`box_layer`] or [`box_clone_layer`] boxes
-/// it: well above the largest boxed type in these stacks, and far below the unboxed stack.
+/// The longest type name a service may have where [`box_clone_layer`] boxes it: well above the
+/// largest boxed type in these stacks, and far below the unboxed stack.
 const MAX_BOXED_TYPE_NAME_LEN: usize = 20_000;
 
 /// A layer that boxes a service `S` into `Boxed`.
 type BoxingLayer<S, Boxed> = LayerFn<fn(S) -> Boxed>;
 
-/// A layer that boxes the service beneath it into a [`BoxService`], so the layers above wrap a
-/// short, fixed type.
+/// A layer that boxes the service beneath it into a [`BoxCloneService`], so the layers above
+/// wrap a short, fixed type.
 ///
 /// Each optional layer is an `Either` that names the service beneath it twice, so an unboxed
 /// stack's type name grows exponentially with its layers, and with it the crate's debug info
 /// and the compiler's and linker's memory.
-///
-/// # Panics
-///
-/// In debug builds, when the stack is built, if the boxed service's type name is longer than
-/// [`MAX_BOXED_TYPE_NAME_LEN`], or if it wraps one optional layer's `Either` directly in another.
-fn box_layer<S, Req>() -> BoxingLayer<S, BoxService<Req, S::Response, S::Error>>
-where
-    S: Service<Req> + Send + 'static,
-    S::Future: Send + 'static,
-{
-    layer_fn(|service| {
-        debug_assert_boxed_type_name_bounded::<S>();
-        BoxService::new(service)
-    })
-}
-
-/// Like [`box_layer`], into a [`BoxCloneService`] for a service that can be cloned.
 ///
 /// # Panics
 ///
@@ -425,7 +403,7 @@ fn debug_assert_boxed_type_name_bounded<S>() {
     debug_assert!(
         name.len() <= MAX_BOXED_TYPE_NAME_LEN,
         "a boxed service's type name is {} bytes, over the limit of {MAX_BOXED_TYPE_NAME_LEN}; \
-         see `box_layer` and box the stack again beneath this point. The type starts: {}",
+         see `box_clone_layer` and box the stack again beneath this point. The type starts: {}",
         name.len(),
         name.get(..500).unwrap_or(name),
     );
