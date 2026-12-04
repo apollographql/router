@@ -1798,7 +1798,7 @@ impl Merger {
 
     // Clients cannot select an @inaccessible field, and internal uses such as @requires are
     // checked by satisfiability, so a partially defined one is an intentional rollout rather than
-    // something to hint about. This matches how input object fields are merged.
+    // something to hint about.
     fn is_value_type_field_inaccessible(
         &self,
         sources: &Sources<ObjectOrInterfaceTypeDefinitionPosition>,

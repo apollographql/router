@@ -220,8 +220,9 @@ impl Merger {
                 );
                 value_pos.remove(&mut self.merged)?;
             }
-            // An @inaccessible value is not exposed to clients, so defining it in only some
-            // subgraphs is an intentional rollout, as for input enums above.
+            // An @inaccessible value is not exposed to clients, and an output-only enum's values are
+            // never passed to a subgraph as arguments, so defining one in only some subgraphs is an
+            // intentional rollout.
             EnumTypeUsage::Output { .. } | EnumTypeUsage::Unused if !is_inaccessible => {
                 self.hint_on_inconsistent_output_enum_value(
                     sources,
