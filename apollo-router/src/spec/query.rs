@@ -371,7 +371,7 @@ impl Query {
                 "Float" => self.format_float(parameters, path, input, output)?,
                 "Boolean" => self.format_boolean(parameters, path, input, output)?,
                 "String" => self.format_string(parameters, path, input, output)?,
-                "Id" => self.format_id(parameters, path, input, output)?,
+                "ID" => self.format_id(parameters, path, input, output)?,
                 _ => self.format_named_type(
                     parameters,
                     field_type,
@@ -770,8 +770,19 @@ impl Query {
         input: &mut Value,
         output: &mut Value,
     ) -> Result<(), InvalidValue> {
-        if input.is_string() || input.is_i64() || input.is_u64() || input.is_f64() {
-            *output = input.clone();
+        // An ID is always serialized as a string, but a field may return it as an integer,
+        // including one written as a float such as `1234.0`.
+        let id = match input {
+            Value::String(id) => Some(id.clone()),
+            Value::Number(n) if n.is_i64() || n.is_u64() => Some(n.to_string().into()),
+            Value::Number(n) => n
+                .as_f64()
+                .filter(|f| f.fract() == 0.0)
+                .map(|f| format!("{f:.0}").into()),
+            _ => None,
+        };
+        if let Some(id) = id {
+            *output = Value::String(id);
             Ok(())
         } else {
             *output = Value::Null;
