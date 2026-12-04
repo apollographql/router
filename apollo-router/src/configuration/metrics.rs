@@ -342,10 +342,18 @@ impl InstrumentData {
             "$[?(@.connector.sources)]",
             opt.target.disabled,
             "$[?(@.all.enabled == false || @.subgraphs..enabled == false || @.connector.all.enabled == false || @.connector.sources..enabled == false)]",
+            // From here on, a block counts only while it is on. A named block's `enabled` is never
+            // taken from `all`, so each block is checked against its own switch.
             opt.mode.measure,
-            // A block counts only while it is on. A named block's `enabled` is never taken from
-            // `all`, so each block is checked against its own switch.
-            "$[?((@.all.mode == 'measure' && @.all.enabled != false) || @.subgraphs.*[?(@.mode == 'measure' && @.enabled != false)] || (@.connector.all.mode == 'measure' && @.connector.all.enabled != false) || @.connector.sources.*[?(@.mode == 'measure' && @.enabled != false)])]"
+            "$[?((@.all.mode == 'measure' && @.all.enabled != false) || @.subgraphs.*[?(@.mode == 'measure' && @.enabled != false)] || (@.connector.all.mode == 'measure' && @.connector.all.enabled != false) || @.connector.sources.*[?(@.mode == 'measure' && @.enabled != false)])]",
+            opt.max_sample_age,
+            "$[?((@.all.max_sample_age && @.all.enabled != false) || @.subgraphs.*[?(@.max_sample_age && @.enabled != false)] || (@.connector.all.max_sample_age && @.connector.all.enabled != false) || @.connector.sources.*[?(@.max_sample_age && @.enabled != false)])]",
+            opt.recovery.trials,
+            "$[?((@.all.recovery.trials && @.all.enabled != false) || @.subgraphs.*[?(@.recovery.trials && @.enabled != false)] || (@.connector.all.recovery.trials && @.connector.all.enabled != false) || @.connector.sources.*[?(@.recovery.trials && @.enabled != false)])]",
+            opt.recovery.failure_rate_threshold,
+            "$[?((@.all.recovery.failure_rate_threshold && @.all.enabled != false) || @.subgraphs.*[?(@.recovery.failure_rate_threshold && @.enabled != false)] || (@.connector.all.recovery.failure_rate_threshold && @.connector.all.enabled != false) || @.connector.sources.*[?(@.recovery.failure_rate_threshold && @.enabled != false)])]",
+            opt.recovery.ramp,
+            "$[?((@.all.recovery.ramp && @.all.enabled != false) || @.subgraphs.*[?(@.recovery.ramp && @.enabled != false)] || (@.connector.all.recovery.ramp && @.connector.all.enabled != false) || @.connector.sources.*[?(@.recovery.ramp && @.enabled != false)])]"
         );
 
         populate_config_instrument!(

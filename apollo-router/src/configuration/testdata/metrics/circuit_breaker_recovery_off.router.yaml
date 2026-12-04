@@ -1,0 +1,24 @@
+# Every block that sets these options is turned off, so `opt.max_sample_age` and the
+# `opt.recovery.*` attributes are not set.
+circuit_breaker:
+  all:
+    enabled: false
+    max_sample_age: 10m
+    recovery:
+      trials: 5
+  subgraphs:
+    products:
+      enabled: false
+      recovery:
+        failure_rate_threshold: 0.3
+  connector:
+    all:
+      enabled: false
+      max_sample_age: 10m
+    sources:
+      products.api:
+        enabled: false
+        recovery:
+          ramp:
+            steps: [0.25, 1.0]
+            step_duration: 10s
