@@ -56,7 +56,7 @@ impl HeaderRules {
     }
 
     pub(super) fn modify_subgraph_request(&self, req: &mut SubgraphRequest) {
-        let mut already_propagated: HashSet<String> = HashSet::new();
+        let mut already_propagated: HashSet<HeaderName> = HashSet::new();
 
         let body = self
             .reads_body
@@ -79,7 +79,7 @@ impl HeaderRules {
     }
 
     pub(super) fn modify_connector_request(&self, req: &mut connector::request_service::Request) {
-        let mut already_propagated: HashSet<String> = HashSet::new();
+        let mut already_propagated: HashSet<HeaderName> = HashSet::new();
 
         let TransportRequest::Http(ref mut http_request) = req.transport_request else {
             return;
@@ -198,7 +198,7 @@ where
 impl Operation {
     fn process_header_rules(
         &self,
-        already_propagated: &mut HashSet<String>,
+        already_propagated: &mut HashSet<HeaderName>,
         supergraph_headers: &HeaderMap,
         body_to_value: &Option<Value>,
         context: &crate::Context,
@@ -309,13 +309,12 @@ impl Remove {
 impl Propagate {
     fn process_header_rules(
         &self,
-        already_propagated: &mut HashSet<String>,
+        already_propagated: &mut HashSet<HeaderName>,
         supergraph_headers: &HeaderMap,
         headers_mut: &mut HeaderMap,
         existing_headers: Option<&HeaderMap>,
     ) {
-        let default_headers = Default::default();
-        let existing_headers = existing_headers.unwrap_or(&default_headers);
+        let existed = |name: &HeaderName| existing_headers.is_some_and(|h| h.contains_key(name));
         match self {
             Propagate::Named {
                 named,
@@ -323,7 +322,7 @@ impl Propagate {
                 default,
             } => {
                 let target_header = rename.as_ref().unwrap_or(named);
-                if !already_propagated.contains(target_header.as_str()) {
+                if !already_propagated.contains(target_header) {
                     // If the header was already added previously by some other
                     // method (e.g Connectors), remove it first before propagating
                     // the value from the client request. This allows us to use
@@ -331,21 +330,21 @@ impl Propagate {
                     //
                     // Note: Rhai and Coprocessor plugins run after this plugin,
                     // so this will not remove headers added there.
-                    if existing_headers.contains_key(target_header) {
+                    if existed(target_header) {
                         headers_mut.remove(target_header);
                     }
 
-                    let values = supergraph_headers.get_all(named);
-                    if values.iter().count() == 0 {
+                    let mut values = supergraph_headers.get_all(named).iter().peekable();
+                    if values.peek().is_none() {
                         if let Some(default) = default {
                             headers_mut.append(target_header, default.unredact().clone());
-                            already_propagated.insert(target_header.to_string());
+                            already_propagated.insert(target_header.clone());
                         }
                     } else {
                         for value in values {
                             headers_mut.append(target_header, value.clone());
-                            already_propagated.insert(target_header.to_string());
                         }
+                        already_propagated.insert(target_header.clone());
                     }
                 }
             }
@@ -355,10 +354,10 @@ impl Propagate {
                     .filter(|(name, _)| {
                         !RESERVED_HEADERS.contains(*name) && matching.is_match(name.as_str())
                     })
-                    .chunk_by(|(name, ..)| name.to_owned())
+                    .chunk_by(|(name, _)| *name)
                     .into_iter()
                     .for_each(|(name, headers)| {
-                        if !already_propagated.contains(name.as_str()) {
+                        if !already_propagated.contains(name) {
                             // If the header was already added previously by some other
                             // method (e.g Connectors), remove it first before propagating
                             // the value from the client request. This allows us to use
@@ -366,14 +365,14 @@ impl Propagate {
                             //
                             // Note: Rhai and Coprocessor plugins run after this plugin,
                             // so this will not remove headers added there.
-                            if existing_headers.contains_key(name) {
+                            if existed(name) {
                                 headers_mut.remove(name);
                             }
 
                             headers.for_each(|(_, value)| {
                                 headers_mut.append(name, value.clone());
                             });
-                            already_propagated.insert(name.to_string());
+                            already_propagated.insert(name.clone());
                         }
                     });
             }
