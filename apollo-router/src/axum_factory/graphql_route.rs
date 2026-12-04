@@ -1,0 +1,617 @@
+//! The tower layers on the main listener's GraphQL route.
+
+use std::convert::Infallible;
+use std::fmt::Display;
+use std::task::Poll;
+
+use axum::http::StatusCode;
+use axum::response::*;
+use futures::FutureExt;
+use futures::TryFutureExt;
+use futures::future::BoxFuture;
+use futures::future::Either;
+use futures::future::MapOk;
+use futures::future::Ready;
+use futures::future::ready;
+use http::HeaderValue;
+use http::Method;
+use http::Request;
+use http::header::ACCEPT_ENCODING;
+use http::header::ALLOW;
+use http::header::CONTENT_ENCODING;
+use http::header::CONTENT_LENGTH;
+use http_body::Body;
+use serde_json::json;
+use tower::BoxError;
+use tower::Layer;
+use tower::Service;
+use tower::ServiceExt;
+use tower_http::set_header::SetResponseHeaderLayer;
+use tracing::Instrument;
+use tracing::instrument::WithSubscriber;
+
+use crate::Context;
+use crate::axum_factory::compression::Compressor;
+use crate::configuration::Supergraph;
+use crate::graphql;
+use crate::plugins::telemetry::config_new::router::instruments::ResponseBodySizeRecording;
+use crate::plugins::telemetry::config_new::router::instruments::ResponseBodySizeRecordingStream;
+use crate::services::router;
+
+/// Lets `GET`, `HEAD` and `POST` requests through to the GraphQL route and answers any other
+/// method with `405 Method Not Allowed` and `Allow: GET,HEAD,POST`, without calling the inner
+/// service.
+#[derive(Clone, Copy, Default)]
+pub(super) struct MethodCheckLayer;
+
+impl<S> Layer<S> for MethodCheckLayer {
+    type Service = MethodCheck<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        MethodCheck { inner }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct MethodCheck<S> {
+    inner: S,
+}
+
+impl<S, B> Service<Request<B>> for MethodCheck<S>
+where
+    S: Service<Request<B>, Response = Response>,
+{
+    type Response = Response;
+    type Error = S::Error;
+    type Future = Either<Ready<Result<Response, S::Error>>, S::Future>;
+
+    fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Request<B>) -> Self::Future {
+        match *request.method() {
+            Method::GET | Method::HEAD | Method::POST => Either::Right(self.inner.call(request)),
+            _ => Either::Left(ready(Ok(method_not_allowed()))),
+        }
+    }
+}
+
+fn method_not_allowed() -> Response {
+    http::Response::builder()
+        .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header(ALLOW, "GET,HEAD,POST")
+        .header(CONTENT_LENGTH, 0)
+        .body(axum::body::Body::empty())
+        .expect("the status and headers are valid")
+}
+
+pub(super) fn set_content_length() -> SetResponseHeaderLayer<fn(&Response) -> Option<HeaderValue>> {
+    SetResponseHeaderLayer::if_not_present(CONTENT_LENGTH, |response: &Response| {
+        response.body().size_hint().exact().map(HeaderValue::from)
+    })
+}
+
+/// Empties the body of the response to a `HEAD` request, keeping its status and headers.
+#[derive(Clone, Copy, Default)]
+pub(super) struct StripHeadBodyLayer;
+
+impl<S> Layer<S> for StripHeadBodyLayer {
+    type Service = StripHeadBody<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        StripHeadBody { inner }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct StripHeadBody<S> {
+    inner: S,
+}
+
+impl<S, B> Service<Request<B>> for StripHeadBody<S>
+where
+    S: Service<Request<B>, Response = Response>,
+{
+    type Response = Response;
+    type Error = S::Error;
+    type Future = Either<S::Future, MapOk<S::Future, fn(Response) -> Response>>;
+
+    fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Request<B>) -> Self::Future {
+        if request.method() == Method::HEAD {
+            Either::Right(self.inner.call(request).map_ok(without_body as fn(_) -> _))
+        } else {
+            Either::Left(self.inner.call(request))
+        }
+    }
+}
+
+fn without_body(response: Response) -> Response {
+    response.map(|_| axum::body::Body::empty())
+}
+
+/// Calls the router pipeline for each HTTP request on the GraphQL route and turns its result
+/// into the HTTP response.
+///
+/// The service it produces is always ready and never fails: each request waits for the
+/// pipeline's readiness inside its own call, and a pipeline error becomes a 500 GraphQL response.
+#[derive(Clone, Copy)]
+pub(super) struct HttpToRouterRequestLayer {
+    early_cancel: bool,
+    log_on_broken_pipe: bool,
+}
+
+impl HttpToRouterRequestLayer {
+    pub(super) fn new(supergraph: &Supergraph) -> Self {
+        Self {
+            early_cancel: supergraph.early_cancel,
+            log_on_broken_pipe: supergraph.log_on_broken_pipe,
+        }
+    }
+}
+
+impl<S> Layer<S> for HttpToRouterRequestLayer {
+    type Service = HttpToRouterRequestService<S>;
+
+    fn layer(&self, pipeline: S) -> Self::Service {
+        HttpToRouterRequestService {
+            pipeline,
+            options: *self,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct HttpToRouterRequestService<S> {
+    pipeline: S,
+    options: HttpToRouterRequestLayer,
+}
+
+impl<S> Service<Request<axum::body::Body>> for HttpToRouterRequestService<S>
+where
+    S: Service<router::Request, Response = router::Response, Error = BoxError>
+        + Clone
+        + Send
+        + 'static,
+    S::Future: Send,
+{
+    type Response = Response;
+    type Error = Infallible;
+    type Future = BoxFuture<'static, Result<Response, Infallible>>;
+
+    fn poll_ready(&mut self, _cx: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: Request<axum::body::Body>) -> Self::Future {
+        Box::pin(handle_graphql(self.options, self.pipeline.clone(), request).map(Ok))
+    }
+}
+
+async fn handle_graphql<S>(
+    options: HttpToRouterRequestLayer,
+    service: S,
+    http_request: Request<axum::body::Body>,
+) -> Response
+where
+    S: Service<router::Request, Response = router::Response, Error = BoxError> + Send + 'static,
+    S::Future: Send,
+{
+    let HttpToRouterRequestLayer {
+        early_cancel,
+        log_on_broken_pipe,
+    } = options;
+    let request: router::Request = http_request.into();
+    let context = request.context.clone();
+    let accept_encoding = request
+        .router_request
+        .headers()
+        .get(ACCEPT_ENCODING)
+        .cloned();
+
+    let res = if early_cancel {
+        service.oneshot(request).await
+    } else {
+        // to make sure we can record request handling when the client closes the connection prematurely,
+        // we execute the request in a separate task that will run until we get the first response, which
+        // means it went through the entire pipeline at least once (not looking at deferred responses or
+        // subscription events). This is a bit wasteful, so to avoid unneeded subgraph calls, we insert in
+        // the context a flag to indicate that the request is canceled and subgraph calls should not be made
+        let mut cancel_handler = CancelHandler::new(&context, log_on_broken_pipe);
+        let task = service
+            .oneshot(request)
+            .with_current_subscriber()
+            .in_current_span();
+        let res = match tokio::task::spawn(task).await {
+            Ok(res) => res,
+            Err(err) => return internal_server_error(err),
+        };
+        cancel_handler.on_response();
+        res
+    };
+
+    match res {
+        Err(err) => internal_server_error(err),
+        Ok(response) => {
+            let (mut parts, body) = response.response.into_parts();
+
+            let opt_compressor = accept_encoding
+                .as_ref()
+                .and_then(|value| value.to_str().ok())
+                .and_then(|v| Compressor::new(v.split(',').map(|s| s.trim())));
+
+            let response_body_size_recording = context
+                .extensions()
+                .with_lock(|lock| lock.remove::<ResponseBodySizeRecording>());
+
+            let body = match opt_compressor {
+                None => {
+                    if let Some(recording) = response_body_size_recording
+                        && let Some(size) = body.size_hint().exact()
+                    {
+                        recording.record_byte_count(size);
+                    }
+
+                    body
+                }
+                Some(compressor) => {
+                    parts.headers.insert(
+                        CONTENT_ENCODING,
+                        HeaderValue::from_static(compressor.content_encoding()),
+                    );
+
+                    let stream = compressor.process(body);
+                    match response_body_size_recording {
+                        Some(recording) => router::body::from_result_stream(
+                            ResponseBodySizeRecordingStream::new(stream, recording),
+                        ),
+                        None => router::body::from_result_stream(stream),
+                    }
+                }
+            };
+
+            http::Response::from_parts(parts, body).into_response()
+        }
+    }
+}
+
+fn internal_server_error<T>(err: T) -> Response
+where
+    T: Display,
+{
+    tracing::error!(
+        code = "INTERNAL_SERVER_ERROR",
+        %err,
+    );
+
+    // This intentionally doesn't include an error message as this could represent leakage of internal information.
+    // The error message is logged above.
+    let error = graphql::Error::builder()
+        .message("internal server error")
+        .extension_code("INTERNAL_SERVER_ERROR")
+        .build();
+
+    let response = graphql::Response::builder().error(error).build();
+
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!(response))).into_response()
+}
+
+struct CancelHandler<'a> {
+    context: &'a Context,
+    got_first_response: bool,
+    log_on_broken_pipe: bool,
+    span: tracing::Span,
+}
+
+impl<'a> CancelHandler<'a> {
+    fn new(context: &'a Context, log_on_broken_pipe: bool) -> Self {
+        CancelHandler {
+            context,
+            got_first_response: false,
+            log_on_broken_pipe,
+            span: tracing::Span::current(),
+        }
+    }
+
+    fn on_response(&mut self) {
+        self.got_first_response = true;
+    }
+}
+
+impl Drop for CancelHandler<'_> {
+    fn drop(&mut self) {
+        if !self.got_first_response {
+            if self.log_on_broken_pipe {
+                self.span
+                    .in_scope(|| tracing::error!("broken pipe: the client closed the connection"));
+            }
+            self.context
+                .extensions()
+                .with_lock(|lock| lock.insert(CanceledRequest));
+        }
+    }
+}
+
+pub(crate) struct CanceledRequest;
+
+#[cfg(test)]
+mod tests {
+    use http::header::ACCEPT;
+    use http::header::CONTENT_TYPE;
+    use http_body_util::BodyExt;
+    use tower::ServiceBuilder;
+
+    use super::*;
+    use crate::assert_snapshot_subscriber;
+
+    fn request_with(method: Method) -> Request<axum::body::Body> {
+        Request::builder()
+            .method(method)
+            .body(axum::body::Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn method_check_passes_get_head_and_post_to_the_inner_service() {
+        for method in [Method::GET, Method::HEAD, Method::POST] {
+            let (inner, mut handle) =
+                tower_test::mock::pair::<Request<axum::body::Body>, Response>();
+            let driver = tokio::spawn(async move {
+                let (request, respond) = handle.next_request().await.unwrap();
+                respond.send_response(Response::new(axum::body::Body::empty()));
+                request.method().clone()
+            });
+
+            let response = MethodCheckLayer
+                .layer(inner)
+                .oneshot(request_with(method.clone()))
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(driver.await.unwrap(), method);
+        }
+    }
+
+    #[tokio::test]
+    async fn method_check_answers_other_methods_with_405() {
+        for method in [Method::PUT, Method::DELETE, Method::PATCH, Method::OPTIONS] {
+            let (inner, handle) = tower_test::mock::pair::<Request<axum::body::Body>, Response>();
+
+            let response = MethodCheckLayer
+                .layer(inner)
+                .oneshot(request_with(method))
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(response.headers()[ALLOW], "GET,HEAD,POST");
+            assert_eq!(response.headers()[CONTENT_LENGTH], "0");
+            assert!(response.body().is_end_stream());
+            crate::plugin::test::assert_no_mock_calls(handle).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn graphql_request_calls_the_pipeline_and_returns_its_response() {
+        for early_cancel in [true, false] {
+            let (pipeline, mut handle) =
+                tower_test::mock::pair::<router::Request, router::Response>();
+            let service = ServiceBuilder::new()
+                .layer(HttpToRouterRequestLayer {
+                    early_cancel,
+                    log_on_broken_pipe: false,
+                })
+                .service(pipeline);
+            let driver = tokio::spawn(async move {
+                let (request, respond) = handle.next_request().await.unwrap();
+                respond.send_response(pipeline_response());
+                request.router_request.method().clone()
+            });
+
+            let response = service.oneshot(request_with(Method::POST)).await.unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(body_bytes(response).await, PIPELINE_BODY);
+            assert_eq!(driver.await.unwrap(), Method::POST);
+        }
+    }
+
+    #[tokio::test]
+    async fn graphql_request_answers_a_pipeline_error_with_a_500() {
+        let (pipeline, mut handle) = tower_test::mock::pair::<router::Request, router::Response>();
+        let service = ServiceBuilder::new()
+            .layer(HttpToRouterRequestLayer {
+                early_cancel: true,
+                log_on_broken_pipe: false,
+            })
+            .service(pipeline);
+        let driver = tokio::spawn(async move {
+            let (_, respond) = handle.next_request().await.unwrap();
+            respond.send_error("pipeline failed");
+        });
+
+        let response = service.oneshot(request_with(Method::POST)).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body: graphql::Response = serde_json::from_slice(&body_bytes(response).await).unwrap();
+        assert_eq!(body.errors[0].extensions["code"], "INTERNAL_SERVER_ERROR");
+        crate::plugin::test::await_mock_driver(driver).await;
+    }
+
+    const PIPELINE_BODY: &str = r#"{"data":{"__typename":"Query"}}"#;
+
+    fn pipeline_response() -> router::Response {
+        router::Response::http_response_builder()
+            .response(http::Response::new(router::body::from_bytes(PIPELINE_BODY)))
+            .context(Context::new())
+            .build()
+            .unwrap()
+    }
+
+    async fn body_bytes(response: Response) -> bytes::Bytes {
+        response.into_body().collect().await.unwrap().to_bytes()
+    }
+
+    fn response_with_body(body: &'static str) -> Response {
+        Response::new(axum::body::Body::from(body))
+    }
+
+    async fn with_content_length(response: Response) -> Response {
+        let mut response = Some(response);
+        set_content_length()
+            .layer(tower::service_fn(move |_: Request<axum::body::Body>| {
+                ready(Ok::<_, Infallible>(response.take().unwrap()))
+            }))
+            .oneshot(Request::new(axum::body::Body::empty()))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn set_content_length_uses_the_exact_body_size() {
+        let response = with_content_length(response_with_body(PIPELINE_BODY)).await;
+
+        assert_eq!(
+            response.headers()[CONTENT_LENGTH],
+            PIPELINE_BODY.len().to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn set_content_length_keeps_an_existing_header() {
+        let mut response = response_with_body(PIPELINE_BODY);
+        response
+            .headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from_static("7"));
+
+        let response = with_content_length(response).await;
+
+        assert_eq!(response.headers()[CONTENT_LENGTH], "7");
+    }
+
+    #[tokio::test]
+    async fn set_content_length_leaves_a_body_of_unknown_size_alone() {
+        let stream = futures::stream::iter([Ok::<_, BoxError>(bytes::Bytes::from(PIPELINE_BODY))]);
+        let response = Response::new(axum::body::Body::from_stream(stream));
+
+        let response = with_content_length(response).await;
+
+        assert!(!response.headers().contains_key(CONTENT_LENGTH));
+    }
+
+    #[tokio::test]
+    async fn strip_head_body_empties_only_head_responses() {
+        for (method, expected_body) in [(Method::HEAD, ""), (Method::GET, PIPELINE_BODY)] {
+            let (inner, mut handle) =
+                tower_test::mock::pair::<Request<axum::body::Body>, Response>();
+            let driver = tokio::spawn(async move {
+                let (_, respond) = handle.next_request().await.unwrap();
+                let mut response = response_with_body(PIPELINE_BODY);
+                response
+                    .headers_mut()
+                    .insert(CONTENT_LENGTH, HeaderValue::from(PIPELINE_BODY.len()));
+                respond.send_response(response);
+            });
+
+            let response = StripHeadBodyLayer
+                .layer(inner)
+                .oneshot(request_with(method))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                response.headers()[CONTENT_LENGTH],
+                PIPELINE_BODY.len().to_string()
+            );
+            assert_eq!(body_bytes(response).await, expected_body);
+            crate::plugin::test::await_mock_driver(driver).await;
+        }
+    }
+
+    // Drive the http router call into its cancellation-handling path (where `CancelHandler`
+    // is constructed) and then deterministically cancel it before completion. With
+    // `log_on_broken_pipe = true`, dropping `CancelHandler` without an
+    // intervening `on_response` is what emits the "broken pipe" error log asserted on below.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn request_cancel_log() {
+        let mut http_router = crate::TestHarness::builder()
+            .configuration_yaml(include_str!("testdata/log_on_broken_pipe.router.yaml"))
+            .expect("invalid configuration")
+            .schema(include_str!("../testdata/supergraph.graphql"))
+            .build_http_service()
+            .await
+            .unwrap();
+
+        async {
+            cancel_after_first_poll(&mut http_router).await;
+        }
+        .with_subscriber(assert_snapshot_subscriber!(
+            tracing_core::LevelFilter::ERROR
+        ))
+        .await
+    }
+
+    // Same shape as `request_cancel_log`, but with `log_on_broken_pipe = false`,
+    // so the snapshot asserts that no error log is emitted on cancellation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn request_cancel_no_log() {
+        let mut http_router = crate::TestHarness::builder()
+            .configuration_yaml(include_str!("testdata/no_log_on_broken_pipe.router.yaml"))
+            .expect("invalid configuration")
+            .schema(include_str!("../testdata/supergraph.graphql"))
+            .build_http_service()
+            .await
+            .unwrap();
+
+        async {
+            cancel_after_first_poll(&mut http_router).await;
+        }
+        .with_subscriber(assert_snapshot_subscriber!(
+            tracing_core::LevelFilter::ERROR
+        ))
+        .await
+    }
+
+    // Drive `http_router.call(...)` to its first `Pending` (which is what constructs the
+    // request's `CancelHandler` inside the production code path) and then drop the future to
+    // cancel it. Using `futures::poll!` instead of a `tokio::time::timeout` race makes
+    // "polled then cancelled" deterministic regardless of scheduler timing.
+    async fn cancel_after_first_poll(http_router: &mut crate::test_harness::HttpService) {
+        use std::task::Poll;
+
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .body(router::body::from_bytes(
+                r#"{"query":"query { me { name }}"}"#,
+            ))
+            .unwrap();
+
+        // `HttpService::call` already returns a `Pin<Box<dyn Future + Send>>`, so we can
+        // poll it via `.as_mut()` and explicitly drop it without `tokio::pin!` (which would
+        // shadow the binding with a `Pin<&mut _>` and make the subsequent `drop` a no-op
+        // on the underlying boxed future).
+        let mut call_fut = http_router.call(request);
+
+        // First poll drives the router synchronously through `CancelHandler::new` into the
+        // inner `tokio::task::spawn(task).await`, which returns `Pending`. After this point
+        // dropping the future will run `CancelHandler::Drop` with
+        // `got_first_response == false`.
+        let first = futures::poll!(call_fut.as_mut());
+        assert!(
+            matches!(first, Poll::Pending),
+            "expected first poll of the router call to be Pending so the request enters \
+             the cancellation-handling path; got {:?}",
+            first
+        );
+
+        drop(call_fut);
+    }
+}
