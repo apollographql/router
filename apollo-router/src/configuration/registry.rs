@@ -4,8 +4,8 @@
 //! Every slot is a repository under one registry host and path prefix, so a pull-through cache or
 //! a mirror is declared once (`host` and `prefix`) and applies to the graph artifact, the
 //! persisted-queries artifact and the derived entitlement fetch alike.
-//! `APOLLO_GRAPH_ARTIFACT_REFERENCE`, the graph slot's original form, keeps working as an
-//! override of `artifacts.graph`.
+//! `APOLLO_GRAPH_ARTIFACT_REFERENCE`, the graph slot's original form, is deprecated: it keeps
+//! working while this section is absent, and combining the two is a configuration error.
 //!
 //! Resolution happens on every configuration instance (see [`Registry::resolve`]), so a change to
 //! this section on a configuration reload rebuilds the affected pollers.
@@ -93,8 +93,8 @@ pub(crate) struct ArtifactReference {
 /// the router was started with. Not user configuration and not subject to semver.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RegistryOverrides {
-    /// `APOLLO_GRAPH_ARTIFACT_REFERENCE` / `--graph-artifact-reference`: a full reference that
-    /// overrides `registry.artifacts.graph`.
+    /// `APOLLO_GRAPH_ARTIFACT_REFERENCE` / `--graph-artifact-reference`: the deprecated,
+    /// configuration-free way to name the graph artifact. Refused alongside a `registry` section.
     pub graph_reference: Option<String>,
     /// `APOLLO_KEY`, sent to Apollo-hosted registries.
     pub apollo_key: Option<String>,
@@ -118,36 +118,29 @@ pub(crate) struct ResolvedRegistry {
 impl Registry {
     /// Turn the section into per-slot fetch configuration.
     ///
-    /// The graph slot takes the environment reference over the declared one; when both are set
-    /// they must name the same registry, since the entitlement and the persisted-queries slot are
-    /// fetched from the declared one and a split would be impossible to reason about.
+    /// The section and the deprecated `APOLLO_GRAPH_ARTIFACT_REFERENCE` are mutually exclusive:
+    /// the section's `auth`, `poll_interval` and `insecure` would otherwise silently apply to the
+    /// environment reference too, so a configuration that writes the section at all must also
+    /// declare its graph artifact there.
     pub(crate) fn resolve(
         &self,
         overrides: &RegistryOverrides,
     ) -> Result<ResolvedRegistry, ConfigurationError> {
-        let declared_graph = self
-            .artifacts
-            .graph
-            .as_ref()
-            .map(|slot| self.absolute(&slot.reference));
-        let graph_reference = match (&overrides.graph_reference, declared_graph) {
-            (Some(from_env), Some(declared)) => {
-                let env_registry = registry_of(from_env);
-                let declared_registry = registry_of(&declared);
-                if env_registry != declared_registry {
-                    return Err(invalid(
-                        "APOLLO_GRAPH_ARTIFACT_REFERENCE and registry.artifacts.graph name different registries",
-                        format!(
-                            "the environment names '{env_registry}' and the configuration names '{declared_registry}'; use one or make them agree"
-                        ),
-                    ));
-                }
-                Some(from_env.clone())
-            }
-            (Some(from_env), None) => Some(from_env.clone()),
-            (None, Some(declared)) => Some(declared),
-            (None, None) => None,
-        };
+        if overrides.graph_reference.is_some() && *self != Self::default() {
+            return Err(invalid(
+                "APOLLO_GRAPH_ARTIFACT_REFERENCE cannot be combined with the registry section",
+                "move the reference to registry.artifacts.graph (a value that must come from the \
+                 environment can be a ${env.…} expansion) and unset the variable"
+                    .to_string(),
+            ));
+        }
+
+        let graph_reference = overrides.graph_reference.clone().or_else(|| {
+            self.artifacts
+                .graph
+                .as_ref()
+                .map(|slot| self.absolute(&slot.reference))
+        });
 
         Ok(ResolvedRegistry {
             graph: graph_reference
@@ -238,6 +231,32 @@ fn require_apollo_key(
     })
 }
 
+/// The graph artifact named by `APOLLO_GRAPH_ARTIFACT_REFERENCE`, resolved as an absent
+/// `registry` section resolves it: `APOLLO_KEY` is only required when the reference points at an
+/// Apollo-hosted registry. The deprecated legacy path.
+pub(crate) fn resolve_environment_reference(
+    overrides: &RegistryOverrides,
+) -> Result<Option<OciConfig>, ConfigurationError> {
+    Ok(Registry::default().resolve(overrides)?.graph)
+}
+
+/// Whether the configuration file at `path` declares `registry.artifacts.graph`. A cheap probe
+/// of the document, before it is parsed for real, so the schema source can be chosen at
+/// startup; anything unreadable here is reported by the real parse.
+pub(crate) fn file_declares_graph_artifact(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| yaml_serde::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|document| {
+            document
+                .get("registry")?
+                .get("artifacts")?
+                .get("graph")
+                .cloned()
+        })
+        .is_some_and(|graph| !graph.is_null())
+}
+
 /// Docker's rule for telling a host from a repository path: the first path segment is a host
 /// when it contains a `.` or a `:`, or is `localhost`. A reference with no `/` at all is a bare
 /// repository (`my-graph:prod`), never a host.
@@ -246,14 +265,6 @@ fn is_absolute_reference(reference: &str) -> bool {
         Some((first, _)) => first.contains('.') || first.contains(':') || first == "localhost",
         None => false,
     }
-}
-
-/// The host part of a full reference, for comparing where two references point.
-fn registry_of(reference: &str) -> String {
-    reference
-        .parse::<oci_client::Reference>()
-        .map(|parsed| parsed.registry().to_string())
-        .unwrap_or_else(|_| reference.split('/').next().unwrap_or_default().to_string())
 }
 
 fn invalid(message: &'static str, error: String) -> ConfigurationError {
@@ -356,48 +367,33 @@ mod tests {
     }
 
     #[test]
-    fn the_environment_reference_overrides_the_declared_graph_on_the_same_registry() {
-        let registry = Registry {
-            artifacts: Artifacts {
-                graph: slot("my-graph:prod"),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let resolved = registry
-            .resolve(&RegistryOverrides {
-                graph_reference: Some(
-                    "artifact.api.apollographql.com/my-graph:staging".to_string(),
-                ),
-                ..overrides()
-            })
-            .unwrap();
-        assert_eq!(
-            resolved.graph.unwrap().reference,
-            "artifact.api.apollographql.com/my-graph:staging"
-        );
-    }
-
-    #[test]
-    fn the_environment_reference_must_agree_with_the_declared_registry() {
-        let registry = Registry {
-            host: Some("mirror.internal".to_string()),
-            artifacts: Artifacts {
-                graph: slot("my-graph:prod"),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let err = registry
-            .resolve(&RegistryOverrides {
+    fn the_environment_reference_conflicts_with_any_registry_section() {
+        let with_env = |registry: Registry| {
+            registry.resolve(&RegistryOverrides {
                 graph_reference: Some("artifact.api.apollographql.com/my-graph:prod".to_string()),
                 ..overrides()
             })
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("name different registries"),
-            "{err}"
-        );
+        };
+
+        // A declared graph slot conflicts, including one naming the same registry.
+        let err = with_env(Registry {
+            artifacts: Artifacts {
+                graph: slot("my-graph:prod"),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot be combined"), "{err}");
+
+        // So does any other field: the section's settings would silently apply to the
+        // environment reference otherwise.
+        let err = with_env(Registry {
+            poll_interval: Some(Duration::from_secs(5)),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot be combined"), "{err}");
     }
 
     #[test]
@@ -494,6 +490,22 @@ mod tests {
             .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn file_declares_graph_artifact_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("router.yaml");
+        std::fs::write(&path, "supergraph:\n  introspection: false\n").unwrap();
+        assert!(!file_declares_graph_artifact(&path));
+
+        // The shape the integration harness writes: a serde_json document re-serialized as YAML.
+        let document: serde_json::Value = yaml_serde::from_str(
+            "registry:\n  host: \"127.0.0.1:1\"\n  artifacts:\n    graph:\n      reference: \"test-repo:latest\"\n",
+        )
+        .unwrap();
+        std::fs::write(&path, yaml_serde::to_string(&document).unwrap()).unwrap();
+        assert!(file_declares_graph_artifact(&path));
     }
 
     #[test]
