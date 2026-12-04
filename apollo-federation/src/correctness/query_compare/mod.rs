@@ -74,6 +74,8 @@ mod error;
 mod schema_view;
 
 #[cfg(test)]
+mod cost_tests;
+#[cfg(test)]
 mod tests;
 
 use apollo_compiler::ExecutableDocument;
@@ -302,6 +304,36 @@ thread_local! {
 /// the thread; callers read it either side of a comparison and subtract.
 pub fn groups_decided() -> u64 {
     GROUPS_DECIDED.with(|decided| decided.get())
+}
+
+/// What the cost tests count on this thread: the reads whose number once grew with the product of
+/// two sizes of a plan. Counted in tests alone; a test reads it either side of a comparison.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Work {
+    /// Names [`child_position`] gathered from lists of possible types.
+    pub(crate) child_types_gathered: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static WORK: std::cell::Cell<Work> = std::cell::Cell::new(Work::default());
+}
+
+/// Adds to what the cost tests count.
+#[cfg(test)]
+pub(crate) fn count(add: impl FnOnce(&mut Work)) {
+    WORK.with(|work| {
+        let mut counted = work.get();
+        add(&mut counted);
+        work.set(counted);
+    });
+}
+
+/// What the cost tests have counted on this thread.
+#[cfg(test)]
+pub(crate) fn work() -> Work {
+    WORK.with(|work| work.get())
 }
 
 //==================================================================================================
@@ -1233,21 +1265,32 @@ fn without_transparent_fragments<'doc>(
     }
 }
 
-/// The object types a field's sub-selection is written against. Empty when the schema does not
-/// place the field at every type of `position`, which makes no claim about any condition there.
+/// The object types a field's sub-selection is written against, sorted and each once. Empty when
+/// the schema does not place the field at every type of `position`, which makes no claim about any
+/// condition there.
+///
+/// The field's types at the parents are gathered first, each once, since the parents of a
+/// position usually give the field one type between them; then their possible types are joined.
 fn child_position(schema: &SchemaView<'_>, position: &[Name], field_name: &Name) -> Vec<Name> {
-    let mut child: Vec<Name> = Vec::new();
+    let mut field_types: Vec<&Name> = Vec::new();
     for parent in position {
         let Some(definition) = schema.lookup_field(parent, field_name) else {
             return Vec::new();
         };
-        for name in schema.possible_types(definition.ty.inner_named_type()) {
-            if !child.contains(name) {
-                child.push(name.clone());
-            }
+        let field_type = definition.ty.inner_named_type();
+        if !field_types.contains(&field_type) {
+            field_types.push(field_type);
         }
     }
+    let mut child: Vec<Name> = field_types
+        .into_iter()
+        .flat_map(|field_type| schema.possible_types(field_type))
+        .cloned()
+        .collect();
+    #[cfg(test)]
+    count(|work| work.child_types_gathered += child.len() as u64);
     child.sort();
+    child.dedup();
     child
 }
 
