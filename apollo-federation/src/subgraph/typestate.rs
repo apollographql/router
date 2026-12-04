@@ -44,6 +44,8 @@ use crate::link::link_spec_definition::LINK_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::link_spec_definition::LINK_DIRECTIVE_URL_ARGUMENT_NAME;
 use crate::link::spec::Identity;
 use crate::link::spec_definition::SpecDefinition;
+use crate::link::spec_registry::APOLLO_SPEC_DOMAIN;
+use crate::merger::hints::HintCode;
 use crate::query_graph::build_query_graph::FEDERATED_GRAPH_ROOT_SOURCE;
 use crate::schema::FederationSchema;
 use crate::schema::blueprint::FederationBlueprint;
@@ -59,6 +61,7 @@ use crate::schema::type_and_directive_specification::FieldSpecification;
 use crate::schema::type_and_directive_specification::ResolvedArgumentSpecification;
 use crate::schema::type_and_directive_specification::TypeAndDirectiveSpecification;
 use crate::schema::type_and_directive_specification::UnionTypeSpecification;
+use crate::schema::validators::access_control::coerce_access_control_arguments;
 use crate::subgraph::SubgraphError;
 use crate::supergraph::ANY_TYPE_SPEC;
 use crate::supergraph::CompositionHint;
@@ -84,6 +87,9 @@ pub struct Expanded {
     schema: ValidFederationSchema,
     orphan_extension_types: HashSet<Name>,
     metadata: SubgraphMetadata,
+    /// Warnings raised while validating this subgraph. The schema is rewritten as they're raised,
+    /// so later validations can't raise them again, and they're carried to [`Validated`] instead.
+    hints: Vec<CompositionHint>,
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +105,10 @@ pub struct Validated {
     schema: ValidFederationSchema,
     orphan_extension_types: HashSet<Name>,
     metadata: SubgraphMetadata,
+    /// Warnings raised while expanding, upgrading and validating this subgraph.
+    ///
+    /// Only warnings live here: errors abort the transition into this state. The federation 3
+    /// upgrade and the coercion of access control arguments are the producers today.
     hints: Vec<CompositionHint>,
 }
 
@@ -330,6 +340,7 @@ impl Subgraph<Initial> {
                 schema,
                 orphan_extension_types,
                 metadata,
+                hints: Vec::new(),
             },
         })
     }
@@ -354,10 +365,10 @@ impl Subgraph<Initial> {
     fn expand_links_internal(self, validate: bool) -> Result<Subgraph<Expanded>, FederationError> {
         let schema = expand_schema(self.state.schema)?;
         let orphan_extension_types = self.state.orphan_extension_types;
-        let schema = if validate {
-            validate_subgraph_schema(schema)?
+        let (schema, hints) = if validate {
+            validate_subgraph_schema(&self.name, schema)?
         } else {
-            schema.assume_valid()?
+            (schema.assume_valid()?, Vec::new())
         };
         let Some(metadata) = schema.subgraph_metadata().cloned() else {
             bail!(
@@ -373,6 +384,7 @@ impl Subgraph<Initial> {
                 schema,
                 orphan_extension_types,
                 metadata,
+                hints,
             },
         })
     }
@@ -458,7 +470,7 @@ impl Subgraph<Expanded> {
                 schema,
                 metadata,
                 orphan_extension_types: self.state.orphan_extension_types,
-                hints: Vec::new(),
+                hints: self.state.hints,
             },
         })
     }
@@ -509,6 +521,7 @@ impl Subgraph<Expanded> {
                     schema,
                     orphan_extension_types,
                     metadata: _,
+                    mut hints,
                 },
         } = self;
         let mut schema: FederationSchema = schema.into();
@@ -517,7 +530,8 @@ impl Subgraph<Expanded> {
                 .get_type(current_name)?
                 .rename(&mut schema, new_name.clone())?;
         }
-        let schema = validate_subgraph_schema(schema)?;
+        let (schema, validation_hints) = validate_subgraph_schema(&name, schema)?;
+        hints.extend(validation_hints);
         let Some(metadata) = schema.subgraph_metadata().cloned() else {
             bail!(
                 "Unable to detect federation version used in subgraph '{}'",
@@ -531,6 +545,7 @@ impl Subgraph<Expanded> {
                 schema,
                 orphan_extension_types,
                 metadata,
+                hints,
             },
         })
     }
@@ -544,7 +559,7 @@ impl Subgraph<Expanded> {
                 schema: self.state.schema.into(),
                 metadata: self.state.metadata,
                 orphan_extension_types: self.state.orphan_extension_types,
-                hints: Vec::new(),
+                hints: self.state.hints,
             },
         }
     }
@@ -559,16 +574,67 @@ impl Subgraph<Expanded> {
                 schema: self.state.schema,
                 orphan_extension_types: self.state.orphan_extension_types,
                 metadata: self.state.metadata,
-                hints: Vec::new(),
+                hints: self.state.hints,
             },
         }
     }
 }
 
-/// Shared by Subgraph<Initial> and Subgraph<Upgraded>
+/// Subgraphs are only meant to link the federation and link specs, plus connect for connectors.
+/// Other Apollo specs are supergraph specs, and their directives should be imported through the
+/// federation spec. Linking them directly still composes but skips some of the handling the
+/// federation imports get, so we warn here. Federation 3 rejects these links.
+fn supergraph_spec_link_hints(
+    subgraph_name: &str,
+    schema: &FederationSchema,
+) -> Vec<CompositionHint> {
+    let Some(links) = schema.metadata() else {
+        return Vec::new();
+    };
+    let allowed = [
+        Identity::link_identity(),
+        Identity::federation_identity(),
+        Identity::connect_identity(),
+    ];
+    links
+        .all_links()
+        .filter(|link| {
+            link.url.identity.domain == APOLLO_SPEC_DOMAIN && !allowed.contains(&link.url.identity)
+        })
+        .map(|link| CompositionHint {
+            definition: HintCode::SupergraphSpecLinkedInSubgraph.definition(),
+            message: format!(
+                "Subgraph \"{subgraph_name}\" links the \"{}\" spec. Subgraphs should only link \
+                 the federation, link and connect specs, and import supported directives \
+                 through the federation spec. Linking this spec will be an error in federation 3.",
+                link.url
+            ),
+            locations: link
+                .line_column_range
+                .clone()
+                .into_iter()
+                .map(|range| SubgraphLocation {
+                    subgraph: subgraph_name.to_owned(),
+                    range,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// Validates a subgraph's schema, returning it with the hints that raised.
+///
+/// The arguments of access control directives are coerced into lists of lists as part of this, and
+/// the hints are for the values that weren't written that way. That's done before GraphQL
+/// validation (which rejects what coercion couldn't handle) because the schema can't be mutated
+/// after it, and before the federation validations because they expect the coerced values.
+///
+/// Shared by Subgraph<Expanded> and Subgraph<Upgraded>
 fn validate_subgraph_schema(
-    schema: FederationSchema,
-) -> Result<ValidFederationSchema, FederationError> {
+    subgraph_name: &str,
+    mut schema: FederationSchema,
+) -> Result<(ValidFederationSchema, Vec<CompositionHint>), FederationError> {
+    let hints = coerce_access_control_arguments(subgraph_name, &mut schema)?;
     let schema = schema.validate_or_return_self().map_err(|(schema, err)| {
         // Specialize GraphQL validation errors.
         let iter = err.into_errors().into_iter().map(|err| match err {
@@ -581,7 +647,7 @@ fn validate_subgraph_schema(
     })?;
 
     FederationBlueprint::on_validation(&schema)?;
-    Ok(schema)
+    Ok((schema, hints))
 }
 
 /// Shared by Subgraph<Expanded> and Subgraph<Upgraded>
@@ -616,13 +682,17 @@ fn normalize_root_types_in_subgraph_schema(
 }
 
 impl Subgraph<Upgraded> {
-    pub fn validate(self) -> Result<Subgraph<Validated>, SubgraphError> {
+    pub fn validate(mut self) -> Result<Subgraph<Validated>, SubgraphError> {
         tracing::debug!(
             "Subgraph<Upgraded>: validate_subgraph_schema for `{}`",
             self.name
         );
-        let schema = validate_subgraph_schema(self.state.schema)
+        let spec_link_hints = supergraph_spec_link_hints(&self.name, &self.state.schema);
+        self.state.hints.extend(spec_link_hints);
+        let mut hints = self.state.hints;
+        let (schema, validation_hints) = validate_subgraph_schema(&self.name, self.state.schema)
             .map_err(|err| SubgraphError::new_without_locations(self.name.clone(), err))?;
+        hints.extend(validation_hints);
         let Some(metadata) = schema.subgraph_metadata().cloned() else {
             return Err(SubgraphError::new_without_locations(
                 self.name.clone(),
@@ -640,7 +710,7 @@ impl Subgraph<Upgraded> {
                 schema,
                 orphan_extension_types: self.state.orphan_extension_types,
                 metadata,
-                hints: self.state.hints,
+                hints,
             },
         })
     }
@@ -652,7 +722,7 @@ impl Subgraph<Upgraded> {
             self.state.schema.schema_mut(),
             &self.name,
         );
-        self.state.hints = hints;
+        self.state.hints.extend(hints);
     }
 
     pub fn take_hints(&mut self) -> Vec<CompositionHint> {

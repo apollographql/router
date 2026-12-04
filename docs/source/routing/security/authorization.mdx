@@ -162,6 +162,12 @@ You can nest arrays and elements as needed to achieve your desired logic. For ex
 
 This syntax requires requests to have either (`scope1` **AND** `scope2`) **OR** just `scope3` to be authorized.
 
+<Note>
+
+Always use nested arrays. If you omit a level of nesting, [GraphQL list input coercion](https://spec.graphql.org/September2025/#sec-List.Input-Coercion) wraps each non-array value in its own array, so `@requiresScopes(scopes: ["scope1", "scope2"])` means `[["scope1"], ["scope2"]]` (`scope1` **OR** `scope2`), not `[["scope1", "scope2"]]` (`scope1` **AND** `scope2`).
+
+</Note>
+
 #### Example `@requiresScopes` use case
 
 Imagine the social media platform you're building lets users view other users' information only if they have the required permissions.
@@ -459,6 +465,12 @@ You can nest arrays and elements as needed to achieve your desired logic. For th
 ```graphql
 @policy(policies: [["policy1", "policy2"], ["policy3"]])
 ```
+
+<Note>
+
+Always use nested arrays. If you omit a level of nesting, [GraphQL list input coercion](https://spec.graphql.org/September2025/#sec-List.Input-Coercion) wraps each non-array value in its own array, so `@policy(policies: ["policy1", "policy2"])` means `[["policy1"], ["policy2"]]` (`policy1` **OR** `policy2`), not `[["policy1", "policy2"]]` (`policy1` **AND** `policy2`).
+
+</Note>
 
 #### Example `@policy` use case
 
