@@ -321,7 +321,8 @@ pub(crate) struct Work {
     pub(crate) region_splits: u64,
     /// Types [`entries_by_region`] read of the occurrences' type conditions.
     pub(crate) occurrence_types_read: u64,
-    /// Fields extraction gave a condition to.
+    /// Fields extraction read past the response names it keeps, whether or not their directives
+    /// leave them active and give them a condition.
     pub(crate) fields_extracted: u64,
     /// Lists of possible types extraction built: its starting list, and one per narrowing.
     pub(crate) type_lists_built: u64,

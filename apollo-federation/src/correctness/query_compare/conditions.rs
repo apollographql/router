@@ -236,9 +236,12 @@ impl std::fmt::Display for Assignment {
 /// The cumulative type and Boolean condition under which a selection is active.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Condition {
-    /// The runtime object types still admitted at this point, in schema order. Shared, since every
-    /// field extracted under one fragment carries the same types and a field's directives never
-    /// change them: copied, they cost a name per type for every field and every boundary.
+    /// The runtime object types still admitted at this point, sorted by name: every list an
+    /// extraction starts from is a schema view's list of possible types, which it sorts, or one
+    /// filtered from such a list, and narrowing keeps the order of the list it narrows. Shared,
+    /// since every field extracted under one fragment carries the same types and a field's
+    /// directives never change them: copied, they cost a name per type for every field and every
+    /// boundary.
     pub(crate) possible_types: Rc<[Name]>,
     pub(crate) boolean_condition: BooleanCondition,
 }
