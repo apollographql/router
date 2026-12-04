@@ -23,6 +23,7 @@ use tower::ServiceExt;
 use super::*;
 use crate::Context;
 use crate::metrics::FutureMetricsExt as _;
+use crate::plugin::PluginState;
 use crate::plugins::connectors::request_limit::RequestLimits;
 use crate::plugins::test::PluginTestHarness;
 use crate::plugins::test::ServiceHandle;
@@ -33,6 +34,7 @@ use crate::services::http::HttpRequest as SourceHttpRequest;
 use crate::services::http::HttpResponse as SourceHttpResponse;
 use crate::services::router;
 use crate::services::subgraph;
+use crate::test_harness::tracing_test;
 
 // --- helpers -------------------------------------------------------------------------------
 
@@ -52,6 +54,7 @@ fn behind_subgraph_circuit(
 ) -> subgraph::BoxCloneService {
     plugin
         .subgraph_circuit_layer(name)
+        .expect("the subgraph is protected")
         .layer(service)
         .boxed_clone()
 }
@@ -65,6 +68,7 @@ fn behind_source_circuit(
 ) -> connector::request_service::BoxCloneService {
     plugin
         .connector_source_circuit_layer(source)
+        .expect("the source is protected")
         .layer(service)
         .boxed_clone()
 }
@@ -466,18 +470,18 @@ async fn a_per_subgraph_block_stands_in_for_all_rather_than_layering_over_it() {
     .await;
 
     let products = plugin.subgraphs.named.get("products").expect("configured");
-    assert_eq!(products.consecutive_failures.get(), 2);
+    assert_eq!(products.circuit.consecutive_failures.get(), 2);
 
     // Every option `products` left out is at the apollo-qos default, not at the value `all` gave
     // it: a subgraph's own block replaces `all` instead of overriding it option by option.
-    assert_eq!(products.window_size.get(), 100);
-    assert_eq!(products.min_requests.get(), 10);
-    assert_eq!(products.failure_rate_threshold, 0.5);
-    assert_eq!(*products.open_duration, Duration::from_secs(30));
+    assert_eq!(products.circuit.window_size.get(), 100);
+    assert_eq!(products.circuit.min_requests.get(), 10);
+    assert_eq!(products.circuit.failure_rate_threshold, 0.5);
+    assert_eq!(*products.circuit.open_duration, Duration::from_secs(30));
 
     // A subgraph with no entry of its own gets `all` untouched.
-    assert_eq!(plugin.subgraphs.all.window_size.get(), 200);
-    assert_eq!(plugin.subgraphs.all.consecutive_failures.get(), 5);
+    assert_eq!(plugin.subgraphs.all.circuit.window_size.get(), 200);
+    assert_eq!(plugin.subgraphs.all.circuit.consecutive_failures.get(), 5);
 }
 
 /// Every target is protected once the plugin is configured at all, so a configuration that names
@@ -488,8 +492,8 @@ async fn a_per_subgraph_block_stands_in_for_all_rather_than_layering_over_it() {
 async fn an_empty_configuration_protects_every_target_with_the_defaults() {
     let plugin = harness("circuit_breaker: {}").await;
 
-    assert_eq!(plugin.subgraphs.all.window_size.get(), 100);
-    assert_eq!(plugin.connectors.all.window_size.get(), 100);
+    assert_eq!(plugin.subgraphs.all.circuit.window_size.get(), 100);
+    assert_eq!(plugin.connectors.all.circuit.window_size.get(), 100);
 
     // Asking for a target with no entry of its own still yields a circuit.
     let _ = plugin.subgraphs.layer("products");
@@ -516,11 +520,11 @@ async fn every_option_can_be_set_on_a_single_target() {
     .await;
 
     let products = plugin.subgraphs.named.get("products").expect("configured");
-    assert_eq!(products.failure_rate_threshold, 0.8);
-    assert_eq!(products.window_size.get(), 50);
-    assert_eq!(products.min_requests.get(), 20);
-    assert_eq!(*products.open_duration, Duration::from_secs(60));
-    assert_eq!(products.consecutive_failures.get(), 3);
+    assert_eq!(products.circuit.failure_rate_threshold, 0.8);
+    assert_eq!(products.circuit.window_size.get(), 50);
+    assert_eq!(products.circuit.min_requests.get(), 20);
+    assert_eq!(*products.circuit.open_duration, Duration::from_secs(60));
+    assert_eq!(products.circuit.consecutive_failures.get(), 3);
 }
 
 /// The router's own configuration schema carries apollo-qos's option names, so a misspelling is
@@ -560,19 +564,19 @@ async fn connector_sources_are_configured_independently_of_subgraphs() {
 
     // No subgraph configuration was given, so every subgraph is at the apollo-qos defaults rather
     // than at anything the connector block said.
-    assert_eq!(plugin.subgraphs.all.consecutive_failures.get(), 5);
+    assert_eq!(plugin.subgraphs.all.circuit.consecutive_failures.get(), 5);
 
     let source = plugin
         .connectors
         .named
         .get("products.api")
         .expect("configured");
-    assert_eq!(source.consecutive_failures.get(), 2);
-    assert_eq!(plugin.connectors.all.consecutive_failures.get(), 4);
+    assert_eq!(source.circuit.consecutive_failures.get(), 2);
+    assert_eq!(plugin.connectors.all.circuit.consecutive_failures.get(), 4);
 }
 
 /// The rule apollo-qos declares between two options stops startup, and the error sends the
-/// operator to the offending key: `circuit_breaker.subgraphs.products.min_requests`, rather than
+/// operator to the offending key, `circuit_breaker.subgraphs.products.min_requests`, rather than
 /// `reviews`' block, which is valid.
 #[test]
 fn min_requests_above_the_window_size_stops_startup_at_the_offending_key() {
@@ -728,6 +732,88 @@ circuit_breaker:
             "window_size: 1000001",
         ]
     );
+}
+
+/// A recovering circuit judged more leniently than a closed one would close at failure rates
+/// that trip it again, so the error points at the recovery threshold and names both values.
+#[test]
+fn a_recovery_threshold_above_the_trip_threshold_stops_startup_at_the_recovery_key() {
+    let yaml = r#"
+circuit_breaker:
+  all:
+    failure_rate_threshold: 0.5
+    recovery:
+      trials: 10
+      failure_rate_threshold: 0.6
+"#;
+    let error = config_error(yaml);
+
+    assert!(
+        error.contains(
+            "recovery.failure_rate_threshold (0.6) must not exceed failure_rate_threshold (0.5)"
+        ),
+        "error should name both values: {error}"
+    );
+    assert_eq!(error_lines(&error, yaml), ["failure_rate_threshold: 0.6"]);
+}
+
+/// The bound is inclusive: recovery may be judged exactly as strictly as the closed circuit.
+#[test]
+fn a_recovery_threshold_equal_to_the_trip_threshold_is_accepted() {
+    let yaml = r#"
+circuit_breaker:
+  all:
+    failure_rate_threshold: 0.5
+    recovery:
+      failure_rate_threshold: 0.5
+"#;
+    yaml.parse::<crate::Configuration>()
+        .expect("the recovery threshold may equal the trip threshold");
+}
+
+#[test]
+fn an_invalid_ramp_is_reported_at_its_steps() {
+    let yaml = r#"
+circuit_breaker:
+  all:
+    recovery:
+      ramp:
+        steps: [0.5, 0.9]
+        step_duration: 10s
+"#;
+    let error = config_error(yaml);
+
+    assert!(
+        error.contains("the last step must be 1.0"),
+        "error should carry apollo-qos's message: {error}"
+    );
+    assert_eq!(error_lines(&error, yaml), ["steps: [0.5, 0.9]"]);
+}
+
+/// `recovery` is one option like any other: a block that leaves it out gets the default recovery,
+/// not the one `all` sets.
+#[tokio::test]
+async fn a_block_without_recovery_gets_the_default_recovery_not_the_one_all_sets() {
+    let plugin = harness(
+        r#"
+        circuit_breaker:
+          all:
+            recovery:
+              trials: 5
+              ramp:
+                steps: [0.5, 1.0]
+                step_duration: 10s
+          subgraphs:
+            products:
+              consecutive_failures: 2
+        "#,
+    )
+    .await;
+
+    let products = plugin.subgraphs.named.get("products").expect("configured");
+    assert_eq!(products.circuit.recovery.trials.get(), 1);
+    assert!(products.circuit.recovery.ramp.is_none());
+    assert_eq!(plugin.subgraphs.all.circuit.recovery.trials.get(), 5);
 }
 
 // --- subgraphs -----------------------------------------------------------------------------
@@ -2953,6 +3039,914 @@ async fn a_request_a_plugin_breaks_records_nothing() {
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
 
+// --- reloads -------------------------------------------------------------------------------
+
+/// Subgraph `name` behind its circuit in `plugin`, answering every request with `status` and
+/// counting the requests that reach it in `calls`.
+fn subgraph_answering(
+    plugin: &CircuitBreaker,
+    name: &str,
+    status: StatusCode,
+    calls: &Arc<AtomicUsize>,
+) -> ServiceHandle<subgraph::Request, subgraph::BoxCloneService> {
+    let calls = calls.clone();
+    protected_subgraph(plugin, name, move |req: subgraph::Request| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        async move { Ok(subgraph_response(status, &req)) }
+    })
+}
+
+/// Subgraph `products` behind its circuit in `plugin`, as [`subgraph_answering`].
+fn products_answering(
+    plugin: &CircuitBreaker,
+    status: StatusCode,
+    calls: &Arc<AtomicUsize>,
+) -> ServiceHandle<subgraph::Request, subgraph::BoxCloneService> {
+    subgraph_answering(plugin, "products", status, calls)
+}
+
+async fn status_of(
+    service: &ServiceHandle<subgraph::Request, subgraph::BoxCloneService>,
+) -> StatusCode {
+    service
+        .call(subgraph::Request::fake_builder().build())
+        .await
+        .expect("answered")
+        .response
+        .status()
+}
+
+/// The circuit breaker a pipeline builds for `config` while `running` serves, before it is
+/// activated: it starts from a copy of `running`'s circuits. Returns it with its own circuits,
+/// which the next reload copies.
+async fn built(
+    config: &str,
+    running: &CircuitStore,
+) -> (PluginTestHarness<CircuitBreaker>, Arc<CircuitStore>) {
+    let store = Arc::new(running.clone());
+    let plugin = PluginTestHarness::builder()
+        .config(config)
+        .state(store.clone() as PluginState)
+        .build()
+        .await
+        .expect("plugin should be configured");
+    (plugin, store)
+}
+
+/// As [`built`], once the pipeline is activated.
+async fn reload(
+    config: &str,
+    running: &CircuitStore,
+) -> (PluginTestHarness<CircuitBreaker>, Arc<CircuitStore>) {
+    let (plugin, store) = built(config, running).await;
+    plugin.activate();
+    (plugin, store)
+}
+
+/// The circuit breaker the first pipeline builds for `config`.
+async fn first(config: &str) -> (PluginTestHarness<CircuitBreaker>, Arc<CircuitStore>) {
+    reload(config, &CircuitStore::default()).await
+}
+
+/// A plugin whose `products` circuit was opened by one failure, and its circuits.
+async fn opened_products(config: &str) -> (PluginTestHarness<CircuitBreaker>, Arc<CircuitStore>) {
+    let (plugin, store) = first(config).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let failing = products_answering(&plugin, StatusCode::INTERNAL_SERVER_ERROR, &calls);
+    assert_eq!(status_of(&failing).await, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(status_of(&failing).await, StatusCode::SERVICE_UNAVAILABLE);
+    (plugin, store)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reload_keeps_an_open_circuit_open() {
+    let config = r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+        "#;
+    let (_previous, store) = opened_products(config).await;
+
+    let (plugin, _) = reload(config, &store).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service = products_answering(&plugin, StatusCode::OK, &calls);
+
+    assert_eq!(status_of(&service).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the open circuit sends nothing"
+    );
+}
+
+/// Opens subgraph `name`'s circuit in `plugin`, whose settings open it on one failure.
+async fn open(plugin: &CircuitBreaker, name: &str) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let failing = subgraph_answering(plugin, name, StatusCode::INTERNAL_SERVER_ERROR, &calls);
+    assert_eq!(status_of(&failing).await, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(status_of(&failing).await, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// Reloads from the circuits in `store` to `config`, building a layer for each of `targets`,
+/// and returns whether each target's circuit came through the reload open, with the new store.
+async fn reload_and_check_open(
+    store: &CircuitStore,
+    config: &str,
+    targets: &[&str],
+) -> (Vec<bool>, Arc<CircuitStore>) {
+    let (plugin, store) = reload(config, store).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let services: Vec<_> = targets
+        .iter()
+        .map(|target| subgraph_answering(&plugin, target, StatusCode::OK, &calls))
+        .collect();
+    let mut open = Vec::new();
+    for service in &services {
+        open.push(status_of(service).await == StatusCode::SERVICE_UNAVAILABLE);
+    }
+    (open, store)
+}
+
+/// A reload that changes another target's settings, or moves a value between `all` and a named
+/// block without changing what it resolves to, leaves the circuit as it was.
+#[tokio::test(start_paused = true)]
+async fn a_reload_that_leaves_a_targets_settings_alone_keeps_its_circuit() {
+    let (_previous, store) = opened_products(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            open_duration: 60s
+        "#,
+    )
+    .await;
+
+    let (open, _) = reload_and_check_open(
+        &store,
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 2
+          subgraphs:
+            products:
+              consecutive_failures: 1
+              open_duration: 60s
+        "#,
+        &["products"],
+    )
+    .await;
+
+    assert_eq!(open, [true]);
+}
+
+/// A changed value in `all` resets every target that takes its settings from `all`, and no
+/// target with a block of its own.
+#[tokio::test(start_paused = true)]
+async fn a_reload_resets_only_the_targets_whose_settings_changed() {
+    let config = r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+        "#;
+    let (previous, store) = first(config).await;
+    open(&previous, "products").await;
+    open(&previous, "reviews").await;
+
+    let (open, _) = reload_and_check_open(
+        &store,
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            open_duration: 2m
+          subgraphs:
+            reviews:
+              consecutive_failures: 1
+        "#,
+        &["products", "reviews"],
+    )
+    .await;
+
+    assert_eq!(
+        open,
+        [false, true],
+        "products takes the changed `all` and starts closed; reviews keeps its open circuit"
+    );
+}
+
+/// Leaving out an optional setting differs from setting it to the value it falls back to.
+#[tokio::test(start_paused = true)]
+async fn setting_an_optional_value_to_its_fallback_resets_the_circuit() {
+    let (_previous, store) = opened_products(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            failure_rate_threshold: 0.5
+        "#,
+    )
+    .await;
+
+    let (open, _) = reload_and_check_open(
+        &store,
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            failure_rate_threshold: 0.5
+            recovery:
+              failure_rate_threshold: 0.5
+        "#,
+        &["products"],
+    )
+    .await;
+
+    assert_eq!(open, [false]);
+}
+
+/// A reload that changes only `mode` keeps the circuit and its state, and the new mode applies
+/// once the new pipeline is activated, to the pipeline still serving traffic too.
+#[tokio::test(start_paused = true)]
+async fn a_reload_that_changes_only_the_mode_keeps_the_circuit() {
+    let (previous, store) = opened_products(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+        "#,
+    )
+    .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let serving = products_answering(&previous, StatusCode::OK, &calls);
+
+    let (plugin, _) = built(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            mode: measure
+        "#,
+        &store,
+    )
+    .await;
+    assert_eq!(
+        status_of(&serving).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the kept circuit enforces until the new pipeline is activated"
+    );
+    plugin.activate();
+    let service = products_answering(&plugin, StatusCode::OK, &calls);
+
+    assert_eq!(status_of(&service).await, StatusCode::OK);
+    assert_eq!(status_of(&serving).await, StatusCode::OK);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the open circuit forwards both"
+    );
+}
+
+/// A target that is reset gets a new circuit in the new pipeline only: the pipeline still
+/// serving traffic keeps judging it with the old circuit until it drains.
+#[tokio::test(start_paused = true)]
+async fn a_reset_reaches_only_the_new_pipeline() {
+    let (previous, store) = opened_products(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            open_duration: 60s
+        "#,
+    )
+    .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let serving = products_answering(&previous, StatusCode::OK, &calls);
+
+    let (open, _) = reload_and_check_open(
+        &store,
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            open_duration: 10s
+        "#,
+        &["products"],
+    )
+    .await;
+
+    assert_eq!(open, [false], "the new pipeline's circuit starts closed");
+    assert_eq!(
+        status_of(&serving).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the old pipeline's circuit is still open"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+/// Each reset logs once, as the new pipeline is activated, naming the target and the state its
+/// old circuit was in. A kept circuit and a mode change log nothing.
+#[tokio::test(start_paused = true)]
+async fn each_reset_is_logged_once() {
+    let config = r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+        "#;
+    let (previous, store) = first(config).await;
+    open(&previous, "products").await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let _ = subgraph_answering(&previous, "reviews", StatusCode::OK, &calls);
+    let _ = subgraph_answering(&previous, "inventory", StatusCode::OK, &calls);
+    let _ = subgraph_answering(&previous, "accounts", StatusCode::OK, &calls);
+
+    let (plugin, _) = built(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            open_duration: 2m
+          subgraphs:
+            inventory:
+              consecutive_failures: 1
+            accounts:
+              consecutive_failures: 1
+              mode: measure
+        "#,
+        &store,
+    )
+    .await;
+    let _guard = tracing_test::dispatcher_guard();
+    plugin.activate();
+    for target in ["products", "reviews", "inventory", "accounts"] {
+        let _ = subgraph_answering(&plugin, target, StatusCode::OK, &calls);
+    }
+
+    tracing_test::logs_assert(|lines| {
+        let resets: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|line| line.contains("circuit breaker reset because its settings changed"))
+            .collect();
+        if resets.len() != 2 {
+            return Err(format!("expected two resets: {resets:#?}"));
+        }
+        for (name, state) in [("products", "open"), ("reviews", "closed")] {
+            let name_field = format!("apollo.qos.circuit_breaker.name={name} ");
+            let line = resets
+                .iter()
+                .find(|line| line.contains(&name_field))
+                .ok_or_else(|| format!("no reset logged for {name}: {resets:#?}"))?;
+            if !(line.contains(" INFO ")
+                && line.contains(&format!("apollo.qos.circuit_breaker.state={state}")))
+            {
+                return Err(format!("unexpected reset line: {line}"));
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A target the new pipeline does not protect is left out of its store, so if a later reload
+/// brings it back, its circuit starts closed.
+#[tokio::test(start_paused = true)]
+async fn a_target_a_reload_leaves_out_starts_closed_when_it_returns() {
+    let config = r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+        "#;
+    let (_previous, store) = opened_products(config).await;
+
+    let (without_products, store) = reload(config, &store).await;
+    let _ = without_products.subgraph_circuit_layer("reviews");
+
+    let (plugin, _) = reload(config, &store).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service = products_answering(&plugin, StatusCode::OK, &calls);
+
+    assert_eq!(status_of(&service).await, StatusCode::OK);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// Opens `products`, then reloads to `config`, whose pipeline builds layers for `targets` but
+/// gives `products` none. Once the previous pipeline and its store are gone, every `products`
+/// state series reads 0, though the new pipeline is still serving.
+async fn assert_reload_releases_products(config: &'static str, targets: &'static [&'static str]) {
+    async move {
+        let (previous, store) = first(
+            r#"
+            circuit_breaker:
+              all:
+                consecutive_failures: 1
+            "#,
+        )
+        .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        // A circuit reports its state through the layers built on it, so the previous
+        // pipeline's `products` service has to outlive the reload.
+        let failing = products_answering(&previous, StatusCode::INTERNAL_SERVER_ERROR, &calls);
+        assert_eq!(status_of(&failing).await, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(status_of(&failing).await, StatusCode::SERVICE_UNAVAILABLE);
+
+        let (plugin, _next) = reload(config, &store).await;
+        for target in targets {
+            let _ = plugin.subgraph_circuit_layer(target);
+        }
+        assert_up_down_counter!(
+            "apollo.qos.circuit_breaker.state",
+            1,
+            "apollo.qos.circuit_breaker.name" = "products",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
+            "apollo.qos.circuit_breaker.state" = "open"
+        );
+
+        drop((previous, failing, store));
+        for state in ["closed", "half_open", "open"] {
+            assert_up_down_counter!(
+                "apollo.qos.circuit_breaker.state",
+                0,
+                "apollo.qos.circuit_breaker.name" = "products",
+                "apollo.qos.circuit_breaker.mode" = "enforce",
+                "apollo.qos.circuit_breaker.state" = state
+            );
+        }
+        drop(plugin);
+    }
+    .with_metrics()
+    .await;
+}
+
+#[tokio::test]
+async fn a_target_a_reload_removes_stops_reporting_its_state() {
+    assert_reload_releases_products(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+        "#,
+        &["reviews"],
+    )
+    .await;
+}
+
+/// A subgraph and a connector source can have the same key; each keeps its own circuit across
+/// a reload.
+#[tokio::test(start_paused = true)]
+async fn a_subgraph_and_a_source_with_the_same_key_keep_separate_circuits() {
+    let config = r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+          connector:
+            all:
+              consecutive_failures: 1
+        "#;
+    let (_previous, store) = opened_products(config).await;
+
+    let (plugin, _) = reload(config, &store).await;
+    let (mut source, calls) = connector_service(&plugin, "products", |req: &ConnectorRequest| {
+        connector_response(StatusCode::OK, req)
+    });
+
+    let response = source
+        .ready()
+        .await
+        .expect("ready")
+        .call(connector_request())
+        .await
+        .expect("answered");
+    assert_eq!(connector_error_code(&response), None);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+// --- switches ------------------------------------------------------------------------------
+
+/// A named entry's `enabled` is its own, never taken from `all`, which gives an "off by default,
+/// on for these" pattern.
+#[tokio::test]
+async fn a_target_turned_off_gets_no_layer() {
+    let plugin = harness(
+        r#"
+        circuit_breaker:
+          all:
+            enabled: false
+          subgraphs:
+            products:
+              consecutive_failures: 2
+          connector:
+            sources:
+              products.api:
+                enabled: false
+        "#,
+    )
+    .await;
+
+    assert!(plugin.subgraph_circuit_layer("reviews").is_none());
+    assert!(plugin.subgraph_circuit_layer("products").is_some());
+    assert!(
+        plugin
+            .connector_source_circuit_layer("products.api")
+            .is_none()
+    );
+    assert!(
+        plugin
+            .connector_source_circuit_layer("products.other")
+            .is_some()
+    );
+}
+
+/// Turning a target off drops its circuit, so turning it on again starts it closed.
+#[tokio::test(start_paused = true)]
+async fn a_target_turned_off_and_on_again_starts_closed() {
+    let config = r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+        "#;
+    let (_previous, store) = opened_products(config).await;
+
+    let (turned_off, store) = reload(
+        r#"
+        circuit_breaker:
+          subgraphs:
+            products:
+              enabled: false
+        "#,
+        &store,
+    )
+    .await;
+    assert!(turned_off.subgraph_circuit_layer("products").is_none());
+
+    let (plugin, _) = reload(config, &store).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service = products_answering(&plugin, StatusCode::OK, &calls);
+
+    assert_eq!(status_of(&service).await, StatusCode::OK);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_target_a_reload_turns_off_stops_reporting_its_state() {
+    assert_reload_releases_products(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+          subgraphs:
+            products:
+              enabled: false
+        "#,
+        &["products", "reviews"],
+    )
+    .await;
+}
+
+/// `enabled` sits beside the apollo-qos options in the same block, which still reports an error
+/// at the option's own key.
+#[test]
+fn an_error_beside_enabled_names_its_key() {
+    let yaml = r#"
+circuit_breaker:
+  subgraphs:
+    products:
+      enabled: true
+      window_size: 10
+      min_requests: 11
+"#;
+    let error = config_error(yaml);
+
+    assert_eq!(error_lines(&error, yaml), ["min_requests: 11"]);
+}
+
+// --- measure mode, trials and ramp ---------------------------------------------------------
+
+const TURNED_AWAY_MESSAGE: &str =
+    "Your request was rejected because the circuit breaker for this service is limiting requests";
+
+/// Whether `response` is the circuit's answer to a fetch it turned away.
+fn turned_away(response: &subgraph::Response) -> bool {
+    let error = response.response.body().errors.first();
+    response.response.status() == StatusCode::SERVICE_UNAVAILABLE
+        && error.and_then(|error| error.extension_code()).as_deref()
+            == Some(Error::CircuitBreakerOpen.code())
+        && error.is_some_and(|error| error.message == TURNED_AWAY_MESSAGE)
+}
+
+#[tokio::test]
+async fn a_measuring_circuit_forwards_what_it_would_reject() {
+    async {
+        let plugin = harness(
+            r#"
+            circuit_breaker:
+              all:
+                consecutive_failures: 1
+                mode: measure
+            "#,
+        )
+        .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let service = products_answering(&plugin, StatusCode::INTERNAL_SERVER_ERROR, &calls);
+
+        for _ in 0..2 {
+            let response = service
+                .call(subgraph::Request::fake_builder().build())
+                .await
+                .expect("the subgraph answered");
+            assert_eq!(
+                response.response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the client gets the subgraph's answer"
+            );
+            assert!(subgraph_error_code(&response).is_none());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        assert_counter!(
+            "apollo.qos.circuit_breaker.requests",
+            1,
+            "apollo.qos.circuit_breaker.name" = "products",
+            "apollo.qos.circuit_breaker.mode" = "measure",
+            "apollo.qos.circuit_breaker.status" = "rejected"
+        );
+    }
+    .with_metrics()
+    .await;
+}
+
+/// A measuring circuit sends the fetches it would reject, so it readies the target's service for
+/// them: a concurrency limit beneath it panics on a call it was not readied for.
+#[tokio::test]
+async fn a_measuring_circuit_readies_the_target_for_what_it_would_reject() {
+    let plugin = harness(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            mode: measure
+        "#,
+    )
+    .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let subgraph = tower::service_fn({
+        let calls = calls.clone();
+        move |req: subgraph::Request| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move { Ok(subgraph_response(StatusCode::INTERNAL_SERVER_ERROR, &req)) }
+        }
+    });
+    let mut service = behind_subgraph_circuit(
+        &plugin,
+        "products",
+        tower::limit::ConcurrencyLimit::new(subgraph, 1).boxed_clone(),
+    );
+
+    for _ in 0..3 {
+        service
+            .ready()
+            .await
+            .expect("ready")
+            .call(subgraph::Request::fake_builder().build())
+            .await
+            .expect("the subgraph answered");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+/// With several trials, a cache hit or a coprocessor break during recovery still says nothing
+/// about the subgraph: it frees its trial for a request that reaches the subgraph.
+#[tokio::test(start_paused = true)]
+async fn a_router_answer_during_recovery_takes_no_trial() {
+    let plugin = harness(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 2
+            open_duration: 10s
+            recovery:
+              trials: 2
+        "#,
+    )
+    .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service = protected_subgraph(&plugin, "products", {
+        let calls = calls.clone();
+        move |req: subgraph::Request| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let mut response = subgraph_response(StatusCode::INTERNAL_SERVER_ERROR, &req);
+                // The first two answers after the circuit opens come from the router.
+                if call == 2 || call == 3 {
+                    response.response.extensions_mut().insert(AnsweredByRouter);
+                }
+                Ok(response)
+            }
+        }
+    });
+
+    for _ in 0..2 {
+        status_of(&service).await;
+    }
+    tokio::time::advance(Duration::from_secs(11)).await;
+    for _ in 0..2 {
+        status_of(&service).await;
+    }
+    // Counted as successes, the two router answers would have closed the circuit, and one more
+    // failure would leave it closed. Ignored, they left both trials to this failure, which
+    // reopens it.
+    status_of(&service).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+    let response = service
+        .call(subgraph::Request::fake_builder().build())
+        .await
+        .expect("the circuit answered");
+    assert!(turned_away(&response), "reopened by the failed trial");
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+}
+
+/// A fetch that joins a subgraph batch goes around the circuit, so during recovery it neither
+/// takes the trial nor reports on it.
+#[tokio::test(start_paused = true)]
+async fn a_batched_fetch_during_recovery_takes_no_trial() {
+    use std::collections::HashMap;
+
+    use crate::configuration::subgraph::SubgraphConfiguration;
+    use crate::plugins::batching::config::BatchingConfig;
+    use crate::plugins::batching::config::CommonBatchingConfig;
+
+    let plugin = harness(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            open_duration: 10s
+        "#,
+    )
+    .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service = products_answering(&plugin, StatusCode::INTERNAL_SERVER_ERROR, &calls);
+    status_of(&service).await;
+    tokio::time::advance(Duration::from_secs(11)).await;
+
+    let batched = subgraph::Request::fake_builder()
+        .subgraph_name("products")
+        .build();
+    let batching = BatchingConfig {
+        enabled: true,
+        subgraph: Some(SubgraphConfiguration {
+            all: CommonBatchingConfig { enabled: true },
+            subgraphs: HashMap::new(),
+        }),
+        ..Default::default()
+    };
+    batched.context.extensions().with_lock(|lock| {
+        lock.insert(Arc::new(batching));
+        lock.insert(BatchQuery::waiting_for_test());
+    });
+    service.call(batched).await.expect("the subgraph answered");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Had the batched fetch taken the trial, its failure would have reopened the circuit.
+    let response = service
+        .call(subgraph::Request::fake_builder().build())
+        .await
+        .expect("the trial was let through");
+    assert!(!turned_away(&response));
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "the trial was still free");
+}
+
+/// After recovery a ramp admits only its step's share of fetches. The rest get the same answer
+/// as an open circuit, though the circuit has closed.
+#[tokio::test(start_paused = true)]
+async fn a_ramp_turns_away_the_share_it_holds_back() {
+    let plugin = harness(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            open_duration: 10s
+            recovery:
+              ramp:
+                steps: [0.5, 1.0]
+                step_duration: 10s
+        "#,
+    )
+    .await;
+    let target = Target::answering(StatusCode::INTERNAL_SERVER_ERROR);
+    let service = protected_subgraph(&plugin, "products", {
+        let answer = Arc::new(target.subgraph(Duration::ZERO));
+        move |req| answer(req)
+    });
+    service
+        .call(subgraph::Request::fake_builder().build())
+        .await
+        .expect("the subgraph answered");
+    target.set(StatusCode::OK);
+    tokio::time::advance(Duration::from_secs(11)).await;
+
+    let mut turned_away_count = 0;
+    for _ in 0..4 {
+        let response = service
+            .call(subgraph::Request::fake_builder().build())
+            .await
+            .expect("answered");
+        if turned_away(&response) {
+            turned_away_count += 1;
+        } else {
+            assert_eq!(response.response.status(), StatusCode::OK);
+        }
+    }
+    assert_eq!(turned_away_count, 2, "half of the fetches are held back");
+    assert_eq!(target.calls(), 3);
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    for _ in 0..2 {
+        let response = service
+            .call(subgraph::Request::fake_builder().build())
+            .await
+            .expect("answered");
+        assert!(!turned_away(&response), "the ramp has ended");
+    }
+}
+
+/// Deduplication sits above the circuit, so the ramp's share counts calls to the subgraph, not
+/// fetches: a fetch that joins an admitted call spends none of it. A fetch the ramp turns away
+/// finishes at once, so the next fetch for the same query starts a call of its own.
+#[tokio::test(start_paused = true)]
+async fn the_ramp_applies_to_calls_not_joined_fetches() {
+    let target = Target::answering(StatusCode::INTERNAL_SERVER_ERROR);
+    let service = placed_subgraph(
+        serde_json::json!({
+            "all": {
+                "consecutive_failures": 1,
+                "open_duration": "10s",
+                "recovery": { "ramp": { "steps": [0.5, 1.0], "step_duration": "1h" } },
+            }
+        }),
+        serde_json::json!({ "all": { "deduplicate_query": true } }),
+        target.subgraph(Duration::from_millis(100)),
+    )
+    .await;
+    let call = || {
+        service
+            .clone()
+            .oneshot(subgraph::Request::fake_builder().build())
+    };
+    call().await.expect("the subgraph answered");
+    target.set(StatusCode::OK);
+    tokio::time::advance(Duration::from_secs(11)).await;
+    let trial = call().await.expect("answered");
+    assert!(!turned_away(&trial), "the trial closes the circuit");
+    let calls_before_ramp = target.calls();
+
+    let (mut admitted, mut held_back) = (0, 0);
+    for _ in 0..8 {
+        let (first, second) = tokio::join!(call(), call());
+        for response in [first, second] {
+            if turned_away(&response.expect("answered")) {
+                held_back += 1;
+            } else {
+                admitted += 1;
+            }
+        }
+    }
+    let calls = target.calls() - calls_before_ramp;
+    assert!(admitted > calls, "some fetches joined an admitted call");
+    // Every call and every fetch turned away was one of the ramp's decisions. A decision handed
+    // back by a joined fetch can leave the ramp one request ahead or behind for a while.
+    assert!(
+        calls.abs_diff(held_back) <= 1,
+        "half of the decisions are admitted: {calls} calls, {held_back} turned away"
+    );
+}
+
+#[test]
+fn a_mode_other_than_enforce_or_measure_is_rejected_at_its_key() {
+    let yaml = r#"
+circuit_breaker:
+  subgraphs:
+    products:
+      mode: observe
+"#;
+    let error = config_error(yaml);
+
+    assert_eq!(error_lines(&error, yaml), ["mode: observe"]);
+}
+
+#[test]
+fn a_max_sample_age_over_a_day_is_rejected_at_its_key() {
+    let yaml = r#"
+circuit_breaker:
+  subgraphs:
+    products:
+      max_sample_age: 48h
+"#;
+    let error = config_error(yaml);
+
+    assert_eq!(error_lines(&error, yaml), ["max_sample_age: 48h"]);
+}
+
 // --- through the whole router --------------------------------------------------------------
 
 /// The codes of the errors in `response`.
@@ -3358,18 +4352,21 @@ async fn a_subgraph_circuit_records_the_requests_it_accepts_and_rejects() {
             "apollo.qos.circuit_breaker.requests",
             1,
             "apollo.qos.circuit_breaker.name" = "products",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
             "apollo.qos.circuit_breaker.status" = "accepted"
         );
         assert_counter!(
             "apollo.qos.circuit_breaker.requests",
             1,
             "apollo.qos.circuit_breaker.name" = "products",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
             "apollo.qos.circuit_breaker.status" = "rejected"
         );
         assert_counter!(
             "apollo.qos.circuit_breaker.transitions",
             1,
             "apollo.qos.circuit_breaker.name" = "products",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
             "apollo.qos.circuit_breaker.transition.from" = "closed",
             "apollo.qos.circuit_breaker.transition.to" = "open"
         );
@@ -3412,18 +4409,21 @@ async fn a_connector_circuit_records_the_requests_it_accepts_and_rejects() {
             "apollo.qos.circuit_breaker.requests",
             1,
             "apollo.qos.circuit_breaker.name" = "products.api",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
             "apollo.qos.circuit_breaker.status" = "accepted"
         );
         assert_counter!(
             "apollo.qos.circuit_breaker.requests",
             1,
             "apollo.qos.circuit_breaker.name" = "products.api",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
             "apollo.qos.circuit_breaker.status" = "rejected"
         );
         assert_counter!(
             "apollo.qos.circuit_breaker.transitions",
             1,
             "apollo.qos.circuit_breaker.name" = "products.api",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
             "apollo.qos.circuit_breaker.transition.from" = "closed",
             "apollo.qos.circuit_breaker.transition.to" = "open"
         );

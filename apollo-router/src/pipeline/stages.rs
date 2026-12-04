@@ -268,7 +268,7 @@ pub(crate) fn build_subgraph_service(
         // reaches it, and the timeout and every plugin hook are beneath it, so an expired
         // timeout or a failing coprocessor counts against the subgraph. Below deduplication,
         // one call to the subgraph is one sample, and every joined request shares its answer.
-        .apply_plugin_layer(plugins, |c: &CircuitBreaker| c.subgraph_circuit_layer(name))
+        .apply_optional_plugin_layer(plugins, |c: &CircuitBreaker| c.subgraph_circuit_layer(name))
         // Below deduplication, one timeout covers every request joined to the same fetch, and it
         // bounds the plugins and the call beneath it.
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| t.subgraph_timeout_layer(name))
@@ -346,7 +346,7 @@ pub(crate) fn build_connector_request_services(
                 // so no plugin hook sees it.
                 .layer(RequestLimitLayer)
                 .layer(box_layer())
-                .apply_plugin_layer(plugins, |c: &CircuitBreaker| {
+                .apply_optional_plugin_layer(plugins, |c: &CircuitBreaker| {
                     c.connector_source_circuit_layer(&source)
                 })
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {

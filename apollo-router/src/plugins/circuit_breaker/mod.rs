@@ -4,7 +4,10 @@
 //! [`CircuitBreakerLayer`](apollo_qos::circuit_breaker::CircuitBreakerLayer), so that a
 //! dependency which is already failing stops receiving traffic instead of dragging the router
 //! down with it. While a circuit is open the router answers the affected fetch immediately with
-//! a `503`-flavoured GraphQL error rather than waiting on a call that is unlikely to succeed.
+//! a `503`-flavoured GraphQL error rather than waiting on a call that is unlikely to succeed, and
+//! a ramp after recovery answers the fetches it holds back the same way. A circuit in `measure`
+//! mode turns nothing away: it sends every fetch to the target and only counts the ones an
+//! enforcing circuit would have turned away.
 //!
 //! Circuits are per target — one per subgraph and one per connector source — and each is
 //! configured with an apollo-qos [`CircuitBreakerConfig`], selected by the `all`/`subgraphs` and
@@ -13,9 +16,36 @@
 //!
 //! Configuring the plugin at all protects every target: a block that is left out is the
 //! apollo-qos defaults rather than an absence, so `circuit_breaker: {}` puts a default circuit in
-//! front of every subgraph and every connector source. There is no per-target switch; a
-//! deployment that wants no circuit breaking leaves the `circuit_breaker` section out, which is
-//! what keeps `create_plugins` from building this plugin in the first place.
+//! front of every subgraph and every connector source. A block with `enabled: false` leaves its
+//! targets without a circuit layer, and a top-level `enabled: false` is the same as leaving the
+//! section out: no plugin is built.
+//!
+//! ## Reloads
+//!
+//! A reload builds a new pipeline, and with it a new instance of this plugin, but a target whose
+//! circuit settings the reload leaves alone keeps its circuit, and with it its state. The new
+//! plugin starts from a copy of the running plugin's [`CircuitStore`], which holds each target's
+//! circuit with the settings it was built with. When the new pipeline is activated, the plugin
+//! compares those with the target's settings in the new configuration, leaving `mode` aside:
+//!
+//! - Equal settings: the target's layer is built on its existing circuit. A changed `mode` is
+//!   applied to it with `set_mode` at activation, and from then on reaches the pipeline still
+//!   serving traffic too, which shares the circuit.
+//! - Different settings: the target is reset. Its layer is built on a new closed circuit, which
+//!   only the new pipeline uses; the previous pipeline keeps judging its fetches with the old
+//!   circuit until it drains. An apollo-qos circuit's settings are fixed for its life, so there
+//!   is no applying new ones in place.
+//!
+//! The settings compared are the ones a target takes effect with: its own block if it has one,
+//! and `all` otherwise, with every default filled in. A change to `all` resets every target that
+//! takes its settings from `all`, moving a block's value to `all` or back without changing what
+//! it resolves to keeps the circuit, and leaving out an optional setting differs from setting it
+//! to the value it falls back to.
+//!
+//! A target the new pipeline does not protect, because it was removed or renamed, or because
+//! circuit breaking was turned off, is left out of the new store and loses its state: if it
+//! comes back, it starts closed. A reload that fails changes no circuit: the plugin changes
+//! circuits only when it is activated, and nothing after that can fail the build.
 //!
 //! ## Where the options are checked
 //!
@@ -67,6 +97,7 @@ use std::sync::Arc;
 use apollo_configuration::configuration;
 use apollo_federation::connectors::runtime::errors::Error;
 use apollo_federation::connectors::runtime::http_json_transport::TransportRequest;
+use apollo_qos::circuit_breaker::CircuitBreaker as Circuit;
 use apollo_qos::circuit_breaker::CircuitBreakerConfig;
 use apollo_qos::circuit_breaker::CircuitBreakerLayer;
 use apollo_qos::circuit_breaker::Outcome;
@@ -76,6 +107,7 @@ use tower::BoxError;
 
 use self::service::CircuitLayer;
 use self::service::Target;
+use crate::configuration::Configuration;
 use crate::graphql;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginPrivate;
@@ -96,14 +128,42 @@ mod service;
 // apollo-qos's `CircuitBreakerConfig`, so the name has to say which plugin it belongs to.
 #[schemars(rename = "CircuitBreakerPluginConfig")]
 pub(crate) struct Config {
+    /// Set to `false` to turn circuit breaking off for every subgraph and connector source, as if
+    /// this section were left out. Defaults to `true`.
+    #[config(default = true)]
+    enabled: bool,
     /// Applied to every subgraph that has no entry of its own under `subgraphs`.
-    all: CircuitBreakerConfig,
+    all: TargetConfig,
     /// Applied to specific subgraphs, in place of `all` rather than on top of it: a subgraph
     /// listed here takes its options from its own block alone, and the default for every option
     /// that block leaves out.
-    subgraphs: HashMap<String, CircuitBreakerConfig>,
+    subgraphs: HashMap<String, TargetConfig>,
     /// Applied to Apollo Connectors requests.
     connector: ConnectorConfig,
+}
+
+impl Config {
+    /// Whether `configuration` has a `circuit_breaker` section that turns circuit breaking off.
+    pub(crate) fn is_turned_off(configuration: &Configuration) -> bool {
+        configuration
+            .plugin_config("apollo.circuit_breaker")
+            .and_then(|config| config.downcast_ref::<Self>())
+            .is_some_and(|config| !config.enabled)
+    }
+}
+
+/// Circuit breaking for one target, or for every target without an entry of its own.
+#[configuration]
+// The generated JSON schema puts every definition in one namespace, so the name has to say which
+// plugin it belongs to.
+#[schemars(rename = "CircuitBreakerTargetConfig")]
+struct TargetConfig {
+    /// Set to `false` to leave the target without a circuit. A block's own `enabled` is never
+    /// taken from `all`. Defaults to `true`.
+    #[config(default = true)]
+    enabled: bool,
+    #[serde(flatten)]
+    circuit: CircuitBreakerConfig,
 }
 
 /// Configuration for circuit breaking on Apollo Connectors requests.
@@ -113,7 +173,7 @@ pub(crate) struct Config {
 #[schemars(rename = "CircuitBreakerConnectorConfig")]
 struct ConnectorConfig {
     /// Applied to every connector source that has no entry of its own under `sources`.
-    all: CircuitBreakerConfig,
+    all: TargetConfig,
     /// Applied to specific connector sources, keyed by `<subgraph name>.<source name>`, in place
     /// of `all` rather than on top of it: a source listed here takes its options from its own
     /// block alone, and the default for every option that block leaves out.
@@ -122,63 +182,174 @@ struct ConnectorConfig {
     /// the router synthesizes from the directive's position instead — `products.products_Query_products_0`
     /// for a `@connect` on `Query.products` in the `products` subgraph. Those names are not
     /// meant to be written here: configure sourceless connectors through `all`.
-    sources: HashMap<String, CircuitBreakerConfig>,
+    sources: HashMap<String, TargetConfig>,
 }
 
 /// Decides whether a response the inner service returned counts as a failure or a success for the
 /// circuit, or records no outcome.
 ///
 /// A function pointer rather than a closure so that the resulting
-/// [`CircuitBreakerLayer`] has a nameable type, which the per-target layer cache needs.
+/// [`CircuitBreakerLayer`] has a nameable type, which [`CircuitLayer`] needs to hold it.
 type Classifier<Res> = fn(&Res) -> Outcome;
+
+/// A target's circuit, and the settings it was built with.
+#[derive(Clone)]
+struct BuiltCircuit {
+    circuit: Circuit,
+    settings: CircuitBreakerConfig,
+}
+
+impl BuiltCircuit {
+    fn new(settings: &CircuitBreakerConfig) -> Self {
+        Self {
+            circuit: Circuit::new(settings.clone()),
+            settings: settings.clone(),
+        }
+    }
+
+    /// Whether this circuit can stand for one built with `settings`: only its `mode` may differ,
+    /// because that is the one setting a circuit can change.
+    fn fits(&self, settings: &CircuitBreakerConfig) -> bool {
+        let mut built = self.settings.clone();
+        built.mode = settings.mode;
+        built == *settings
+    }
+}
+
+/// The circuit of every target of one kind that a pipeline protects, by target key.
+type CircuitMap = Arc<Mutex<HashMap<String, BuiltCircuit>>>;
 
 /// The circuits for one kind of target: all subgraphs, or all connector sources.
 ///
-/// Holds the configuration for each target, and caches the layer built for each one. The cache is
-/// what makes a circuit a circuit: however many times the router asks for a service for a given
-/// target, every one of them has to record its outcomes against the same state.
-///
-/// The state lives as long as the plugin instance, so it starts empty again whenever the router
-/// rebuilds its plugins — on a configuration change or a schema reload — as the per-subgraph
-/// state in the traffic shaping plugin does: every circuit comes back closed. Carrying a circuit
-/// across a reload would take apollo-qos support, because each circuit owns metric instruments
-/// bound to the meter provider of the pipeline that created it.
+/// Holds the configuration for each target, and the circuit of each one. Keeping the circuit is
+/// what makes it a circuit: however many times the router asks for a service for a given target,
+/// every one of them has to record its outcomes against the same state.
 struct Circuits<Res> {
     /// Config for targets with no entry of their own.
-    all: CircuitBreakerConfig,
+    all: TargetConfig,
     /// Config per explicitly-configured target, which stands in for `all` rather than layering
     /// over it.
-    named: HashMap<String, CircuitBreakerConfig>,
+    named: HashMap<String, TargetConfig>,
     classifier: Classifier<Res>,
-    layers: Mutex<HashMap<String, CircuitBreakerLayer<Classifier<Res>>>>,
+    /// The running pipeline's circuits this pipeline keeps, from activation until it builds
+    /// each target's layer.
+    kept: Mutex<HashMap<String, BuiltCircuit>>,
+    /// The circuit of every target this pipeline asked for. Until activation, the running
+    /// pipeline's circuits.
+    circuits: CircuitMap,
 }
 
 impl<Res> Circuits<Res> {
     fn new(
-        all: CircuitBreakerConfig,
-        named: HashMap<String, CircuitBreakerConfig>,
+        all: TargetConfig,
+        named: HashMap<String, TargetConfig>,
         classifier: Classifier<Res>,
+        circuits: CircuitMap,
     ) -> Self {
         Self {
             all,
             named,
             classifier,
-            layers: Mutex::new(HashMap::new()),
+            kept: Mutex::new(HashMap::new()),
+            circuits,
         }
     }
 
-    /// The layer protecting `target`.
-    ///
-    /// A target with an entry of its own is governed by that entry alone, and every other target
-    /// by `all`.
-    fn layer(&self, target: &str) -> CircuitBreakerLayer<Classifier<Res>> {
-        let config = self.named.get(target).unwrap_or(&self.all);
+    fn config(&self, target: &str) -> &TargetConfig {
+        self.named.get(target).unwrap_or(&self.all)
+    }
 
-        self.layers
+    /// Keeps each of the running pipeline's circuits whose settings are unchanged apart from
+    /// `mode`, and applies the new `mode` to it, which reaches the running pipeline too. A target
+    /// that is turned off loses its circuit. Every other target is reset: it loses its circuit,
+    /// which is logged, and gets a new closed one when its layer is built.
+    fn take_over(&self) {
+        let running = std::mem::take(&mut *self.circuits.lock());
+        let mut kept = self.kept.lock();
+        for (target, built) in running {
+            let config = self.config(&target);
+            if !config.enabled {
+                continue;
+            }
+            let settings = &config.circuit;
+            if !built.fits(settings) {
+                tracing::info!(
+                    apollo.qos.circuit_breaker.name = %target,
+                    apollo.qos.circuit_breaker.state = %built.circuit.state().as_str(),
+                    "circuit breaker reset because its settings changed"
+                );
+                continue;
+            }
+            if built.settings.mode != settings.mode {
+                built.circuit.set_mode(settings.mode);
+            }
+            kept.insert(
+                target,
+                BuiltCircuit {
+                    circuit: built.circuit,
+                    settings: settings.clone(),
+                },
+            );
+        }
+    }
+
+    /// The layer protecting `target`, built on the circuit it kept across the reload, or on a new
+    /// closed one. `None` when its circuit breaking is turned off.
+    fn layer(&self, target: &str) -> Option<CircuitBreakerLayer<Classifier<Res>>> {
+        let config = self.config(target);
+        if !config.enabled {
+            return None;
+        }
+        let circuit = self
+            .circuits
             .lock()
             .entry(target.to_string())
-            .or_insert_with(|| CircuitBreakerLayer::new(target, config.clone(), self.classifier))
-            .clone()
+            .or_insert_with(|| {
+                self.kept
+                    .lock()
+                    .remove(target)
+                    .unwrap_or_else(|| BuiltCircuit::new(&config.circuit))
+            })
+            .circuit
+            .clone();
+        Some(CircuitBreakerLayer::new(target, circuit, self.classifier))
+    }
+}
+
+/// The circuit of every target one pipeline protects, with the settings each was built with.
+///
+/// Empty for a pipeline without circuit breaking, so turning it off and on again starts every
+/// circuit closed.
+#[derive(Default)]
+pub(crate) struct CircuitStore {
+    subgraphs: CircuitMap,
+    /// Kept apart from `subgraphs`: a connector source key and a subgraph name may be the same
+    /// string.
+    connector_sources: CircuitMap,
+}
+
+/// Copies which circuit each target has, but not the circuits themselves: the copy holds the same
+/// circuit handles, so the pipeline being built shares each circuit with the one serving.
+///
+/// This is the one plugin state that is not an independent copy. An apollo-qos circuit cannot be
+/// copied, and sharing it is how a target keeps its circuit across a reload. The circuit breaker
+/// changes no circuit until it is activated, so a reload that fails changes none.
+impl Clone for CircuitStore {
+    fn clone(&self) -> Self {
+        Self {
+            subgraphs: Arc::new(Mutex::new(self.subgraphs.lock().clone())),
+            connector_sources: Arc::new(Mutex::new(self.connector_sources.lock().clone())),
+        }
+    }
+}
+
+#[cfg(test)]
+impl CircuitStore {
+    pub(crate) fn subgraph(&self, name: &str) -> Option<Circuit> {
+        self.subgraphs
+            .lock()
+            .get(name)
+            .map(|built| built.circuit.clone())
     }
 }
 
@@ -190,38 +361,60 @@ pub(crate) struct CircuitBreaker {
 #[async_trait::async_trait]
 impl PluginPrivate for CircuitBreaker {
     type Config = Config;
-    type State = ();
+    type State = CircuitStore;
 
     async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+        let store = init.state::<CircuitStore>();
         let config = init.config;
 
         Ok(Self {
-            subgraphs: Circuits::new(config.all, config.subgraphs, classify_subgraph_response),
+            subgraphs: Circuits::new(
+                config.all,
+                config.subgraphs,
+                classify_subgraph_response,
+                store.subgraphs.clone(),
+            ),
             connectors: Circuits::new(
                 config.connector.all,
                 config.connector.sources,
                 classify_connector_response,
+                store.connector_sources.clone(),
             ),
         })
+    }
+
+    /// Takes over the running pipeline's circuits. Circuits change here rather than in `new`,
+    /// so a reload that fails changes none.
+    fn activate(&self) {
+        self.subgraphs.take_over();
+        self.connectors.take_over();
     }
 }
 
 impl CircuitBreaker {
-    /// Returns a layer that puts a subgraph's service behind the circuit named after it.
-    pub(crate) fn subgraph_circuit_layer(&self, name: &str) -> CircuitLayer<SubgraphTarget> {
+    /// Returns a layer that puts a subgraph's service behind the circuit named after it, or
+    /// `None` when the subgraph's circuit breaking is turned off.
+    pub(crate) fn subgraph_circuit_layer(
+        &self,
+        name: &str,
+    ) -> Option<CircuitLayer<SubgraphTarget>> {
         let target = SubgraphTarget {
             name: Arc::from(name),
         };
-        CircuitLayer::new(self.subgraphs.layer(name), target)
+        Some(CircuitLayer::new(self.subgraphs.layer(name)?, target))
     }
 
     /// Returns a layer that puts a connector source's service behind the circuit named by its
-    /// `<subgraph name>.<source name>` key.
+    /// `<subgraph name>.<source name>` key, or `None` when the source's circuit breaking is
+    /// turned off.
     pub(crate) fn connector_source_circuit_layer(
         &self,
         source: &str,
-    ) -> CircuitLayer<SourceTarget> {
-        CircuitLayer::new(self.connectors.layer(source), SourceTarget)
+    ) -> Option<CircuitLayer<SourceTarget>> {
+        Some(CircuitLayer::new(
+            self.connectors.layer(source)?,
+            SourceTarget,
+        ))
     }
 }
 
@@ -248,7 +441,7 @@ impl Target for SubgraphTarget {
     fn reject(&self, request: subgraph::Request) -> subgraph::Response {
         SubgraphResponse::error_builder()
             .status_code(StatusCode::SERVICE_UNAVAILABLE)
-            .error(circuit_breaker_open_error())
+            .error(turned_away_error())
             .context(request.context)
             .subgraph_name(self.name.to_string())
             .id(request.id)
@@ -282,7 +475,7 @@ impl Target for SourceTarget {
             request.context,
             request.connector.id.subgraph_name.clone(),
             Error::CircuitBreakerOpen,
-            CIRCUIT_BREAKER_OPEN_MESSAGE,
+            TURNED_AWAY_MESSAGE,
             request.key,
         )
     }
@@ -354,14 +547,14 @@ fn status_is_failure(status: StatusCode) -> bool {
     status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
 }
 
-const CIRCUIT_BREAKER_OPEN_MESSAGE: &str =
-    "Your request was rejected because the circuit breaker for this service is open";
+const TURNED_AWAY_MESSAGE: &str =
+    "Your request was rejected because the circuit breaker for this service is limiting requests";
 
-/// The error returned while a circuit is open. Its code comes from the connector error, so that
+/// The error for a fetch the circuit turned away. Its code comes from the connector error, so that
 /// rejected subgraph and connector requests cannot drift apart.
-fn circuit_breaker_open_error() -> graphql::Error {
+fn turned_away_error() -> graphql::Error {
     graphql::Error::builder()
-        .message(CIRCUIT_BREAKER_OPEN_MESSAGE)
+        .message(TURNED_AWAY_MESSAGE)
         .extension_code(Error::CircuitBreakerOpen.code())
         .build()
 }
