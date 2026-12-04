@@ -1,16 +1,25 @@
 //! The handler and middleware on the main listener's GraphQL route.
 
 use std::fmt::Display;
+use std::task::Poll;
 
 use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::response::*;
+use futures::future::Either;
+use futures::future::Ready;
+use futures::future::ready;
 use http::HeaderValue;
+use http::Method;
 use http::Request;
 use http::header::ACCEPT_ENCODING;
+use http::header::ALLOW;
 use http::header::CONTENT_ENCODING;
+use http::header::CONTENT_LENGTH;
 use http_body::Body;
 use serde_json::json;
+use tower::Layer;
+use tower::Service;
 use tower::ServiceExt;
 use tracing::Instrument;
 use tracing::instrument::WithSubscriber;
@@ -22,6 +31,54 @@ use crate::graphql;
 use crate::plugins::telemetry::config_new::router::instruments::ResponseBodySizeRecording;
 use crate::plugins::telemetry::config_new::router::instruments::ResponseBodySizeRecordingStream;
 use crate::services::router;
+
+/// Lets `GET`, `HEAD` and `POST` requests through to the GraphQL route and answers any other
+/// method with `405 Method Not Allowed` and `Allow: GET,HEAD,POST`, without calling the inner
+/// service.
+#[derive(Clone, Copy, Default)]
+pub(super) struct MethodCheckLayer;
+
+impl<S> Layer<S> for MethodCheckLayer {
+    type Service = MethodCheck<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        MethodCheck { inner }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct MethodCheck<S> {
+    inner: S,
+}
+
+impl<S, B> Service<Request<B>> for MethodCheck<S>
+where
+    S: Service<Request<B>, Response = Response>,
+{
+    type Response = Response;
+    type Error = S::Error;
+    type Future = Either<Ready<Result<Response, S::Error>>, S::Future>;
+
+    fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Request<B>) -> Self::Future {
+        match *request.method() {
+            Method::GET | Method::HEAD | Method::POST => Either::Right(self.inner.call(request)),
+            _ => Either::Left(ready(Ok(method_not_allowed()))),
+        }
+    }
+}
+
+fn method_not_allowed() -> Response {
+    http::Response::builder()
+        .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header(ALLOW, "GET,HEAD,POST")
+        .header(CONTENT_LENGTH, 0)
+        .body(axum::body::Body::empty())
+        .expect("the status and headers are valid")
+}
 
 #[derive(Clone)]
 pub(super) struct HandlerOptions {
@@ -175,10 +232,53 @@ pub(crate) struct CanceledRequest;
 mod tests {
     use http::header::ACCEPT;
     use http::header::CONTENT_TYPE;
-    use tower::Service;
+    use tower::ServiceBuilder;
 
     use super::*;
     use crate::assert_snapshot_subscriber;
+
+    #[tokio::test]
+    async fn method_check_passes_get_head_and_post_to_the_inner_service() {
+        for method in [Method::GET, Method::HEAD, Method::POST] {
+            let (inner, mut handle) =
+                tower_test::mock::pair::<Request<axum::body::Body>, Response>();
+            let driver = tokio::spawn(async move {
+                let (request, respond) = handle.next_request().await.unwrap();
+                respond.send_response(Response::new(axum::body::Body::empty()));
+                request.method().clone()
+            });
+            let request = Request::builder()
+                .method(method.clone())
+                .body(axum::body::Body::empty())
+                .unwrap();
+
+            let service = ServiceBuilder::new().layer(MethodCheckLayer).service(inner);
+            let response = service.oneshot(request).await.unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(driver.await.unwrap(), method);
+        }
+    }
+
+    #[tokio::test]
+    async fn method_check_answers_other_methods_with_405() {
+        for method in [Method::PUT, Method::DELETE, Method::PATCH, Method::OPTIONS] {
+            let (inner, handle) = tower_test::mock::pair::<Request<axum::body::Body>, Response>();
+            let request = Request::builder()
+                .method(method)
+                .body(axum::body::Body::empty())
+                .unwrap();
+
+            let service = ServiceBuilder::new().layer(MethodCheckLayer).service(inner);
+            let response = service.oneshot(request).await.unwrap();
+
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(response.headers()[ALLOW], "GET,HEAD,POST");
+            assert_eq!(response.headers()[CONTENT_LENGTH], "0");
+            assert!(response.body().is_end_stream());
+            crate::plugin::test::assert_no_mock_calls(handle).await;
+        }
+    }
 
     // Drive the http router call into its cancellation-handling path (where `CancelHandler`
     // is constructed) and then deterministically cancel it before completion. With
