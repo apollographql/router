@@ -89,6 +89,49 @@ fn defer_test_normalizes_if_false() {
 }
 
 #[test]
+fn defer_test_drops_empty_fragment() {
+    let planner = planner!(
+        config = config_with_defer(),
+        Subgraph1: r#"
+        type Query {
+            t: T
+        }
+
+        type T @key(fields: "id") {
+            id: ID!
+        }
+        "#,
+        Subgraph2: r#"
+        type T @key(fields: "id") {
+            id: ID!
+            v1: Int
+            v2: Int
+        }
+        "#,
+    );
+    assert_plan!(planner,
+        r#"
+            {
+              t {
+                ... @defer {}
+              }
+            }
+        "#,
+        @r###"
+    QueryPlan {
+      Fetch(service: "Subgraph1") {
+        {
+          t {
+            __typename @include(if: false)
+          }
+        }
+      },
+    }
+    "###
+    );
+}
+
+#[test]
 fn defer_test_normalizes_if_true() {
     let planner = planner!(
         config = config_with_defer(),
