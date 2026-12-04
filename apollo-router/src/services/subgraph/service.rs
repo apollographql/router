@@ -130,8 +130,9 @@ async fn call_http(
         .unwrap_or_default()
         .to_owned();
     // A request joining a client batch goes out as one of that batch's requests, so it keeps the
-    // shared operation.
+    // shared operation, as does one whose operation a plugin changed.
     let request_batch = fetch_batch
+        .filter(|batch| RequestBatch::still_sends(batch, &body))
         .filter(|_| request_batches && BatchQuery::joined_by(&context, service_name).is_none())
         .map(|batch| RequestBatch::new(batch, &body));
     let body = match &request_batch {

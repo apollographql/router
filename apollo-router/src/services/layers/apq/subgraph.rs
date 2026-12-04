@@ -25,7 +25,7 @@ const CODE_STRING: &str = "code";
 pub(crate) const PERSISTED_QUERY_KEY: &str = "persistedQuery";
 const HASH_VERSION_KEY: &str = "version";
 const HASH_VERSION_VALUE: i32 = 1;
-const HASH_KEY: &str = "sha256Hash";
+pub(crate) const HASH_KEY: &str = "sha256Hash";
 
 enum ApqError {
     PersistedQueryNotSupported,

@@ -16,6 +16,8 @@ use crate::graphql;
 use crate::json_ext::Object;
 use crate::json_ext::Value;
 use crate::query_planner::batch_operation::BatchMember;
+use crate::services::layers::apq::calculate_hash_for_query;
+use crate::services::layers::apq::subgraph::HASH_KEY;
 use crate::services::layers::apq::subgraph::PERSISTED_QUERY_KEY;
 use crate::services::layers::content_negotiation::get_graphql_content_type;
 
@@ -25,6 +27,20 @@ pub(super) struct RequestBatch {
 }
 
 impl RequestBatch {
+    /// Whether `body` still sends `batch`'s shared operation, in full or by its persisted query
+    /// hash. A plugin that changed the operation keeps the one request it changed.
+    pub(super) fn still_sends(batch: &FetchBatch, body: &graphql::Request) -> bool {
+        match body.query.as_deref() {
+            Some(query) => query == batch.query,
+            None => body
+                .extensions
+                .get(PERSISTED_QUERY_KEY)
+                .and_then(|persisted| persisted.get(HASH_KEY))
+                .and_then(Value::as_str)
+                .is_some_and(|hash| hash == calculate_hash_for_query(&batch.query)),
+        }
+    }
+
     /// The requests `batch` goes out as: each fetch's own operation, with its variables under
     /// their own names. Each request carries its full operation, so automatic persisted queries
     /// do not apply to a batch of requests: a hash on the body is of the shared operation, which
@@ -293,5 +309,51 @@ mod tests {
 
         assert_eq!(queries.len(), 2, "one call for each query: {queries:?}");
         assert_eq!(errors(&response), Vec::<String>::new());
+    }
+
+    /// A subgraph plugin that edits the shared operation keeps its edit, so the batch goes out
+    /// as the one request the plugin changed.
+    #[tokio::test]
+    async fn a_plugin_edit_of_the_shared_operation_goes_out() {
+        use tower::ServiceExt;
+
+        use crate::services::subgraph;
+
+        let configuration = json!({
+            "batching": {
+                "enabled": true,
+                "mode": "batch_http_link",
+                "subgraph": { "subgraphs": { "inventory": { "enabled": true } } },
+            },
+            "supergraph": { "query_planning": { "incremental_planner": { "enabled": true } } },
+        });
+        let (harness, subgraphs) =
+            batch_harness(None, configuration, per_request(answer_inventory)).await;
+        let service = harness
+            .subgraph_hook(|name, service| {
+                if name != "inventory" {
+                    return service;
+                }
+                service
+                    .map_request(|mut request: subgraph::Request| {
+                        let body = request.subgraph_request.body_mut();
+                        let query = body.query.as_mut().expect("a query");
+                        *query = query.replace(": stockCount", ": stockCount @skip(if: true)");
+                        request
+                    })
+                    .boxed_clone()
+            })
+            .build_supergraph()
+            .await
+            .expect("a router");
+        let query = "{ nested { stockCount } books { item { pages } } }";
+        first_response(send(&service, query, json!({})).await).await;
+
+        let requests = inventory_requests(&subgraphs).await;
+        let [request] = requests.as_slice() else {
+            panic!("one request to inventory: {requests:?}");
+        };
+        let query = request["query"].as_str().expect("one request, not a batch");
+        assert!(query.contains("stockCount @skip(if: true)"), "{query}");
     }
 }
