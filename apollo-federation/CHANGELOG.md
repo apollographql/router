@@ -113,8 +113,12 @@ subgraphs define is kept in the supergraph, so composition accepted a
 `@requires` that the planner then failed on. If the input field or enum value
 was not `@inaccessible`, composition failed with an internal error.
 
+The same internal error was hit when a resolving subgraph requires an input
+field the literal omits, or does not accept a `null` the literal passes.
+
 Composition now reports `REQUIRES_INVALID_FIELDS` and names the subgraphs that
-do not define the input field or enum value.
+cannot accept the value. Subgraphs where the field is `@external` are not
+checked, since the planner never sends the value there.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10986>
 
