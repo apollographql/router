@@ -373,7 +373,8 @@ impl PluginPrivate for TrafficShaping {
         //  behavior.
         // The outer buffer before the first load_shed() is required for correct cooperative-
         // scheduling behaviour: without it, Tokio's budget can cause poll_ready to return
-        // Pending spuriously and the load_shed would emit false Overloaded errors.
+        // Pending spuriously and the load_shed would emit false Overloaded errors. It is the
+        // router's last buffer, and goes when ROUTER-2413 moves this rate limit to apollo-qos.
         ServiceBuilder::new()
             .buffered()
             .map_future_with_request_data(
