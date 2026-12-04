@@ -433,9 +433,8 @@ pub(crate) fn split_response(
 }
 
 /// For a response to `fetches` sent together whose data an execution error nulled, whether each
-/// fetch owns one of its errors. None when every fetch or none of them does, since sending them
-/// apart would change nothing. A response without data failed before execution, so it is not
-/// retried.
+/// fetch owns one of its errors. None when no fetch does, since the router cannot tell which
+/// one failed. A response without data failed before execution, so it is not retried.
 pub(crate) fn blamed_fetches(
     fetches: &[FetchWithVariables],
     response: &graphql::Response,
@@ -459,7 +458,7 @@ pub(crate) fn blamed_fetches(
             blamed[owner] = true;
         }
     }
-    (blamed.contains(&true) && blamed.contains(&false)).then_some(blamed)
+    blamed.contains(&true).then_some(blamed)
 }
 
 /// Each member's own response, from the response to `members` sent together.

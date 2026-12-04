@@ -349,31 +349,44 @@ impl FetchService {
                 ));
             };
             // A failed member nulls the data of the whole response, so the others go out again
-            // for the data they would have had on their own.
-            let (failed, unaffected): (Vec<_>, Vec<_>) = fetches
+            // for the data they would have had on their own. An error on a nullable field does
+            // not null the response, so when several members have errors each goes out alone to
+            // learn whether it was the one that did. One member with errors is the one that did.
+            let (mut failed, unaffected): (Vec<_>, Vec<_>) = fetches
                 .into_iter()
                 .zip(blamed)
                 .partition(|(_, blamed)| *blamed);
-            let unaffected = unaffected.into_iter().map(|(fetch, _)| fetch).collect();
-            let failed: Vec<_> = failed.into_iter().map(|(fetch, _)| fetch).collect();
+            let mut resent: Vec<Vec<FetchWithVariables>> = Vec::new();
+            if !unaffected.is_empty() {
+                resent.push(unaffected.into_iter().map(|(fetch, _)| fetch).collect());
+            }
+            let (mut value, mut errors) = if let [_] = failed.as_slice() {
+                let failed: Vec<_> = failed.drain(..).map(|(fetch, _)| fetch).collect();
+                merge_responses(&schema, &failed, response, hoist_orphan_errors)
+            } else {
+                resent.extend(failed.into_iter().map(|(fetch, _)| vec![fetch]));
+                (Value::default(), Vec::new())
+            };
             let (supergraph_request, context) = retry_request;
-            let retried = Self::fetch_with_subgraph_service(
-                schema.clone(),
-                subgraph_services,
-                subgraph_schemas,
-                FetchRequest {
-                    fetches: unaffected,
-                    supergraph_request,
-                    context,
-                    is_deferred,
-                },
-                hoist_orphan_errors,
-            );
-            let (mut value, mut errors) =
-                merge_responses(&schema, &failed, response, hoist_orphan_errors);
-            let (retried_value, retried_errors) = retried.await?;
-            value.type_aware_deep_merge(retried_value, &schema);
-            errors.extend(retried_errors);
+            let retries = resent.into_iter().map(|fetches| {
+                Self::fetch_with_subgraph_service(
+                    schema.clone(),
+                    subgraph_services.clone(),
+                    subgraph_schemas.clone(),
+                    FetchRequest {
+                        fetches,
+                        supergraph_request: supergraph_request.clone(),
+                        context: context.clone(),
+                        is_deferred,
+                    },
+                    hoist_orphan_errors,
+                )
+            });
+            for retried in futures::future::join_all(retries).await {
+                let (retried_value, retried_errors) = retried?;
+                value.type_aware_deep_merge(retried_value, &schema);
+                errors.extend(retried_errors);
+            }
             Ok((value, errors))
         })
     }

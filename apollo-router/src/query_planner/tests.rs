@@ -3443,3 +3443,35 @@ async fn a_failed_member_keeps_its_batch_mates_data() {
         .collect();
     assert!(messages.contains(&"inventory is down"), "{messages:?}");
 }
+
+/// An error on a nullable field does not null the response, so when several members have errors
+/// each goes out again alone to learn whether it was the one that did.
+#[tokio::test]
+async fn a_member_with_a_field_error_keeps_its_data_when_another_nulls_the_response() {
+    let inventory = |request: &serde_json::Value| {
+        let query = request["query"].as_str().expect("a query");
+        if query.contains("_r0_stockCount") && query.contains("_entities2") {
+            serde_json::json!({
+                "data": null,
+                "errors": [
+                    { "message": "no stock", "path": ["_r0_stockCount"] },
+                    { "message": "one page missing", "path": ["_entities1", 1, "pages"] },
+                ],
+            })
+        } else {
+            answer_inventory(request)
+        }
+    };
+    let (response, requests) = run_batch_plan(
+        stock_books_and_films_plan(),
+        STOCK_BOOKS_AND_FILMS,
+        per_request(inventory),
+    )
+    .await;
+
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    let data = response.data.expect("data");
+    assert_eq!(data["nested"]["stockCount"], json!(7));
+    assert_eq!(data["books"][0]["item"]["pages"], json!(10));
+    assert_eq!(data["films"][0]["item"]["minutes"], json!(90));
+}
