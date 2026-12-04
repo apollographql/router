@@ -24,6 +24,9 @@ use std::hash::Hash;
 use std::hash::Hasher;
 
 use apollo_compiler::Name;
+use apollo_compiler::Node;
+use apollo_compiler::Schema;
+use apollo_compiler::schema::FieldDefinition;
 
 pub(crate) mod blueprint;
 pub mod expand;
@@ -118,6 +121,11 @@ impl ConnectId {
 
     pub fn coordinate(&self) -> String {
         format!("{}:{}", self.subgraph_name, self.directive.coordinate())
+    }
+
+    /// The definition of the field the connector is on, or `None` for a connector on a type.
+    pub fn field_definition<'s>(&self, schema: &'s Schema) -> Option<&'s Node<FieldDefinition>> {
+        self.directive.field_definition(schema)
     }
 
     /// Intended for tests in apollo-router

@@ -4,6 +4,7 @@ use apollo_compiler::Schema;
 use apollo_compiler::executable::Field;
 use apollo_compiler::executable::Operation;
 use apollo_compiler::executable::Selection;
+use apollo_compiler::schema::FieldDefinition;
 use apollo_compiler::schema::Type;
 use apollo_compiler::schema::Value;
 use serde_json::Number;
@@ -111,6 +112,25 @@ pub(super) fn argument_value_to_json(
             ))
         }
     }
+}
+
+/// An explicit entity resolver takes its arguments from a representation, which holds key values
+/// as the fetch that produced them returned them. A connector can return a number for an `ID`
+/// field, so they are coerced to the argument types like variables are.
+pub(super) fn representation_arguments_map(
+    representation: &Map<ByteString, JSONValue>,
+    field: Option<&FieldDefinition>,
+    schema: &Schema,
+) -> Map<ByteString, JSONValue> {
+    representation
+        .iter()
+        .map(|(name, value)| {
+            let ty = field
+                .and_then(|field| field.argument_by_name(name.as_str()))
+                .map(|def| &*def.ty);
+            (name.clone(), coerce_json_value(value, ty, schema))
+        })
+        .collect()
 }
 
 /// The router validates variables against their declared types without coercing them, so an

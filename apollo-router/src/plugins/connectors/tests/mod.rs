@@ -1254,6 +1254,48 @@ async fn test_id_argument_reaches_connector_as_string() {
 }
 
 #[tokio::test]
+async fn test_entity_resolver_args_coerce_id_to_string() {
+    // `/users` returns numeric ids, which become the `id` in each `User` representation.
+    let schema = STEEL_THREAD_SCHEMA.replace(
+        r#"http: {GET: "/users/{$args.id}", headers: [{name: "x-from-args", value: "before {$args.id} after"}]}"#,
+        r#"http: {POST: "/users/{$args.id}", body: "id: $args.id"}"#,
+    );
+    let mock_server = MockServer::start().await;
+    mock_api::users().mount(&mock_server).await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "username": "Bret" })),
+        )
+        .mount(&mock_server)
+        .await;
+
+    execute(
+        &schema,
+        &mock_server.uri(),
+        "{ users { username } }",
+        Default::default(),
+        None,
+        |_| {},
+    )
+    .await;
+
+    req_asserts::matches(
+        &mock_server.received_requests().await.unwrap(),
+        vec![
+            Matcher::new().method("GET").path("/users"),
+            Matcher::new()
+                .method("POST")
+                .path("/users/1")
+                .body(serde_json::json!({ "id": "1" })),
+            Matcher::new()
+                .method("POST")
+                .path("/users/2")
+                .body(serde_json::json!({ "id": "2" })),
+        ],
+    );
+}
+
+#[tokio::test]
 async fn test_mutation_empty_body() {
     let mock_server = MockServer::start().await;
     Mock::given(method("POST"))

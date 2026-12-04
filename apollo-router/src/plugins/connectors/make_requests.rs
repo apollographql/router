@@ -255,12 +255,13 @@ fn entities_from_request(
         .map(|(i, rep)| {
             let request_inputs = match connector.entity_resolver {
                 Some(EntityResolver::Explicit) => RequestInputs {
-                    args: rep
-                        .as_object()
-                        .ok_or_else(|| {
+                    args: graphql_utils::representation_arguments_map(
+                        rep.as_object().ok_or_else(|| {
                             InvalidRepresentations("representation is not an object".into())
-                        })?
-                        .clone(),
+                        })?,
+                        connector.id.field_definition(schema).map(|field| &**field),
+                        schema,
+                    ),
                     ..Default::default()
                 },
                 Some(EntityResolver::TypeSingle) => RequestInputs {
