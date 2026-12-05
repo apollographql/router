@@ -22,6 +22,17 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## 🐛 Fixes
 
+### Skip partial-definition hints for `@inaccessible` output elements ([PR #10888](https://github.com/apollographql/router/pull/10888))
+
+Composition no longer emits `INCONSISTENT_OBJECT_VALUE_TYPE_FIELD`,
+`INCONSISTENT_INTERFACE_VALUE_TYPE_FIELD`,
+`INCONSISTENT_ENUM_VALUE_FOR_OUTPUT_ENUM`, or `INCONSISTENT_UNION_MEMBER` when
+the element that only some subgraphs define is marked `@inaccessible`, either
+directly or through its parent type. This lets you stage a new field, enum
+value, or union member with `@inaccessible` without these hints.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10888>
+
 ### Coerce and validate the values of `@requiresScopes` and `@policy`
 
 Composition now applies GraphQL list input coercion to the `scopes` argument of `@requiresScopes` and the `policies` argument of `@policy`, and rejects scopes and policies that aren't strings.
