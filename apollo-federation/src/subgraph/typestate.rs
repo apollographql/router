@@ -273,11 +273,11 @@ impl Subgraph<Initial> {
     }
 
     /// Given a schema that is assumed to _not_ be a fed2 schema (it does not have a `@link` to the federation spec),
-    /// converts the schema to a fed2 schema by adding `@link` to federation v2.15, the last 2.x
+    /// converts the schema to a fed2 schema by adding `@link` to federation v2.16, the last 2.x
     /// version.
     ///
     /// - It is assumed to have no `@link` to the federation spec.
-    /// - Returns an equivalent subgraph with a `@link` added to federation v2.15.
+    /// - Returns an equivalent subgraph with a `@link` added to federation v2.16.
     /// - Based on the `include_all_imports` param, we either import ALL directive definitions OR just up to fed v2.4
     /// - This is mainly for testing and not optimized.
     ///
@@ -286,9 +286,9 @@ impl Subgraph<Initial> {
     pub fn into_fed2_test_subgraph(self, include_all_imports: bool) -> Result<Self, SubgraphError> {
         let federation_spec = FederationSpecDefinition::for_version(&Version {
             major: 2,
-            minor: 15,
+            minor: 16,
         })
-        .expect("federation v2.15 is a known version");
+        .expect("federation v2.16 is a known version");
         self.into_test_subgraph(federation_spec, include_all_imports)
     }
 
