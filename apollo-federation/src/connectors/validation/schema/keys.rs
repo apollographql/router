@@ -23,6 +23,7 @@ use crate::connectors::validation::Code;
 use crate::connectors::validation::Message;
 use crate::connectors::variable::VariableReference;
 use crate::link::federation_spec_definition::FEDERATION_FIELDS_ARGUMENT_NAME;
+use crate::utils::field_selections;
 
 /// Collects keys and entity connectors for comparison and validation.
 #[derive(Default)]
@@ -166,8 +167,8 @@ fn selection_is_subset(x: &Selection, y: &Selection) -> bool {
             x.name == y.name
                 && x.alias == y.alias
                 && vec_includes_as_set(
-                    &x.selection_set.selections,
-                    &y.selection_set.selections,
+                    field_selections(x),
+                    field_selections(y),
                     selection_is_subset,
                 )
         }

@@ -7215,6 +7215,20 @@ impl DirectiveDefinitionPosition {
         self.make_mut(&mut schema.schema)?.make_mut().locations = locations;
         Ok(())
     }
+
+    /// Replaces the `@deprecated` application on this definition. Referencers don't track
+    /// applications on directive definitions, which is fine for a built-in directive that is
+    /// never renamed or removed.
+    pub(crate) fn set_deprecated(
+        &self,
+        schema: &mut FederationSchema,
+        deprecated: Option<Node<Directive>>,
+    ) -> Result<(), FederationError> {
+        let directives = &mut self.make_mut(&mut schema.schema)?.make_mut().directives;
+        directives.retain(|directive| directive.name != "deprecated");
+        directives.extend(deprecated);
+        Ok(())
+    }
 }
 
 impl Display for DirectiveDefinitionPosition {

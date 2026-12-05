@@ -193,9 +193,9 @@ dependencies = [
 
 [[package]]
 name = "apollo-compiler"
-version = "2.0.0-beta.1"
+version = "2.0.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "031ad1ba5d073dc231b63bfac51cea2f180f4280c41b766f4d6db0f57474841f"
+checksum = "29c770fa043a08a4db8b676929e6715c618d1d35bcba7caf36cee2274526cc08"
 dependencies = [
  "ahash",
  "apollo-parser",
@@ -416,9 +416,9 @@ dependencies = [
 
 [[package]]
 name = "apollo-parser"
-version = "0.9.0-beta.0"
+version = "0.9.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c72cf951e113a1a27378bdddb82ccf08bbe2f49436cf597eb851ae8cb012ea3"
+checksum = "f7dc28af62cc545b679f3e02c44edd48d4f256053f7df66e5c69c172daab2d88"
 dependencies = [
  "memchr",
  "rowan",
@@ -659,14 +659,15 @@ dependencies = [
 
 [[package]]
 name = "apollo-smith"
-version = "0.17.0-beta.1"
+version = "0.17.0-beta.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "431d7e72bc8589eccda45efffff858332e5cde5f19d104662f4cbdbaa1246532"
+checksum = "67d7828bfd9abe046016484d7f0c99a203b683774ddb35d49d096aff3b352601"
 dependencies = [
  "apollo-compiler",
  "apollo-parser",
  "arbitrary",
  "indexmap 2.14.2",
+ "itertools 0.13.0",
  "once_cell",
  "petgraph",
  "rand 0.10.4",

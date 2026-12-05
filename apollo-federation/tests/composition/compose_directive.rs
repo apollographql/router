@@ -46,6 +46,24 @@ mod simple_cases {
     }
 
     #[test]
+    fn keeps_deprecated_on_directive_definition() {
+        let subgraph_a = generate_subgraph(
+            "subgraphA",
+            r#"@link(url: "https://specs.custom.dev/foo/v1.0", import: ["@foo"])"#,
+            r#"@composeDirective(name: "@foo")"#,
+            r#"directive @foo @deprecated(reason: "old") on FIELD_DEFINITION"#,
+            "@foo",
+        );
+        let subgraph_b = generate_subgraph("subgraphB", "", "", "", "");
+
+        let result = compose(vec![subgraph_a, subgraph_b]).unwrap();
+        assert_has_directive_definition(
+            &result,
+            r#"directive @foo @deprecated(reason: "old") on FIELD_DEFINITION"#,
+        );
+    }
+
+    #[test]
     fn simple_success_case_no_import() {
         let subgraph_a = generate_subgraph(
             "subgraphA",
