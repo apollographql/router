@@ -49,11 +49,18 @@ fn renamed(observed: bool) -> Value {
     )
 }
 
-/// The plan with `parent` selected twice, `c` in one selection and `__typename` in the other. The
-/// router merges the two, so every parent has `__typename`.
-fn split() -> Value {
+/// The plan with `parent` selected twice, `c` in one selection and `__typename` in the other under
+/// `directives`. The router merges the two, so with no directive every parent has `__typename`.
+fn split(directives: &str) -> Value {
     renaming_fetch(
-        &format!("{{ parent {{ {CHILD_VALUES} }} parent {{ __typename }} }}"),
+        &format!(
+            "{} {{ parent {{ {CHILD_VALUES} }} parent {directives} {{ __typename }} }}",
+            if directives.is_empty() {
+                "query"
+            } else {
+                "query($v: Boolean!)"
+            }
+        ),
         c_to_child_under_a(),
         "child",
     )
@@ -118,21 +125,29 @@ fn a_rename_without_typename_leaves_nothing_under_the_old_key() {
 // `renameWithTypenameInAnotherSelectionLeavesTheOtherType`.
 #[test]
 fn a_rename_with_typename_in_another_selection_leaves_the_other_type() {
-    expect_incomplete(check(split(), B_UNDER_CHILD));
+    expect_incomplete(check(split(""), B_UNDER_CHILD));
 }
 
 // The model's `renameWithTypenameInAnotherSelectionMovesTheFilteredType`.
 #[test]
 fn a_rename_with_typename_in_another_selection_moves_the_filtered_type() {
-    check(split(), A_UNDER_CHILD).unwrap();
+    check(split(""), A_UNDER_CHILD).unwrap();
 }
 
-// `__typename` in another selection at `parent` is read as possibly reaching a parent, so a `B`'s
-// child is credited under neither key. A known conservative point: the router serves it under `c`.
-// The model's `renameWithTypenameInAnotherSelectionCreditsNeitherKey`.
+// The other selection at `parent` is a sibling under no directive, so its `__typename` surely
+// reaches every parent, and a `B`'s child is credited under `c`. The model's
+// `renameWithTypenameInAnotherSelectionServesEachTypeUnderItsKey`; rejected before.
 #[test]
-fn a_rename_with_typename_in_another_selection_credits_neither_key() {
-    expect_incomplete(check(split(), EACH_TYPE_UNDER_ITS_KEY));
+fn a_rename_with_typename_in_another_selection_serves_each_type_under_its_key() {
+    check(split(""), EACH_TYPE_UNDER_ITS_KEY).unwrap();
+}
+
+// Under `@include(if: $v)` the other selection's `__typename` may not reach a parent, and a `B`'s
+// child is then renamed, so it is credited under neither key. The model's
+// `renameWithConditionalTypenameInAnotherSelectionCreditsNeitherKey`.
+#[test]
+fn a_rename_with_conditional_typename_in_another_selection_credits_neither_key() {
+    expect_incomplete(check(split("@include(if: $v)"), EACH_TYPE_UNDER_ITS_KEY));
 }
 
 /// The plan renaming `w` back to `value` below the child, where the parent is an `A`.

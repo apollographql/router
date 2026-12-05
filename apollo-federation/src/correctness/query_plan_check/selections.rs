@@ -929,6 +929,7 @@ pub(super) fn apply_output_renamers(
             &[],
             root_type,
             &[],
+            &[],
             &selections,
             &renamer.path,
             &renamer.rename_key_to,
@@ -978,7 +979,7 @@ impl OutputRename {
 }
 
 /// How an output key renamer with `type_filter` divides a position of `position_type` under
-/// `guards`, selected by `level`, its objects getting what `merged` selects at most.
+/// `guards`, its objects getting what `level` selects surely and what `merged` selects at most.
 ///
 /// An object is renamed when its type is in the filter or nothing in `merged` gives it
 /// `__typename`, and kept when its type is not and `level` surely does ([`reaches_typename`]). A
@@ -1078,6 +1079,23 @@ fn reaches_typename(
     })
 }
 
+/// The subselections of every field at response name `name` in `selections` itself, under no
+/// fragment and with no directive: what surely merges into such a field's value
+/// (`siblingSubselections`).
+fn sibling_subselections(name: &Name, selections: &[Selection]) -> Vec<Selection> {
+    selections
+        .iter()
+        .flat_map(|selection| match selection {
+            Selection::Field(field)
+                if field.response_name() == name && field.directives.is_empty() =>
+            {
+                field.selection_set.selections.clone()
+            }
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
 /// The subselections of every field at response name `name`, through fragments: what may merge
 /// into such a field's value (Spec `CollectFields`).
 fn same_name_subselections(name: &Name, selections: &[Selection]) -> Vec<Selection> {
@@ -1096,13 +1114,15 @@ fn same_name_subselections(name: &Name, selections: &[Selection]) -> Vec<Selecti
 }
 
 /// [`rename_key_at`] for an output renamer, carrying the static type of the position the path is
-/// at, `position_type`, when known, and `merged`, what its objects may get (`renameOutputAt`).
+/// at, `position_type`, when known, and what its objects get beside `selections`: `certain` surely,
+/// and `merged` at most (`renameOutputAt`).
 #[allow(clippy::too_many_arguments)]
 fn rename_output_at(
     schema: &ValidFederationSchema,
     type_filter: &[Name],
     position_type: Option<&Name>,
     guards: &[Name],
+    certain: &[Selection],
     merged: &[Selection],
     path: &[FetchDataPathElement],
     new_key: &Name,
@@ -1117,7 +1137,7 @@ fn rename_output_at(
             type_filter,
             position_type,
             guards,
-            selections,
+            &[selections, certain].concat(),
             merged,
             name,
             rest,
@@ -1132,6 +1152,7 @@ fn rename_output_at(
                 &type_filter,
                 position_type,
                 guards,
+                certain,
                 merged,
                 rest,
                 new_key,
@@ -1144,6 +1165,7 @@ fn rename_output_at(
             type_filter,
             position_type,
             guards,
+            certain,
             merged,
             rest,
             new_key,
@@ -1155,7 +1177,8 @@ fn rename_output_at(
 
 /// [`rename_here`] and [`rename_key_under`] for an output renamer (`renameOutputUnder`): every
 /// selection at `name` is divided by [`output_rename`], its renamed copy renamed to `new_key` where
-/// the path ends and descended into otherwise, with every selection at `name` merged in below.
+/// the path ends and descended into otherwise, the selections at `name` in `level` merging in below
+/// surely and those in `merged` at most.
 #[allow(clippy::too_many_arguments)]
 fn rename_output_under(
     schema: &ValidFederationSchema,
@@ -1184,6 +1207,7 @@ fn rename_output_under(
                         &[],
                         child_type.as_ref(),
                         &[],
+                        &sibling_subselections(name, level),
                         &same_name_subselections(name, merged),
                         path,
                         new_key,

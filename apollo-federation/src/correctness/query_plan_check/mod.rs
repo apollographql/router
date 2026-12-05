@@ -138,7 +138,8 @@
 //! The model also assumes no client field but `__typename` takes the response name `__typename`
 //! (`TypenameUnaliased`), so the `__typename` added for formatting merges with the fields beside
 //! it. GraphQL allows such an alias, and the checker does not rule it out either; the comparison
-//! with such an operation is unspecified.
+//! with such an operation is unspecified. The model proposes `TypenameUnaliased` as a validation
+//! rule, which would make it hold of every operation the router plans.
 //!
 //! # Unfetched introspection
 //!

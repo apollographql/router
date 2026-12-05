@@ -1,8 +1,9 @@
 //! Contextual arguments: bound by an entity fetch, passed by no other, and read from their
 //! declaration; and a contextual value read off the object the fetch runs on.
 //!
-//! Ports of the model's `ContextArguments`, `OwnPosition` and `NearestSetter` tests. Each plan is
-//! written inline: one fetch serving the hierarchy a context is read from, then one fetch passing a
+//! Ports of the model's `ContextArguments`, `OwnPosition`, `NearestSetter` and
+//! `ContextSetBelowEntry` tests. Each plan is written inline, but for the planner's own in the
+//! last section: one fetch serving the hierarchy a context is read from, then one fetch passing a
 //! contextual argument, with the arguments and rewrites a case varies. Every verdict is the whole
 //! checker's.
 
@@ -1396,4 +1397,40 @@ fn wrong_field_above_an_interface_object_is_rejected() {
         )),
         NOT_DECLARED,
     );
+}
+
+//==================================================================================================
+// The planner's plans for a context set below a fetch's entry
+//
+// `b` sets `ctx` on `Mid` and resolves `Child.use` from its `prop`, which `a` resolves. Each plan
+// is the one the planner writes. Where `b` is entered above the `Mid`, the planner moves `use` to a
+// fetch of its own at the child, its rewrite climbing one level; where `b` is entered at the `Mid`,
+// `use` stays in that fetch, and `compute_nodes_for_op_path_element` cuts the rewrite to no climb.
+
+fn context_set_below_entry_checked(plan: &str, operation: &str) -> Result<(), CorrectnessError> {
+    let fixture = Fixture::new(include_str!("../testdata/context_set_below_entry.graphql"));
+    fixture.check(&fixture.written_plan(plan), operation)
+}
+
+// `b` entered at `top`, above the `Mid`: `prop` is fetched from `a` at the `Mid`, then `use` from
+// `b` at the child, reading `prop` one level up. The model's `enteredAboveTheSetterIsAccepted`.
+#[test]
+fn entry_above_the_setter_is_accepted() {
+    context_set_below_entry_checked(
+        include_str!("../testdata/plans/context_set_below_entry_above.json"),
+        "query Above { top { mid { child { use } } } }",
+    )
+    .unwrap();
+}
+
+// `b` entered at the `Mid`, whose `prop` the root fetch selects: `use` stays in that fetch, its
+// rewrite reading `prop` off the object the fetch runs on. The model's
+// `enteredAtTheSetterIsAccepted`.
+#[test]
+fn entry_at_the_setter_is_accepted() {
+    context_set_below_entry_checked(
+        include_str!("../testdata/plans/context_set_below_entry_at.json"),
+        "query At { mid { child { use } } }",
+    )
+    .unwrap();
 }

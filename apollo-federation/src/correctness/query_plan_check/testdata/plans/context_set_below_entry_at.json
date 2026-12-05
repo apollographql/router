@@ -1,0 +1,76 @@
+{
+  "Sequence": {
+    "nodes": [
+      {
+        "Fetch": {
+          "subgraph_name": "a",
+          "id": null,
+          "variable_usages": [],
+          "operation_document": "query At__a__0 { mid { __typename id prop } }",
+          "operation_name": "At__a__0",
+          "operation_kind": "query",
+          "input_rewrites": [],
+          "output_rewrites": [],
+          "context_rewrites": []
+        }
+      },
+      {
+        "Flatten": {
+          "path": [
+            {
+              "Key": [
+                "mid",
+                null
+              ]
+            }
+          ],
+          "node": {
+            "Fetch": {
+              "subgraph_name": "b",
+              "id": null,
+              "variable_usages": [
+                "contextualArgument_2_0"
+              ],
+              "requires": [
+                {
+                  "kind": "InlineFragment",
+                  "typeCondition": "Mid",
+                  "selections": [
+                    {
+                      "kind": "Field",
+                      "name": "__typename"
+                    },
+                    {
+                      "kind": "Field",
+                      "name": "id"
+                    }
+                  ]
+                }
+              ],
+              "operation_document": "query At__b__1($representations: [_Any!]!, $contextualArgument_2_0: String) { _entities(representations: $representations) { ... on Mid { child { use(arg: $contextualArgument_2_0) } } } }",
+              "operation_name": "At__b__1",
+              "operation_kind": "query",
+              "input_rewrites": [],
+              "output_rewrites": [],
+              "context_rewrites": [
+                {
+                  "KeyRenamer": {
+                    "path": [
+                      {
+                        "Key": [
+                          "prop",
+                          null
+                        ]
+                      }
+                    ],
+                    "rename_key_to": "contextualArgument_2_0"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    ]
+  }
+}
