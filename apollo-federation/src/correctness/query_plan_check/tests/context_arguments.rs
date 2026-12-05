@@ -1332,3 +1332,68 @@ fn non_null_value_untargeted_where_no_field_reads_it_is_rejected() {
         "declared non-null where no rewrite",
     );
 }
+
+//==================================================================================================
+// A contextual field selected under an interface object
+//
+// `details` sets `shelf` on `Shelf` and knows `Media` only as an interface object, so its operation
+// selects `label` below a `Media`, while the fetch runs on a `Book` or a `Film`, the types it stands
+// for: the use is made at each of them, and the rewrite, climbing to the shelf, is judged there.
+
+fn interface_object() -> Fixture {
+    Fixture::new(include_str!("../testdata/context_interface_object.graphql"))
+}
+
+/// The whole checker over the shelf's `title` and its medium's key from `catalog`, then the
+/// medium's details' `label` from `details`, each medium sent as a `Media`, `$ctx` bound by
+/// `context_rewrite`.
+fn media_label_checked(context_rewrite: Value) -> Result<(), CorrectnessError> {
+    let mut details = entity_fetch(
+        "details",
+        &["Book", "Film"],
+        "... on Media { details { label(title: $ctx) } }",
+        &["ctx"],
+        vec![context_rewrite],
+    );
+    details["Fetch"]["input_rewrites"] = json!(["Book", "Film"].map(|type_name| json!({
+        "ValueSetter": {
+            "path": [{ "TypenameEquals": type_name }, { "Key": ["__typename", null] }],
+            "set_value_to": "Media"
+        }
+    })));
+    check(
+        &interface_object(),
+        sequence(vec![
+            root_fetch(
+                "catalog",
+                "{ shelf { __typename id title media { __typename id } } }",
+                Vec::new(),
+            ),
+            flatten("shelf.media", details),
+        ]),
+        "{ shelf { media { details { label } } } }",
+    )
+}
+
+// The shelf's `title`, read by climbing from the medium: the declared leaf of the nearest setter, at
+// each type the medium can have.
+#[test]
+fn value_above_an_interface_object_is_accepted() {
+    media_label_checked(rewrite(
+        vec![json!("Parent"), json!({ "Key": ["title", null] })],
+        "ctx",
+    ))
+    .unwrap();
+}
+
+// Reading the shelf's `id` instead, judged at each medium, matches no declared field.
+#[test]
+fn wrong_field_above_an_interface_object_is_rejected() {
+    assert_rejected(
+        media_label_checked(rewrite(
+            vec![json!("Parent"), json!({ "Key": ["id", null] })],
+            "ctx",
+        )),
+        NOT_DECLARED,
+    );
+}
