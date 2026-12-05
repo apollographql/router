@@ -1301,6 +1301,10 @@ pub(crate) static FEDERATION_VERSIONS: LazyLock<SpecDefinitions<FederationSpecDe
             minor: 15,
         }));
         definitions.add(FederationSpecDefinition::new(Version {
+            major: 2,
+            minor: 16,
+        }));
+        definitions.add(FederationSpecDefinition::new(Version {
             major: 3,
             minor: 0,
         }));

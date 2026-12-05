@@ -419,3 +419,28 @@ fn fed2_subgraphs_compose_to_fed2() {
         @r#"@link(url: "https://specs.apollo.dev/join/v0.5", for: EXECUTION)"#
     );
 }
+
+/// A federation v2.16 subgraph composes with older fed 2 subgraphs, and the supergraph stays on
+/// fed 2.
+#[test]
+fn fed2_16_subgraph_composes_to_fed2() {
+    let fed2_16 = Subgraph::parse(
+        "fed2_16",
+        "http://fed2_16",
+        r#"
+            extend schema
+                @link(url: "https://specs.apollo.dev/federation/v2.16", import: ["@key"])
+
+            type T @key(fields: "id") {
+                id: ID!
+                y: Int
+            }
+        "#,
+    )
+    .expect("parses subgraph");
+
+    assert_snapshot!(
+        join_link(vec![fed2_subgraph(), fed2_16]),
+        @r#"@link(url: "https://specs.apollo.dev/join/v0.5", for: EXECUTION)"#
+    );
+}
