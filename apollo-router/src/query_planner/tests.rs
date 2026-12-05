@@ -44,6 +44,674 @@ use crate::services::supergraph;
 use crate::spec::Query;
 use crate::spec::Schema;
 
+#[tokio::test]
+async fn polymorphic_merge_runtime_dependencies() {
+    use apollo_federation::Supergraph;
+    use apollo_federation::subgraph::Subgraph;
+
+    let subgraphs: Vec<_> = [
+        (
+            "local",
+            r#"
+            type Query { blocks: [Block] block: Block }
+            interface Block { id: ID! }
+            type Education implements Block @key(fields: "id") { id: ID! variant: Variant }
+            type Verified implements Block @key(fields: "id") { id: ID! }
+            type Variant @key(fields: "id") { id: ID! }
+        "#,
+        ),
+        (
+            "marketplace",
+            r#"
+            type Variant @key(fields: "id") { id: ID! listing: Listing }
+            type Listing @key(fields: "id") { id: ID! }
+        "#,
+        ),
+        (
+            "cache",
+            r#"
+            type Listing @key(fields: "id") { id: ID! classId: Int }
+        "#,
+        ),
+        (
+            "blocks",
+            r#"
+            type Education @key(fields: "id") {
+                id: ID!
+                variant: Variant @external
+                details: String @requires(fields: "variant { listing { classId } }")
+            }
+            type Verified @key(fields: "id") { id: ID! children: [Variant] }
+            type Variant @key(fields: "id") { id: ID! listing: Listing @external }
+            type Listing @key(fields: "id") { id: ID! classId: Int @external }
+        "#,
+        ),
+        (
+            "value",
+            r#"
+            type Listing @key(fields: "id") { id: ID! value: String }
+        "#,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, schema)| {
+        Subgraph::parse_and_expand(name, &format!("http://{name}"), schema).unwrap()
+    })
+    .collect();
+    let schema = Supergraph::compose(subgraphs.iter().collect())
+        .unwrap()
+        .schema
+        .schema()
+        .to_string();
+    let education = serde_json::json!({
+        "__typename": "Education", "id": "e",
+        "variant": { "__typename": "Variant", "id": "ve" }
+    });
+    let verified = serde_json::json!({ "__typename": "Verified", "id": "v" });
+    for case in ["mixed", "education", "verified"] {
+        for strategy in ["legacy", "greedy"] {
+            let mixed = case == "mixed";
+            let query = if mixed {
+                "{ blocks { ... on Education { details } ... on Verified { children { listing { value } } } } }"
+            } else {
+                "{ block { ... on Education { details } ... on Verified { children { listing { value } } } } }"
+            };
+            let local = if mixed {
+                serde_json::json!({ "blocks": [education.clone(), verified.clone()] })
+            } else {
+                serde_json::json!({ "block": if case == "education" { education.clone() } else { verified.clone() } })
+            };
+            let planner = if strategy == "legacy" {
+                serde_json::json!({ "enabled": false })
+            } else {
+                serde_json::json!({ "enabled": true, "strategy": strategy })
+            };
+            let config = serde_json::json!({
+                "supergraph": { "query_planning": { "incremental_planner": planner } },
+                "include_subgraph_errors": { "all": true },
+                "experimental_mock_subgraphs": {
+                    "local": { "query": local },
+                    "marketplace": { "entities": [
+                        { "__typename": "Variant", "id": "ve", "listing": { "__typename": "Listing", "id": "le" } },
+                        { "__typename": "Variant", "id": "vv", "listing": { "__typename": "Listing", "id": "lv" } }
+                    ] },
+                    "cache": { "entities": [{ "__typename": "Listing", "id": "le", "classId": 42 }] },
+                    "blocks": { "entities": [
+                        { "__typename": "Education", "id": "e", "variant": { "listing": { "classId": 42 } }, "details": "education" },
+                        { "__typename": "Verified", "id": "v", "children": [{ "__typename": "Variant", "id": "vv" }] }
+                    ] },
+                    "value": { "entities": [{ "__typename": "Listing", "id": "lv", "value": "verified" }] }
+                }
+            });
+            let trace = Arc::new(std::sync::Mutex::new(
+                Vec::<(String, Vec<serde_json::Value>)>::new(),
+            ));
+            let observed = trace.clone();
+            let verified_started = Arc::new(tokio::sync::Notify::new());
+            let gate_cache = mixed;
+            let service = TestHarness::builder()
+                .configuration_json(config)
+                .unwrap()
+                .schema(&schema)
+                .subgraph_hook(move |name, service| {
+                    let trace = observed.clone();
+                    let verified_started = verified_started.clone();
+                    let name = name.to_string();
+                    tower::service_fn(move |request: subgraph::Request| {
+                        let service = service.clone();
+                        let trace = trace.clone();
+                        let verified_started = verified_started.clone();
+                        let name = name.clone();
+                        async move {
+                            let representations: Vec<serde_json::Value> = request
+                                .subgraph_request
+                                .body()
+                                .variables
+                                .values()
+                                .filter_map(|value| value.as_array())
+                                .flatten()
+                                .map(|value| serde_json::to_value(value).unwrap())
+                                .collect();
+                            trace
+                                .lock()
+                                .unwrap()
+                                .push((name.clone(), representations.clone()));
+                            if name == "blocks"
+                                && representations
+                                    .iter()
+                                    .any(|r| r["__typename"] == "Verified")
+                            {
+                                verified_started.notify_one();
+                            }
+                            if name == "cache" && gate_cache {
+                                verified_started.notified().await;
+                            }
+                            let response = service.oneshot(request).await;
+                            if name == "cache" {
+                                trace
+                                    .lock()
+                                    .unwrap()
+                                    .push(("cache_done".to_owned(), Vec::new()));
+                            }
+                            response
+                        }
+                    })
+                    .boxed_clone()
+                })
+                .build_supergraph()
+                .await
+                .unwrap();
+            let request = supergraph::Request::fake_builder()
+                .query(query)
+                .build()
+                .unwrap();
+            let (response, calls) =
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    let mut stream = service.oneshot(request).await.unwrap();
+                    let response = stream.next_response().await.unwrap();
+                    let calls: HashMap<String, u64> = stream
+                        .context
+                        .get("apollo::experimental_mock_subgraphs::subgraph_call_count")
+                        .unwrap()
+                        .unwrap_or_default();
+                    (serde_json::to_value(response).unwrap(), calls)
+                })
+                .await
+                .expect(
+                    "execution must finish while the mixed case gates cache on Verified starting",
+                );
+            let expected_education = serde_json::json!({ "details": "education" });
+            let expected_verified =
+                serde_json::json!({ "children": [{ "listing": { "value": "verified" } }] });
+            let expected = if mixed {
+                serde_json::json!({ "data": { "blocks": [expected_education, expected_verified] } })
+            } else {
+                serde_json::json!({ "data": { "block": if case == "education" { expected_education } else { expected_verified } } })
+            };
+            assert_eq!(response, expected, "{case}/{strategy}");
+            let trace = trace.lock().unwrap();
+            let block_requests: Vec<_> =
+                trace.iter().filter(|(name, _)| name == "blocks").collect();
+            assert_eq!(
+                calls.get("blocks"),
+                Some(&(if mixed { 2 } else { 1 })),
+                "{case}/{strategy}"
+            );
+            assert_eq!(block_requests.len() as u64, calls["blocks"]);
+            let expected_calls = if mixed { 7 } else { 4 };
+            assert_eq!(
+                calls.values().sum::<u64>(),
+                expected_calls,
+                "{case}/{strategy}"
+            );
+            if mixed {
+                let verified_index = trace
+                    .iter()
+                    .position(|(name, reps)| {
+                        name == "blocks" && reps.iter().any(|r| r["__typename"] == "Verified")
+                    })
+                    .unwrap();
+                let cache_done = trace
+                    .iter()
+                    .position(|(name, _)| name == "cache_done")
+                    .unwrap();
+                assert!(
+                    verified_index < cache_done,
+                    "Verified must progress before cache finishes: {trace:?}"
+                );
+                let education = block_requests
+                    .iter()
+                    .flat_map(|(_, reps)| reps)
+                    .find(|r| r["__typename"] == "Education")
+                    .unwrap();
+                assert_eq!(education["variant"]["listing"]["classId"], 42);
+            } else if case == "education" {
+                assert_eq!(calls.get("marketplace"), Some(&1));
+                assert_eq!(calls.get("cache"), Some(&1));
+                assert!(!calls.contains_key("value"));
+                assert_eq!(block_requests[0].1.len(), 1);
+                assert_eq!(block_requests[0].1[0]["__typename"], "Education");
+            } else {
+                assert_eq!(calls.get("marketplace"), Some(&1));
+                assert_eq!(calls.get("value"), Some(&1));
+                assert!(!calls.contains_key("cache"));
+                assert_eq!(block_requests[0].1.len(), 1);
+                assert_eq!(block_requests[0].1[0]["__typename"], "Verified");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn consecutive_polymorphic_merge_runtime_readiness() {
+    use apollo_federation::Supergraph;
+    use apollo_federation::subgraph::Subgraph;
+
+    let subgraphs: Vec<_> = [
+        (
+            "local",
+            r#"
+            type Query { messages: [Message] }
+            interface Message { id: ID! }
+            type Loyalty implements Message @key(fields: "id") { id: ID! variant: Variant }
+            type Financing implements Message @key(fields: "id") { id: ID! }
+            type Variant @key(fields: "id") { id: ID! }
+        "#,
+        ),
+        (
+            "marketplace",
+            r#"
+            type Variant @key(fields: "id") { id: ID! specialty: String }
+        "#,
+        ),
+        (
+            "decisions",
+            r#"
+            type Loyalty @key(fields: "id") {
+                id: ID!
+                variant: Variant @external
+                block: LoyaltyBlock @requires(fields: "variant { specialty }")
+            }
+            type Variant @key(fields: "id") { id: ID! specialty: String @external }
+            type Financing @key(fields: "id") { id: ID! block: FinancingBlock }
+            type LoyaltyBlock @key(fields: "id") { id: ID! }
+            type FinancingBlock @key(fields: "id") { id: ID! }
+            type Provider @key(fields: "id") { id: ID! publicKey: String }
+        "#,
+        ),
+        (
+            "blocks",
+            r#"
+            type LoyaltyBlock @key(fields: "id") { id: ID! text: String }
+            type FinancingBlock @key(fields: "id") { id: ID! provider: Provider }
+            type Provider @key(fields: "id") { id: ID! }
+        "#,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, schema)| {
+        Subgraph::parse_and_expand(name, &format!("http://{name}"), schema).unwrap()
+    })
+    .collect();
+    let schema = Supergraph::compose(subgraphs.iter().collect())
+        .unwrap()
+        .schema
+        .schema()
+        .to_string();
+    let loyalty = serde_json::json!({ "__typename": "Loyalty", "id": "l", "variant": { "__typename": "Variant", "id": "v" } });
+    let financing = serde_json::json!({ "__typename": "Financing", "id": "f" });
+    for case in ["mixed", "loyalty", "financing"] {
+        for strategy in ["legacy", "greedy"] {
+            let messages = match case {
+                "mixed" => vec![loyalty.clone(), financing.clone()],
+                "loyalty" => vec![loyalty.clone()],
+                _ => vec![financing.clone()],
+            };
+            let planner = if strategy == "legacy" {
+                serde_json::json!({ "enabled": false })
+            } else {
+                serde_json::json!({ "enabled": true, "strategy": "greedy", "merge": "slack" })
+            };
+            let config = serde_json::json!({
+                "supergraph": { "query_planning": { "incremental_planner": planner } },
+                "include_subgraph_errors": { "all": true },
+                "experimental_mock_subgraphs": {
+                    "local": { "query": { "messages": messages } },
+                    "marketplace": { "entities": [{ "__typename": "Variant", "id": "v", "specialty": "standard" }] },
+                    "decisions": { "entities": [
+                        { "__typename": "Loyalty", "id": "l", "variant": { "specialty": "standard" }, "block": { "__typename": "LoyaltyBlock", "id": "lb" } },
+                        { "__typename": "Financing", "id": "f", "block": { "__typename": "FinancingBlock", "id": "fb" } },
+                        { "__typename": "Provider", "id": "p", "publicKey": "fixture-public-key" }
+                    ] },
+                    "blocks": { "entities": [
+                        { "__typename": "LoyaltyBlock", "id": "lb", "text": "rewards" },
+                        { "__typename": "FinancingBlock", "id": "fb", "provider": { "__typename": "Provider", "id": "p" } }
+                    ] }
+                }
+            });
+            let trace = Arc::new(std::sync::Mutex::new(
+                Vec::<(String, Vec<serde_json::Value>)>::new(),
+            ));
+            let observed = trace.clone();
+            let financing_ready = Arc::new(tokio::sync::Notify::new());
+            let gate_marketplace = case == "mixed";
+            let service = TestHarness::builder()
+                .configuration_json(config)
+                .unwrap()
+                .schema(&schema)
+                .subgraph_hook(move |name, service| {
+                    let trace = observed.clone();
+                    let financing_ready = financing_ready.clone();
+                    let name = name.to_string();
+                    tower::service_fn(move |request: subgraph::Request| {
+                        let trace = trace.clone();
+                        let financing_ready = financing_ready.clone();
+                        let service = service.clone();
+                        let name = name.clone();
+                        async move {
+                            let reps: Vec<serde_json::Value> = request
+                                .subgraph_request
+                                .body()
+                                .variables
+                                .values()
+                                .filter_map(|v| v.as_array())
+                                .flatten()
+                                .map(|v| serde_json::to_value(v).unwrap())
+                                .collect();
+                            trace.lock().unwrap().push((name.clone(), reps.clone()));
+                            if name == "decisions"
+                                && reps.iter().any(|r| r["__typename"] == "Provider")
+                            {
+                                financing_ready.notify_one();
+                            }
+                            if name == "marketplace" && gate_marketplace {
+                                financing_ready.notified().await;
+                            }
+                            let response = service.oneshot(request).await;
+                            if name == "marketplace" {
+                                trace
+                                    .lock()
+                                    .unwrap()
+                                    .push(("marketplace_done".to_owned(), Vec::new()));
+                            }
+                            response
+                        }
+                    })
+                    .boxed_clone()
+                })
+                .build_supergraph()
+                .await
+                .unwrap();
+            let request = supergraph::Request::fake_builder()
+                .query("{ messages { ... on Loyalty { block { text } } ... on Financing { block { provider { publicKey } } } } }")
+                .build().unwrap();
+            let (response, calls) =
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    let mut stream = service.oneshot(request).await.unwrap();
+                    let response = stream.next_response().await.unwrap();
+                    let calls: HashMap<String, u64> = stream
+                        .context
+                        .get("apollo::experimental_mock_subgraphs::subgraph_call_count")
+                        .unwrap()
+                        .unwrap_or_default();
+                    (serde_json::to_value(response).unwrap(), calls)
+                })
+                .await
+                .expect("financing must finish its lookups without waiting for marketplace");
+            let l = serde_json::json!({ "block": { "text": "rewards" } });
+            let f = serde_json::json!({ "block": { "provider": { "publicKey": "fixture-public-key" } } });
+            let expected = match case {
+                "mixed" => vec![l, f],
+                "loyalty" => vec![l],
+                _ => vec![f],
+            };
+            assert_eq!(
+                response,
+                serde_json::json!({ "data": { "messages": expected } }),
+                "{case}/{strategy}"
+            );
+            assert_eq!(calls.get("local"), Some(&1));
+            assert_eq!(
+                calls.get("marketplace").copied().unwrap_or(0),
+                u64::from(case != "financing")
+            );
+            assert_eq!(
+                calls.get("blocks"),
+                Some(&(if case == "mixed" { 2 } else { 1 }))
+            );
+            assert_eq!(
+                calls.get("decisions"),
+                Some(
+                    &(match case {
+                        "mixed" => 3,
+                        "loyalty" => 1,
+                        _ => 2,
+                    })
+                )
+            );
+            let trace = trace.lock().unwrap();
+            for (name, count) in &calls {
+                assert_eq!(
+                    trace.iter().filter(|(service, _)| service == name).count() as u64,
+                    *count
+                );
+            }
+            if case != "financing" {
+                let mut reps = trace
+                    .iter()
+                    .filter(|(name, _)| name == "decisions")
+                    .flat_map(|(_, reps)| reps);
+                let input = reps.find(|r| r["__typename"] == "Loyalty").unwrap();
+                assert_eq!(input["variant"]["specialty"], "standard");
+            }
+            if case == "mixed" {
+                let provider = trace
+                    .iter()
+                    .position(|(name, reps)| {
+                        name == "decisions" && reps.iter().any(|r| r["__typename"] == "Provider")
+                    })
+                    .unwrap();
+                let marketplace = trace
+                    .iter()
+                    .position(|(name, _)| name == "marketplace_done")
+                    .unwrap();
+                assert!(
+                    provider < marketplace,
+                    "both financing merge layers must advance independently: {trace:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn slack_batch_readiness_runtime() {
+    use apollo_federation::Supergraph;
+    use apollo_federation::subgraph::Subgraph;
+
+    let subgraphs: Vec<_> = [
+        ("local", r#"
+            type Query { page: Page }
+            type Page { main: Variant experience: Experience }
+            type Variant @key(fields: "id") { id: ID! }
+            type Experience @key(fields: "id") { id: ID! }
+            type Layout @key(fields: "id") { id: ID! variant: Variant }
+            type Item @key(fields: "id") { id: ID! done: String }
+        "#),
+        ("blocks", r#"
+            type Experience @key(fields: "id") { id: ID! layout: Layout @provides(fields: "variant { id }") }
+            type Layout @key(fields: "id") {
+                id: ID!
+                variant: Variant @external
+                items: [Item] @requires(fields: "variant { listing { classId } }")
+            }
+            type Variant @key(fields: "id") { id: ID! @external listing: Listing @external }
+            type Listing @key(fields: "id") { id: ID! classId: Int @external }
+            type Item @key(fields: "id") { id: ID! }
+        "#),
+        ("marketplace", r#"
+            type Variant @key(fields: "id") { id: ID! listing: Listing }
+            type Listing @key(fields: "id") { id: ID! }
+        "#),
+        ("cache", r#"
+            type Listing @key(fields: "id") { id: ID! classId: Int }
+        "#),
+        ("category", r#"
+            type Listing @key(fields: "id") {
+                id: ID!
+                classId: Int @external
+                categoryName: String @requires(fields: "classId")
+            }
+        "#),
+        ("url", r#"
+            type Variant @key(fields: "id") {
+                id: ID!
+                listing: Listing @external
+                url: String @requires(fields: "listing { categoryName }")
+            }
+            type Listing @key(fields: "id") { id: ID! categoryName: String @external }
+        "#),
+    ].into_iter().map(|(name, schema)| {
+        Subgraph::parse_and_expand(name, &format!("http://{name}"), schema).unwrap()
+    }).collect();
+    let schema = Supergraph::compose(subgraphs.iter().collect())
+        .unwrap()
+        .schema
+        .schema()
+        .to_string();
+    for strategy in ["legacy", "slack"] {
+        let legacy = strategy == "legacy";
+        let planner = if legacy {
+            serde_json::json!({ "enabled": false })
+        } else {
+            serde_json::json!({ "enabled": true, "strategy": "greedy", "merge": "slack" })
+        };
+        let config = serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "supergraph": { "query_planning": { "incremental_planner": planner } },
+            "experimental_mock_subgraphs": {
+                "local": {
+                    "query": { "page": {
+                        "main": { "__typename": "Variant", "id": "main" },
+                        "experience": { "__typename": "Experience", "id": "experience" }
+                    } },
+                    "entities": [{ "__typename": "Item", "id": "item", "done": "ready" }]
+                },
+                "blocks": { "entities": [
+                    { "__typename": "Experience", "id": "experience", "layout": {
+                        "__typename": "Layout", "id": "layout",
+                        "variant": { "__typename": "Variant", "id": "late" }
+                    } },
+                    { "__typename": "Layout", "id": "layout",
+                        "variant": { "listing": { "classId": 2 } },
+                        "items": [{ "__typename": "Item", "id": "item" }]
+                    }
+                ] },
+                "marketplace": { "entities": [
+                    { "__typename": "Variant", "id": "main", "listing": { "__typename": "Listing", "id": "main-listing" } },
+                    { "__typename": "Variant", "id": "late", "listing": { "__typename": "Listing", "id": "late-listing" } }
+                ] },
+                "cache": { "entities": [
+                    { "__typename": "Listing", "id": "main-listing", "classId": 1 },
+                    { "__typename": "Listing", "id": "late-listing", "classId": 2 }
+                ] },
+                "category": { "entities": [{ "__typename": "Listing", "id": "main-listing", "classId": 1, "categoryName": "category" }] },
+                "url": { "entities": [{ "__typename": "Variant", "id": "main", "listing": { "categoryName": "category" }, "url": "/main" }] }
+            }
+        });
+        let trace = Arc::new(std::sync::Mutex::new(
+            Vec::<(String, Vec<serde_json::Value>)>::new(),
+        ));
+        let observed = trace.clone();
+        let main_started = Arc::new(tokio::sync::Notify::new());
+        let service = TestHarness::builder()
+            .configuration_json(config)
+            .unwrap()
+            .schema(&schema)
+            .subgraph_hook(move |name, service| {
+                let trace = observed.clone();
+                let main_started = main_started.clone();
+                let name = name.to_string();
+                tower::service_fn(move |request: subgraph::Request| {
+                    let service = service.clone();
+                    let trace = trace.clone();
+                    let main_started = main_started.clone();
+                    let name = name.clone();
+                    async move {
+                        let representations: Vec<serde_json::Value> = request
+                            .subgraph_request
+                            .body()
+                            .variables
+                            .values()
+                            .filter_map(|value| value.as_array())
+                            .flatten()
+                            .map(|value| serde_json::to_value(value).unwrap())
+                            .collect();
+                        let experience = name == "blocks"
+                            && representations
+                                .iter()
+                                .any(|r| r["__typename"] == "Experience");
+                        trace
+                            .lock()
+                            .unwrap()
+                            .push((name.clone(), representations.clone()));
+                        if name == "marketplace"
+                            && representations.iter().any(|r| r["id"] == "main")
+                        {
+                            main_started.notify_one();
+                        }
+                        if experience {
+                            main_started.notified().await;
+                        }
+                        let response = service.oneshot(request).await;
+                        if experience {
+                            trace
+                                .lock()
+                                .unwrap()
+                                .push(("experience_done".to_owned(), Vec::new()));
+                        }
+                        response
+                    }
+                })
+                .boxed_clone()
+            })
+            .build_supergraph()
+            .await
+            .unwrap();
+        let request = supergraph::Request::fake_builder()
+            .query("{ page { main { url } experience { layout { items { done } } } } }")
+            .build()
+            .unwrap();
+        let (response, calls) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let mut stream = service.oneshot(request).await.unwrap();
+            let response = stream.next_response().await.unwrap();
+            let calls: HashMap<String, u64> = stream
+                .context
+                .get("apollo::experimental_mock_subgraphs::subgraph_call_count")
+                .unwrap()
+                .unwrap_or_default();
+            (serde_json::to_value(response).unwrap(), calls)
+        })
+        .await
+        .expect("main-listing work must start while the experience response is gated");
+        assert_eq!(
+            response,
+            serde_json::json!({ "data": { "page": {
+            "main": { "url": "/main" },
+            "experience": { "layout": { "items": [{ "done": "ready" }] } }
+        } } }),
+            "{strategy}"
+        );
+        let trace = trace.lock().unwrap();
+        let mut observed_calls = HashMap::new();
+        for (name, _) in trace.iter().filter(|(name, _)| name != "experience_done") {
+            *observed_calls.entry(name.clone()).or_insert(0u64) += 1;
+        }
+        assert_eq!(calls, observed_calls, "{strategy}");
+        assert_eq!(calls["local"], 2, "{strategy}");
+        assert_eq!(calls["blocks"], 2, "{strategy}");
+        assert_eq!(calls["category"], 1, "{strategy}");
+        assert_eq!(calls["url"], 1, "{strategy}");
+        assert_eq!(calls["marketplace"], 2, "{strategy}");
+        assert_eq!(calls["cache"], 2, "{strategy}");
+        let main_index = trace
+            .iter()
+            .position(|(name, reps)| {
+                name == "marketplace" && reps.iter().any(|r| r["id"] == "main")
+            })
+            .unwrap();
+        let experience_done = trace
+            .iter()
+            .position(|(name, _)| name == "experience_done")
+            .unwrap();
+        assert!(
+            main_index < experience_done,
+            "main-listing work must not wait for experience: {strategy}: {trace:?}"
+        );
+        assert_eq!(trace[main_index].1.len(), 1, "{strategy}");
+    }
+}
+
 macro_rules! test_query_plan {
     () => {
         include_str!("testdata/query_plan.json")

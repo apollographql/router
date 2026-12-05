@@ -1,11 +1,11 @@
-//! Steps for the greedy strategy's plans: every fetch of a step runs at the
-//! same time, after every fetch of the step before.
+//! Steps group compatible entity fetches for greedy batching. Execution
+//! follows batch dependencies rather than imposing global step barriers.
 //!
 //! Each fetch has a window of steps it can run at without making the plan
 //! deeper: from one past its deepest dependency to one before its shallowest
 //! dependent. `Asap` runs every fetch at the start of its window. `Slack`
-//! moves entity fetches to the same subgraph within their windows onto one
-//! step, so the batch pass sends them as one request.
+//! moves terminal entity fetches to the same subgraph onto one step within
+//! their windows, so the batch pass sends them as one request.
 
 use std::collections::HashMap;
 
@@ -135,7 +135,13 @@ impl FetchGraph {
         let mut by_subgraph: IndexMap<&str, Vec<usize>> = IndexMap::new();
         for (i, node) in nodes.iter().enumerate() {
             let group = &self.graph[*node];
-            if matches!(group.kind, FetchGroupKind::Entity { .. }) {
+            if matches!(group.kind, FetchGroupKind::Entity { .. })
+                && self
+                    .graph
+                    .neighbors_directed(*node, Direction::Outgoing)
+                    .next()
+                    .is_none()
+            {
                 by_subgraph.entry(&group.subgraph).or_default().push(i);
             }
         }
@@ -197,6 +203,30 @@ mod tests {
 
     fn window(earliest: u32, latest: u32) -> Window {
         Window { earliest, latest }
+    }
+
+    #[test]
+    fn slack_only_delays_terminal_fetches_including_dependents_outside_scope() {
+        for has_dependent in [false, true] {
+            let mut graph = FetchGraph::new();
+            let nodes: Vec<_> = ["root", "batch", "middle", "batch", "dependent"]
+                .into_iter()
+                .map(|subgraph| graph.add_entity_group(&std::sync::Arc::from(subgraph), Vec::new()))
+                .collect();
+            for (parent, child) in [(0, 1), (0, 2), (2, 3)] {
+                graph.add_dependency(nodes[parent], nodes[child], Vec::new());
+            }
+            if has_dependent {
+                graph.add_dependency(nodes[1], nodes[4], Vec::new());
+            }
+            let scope = &nodes[..4];
+            assert_eq!(graph.steps(scope, GreedyMerge::Asap), vec![0, 1, 1, 2]);
+            assert_eq!(
+                graph.steps(scope, GreedyMerge::Slack),
+                vec![0, if has_dependent { 1 } else { 2 }, 1, 2],
+                "has_dependent={has_dependent}"
+            );
+        }
     }
 
     #[test]

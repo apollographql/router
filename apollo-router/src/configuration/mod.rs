@@ -1173,9 +1173,9 @@ impl From<IncrementalPlannerStrategy>
 pub(crate) enum GreedyMerge {
     /// Every fetch runs at the first step it can.
     Asap,
-    /// Entity fetches to the same subgraph are moved within the steps they
-    /// can run at so that as many as possible run at the same step and are
-    /// sent as one request. The plan has as many steps as with `asap`.
+    /// Terminal entity fetches to the same subgraph are moved within their
+    /// available steps to batch them. Fetches with dependents keep their
+    /// earliest step. The plan has as many steps as with `asap`.
     #[default]
     Slack,
 }

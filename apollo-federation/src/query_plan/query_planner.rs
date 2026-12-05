@@ -213,18 +213,18 @@ pub enum IncrementalPlannerStrategy {
     Greedy,
 }
 
-/// With the greedy strategy, plans run in steps: every fetch of a step runs
-/// at the same time, after every fetch of the step before. Entity fetches to
-/// the same subgraph at one step are sent as one request. A fetch can run at
-/// any step from just after its last dependency to just before its first
-/// dependent; this picks the step.
+/// With the greedy strategy, steps determine which compatible entity fetches
+/// to the same subgraph are sent as one request. Batches execute according
+/// to their dependencies, without a global barrier between steps. A fetch
+/// can be assigned any step from just after its last dependency to just
+/// before its first dependent. This picks the step.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]
 pub enum GreedyMerge {
     /// Every fetch runs at the first step it can.
     Asap,
-    /// Entity fetches to one subgraph are moved within their steps so that
-    /// as many as possible run at the same step. The plan is no deeper than
-    /// with `Asap`.
+    /// Terminal entity fetches to one subgraph are moved within their steps
+    /// so as many as possible run at the same step. Fetches with dependents
+    /// keep their earliest step. The plan is no deeper than with `Asap`.
     #[default]
     Slack,
 }

@@ -1337,9 +1337,13 @@ impl FetchGraph {
         struct Bucket<'a> {
             signatures: Rc<FieldSignatures<'a>>,
             by_source_type: hashbrown::HashMap<&'a Name, SourceTypeEntry<'a>>,
+            parents: Option<Vec<NodeIndex>>,
+            has_dependents: bool,
             nodes: Vec<NodeIndex>,
         }
         let mut buckets: Vec<Bucket<'_>> = Vec::new();
+        let mut by_parents: hashbrown::HashMap<Vec<NodeIndex>, Vec<usize>> = Default::default();
+        let mut terminal_buckets: hashbrown::HashSet<usize> = Default::default();
         let mut unmergeable: Vec<Vec<NodeIndex>> = Vec::new();
         for n in mergeable {
             // A conflicted builder (None) must stay alone; treating it as an
@@ -1356,14 +1360,48 @@ impl FetchGraph {
                 continue;
             };
             let merge_at = merge_at.as_slice();
-            match buckets.iter_mut().find(|bucket| {
-                input_conditions.all(|ty, conditions| {
-                    bucket.by_source_type.get(ty).is_none_or(|taken| {
-                        taken.conditions == *conditions && taken.merge.admits(merge_at, &signatures)
-                    })
-                }) && signatures.is_compatible_with(&bucket.signatures)
-            }) {
-                Some(bucket) => {
+            let mut parents: Vec<_> = self
+                .graph
+                .neighbors_directed(n, Direction::Incoming)
+                .collect();
+            parents.sort_unstable();
+            parents.dedup();
+            let has_dependents = self
+                .graph
+                .neighbors_directed(n, Direction::Outgoing)
+                .next()
+                .is_some();
+            let compatible = by_parents
+                .get(&parents)
+                .into_iter()
+                .flatten()
+                .copied()
+                .chain(
+                    (!has_dependents)
+                        .then_some(&terminal_buckets)
+                        .into_iter()
+                        .flatten()
+                        .copied(),
+                )
+                .filter(|&index| {
+                    let bucket = &buckets[index];
+                    (!(has_dependents || bucket.has_dependents)
+                        || bucket.parents.as_ref() == Some(&parents))
+                        && input_conditions.all(|ty, conditions| {
+                            bucket.by_source_type.get(ty).is_none_or(|taken| {
+                                taken.conditions == *conditions
+                                    && taken.merge.admits(merge_at, &signatures)
+                            })
+                        })
+                        && signatures.is_compatible_with(&bucket.signatures)
+                })
+                .min();
+            match compatible {
+                Some(index) => {
+                    if has_dependents {
+                        terminal_buckets.remove(&index);
+                    }
+                    let bucket = &mut buckets[index];
                     let signatures = Rc::new(signatures);
                     input_conditions.for_each_into(|ty, conditions| {
                         match bucket.by_source_type.entry(ty) {
@@ -1379,6 +1417,10 @@ impl FetchGraph {
                         }
                     });
                     merge_rc_signatures(&mut bucket.signatures, &signatures);
+                    if bucket.parents.as_ref() != Some(&parents) {
+                        bucket.parents = None;
+                    }
+                    bucket.has_dependents |= has_dependents;
                     bucket.nodes.push(n);
                 }
                 None => {
@@ -1394,9 +1436,16 @@ impl FetchGraph {
                             },
                         );
                     });
+                    let index = buckets.len();
+                    by_parents.entry(parents.clone()).or_default().push(index);
+                    if !has_dependents {
+                        terminal_buckets.insert(index);
+                    }
                     buckets.push(Bucket {
                         signatures,
                         by_source_type,
+                        parents: Some(parents),
+                        has_dependents,
                         nodes: vec![n],
                     });
                 }
@@ -2627,6 +2676,66 @@ mod tests {
 
         assert_eq!(g.node_count(), 1);
         assert_eq!(g.merge_at(e1), user_path(None).as_slice());
+    }
+
+    #[test]
+    fn sibling_merges_preserve_nonterminal_parent_frontiers() {
+        for same_parents in [false, true] {
+            for early_has_dependents in [false, true] {
+                for late_has_dependents in [false, true] {
+                    let mut g = FetchGraph::new();
+                    let root = g.get_or_create_root_group(&Arc::from("A"), dummy_root_type());
+                    let prerequisite = g.add_entity_group(&Arc::from("C"), user_path(None));
+                    let early = g.add_entity_group(&Arc::from("B"), user_path(None));
+                    let late = g.add_entity_group(&Arc::from("B"), user_path(None));
+                    g.add_dependency(root, prerequisite, vec![]);
+                    g.add_dependency(root, early, vec![]);
+                    g.add_dependency(if same_parents { root } else { prerequisite }, late, vec![]);
+                    if early_has_dependents || late_has_dependents {
+                        let tail = g.add_entity_group(&Arc::from("D"), user_path(None));
+                        if early_has_dependents {
+                            g.add_dependency(early, tail, vec![]);
+                        }
+                        if late_has_dependents {
+                            g.add_dependency(late, tail, vec![]);
+                        }
+                    }
+                    let before = g.node_count();
+                    g.merge_sibling_entities();
+                    let merged = same_parents || !(early_has_dependents || late_has_dependents);
+                    assert_eq!(
+                        g.node_count(),
+                        before - usize::from(merged),
+                        "same_parents={same_parents}, early_has_dependents={early_has_dependents}, late_has_dependents={late_has_dependents}"
+                    );
+                    g.pipeline_depths().unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_merge_bucket_cannot_hide_a_later_nonterminal_prerequisite() {
+        let mut g = FetchGraph::new();
+        let root = g.get_or_create_root_group(&Arc::from("A"), dummy_root_type());
+        let prerequisite = g.add_entity_group(&Arc::from("C"), user_path(None));
+        let early = g.add_entity_group(&Arc::from("B"), user_path(None));
+        let late = g.add_entity_group(&Arc::from("B"), user_path(None));
+        let nonterminal = g.add_entity_group(&Arc::from("B"), user_path(None));
+        let tail = g.add_entity_group(&Arc::from("D"), user_path(None));
+        g.add_dependency(root, prerequisite, vec![]);
+        g.add_dependency(root, early, vec![]);
+        g.add_dependency(prerequisite, late, vec![]);
+        g.add_dependency(root, nonterminal, vec![]);
+        g.add_dependency(nonterminal, tail, vec![]);
+        assert_eq!(
+            g.bucket_by_merge_compatibility(vec![early, late, nonterminal]),
+            vec![vec![early, late], vec![nonterminal]]
+        );
+        assert_eq!(
+            g.bucket_by_merge_compatibility(vec![nonterminal, early, late]),
+            vec![vec![nonterminal, early], vec![late]]
+        );
     }
 
     fn user_input(selections: &str) -> InputContribution {

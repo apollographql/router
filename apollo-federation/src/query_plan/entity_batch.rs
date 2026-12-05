@@ -155,6 +155,10 @@ fn batchable(node: &PlanNode) -> Option<Batchable<'_>> {
     })
 }
 
+pub(crate) fn batchable_subgraph(node: &PlanNode) -> Option<Arc<str>> {
+    batchable(node).map(|member| member.fetch.subgraph_name.clone())
+}
+
 fn batch_siblings(
     nodes: &mut Vec<PlanNode>,
     subgraph_schemas: &IndexMap<Arc<str>, ValidFederationSchema>,
