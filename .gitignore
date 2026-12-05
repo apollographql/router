@@ -56,3 +56,6 @@ fuzz/timeout-*
 
 # Cursor (local IDE configuration)
 .cursor/
+
+# Directory for temporary files
+.tmp/
