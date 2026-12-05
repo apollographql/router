@@ -42,9 +42,6 @@ By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollogra
 
 ## 🐛 Fixes
 
-<<<<<<< HEAD
-### Coerce and validate the values of `@requiresScopes` and `@policy`
-=======
 ### Skip partial-definition hints for `@inaccessible` output elements ([PR #10888](https://github.com/apollographql/router/pull/10888))
 
 Composition no longer emits `INCONSISTENT_OBJECT_VALUE_TYPE_FIELD`,
@@ -56,8 +53,7 @@ value, or union member with `@inaccessible` without these hints.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10888>
 
-### Error on fields provided by multiple `@interfaceObject`s ([PR #10323](https://github.com/apollographql/router/pull/10323))
->>>>>>> acd79c9 (fix(federation): skip partial-definition hints for @inaccessible elements (#10888))
+### Coerce and validate the values of `@requiresScopes` and `@policy`
 
 Composition now applies GraphQL list input coercion to the `scopes` argument of `@requiresScopes` and the `policies` argument of `@policy`, and rejects scopes and policies that aren't strings.
 

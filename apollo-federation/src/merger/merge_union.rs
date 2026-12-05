@@ -52,14 +52,14 @@ impl Merger {
         &self,
         sources: &Sources<Node<UnionType>>,
         dest: &UnionTypeDefinitionPosition,
-        member_name: &Node<Name>,
+        member_name: &ComponentName,
     ) -> Result<bool, FederationError> {
         let defining_unions = sources
             .iter()
             .filter(|(_, source)| source.is_some())
             .map(|(idx, _)| (*idx, dest.clone()));
         let member = ObjectTypeDefinitionPosition {
-            type_name: (**member_name).clone(),
+            type_name: member_name.name.clone(),
         };
         let defining_members = self
             .subgraphs
@@ -108,13 +108,8 @@ impl Merger {
         &mut self,
         sources: &Sources<Node<UnionType>>,
         dest: &UnionTypeDefinitionPosition,
-<<<<<<< HEAD
         member_name: &ComponentName,
-    ) {
-=======
-        member_name: &Node<Name>,
     ) -> Result<(), FederationError> {
->>>>>>> acd79c9 (fix(federation): skip partial-definition hints for @inaccessible elements (#10888))
         for union_type in sources.values().flatten() {
             // As soon as we find a subgraph that has the union type but not the member, we hint
             if !union_type.members.contains(member_name) {
