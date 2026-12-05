@@ -879,3 +879,34 @@ fn no_empty_policy_on_interface_object_field_propagation() {
         .expect("Book should exist in supergraph");
     assert_snapshot!(book.to_string());
 }
+
+#[test]
+fn executable_directive_keeps_deprecated() {
+    let subgraph_a = ServiceDefinition {
+        name: "a",
+        type_defs: r#"
+            directive @trace @deprecated(reason: "old") on FIELD
+            type Query { a: String }
+        "#,
+    };
+    let subgraph_b = ServiceDefinition {
+        name: "b",
+        type_defs: r#"
+            directive @trace on FIELD
+            type Query { b: String }
+        "#,
+    };
+
+    let result =
+        compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]).expect("composition succeeds");
+    let definition = result
+        .schema()
+        .schema()
+        .directive_definitions
+        .get("trace")
+        .expect("supergraph defines @trace");
+    assert_eq!(
+        definition.to_string(),
+        r#"directive @trace @deprecated(reason: "old") on FIELD"#
+    );
+}

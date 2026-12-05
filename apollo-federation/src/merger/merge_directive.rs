@@ -486,6 +486,10 @@ impl Merger {
             subgraph_def.locations.iter().copied().collect(),
         )?;
         dest.set_description(&mut self.merged, subgraph_def.description.clone())?;
+        dest.set_deprecated(
+            &mut self.merged,
+            subgraph_def.directives.get("deprecated").cloned(),
+        )?;
 
         let sources: Sources<DirectiveDefinitionPosition> =
             std::iter::once((source_idx, Some(source.clone()))).collect();
@@ -589,6 +593,16 @@ impl Merger {
         )?;
 
         self.merge_description(sources, dest)?;
+        // The directive is in every subgraph by now, so the first deprecation found applies.
+        let deprecated = sources.iter().find_map(|(idx, source)| {
+            source
+                .as_ref()?
+                .try_get(self.subgraphs[*idx].schema().schema())?
+                .directives
+                .get("deprecated")
+                .cloned()
+        });
+        dest.set_deprecated(&mut self.merged, deprecated)?;
         let supergraph_dest = dest.get(self.merged.schema())?;
 
         if inconsistent_repeatable {
