@@ -536,13 +536,15 @@ fn interface_object_fetch_serves_what_it_selects() {
 }
 
 // `extra` can return an `A` below `items.related`, whose `label` nothing fetched. The model's
-// `interfaceObjectFetchOwesEveryImplementation`.
+// `interfaceObjectFetchOwesEveryImplementation`. `extra` also answers `related`'s `__typename` with
+// `Thing`, which the router applies `... on A` by, so the walk, reading that `__typename` as no
+// runtime type, finds it missing first; the model's first walk reports `label`.
 #[test]
 fn interface_object_fetch_owes_every_implementation() {
     expect_rejected(
         related_checked("{ items { related { ... on A { label } } } }"),
         INCOMPLETE,
-        "does not select `label` on A",
+        "does not select `__typename` on A",
     );
 }
 

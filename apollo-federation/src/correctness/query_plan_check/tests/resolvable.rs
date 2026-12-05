@@ -22,7 +22,7 @@ use crate::schema::position::FieldDefinitionPosition;
 use crate::schema::position::ObjectFieldDefinitionPosition;
 
 /// `shop`, which marks `Vendor.name`, `Vendor.code` and `Gizmo.label` external and opens windows
-/// under `topProducts`, `featured` and `Product.vendor`; `catalog`, the same schema with nothing
+/// under `topProducts`, `featured`, `spotlight` and `Product.vendor`; `catalog`, the same schema with nothing
 /// external; and `ledger`, which marks the key `Vendor.id` external.
 fn windows() -> Fixture {
     Fixture::new(include_str!("../testdata/provides_windows.graphql"))
@@ -233,6 +233,33 @@ fn a_conditioned_window_not_granting_another_member_is_rejected() {
         ),
         "`Vendor.name` is `@external` there",
     );
+}
+
+// `featured`'s window, granted under `... on Gizmo`, holds under a fragment on `Item` inside it,
+// which reaches gizmos alone: a window is read at the types the position holds, not at the type
+// condition either is written under.
+#[test]
+fn a_conditioned_window_selected_under_another_condition_is_accepted() {
+    let fixture = windows();
+    check_root_fetch(
+        &fixture,
+        "shop",
+        "{ featured { __typename ... on Gizmo { ... on Item { maker { name } } } } }",
+    )
+    .unwrap();
+}
+
+// `spotlight`'s window is granted under `... on Item`, so it holds under `... on Widget`, one of
+// the types `Item` admits.
+#[test]
+fn an_interface_conditioned_window_grants_a_member_is_accepted() {
+    let fixture = windows();
+    check_root_fetch(
+        &fixture,
+        "shop",
+        "{ spotlight { __typename ... on Widget { maker { name } } } }",
+    )
+    .unwrap();
 }
 
 // `maker` spelled on `Item` is asked of a featured widget too, whose maker's name `shop` does not
@@ -448,6 +475,52 @@ fn an_external_field_granted_above_an_entity_fetch_is_rejected() {
 fn a_window_opened_inside_an_entity_fetch_is_accepted() {
     let fixture = windows();
     let plan = top_vendor_plan(&fixture, "code");
+    fixture
+        .check(&plan, "{ topProducts { vendor { code } } }")
+        .unwrap();
+}
+
+/// [`top_vendor_plan`] with the entity fetch deferred, as for
+/// `topProducts { ... @defer { vendor { leaf } } }`: the primary block fetches the keys, and the
+/// deferred block waits for it.
+fn deferred_top_vendor_plan(fixture: &Fixture, leaf: &str) -> QueryPlan {
+    let plan: serde_json::Value =
+        serde_json::to_value(top_vendor_plan(fixture, leaf).node).expect("a plan serializes");
+    let nodes = &plan["Sequence"]["nodes"];
+    fixture.written_plan(
+        &serde_json::json!({ "Defer": {
+            "primary": { "sub_selection": null, "node": nodes[0] },
+            "deferred": [{
+                "depends": [],
+                "label": null,
+                "query_path": [],
+                "sub_selection": null,
+                "node": nodes[1]
+            }]
+        } })
+        .to_string(),
+    )
+}
+
+// Deferred, the entity fetch still reaches each product through `_entities`, where no window is
+// open, so `shop` is asked for an external field. The router's incremental planner has written
+// such a fetch for a deferred field, which then returned null.
+#[test]
+fn a_deferred_external_field_is_rejected() {
+    let fixture = windows();
+    let plan = deferred_top_vendor_plan(&fixture, "name");
+    assert_rejected(
+        fixture.check(&plan, "{ topProducts { vendor { name } } }"),
+        "`Vendor.name` is `@external` there",
+    );
+}
+
+// The control: `code`, granted by `Product.vendor`'s window inside the entity fetch, deferred or
+// not.
+#[test]
+fn a_deferred_field_inside_a_window_is_accepted() {
+    let fixture = windows();
+    let plan = deferred_top_vendor_plan(&fixture, "code");
     fixture
         .check(&plan, "{ topProducts { vendor { code } } }")
         .unwrap();

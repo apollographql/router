@@ -3,7 +3,7 @@
 # importing `@key`, `@external`, `@provides` and `@shareable`. Recompose it when they change.
 #
 # `shop` marks `Vendor.name`, `Vendor.code` and `Gizmo.label` external, and opens a `@provides`
-# window under `topProducts`, `featured` and `Product.vendor`. `catalog` serves the same schema
+# window under `topProducts`, `featured`, `spotlight` and `Product.vendor`. `catalog` serves the same schema
 # with nothing external. `ledger` resolves a `Vendor` by `id`, its one field, which it marks
 # external.
 #
@@ -14,6 +14,7 @@
 #     products: Product @shareable
 #     items: Item @shareable
 #     featured: Item @shareable @provides(fields: "... on Gizmo { maker { name } }")
+#     spotlight: Item @shareable @provides(fields: "... on Item { maker { name } }")
 #   }
 #
 #   type Product @key(fields: "id") {
@@ -50,6 +51,7 @@
 #     products: Product @shareable
 #     items: Item @shareable
 #     featured: Item @shareable
+#     spotlight: Item @shareable
 #   }
 #
 #   type Product @key(fields: "id") {
@@ -128,6 +130,7 @@ type Query @join__type(graph: CATALOG) @join__type(graph: LEDGER) @join__type(gr
   products: Product @join__field(graph: CATALOG) @join__field(graph: SHOP)
   items: Item @join__field(graph: CATALOG) @join__field(graph: SHOP)
   featured: Item @join__field(graph: CATALOG) @join__field(graph: SHOP, provides: "... on Gizmo { maker { name } }")
+  spotlight: Item @join__field(graph: CATALOG) @join__field(graph: SHOP, provides: "... on Item { maker { name } }")
 }
 
 type Product @join__type(graph: CATALOG, key: "id") @join__type(graph: SHOP, key: "id") {

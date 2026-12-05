@@ -1,0 +1,91 @@
+# The supergraph for the tests of two applications of one required field in
+# `tests/two_applications.rs`, composed with `composition::compose` from the two subgraphs below.
+# Recompose it when they change.
+#
+# `requiring` resolves a `T`'s `x` and `y` by `id`, `x` requiring `a(n: 1)` and `y` requiring
+# `a(n: 2)`, with `a` external; `base` resolves `t` and `a`. The JavaScript composition rejects
+# two `@requires` of one field with different arguments; Rust's accepts them.
+#
+# Each subgraph is prefixed with `extend schema @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@key", "@shareable", "@external", "@interfaceObject", "@requires"])`.
+#
+# Subgraph `base`:
+#
+#   type Query {
+#     t: T
+#   }
+#
+#   type T @key(fields: "id") {
+#     id: ID!
+#     a(n: Int): Int
+#   }
+#
+# Subgraph `requiring`:
+#
+#   type T @key(fields: "id") {
+#     id: ID!
+#     a(n: Int): Int @external
+#     x: Int @requires(fields: "a(n: 1)")
+#     y: Int @requires(fields: "a(n: 2)")
+#   }
+
+schema @link(url: "https://specs.apollo.dev/link/v1.0") @link(url: "https://specs.apollo.dev/join/v0.5", for: EXECUTION) {
+  query: Query
+}
+
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean, overrideLabel: String, contextArguments: [join__ContextArgument!]) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
+
+enum link__Purpose {
+  """
+  `SECURITY` features provide metadata necessary to securely resolve fields.
+  """
+  SECURITY
+  """
+  `EXECUTION` features provide metadata necessary for operation execution.
+  """
+  EXECUTION
+}
+
+scalar link__Import
+
+enum join__Graph {
+  BASE @join__graph(name: "base", url: "http://base")
+  REQUIRING @join__graph(name: "requiring", url: "http://requiring")
+}
+
+scalar join__FieldSet
+
+scalar join__DirectiveArguments
+
+scalar join__FieldValue
+
+input join__ContextArgument {
+  name: String!
+  type: String!
+  context: String!
+  selection: join__FieldValue!
+}
+
+type Query @join__type(graph: BASE) @join__type(graph: REQUIRING) {
+  t: T @join__field(graph: BASE)
+}
+
+type T @join__type(graph: BASE, key: "id") @join__type(graph: REQUIRING, key: "id") {
+  id: ID!
+  a(n: Int): Int @join__field(graph: BASE) @join__field(graph: REQUIRING, external: true)
+  x: Int @join__field(graph: REQUIRING, requires: "a(n: 1)")
+  y: Int @join__field(graph: REQUIRING, requires: "a(n: 2)")
+}

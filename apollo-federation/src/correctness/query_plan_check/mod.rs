@@ -95,6 +95,15 @@
 //!   settled under the plan's labels (`Supergraph.settleOverrides`). The checker takes them as
 //!   extracted, with a progressive `@override` left in place, and the labels the plan was planned
 //!   with ([`PlanInputs::override_labels`]), and settles them itself (`overrides`).
+//! - **An interface object's `__typename`, in one walk.** The model walks the plan a second time
+//!   with the `__typename` an interface object answers read under a reserved response name
+//!   (`interfaceObjectTypenamesMetBool`), where nothing that needs a runtime type sees it. The walk
+//!   mounts it under that name in the first place, which is its provenance (`interface_typenames`),
+//!   so its buffer is the second walk's. The entries' keys, the entity cases, the `__typename` a
+//!   path tests and the final comparison are read there, an entry typed at an interface reading its
+//!   interface objects' `__typename` back; each implies the first walk's check of the same, so that
+//!   one is not made. The contextual checks, which the second walk does not make, read every
+//!   `__typename` as the object's type, as the first walk does.
 //! - **Validity** and **condition variables** — the two sections below.
 //!
 //! # Validity of the operations the walk builds
@@ -106,7 +115,9 @@
 //! `__typename` mounted at each type-conditioned element of its path. It also takes every fetch's
 //! own operation to be valid against its subgraph (`FetchOperationsValid`). The checker decides
 //! that last one, before the walk ([`CheckerOptions::check_fetch_operations_valid`]); the first
-//! four it does not.
+//! four it does not. The model also takes them valid as read with an interface object's
+//! `__typename` under its reserved name, which are the ones the walk builds; that adds a response
+//! name nothing else uses, which invalidates nothing.
 //!
 //! The first two are read off the buffer of what the plan has fetched, and that buffer is a
 //! *response shape written in selection syntax*: it keys a response name by type condition and has
@@ -151,6 +162,7 @@
 
 mod clobber;
 mod context;
+mod interface_typenames;
 mod overrides;
 mod representation;
 mod requires;
@@ -187,6 +199,10 @@ use self::context::context_uses;
 use self::context::context_variables;
 use self::context::display_path;
 use self::context::remove_context_arguments;
+use self::interface_typenames::check_interface_typename_keys_unused;
+use self::interface_typenames::entry_interface;
+use self::interface_typenames::mark_interface_typenames;
+use self::interface_typenames::read_interface_typenames;
 use self::overrides::OverriddenFields;
 use self::overrides::overridden_fields_under_labels;
 use self::representation::ReadableKeyIndex;
@@ -320,6 +336,9 @@ pub(crate) struct Checker<'a> {
     options: CheckerOptions,
     /// The fields each subgraph has overridden under the plan's labels.
     overridden: OverriddenFields,
+    /// Whether a fetch walked so far mounted an interface object's `__typename` under its reserved
+    /// name, without which every reading of a buffer is the same.
+    marked: std::cell::Cell<bool>,
 }
 
 /// One buffer of what a fetch can read, viewed as the operation every requirement is compared with
@@ -374,6 +393,7 @@ impl<'a> Checker<'a> {
             root_type,
             options,
             overridden,
+            marked: Default::default(),
         })
     }
 }
@@ -739,10 +759,21 @@ impl<'a> Checker<'a> {
             &root_type,
             &body,
         )?;
+        // An interface object's `__typename` is mounted under its reserved name, which is how the
+        // buffer records that it names no runtime type (`interface_typenames`).
+        let marked =
+            mark_interface_typenames(self.supergraph_schema, subgraph_schema, &root_type, &body);
+        if marked.is_some() {
+            self.marked.set(true);
+        }
         // What the fetch can return under a fragment is what its subgraph admits there, which can
         // be less than the supergraph does. The entity cases are read off the operation as
         // written; what it contributes, off the narrowed one.
-        let narrowed = narrow_type_conditions(self.supergraph_schema, subgraph_schema, &body);
+        let narrowed = narrow_type_conditions(
+            self.supergraph_schema,
+            subgraph_schema,
+            marked.as_deref().unwrap_or(&body),
+        );
         // A root fetch selects its whole operation and requires nothing; an entity fetch selects
         // what its operation asks of the entities it was given, which are those of a type some
         // `requires` entry is written at: `execute_selection_set` keeps an entry's fragment only
@@ -1000,6 +1031,17 @@ struct KeyDemand {
     sent_is_narrowed_demand: bool,
 }
 
+/// One entity case of one fetch, where the fetch runs: what every reading of the case shares.
+#[derive(Clone, Copy)]
+struct CaseSite<'s, 'a> {
+    fetch: &'s FetchNode,
+    subgraph: &'s Subgraph<'a>,
+    entity_type: &'s Name,
+    entity_selections: &'s [Selection],
+    reached: Reached<'s>,
+    available: &'s [Selection],
+}
+
 impl Checker<'_> {
     /// Whether one entity fetch is well formed, every object type its entries send is resolved by
     /// an entity case, each entry is read as it is sent and only reads what can be read, every
@@ -1091,7 +1133,19 @@ impl Checker<'_> {
                 available,
                 vec![entry.as_read.clone()],
             );
-            readable_keys
+            // An entry typed at an interface also reads its interface objects' `__typename`.
+            let interface_keys = entry_interface(self.supergraph_schema, entry.require_type)
+                .and_then(|interface_name| self.read_for_interface(interface_name, readable))
+                .map(|read_back| {
+                    ReadableKeyIndex::new(
+                        &self.supergraph_types,
+                        &self.root_type,
+                        Arc::new(read_back),
+                    )
+                });
+            interface_keys
+                .as_ref()
+                .unwrap_or(&readable_keys)
                 .includes(&self.supergraph_types, &self.returned, &read)
                 .map_err(|reason| {
                     fail(format!(
@@ -1118,11 +1172,15 @@ impl Checker<'_> {
                 entity_selections,
                 reached,
                 available,
+                readable,
                 readable_doc,
             )?;
         }
         self.check_typenames_readable(fetch, reached, available, readable_doc)?;
         check_context_arguments_pass_variables(fetch, uses)?;
+        // Contextual values are read with every `__typename` as the object's type.
+        let available = &*self.read_all_typenames(available);
+        let readable = &*self.read_all_typenames(readable);
         check_context_rewrites(
             self.supergraph_schema,
             &self.root_type,
@@ -1148,6 +1206,34 @@ impl Checker<'_> {
             subgraph,
             uses,
         )
+    }
+
+    /// What an entry typed at `interface_name` reads of `readable`, the `__typename` its interface
+    /// objects answer read back (`readableForEntry`); `None` where that is `readable` itself.
+    fn read_for_interface(
+        &self,
+        interface_name: &Name,
+        readable: &[Selection],
+    ) -> Option<Vec<Selection>> {
+        if !self.marked.get() {
+            return None;
+        }
+        read_interface_typenames(Some(interface_name), readable)
+    }
+
+    /// `selections` with every `__typename` read as the object's type, as the model's first walk
+    /// reads them.
+    fn read_all_typenames<'s>(
+        &self,
+        selections: &'s [Selection],
+    ) -> std::borrow::Cow<'s, [Selection]> {
+        if !self.marked.get() {
+            return std::borrow::Cow::Borrowed(selections);
+        }
+        match read_interface_typenames(None, selections) {
+            Some(read_back) => std::borrow::Cow::Owned(read_back),
+            None => std::borrow::Cow::Borrowed(selections),
+        }
     }
 
     /// What a fetch can read, as an operation and as a key index, built once per buffer.
@@ -1220,12 +1306,11 @@ impl Checker<'_> {
             .map_err(|e| e.to_string())
     }
 
-    /// One entity case met for each object type it is sent: the object is sent with a `__typename`
-    /// ([`sent_typename`]) that resolves to the case ([`Subgraph::sent_type_resolves_to_case`]), and
-    /// in every configuration of the entries that can send that type, through a resolvable key of
-    /// the sent type, the input rewrites are idempotent on its demand, what each of those entries
-    /// must already have fetched is readable, and together they send the demand, narrowed by their
-    /// conditions.
+    /// One entity case met for each object type it is sent (`checkRepresentationMeetsCaseStrict`):
+    /// with the object's own type as its `__typename` ([`Self::representation_sent_as`]), or with
+    /// an interface object's, the interface's name, read where only an entry typed at that
+    /// interface sends it. In the second case the object may carry its own type too, which the
+    /// router keeps over the interface's (`type_aware_deep_merge`), so the case is met either way.
     #[allow(clippy::too_many_arguments)]
     fn check_representation_meets_case(
         &self,
@@ -1237,6 +1322,7 @@ impl Checker<'_> {
         entity_selections: &[Selection],
         reached: Reached<'_>,
         available: &[Selection],
+        readable: &[Selection],
         readable_doc: &Valid<ExecutableDocument>,
     ) -> Result<(), ComparisonError> {
         let fail = |message: String| {
@@ -1267,152 +1353,235 @@ impl Checker<'_> {
             .iter()
             .map(|entry| self.supergraph_types.possible_types(entry.require_type))
             .collect();
+        let case = CaseSite {
+            fetch,
+            subgraph,
+            entity_type,
+            entity_selections,
+            reached,
+            available,
+        };
         for object_type in object_types {
-            let Some(sent) =
-                sent_typename(self.supergraph_schema, &fetch.input_rewrites, object_type)
-            else {
-                return Err(fail(format!(
-                    "entity case `{entity_type}`: a `{object_type}` is sent with a `__typename` \
-                     that names no type"
-                )));
-            };
-            if !subgraph.sent_type_resolves_to_case(&sent, object_type, entity_type) {
-                return Err(fail(format!(
-                    "entity case `{entity_type}`: a `{object_type}` is sent as `{sent}`, which \
-                     resolves to no object the case applies to"
-                )));
-            }
-            // The subgraph runs the sent type's reference resolver, so the key is read there.
-            let keys = subgraph.keys(&sent)?;
-            if keys.is_empty() {
-                return Err(fail(format!(
-                    "entity case `{entity_type}`: a `{object_type}` is sent as `{sent}`, on which \
-                     the subgraph declares no `@key`"
-                )));
-            }
             let for_type: Vec<&Entry<'_>> = entries
                 .iter()
                 .zip(&entry_types)
                 .filter(|(_, types)| types.contains(object_type))
                 .map(|(entry, _)| entry)
                 .collect();
-            let items: Vec<&requires_selection::Selection> =
-                for_type.iter().map(|entry| entry.item).collect();
-            let requires = requires_of_selections(
-                self.supergraph_schema,
-                subgraph,
-                entity_type,
+            let Err(unmet) = self.representation_sent_as(
+                &case,
                 object_type,
-                entity_selections,
-            )?;
-
-            // Each key's demand and what follows from it, once; `Err` is why the key cannot
-            // serve whatever the configuration.
-            let per_key: Vec<Result<KeyDemand, String>> = keys
-                .iter()
-                .map(|key| {
-                    if !key.resolvable {
-                        return Err("the subgraph will not resolve the entity from this key".into());
-                    }
-                    let demand = entity_fetch_requirement(
-                        self.supergraph_schema,
-                        object_type,
-                        &key.fields,
-                        &requires,
-                    )
-                    .map_err(|e| {
-                        format!(
-                            "does not apply to `{object_type}`:\n{}",
-                            indent(&e.to_string())
-                        )
-                    })?;
-                    if !input_rewrites_idempotent(self.supergraph_schema, fetch, &demand) {
-                        return Err("the input rewrites rename a key the subgraph demands".into());
-                    }
-                    // As built, each of these nests the entry's, the narrowing's and the demand's
-                    // fragments on one type; spliced into one, inclusion has that much less to
-                    // read, and what is sent is usually the narrowed demand exactly.
-                    let sent = collapse_fragments(
-                        for_type
-                            .iter()
-                            .flat_map(|entry| {
-                                sent_selections(entry.item, &entry.as_sent, object_type, &demand)
-                            })
-                            .collect(),
-                    );
-                    let narrowed = collapse_fragments(narrowed_by_entry_conditions(
-                        &items,
-                        object_type,
-                        &demand,
-                    ));
-                    let sent_is_narrowed_demand = sent == narrowed;
-                    Ok(KeyDemand {
-                        required_by_entry: for_type
-                            .iter()
-                            .map(|entry| {
-                                collapse_fragments(required_selections(
-                                    fetch,
-                                    entry.item,
-                                    &entry.as_read,
-                                    object_type,
-                                    &demand,
-                                ))
-                            })
-                            .collect(),
-                        sent,
-                        narrowed_demand: narrowed,
-                        sent_is_narrowed_demand,
-                    })
-                })
-                .collect();
-
-            for configuration in entry_configurations(&items) {
-                let mut condition = reached.condition.to_vec();
-                condition.extend(configuration.iter().cloned());
-                let mut unmet = Vec::new();
-                let mut met = false;
-                for (key, outcome) in keys.iter().zip(&per_key) {
-                    let reason = match outcome {
-                        Err(reason) => Some(reason.clone()),
-                        Ok(key_demand) => self.key_unmet(
-                            key_demand,
-                            reached,
-                            &condition,
-                            available,
-                            readable_doc,
-                        )?,
-                    };
-                    match reason {
-                        None => {
-                            met = true;
-                            break;
-                        }
-                        Some(reason) => {
-                            unmet.push(format!("  @key({}): {}", key.fields, reason.trim_start()))
-                        }
-                    }
+                object_type,
+                &for_type,
+                readable_doc,
+            )?
+            else {
+                continue;
+            };
+            let mut interfaces: Vec<&Name> = Vec::new();
+            for entry in &for_type {
+                if let Some(interface_name) =
+                    entry_interface(self.supergraph_schema, entry.require_type)
+                    && !interfaces.contains(&interface_name)
+                {
+                    interfaces.push(interface_name);
                 }
-                if !met {
-                    let configuration = if configuration.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            " when {}",
-                            configuration
-                                .iter()
-                                .map(|literal| literal.to_string())
-                                .collect::<Vec<_>>()
-                                .join(" and ")
-                        )
-                    };
-                    return Err(fail(format!(
-                        "entity case `{entity_type}` is not met for `{object_type}`{configuration}:\n{}",
-                        unmet.join("\n")
-                    )));
+            }
+            let mut met = false;
+            for interface_name in interfaces {
+                // Where no interface object's `__typename` is read back, this is the reading
+                // that just failed.
+                let Some(read_back) = self.read_for_interface(interface_name, readable) else {
+                    continue;
+                };
+                let interface_doc = self.operation_with(read_back);
+                let at_interface: Vec<&Entry<'_>> = entries
+                    .iter()
+                    .filter(|entry| entry.require_type == interface_name)
+                    .collect();
+                if self
+                    .representation_sent_as(
+                        &case,
+                        object_type,
+                        interface_name,
+                        &at_interface,
+                        &interface_doc,
+                    )?
+                    .is_ok()
+                    && self
+                        .representation_sent_as(
+                            &case,
+                            object_type,
+                            object_type,
+                            &for_type,
+                            &interface_doc,
+                        )?
+                        .is_ok()
+                {
+                    met = true;
+                    break;
                 }
+            }
+            if !met {
+                return Err(fail(unmet));
             }
         }
         Ok(())
+    }
+
+    /// Whether an entity case is met for the objects of type `object_type` that `for_type` send
+    /// with the `__typename` `typename` (`representationSentAsBool`): the object is sent with a
+    /// `__typename` ([`sent_typename`]) that resolves to the case
+    /// ([`Subgraph::sent_type_resolves_to_case`]), and in every configuration of the entries,
+    /// through a resolvable key of the sent type, the input rewrites are idempotent on its demand,
+    /// what each entry must already have fetched is readable in `readable_doc`, and together they
+    /// send the demand, narrowed by their conditions. `Ok(Err)` says why not.
+    fn representation_sent_as(
+        &self,
+        case: &CaseSite<'_, '_>,
+        object_type: &Name,
+        typename: &Name,
+        for_type: &[&Entry<'_>],
+        readable_doc: &Valid<ExecutableDocument>,
+    ) -> Result<Result<(), String>, ComparisonError> {
+        let CaseSite {
+            fetch,
+            subgraph,
+            entity_type,
+            entity_selections,
+            reached,
+            available,
+        } = *case;
+        let Some(sent) = sent_typename(self.supergraph_schema, &fetch.input_rewrites, typename)
+        else {
+            return Ok(Err(format!(
+                "entity case `{entity_type}`: a `{object_type}` is sent with a `__typename` \
+                 that names no type"
+            )));
+        };
+        if !subgraph.sent_type_resolves_to_case(&sent, object_type, entity_type) {
+            return Ok(Err(format!(
+                "entity case `{entity_type}`: a `{object_type}` is sent as `{sent}`, which \
+                 resolves to no object the case applies to"
+            )));
+        }
+        // The subgraph runs the sent type's reference resolver, so the key is read there.
+        let keys = subgraph.keys(&sent)?;
+        if keys.is_empty() {
+            return Ok(Err(format!(
+                "entity case `{entity_type}`: a `{object_type}` is sent as `{sent}`, on which \
+                 the subgraph declares no `@key`"
+            )));
+        }
+        let items: Vec<&requires_selection::Selection> =
+            for_type.iter().map(|entry| entry.item).collect();
+        let requires = requires_of_selections(
+            self.supergraph_schema,
+            subgraph,
+            entity_type,
+            object_type,
+            entity_selections,
+        )?;
+
+        // Each key's demand and what follows from it, once; `Err` is why the key cannot
+        // serve whatever the configuration.
+        let per_key: Vec<Result<KeyDemand, String>> = keys
+            .iter()
+            .map(|key| {
+                if !key.resolvable {
+                    return Err("the subgraph will not resolve the entity from this key".into());
+                }
+                let demand = entity_fetch_requirement(
+                    self.supergraph_schema,
+                    object_type,
+                    &key.fields,
+                    &requires,
+                )
+                .map_err(|e| {
+                    format!(
+                        "does not apply to `{object_type}`:\n{}",
+                        indent(&e.to_string())
+                    )
+                })?;
+                if !input_rewrites_idempotent(self.supergraph_schema, fetch, &demand) {
+                    return Err("the input rewrites rename a key the subgraph demands".into());
+                }
+                // As built, each of these nests the entry's, the narrowing's and the demand's
+                // fragments on one type; spliced into one, inclusion has that much less to
+                // read, and what is sent is usually the narrowed demand exactly.
+                let sent = collapse_fragments(
+                    for_type
+                        .iter()
+                        .flat_map(|entry| {
+                            sent_selections(entry.item, &entry.as_sent, object_type, &demand)
+                        })
+                        .collect(),
+                );
+                let narrowed =
+                    collapse_fragments(narrowed_by_entry_conditions(&items, object_type, &demand));
+                let sent_is_narrowed_demand = sent == narrowed;
+                Ok(KeyDemand {
+                    required_by_entry: for_type
+                        .iter()
+                        .map(|entry| {
+                            collapse_fragments(required_selections(
+                                fetch,
+                                entry.item,
+                                &entry.as_read,
+                                object_type,
+                                &demand,
+                            ))
+                        })
+                        .collect(),
+                    sent,
+                    narrowed_demand: narrowed,
+                    sent_is_narrowed_demand,
+                })
+            })
+            .collect();
+
+        for configuration in entry_configurations(&items) {
+            let mut condition = reached.condition.to_vec();
+            condition.extend(configuration.iter().cloned());
+            let mut unmet = Vec::new();
+            let mut met = false;
+            for (key, outcome) in keys.iter().zip(&per_key) {
+                let reason = match outcome {
+                    Err(reason) => Some(reason.clone()),
+                    Ok(key_demand) => {
+                        self.key_unmet(key_demand, reached, &condition, available, readable_doc)?
+                    }
+                };
+                match reason {
+                    None => {
+                        met = true;
+                        break;
+                    }
+                    Some(reason) => {
+                        unmet.push(format!("  @key({}): {}", key.fields, reason.trim_start()))
+                    }
+                }
+            }
+            if !met {
+                let configuration = if configuration.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " when {}",
+                        configuration
+                            .iter()
+                            .map(|literal| literal.to_string())
+                            .collect::<Vec<_>>()
+                            .join(" and ")
+                    )
+                };
+                return Ok(Err(format!(
+                    "entity case `{entity_type}` is not met for `{object_type}`{configuration}:\n{}",
+                    unmet.join("\n")
+                )));
+            }
+        }
+        Ok(Ok(()))
     }
 
     /// Why one key's demand is not met under `condition`: `None` if what each entry must already
@@ -2132,6 +2301,7 @@ pub fn check_plan_with_options(
         overridden,
         options,
     )?;
+    check_interface_typename_keys_unused(operation_doc, plan)?;
     let Some(node) = &plan.node else {
         // A plan with no node fetches nothing, which is correct only for an operation that asks
         // for nothing fetchable.
