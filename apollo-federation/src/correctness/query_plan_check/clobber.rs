@@ -79,13 +79,27 @@ fn collect<'s>(
                 let Some(condition) = guarded(condition, &field.directives) else {
                     continue;
                 };
-                out.entry(field.response_name().clone())
-                    .or_default()
-                    .push(Occurrence {
-                        field,
-                        types: types.to_vec(),
-                        condition,
-                    });
+                // An equal write under the same condition is one write at more object types: the
+                // same field under `... on A` and `... on B` would otherwise be descended into
+                // once per type, which doubles with every level that repeats it.
+                let occurrences = out.entry(field.response_name().clone()).or_default();
+                if let Some(equal) = occurrences.iter_mut().find(|occurrence| {
+                    occurrence.condition == condition
+                        && (std::ptr::eq(occurrence.field, &**field)
+                            || occurrence.field == &**field)
+                }) {
+                    for ty in types {
+                        if !equal.types.contains(ty) {
+                            equal.types.push(ty.clone());
+                        }
+                    }
+                    continue;
+                }
+                occurrences.push(Occurrence {
+                    field,
+                    types: types.to_vec(),
+                    condition,
+                });
             }
             Selection::InlineFragment(fragment) => {
                 let Some(condition) = guarded(condition, &fragment.directives) else {
