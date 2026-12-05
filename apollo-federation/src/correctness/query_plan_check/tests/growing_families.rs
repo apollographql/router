@@ -7,8 +7,8 @@
 //! checked at a size no enumeration could finish, as a structural growth guard: there is no timing
 //! assertion, the test simply does not end if the check starts enumerating.
 //!
-//! The complementary-ancestor and independent-pair families have no such guard yet: the check's
-//! work on their accepted plans doubles with each level or pair.
+//! The independent-pair family has no such guard: its regions' child obligations really differ, so
+//! the check's work on its accepted plans doubles with each pair, as graphql-lean's does.
 
 use serde_json::Value;
 use serde_json::json;
@@ -173,6 +173,18 @@ fn complementary_contributions_cover_every_ancestor_type() {
             &[&format!("does not select `f{missing}` on Leaf")],
         );
     }
+}
+
+// The growth guard: each level's two regions have equal child obligations, decided once, where a
+// search per region would take 2^64 steps. graphql-lean's `GrowingFamilies` checks the same depth.
+#[test]
+fn deep_complementary_contributions_are_checked_without_enumerating_their_levels() {
+    check_complementary(64, None).unwrap();
+    expect_rejected(
+        check_complementary(64, Some(32)),
+        INCOMPLETE,
+        &["does not select `f32` on Leaf"],
+    );
 }
 
 //==================================================================================================

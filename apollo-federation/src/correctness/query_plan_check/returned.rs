@@ -114,12 +114,21 @@ impl Written {
 /// time; two positions reaching the same nodes are owed the same below.
 pub(super) struct ReturnedTypes {
     written: Vec<Written>,
+    /// What each node leads to below it, as [`ReturnedTypes::canonicalize`] numbers it: one entry
+    /// per child, its key, the number of its level's types and the number of the child. Two sets
+    /// of nodes with equal entries are owed alike below.
+    below_alike: Vec<Vec<AlikeChild>>,
 }
+
+/// One child of a trie node, as [`ReturnedTypes::canonicalize`] numbers it: its key, the number of
+/// the object types written at its level, and its own number.
+type AlikeChild = (Name, Option<usize>, usize);
 
 impl Default for ReturnedTypes {
     fn default() -> Self {
         ReturnedTypes {
             written: vec![Written::default()],
+            below_alike: Vec::new(),
         }
     }
 }
@@ -195,7 +204,76 @@ impl ReturnedTypes {
                 &[&selections],
             );
         }
+        returned.canonicalize();
         Ok(returned)
+    }
+
+    /// Numbers the trie's nodes by what they hold, from the leaves up: two nodes get one number
+    /// where their levels' types, what their fields return and their children's numbers are equal.
+    /// A node's children are written after it, so each child is numbered before its parent.
+    ///
+    /// A constraint's nodes are read only through their children, so constraints whose nodes'
+    /// children are numbered alike narrow alike, whichever nodes they are: a fetch writing a field
+    /// under `... on A` and again under `... on B` leaves two equal subtries.
+    fn canonicalize(&mut self) {
+        let mut type_sets: IndexSet<Vec<Name>> = IndexSet::default();
+        let mut type_set = |set: &IndexSet<Name>| {
+            let mut names: Vec<Name> = set.iter().cloned().collect();
+            names.sort();
+            type_sets.insert_full(names).0
+        };
+        type Returns = Vec<(Name, Vec<(usize, usize)>)>;
+        let mut shapes: IndexSet<(Option<usize>, Returns, Vec<AlikeChild>)> = IndexSet::default();
+        let mut numbers = vec![0; self.written.len()];
+        let mut below_alike = vec![Vec::new(); self.written.len()];
+        for node in (0..self.written.len()).rev() {
+            let written = &self.written[node];
+            let mut below: Vec<AlikeChild> = Vec::new();
+            for (key, children) in &written.below {
+                for (types, child) in children {
+                    below.push((
+                        key.clone(),
+                        types.as_deref().map(&mut type_set),
+                        numbers[*child],
+                    ));
+                }
+            }
+            below.sort();
+            below.dedup();
+            let mut returns: Returns = Vec::new();
+            for (field, pairs) in &written.returned {
+                let mut pairs: Vec<(usize, usize)> = pairs
+                    .iter()
+                    .map(|(parents, children)| (type_set(parents), type_set(children)))
+                    .collect();
+                pairs.sort();
+                pairs.dedup();
+                returns.push((field.clone(), pairs));
+            }
+            returns.sort();
+            let level = written.level.as_deref().map(&mut type_set);
+            numbers[node] = shapes.insert_full((level, returns, below.clone())).0;
+            below_alike[node] = below;
+        }
+        self.below_alike = below_alike;
+    }
+
+    /// Whether every node is numbered ([`ReturnedTypes::canonicalize`]).
+    fn canonicalized(&self) -> bool {
+        self.below_alike.len() == self.written.len()
+    }
+
+    /// The children of `nodes`, numbered: equal for two sets of nodes owed alike below.
+    fn alike_below(&self, nodes: &[usize]) -> Vec<AlikeChild> {
+        let mut below: Vec<AlikeChild> = nodes
+            .iter()
+            .filter_map(|node| self.below_alike.get(*node))
+            .flatten()
+            .cloned()
+            .collect();
+        below.sort();
+        below.dedup();
+        below
     }
 
     /// What one root fetch selecting `selections` returns, its fields read in `subgraph_schema`:
@@ -225,6 +303,7 @@ impl ReturnedTypes {
         };
         let object_types = fetch.lists.insert_full(vec![root_type.clone()]).0;
         returned.collect(&mut fetch, 0, None, object_types, &[selections]);
+        returned.canonicalize();
         returned
     }
 
@@ -760,5 +839,8 @@ impl PathConstraint for ReturnedConstraint<'_> {
 
     fn narrows_alike(&self, other: &Self) -> bool {
         self.nodes == other.nodes
+            || (self.returned.canonicalized()
+                && self.returned.alike_below(&self.nodes)
+                    == self.returned.alike_below(&other.nodes))
     }
 }

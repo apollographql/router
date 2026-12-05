@@ -627,26 +627,35 @@ fn child_tasks_for_parent_types<'doc, T: PathConstraint>(
         else {
             continue;
         };
-        // Tasks from different parent types share the same selection slices, so identity on the
-        // return region plus pointer identity on the selections is enough to spot duplicates.
-        let duplicate = tasks.iter().any(|existing| {
-            existing.possible_types == task.possible_types
-                // Equal response types do not make two obligations equal: the oracle carries state
-                // that narrows deeper fields, and two parents can agree here and diverge below.
-                && existing.constraint.narrows_alike(&task.constraint)
-                && same_selection_refs(&existing.left_selections, &task.left_selections)
-                && same_selection_refs(&existing.right_selections, &task.right_selections)
-        });
-        if !duplicate {
+        if !tasks
+            .iter()
+            .any(|existing| same_child_task(existing, &task))
+        {
             tasks.push(task);
         }
     }
     Ok(tasks)
 }
 
-fn same_selection_refs(left: &[&Selection], right: &[&Selection]) -> bool {
+/// Whether two child obligations are one (`inclusionChildTaskEqBool`): the same return region and
+/// equal selections on both sides, read in the same scopes.
+fn same_child_task<T: PathConstraint>(left: &ChildTask<'_, T>, right: &ChildTask<'_, T>) -> bool {
+    left.possible_types == right.possible_types
+        // Equal response types do not make two obligations equal: the oracle carries state that
+        // narrows deeper fields, and two parents can agree here and diverge below.
+        && left.constraint.narrows_alike(&right.constraint)
+        && std::ptr::eq(left.left_scope.fragments, right.left_scope.fragments)
+        && std::ptr::eq(left.right_scope.fragments, right.right_scope.fragments)
+        && same_selections(&left.left_selections, &right.left_selections)
+        && same_selections(&left.right_selections, &right.right_selections)
+}
+
+/// Whether two selection lists are equal, selection by selection. Tasks from the parent types of
+/// one region share their selection slices, so identity settles most comparisons.
+fn same_selections(left: &[&Selection], right: &[&Selection]) -> bool {
     left.len() == right.len()
-        && std::iter::zip(left, right).all(|(left, right)| std::ptr::eq(*left, *right))
+        && std::iter::zip(left, right)
+            .all(|(left, right)| std::ptr::eq(*left, *right) || left == right)
 }
 
 //==================================================================================================
@@ -957,7 +966,12 @@ fn group_includes_under_assignments<T: PathConstraint>(
     Ok(())
 }
 
-/// Checks one response name for a fixed assignment, over every relevant type region.
+/// Checks one response name for a fixed assignment, over every relevant type region
+/// (`guardedFieldGroupIncludesForRegionsWithFuel`). The child obligations of every region are
+/// collected before any is searched, and equal ones kept once (`guardedFieldGroupChildTasks?`), so
+/// an obligation several regions share is decided once: a type condition repeated at every level
+/// of a path otherwise splits each level into regions with equal obligations, and their searches
+/// multiply with depth.
 #[allow(clippy::too_many_arguments)]
 fn group_includes_for_regions<T: PathConstraint>(
     schema: &SchemaView<'_>,
@@ -968,6 +982,12 @@ fn group_includes_for_regions<T: PathConstraint>(
     right: &GuardedFieldGroup<'_>,
     regions: &[Vec<Name>],
 ) -> Result<(), ComparisonError> {
+    let region_context = |region: &Vec<Name>| PathSegment::TypeRegion {
+        types: region.clone(),
+    };
+    // Each task with the first region it came from and the field it is below, for the
+    // explanation.
+    let mut pending = Vec::new();
     for region in regions {
         // Every type in a region satisfies exactly the same conditions, so the first one stands
         // for all of them when deciding which occurrences are active.
@@ -981,9 +1001,6 @@ fn group_includes_for_regions<T: PathConstraint>(
             Some(parent_type) => vec![parent_type.clone()],
             None => region.clone(),
         };
-        let region_context = || PathSegment::TypeRegion {
-            types: region.clone(),
-        };
         let tasks = child_tasks_for_parent_types(
             schema,
             constraint,
@@ -995,51 +1012,60 @@ fn group_includes_for_regions<T: PathConstraint>(
             &right_fields,
             right.scope,
         )
-        .map_err(|reason| ComparisonError::new(reason).add_context(region_context()))?;
-
+        .map_err(|reason| ComparisonError::new(reason).add_context(region_context(region)))?;
+        let field = right_fields
+            .first()
+            .map(|field| field.name.clone())
+            .unwrap_or_else(|| right.response_name.clone());
         for task in tasks {
-            if selection_set_syntactically_includes(
-                schema,
-                &task.possible_types,
-                &task.left_selections,
-                task.left_scope,
-                &task.right_selections,
-                task.right_scope,
-                &[],
-            ) {
-                continue;
+            if !pending
+                .iter()
+                .any(|(existing, _, _)| same_child_task(existing, &task))
+            {
+                pending.push((task, region, field.clone()));
             }
-            let left_child = of_type_region(
-                schema,
-                task.left_scope.fragments,
-                &task.possible_types,
-                &task.left_selections,
-            )?;
-            let right_child = of_type_region(
-                schema,
-                task.right_scope.fragments,
-                &task.possible_types,
-                &task.right_selections,
-            )?;
-            guarded_field_groups_include(
-                schema,
-                &task.constraint,
-                None,
-                assignment,
-                &guarded_field_groups(task.left_scope, left_child),
-                &guarded_field_groups(task.right_scope, right_child),
-            )
-            .map_err(|e| {
-                e.add_context(PathSegment::ChildSelection {
-                    field: right_fields
-                        .first()
-                        .map(|field| field.name.clone())
-                        .unwrap_or_else(|| right.response_name.clone()),
-                    possible_types: task.possible_types.clone(),
-                })
-                .add_context(region_context())
-            })?;
         }
+    }
+
+    for (task, region, field) in pending {
+        if selection_set_syntactically_includes(
+            schema,
+            &task.possible_types,
+            &task.left_selections,
+            task.left_scope,
+            &task.right_selections,
+            task.right_scope,
+            &[],
+        ) {
+            continue;
+        }
+        let left_child = of_type_region(
+            schema,
+            task.left_scope.fragments,
+            &task.possible_types,
+            &task.left_selections,
+        )?;
+        let right_child = of_type_region(
+            schema,
+            task.right_scope.fragments,
+            &task.possible_types,
+            &task.right_selections,
+        )?;
+        guarded_field_groups_include(
+            schema,
+            &task.constraint,
+            None,
+            assignment,
+            &guarded_field_groups(task.left_scope, left_child),
+            &guarded_field_groups(task.right_scope, right_child),
+        )
+        .map_err(|e| {
+            e.add_context(PathSegment::ChildSelection {
+                field,
+                possible_types: task.possible_types.clone(),
+            })
+            .add_context(region_context(region))
+        })?;
     }
     Ok(())
 }
