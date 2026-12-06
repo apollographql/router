@@ -423,7 +423,7 @@ fn root_reached(schema: &ValidFederationSchema, root_type: &Name) -> ReachedCopy
 pub(super) fn path_copies(
     schema: &ValidFederationSchema,
     root_type: &Name,
-    available: &[Selection],
+    delivered: &[Selection],
     path: &[FetchDataPathElement],
 ) -> Vec<ReachedCopy> {
     copies_reached(
@@ -432,7 +432,7 @@ pub(super) fn path_copies(
         &root_reached(schema, root_type),
         PathEnd::Value,
         path,
-        available,
+        delivered,
     )
 }
 
@@ -445,7 +445,7 @@ pub(super) fn path_copies(
 fn fetch_positions(
     schema: &ValidFederationSchema,
     root_type: &Name,
-    available: &[Selection],
+    delivered: &[Selection],
     path: &[FetchDataPathElement],
     requires_types: &[Name],
 ) -> Vec<ReachedCopy> {
@@ -455,7 +455,7 @@ fn fetch_positions(
         &root_reached(schema, root_type),
         PathEnd::Object,
         path,
-        available,
+        delivered,
     )
     .into_iter()
     .filter_map(|mut position| {
@@ -945,7 +945,7 @@ pub(super) fn check_context_rewrites(
     uses: &[ContextUse],
     path: &[FetchDataPathElement],
     condition: &[BooleanLiteral],
-    available: &[Selection],
+    delivered: &[Selection],
     readable: &[Selection],
     fetch: &FetchNode,
     requires_types: &[Name],
@@ -958,7 +958,7 @@ pub(super) fn check_context_rewrites(
     }
     // Where the fetch runs is found in everything fetched before it; the values it reads, in what
     // it can read. The two differ only inside a deferred block.
-    let positions = fetch_positions(schema, root_type, available, path, requires_types);
+    let positions = fetch_positions(schema, root_type, delivered, path, requires_types);
     for variable in &variables {
         let shared = context_shared_levels(path, &fetch.context_rewrites, variable);
         for position in &positions {
@@ -1389,7 +1389,7 @@ pub(super) struct ContextSite<'a> {
     pub(super) schema: &'a ValidFederationSchema,
     pub(super) root_type: &'a Name,
     pub(super) path: &'a [FetchDataPathElement],
-    pub(super) available: &'a [Selection],
+    pub(super) delivered: &'a [Selection],
     pub(super) readable: &'a [Selection],
     pub(super) fetch: &'a FetchNode,
     pub(super) requires_types: &'a [Name],
@@ -1537,7 +1537,7 @@ fn check_owed_values_targeted(
     for position in fetch_positions(
         site.schema,
         site.root_type,
-        site.available,
+        site.delivered,
         site.path,
         site.requires_types,
     ) {
@@ -1628,7 +1628,7 @@ fn check_rewrite_matches_declaration(
     let positions = fetch_positions(
         site.schema,
         site.root_type,
-        site.available,
+        site.delivered,
         site.path,
         site.requires_types,
     );

@@ -1,0 +1,162 @@
+# A parent whose runtime type decides its child's, and the child's its next's: in `source`, an `A`'s
+# `child` is an `X` whose `next` is a `Z`, and a `B`'s either an `X` or a `Y`, whose `next` is a
+# `W`. `zed` resolves a `Z`'s `zval` by `id`, and `consumer` a `B`'s `score`, requiring the `zval`
+# of its child's `next` where the child is an `X`.
+#
+# Composed with `apollo_federation::composition::compose` from the three subgraphs below, each
+# prefixed with `extend schema @link(url: "https://specs.apollo.dev/federation/v2.7", import:
+# ["@key", "@shareable", "@external", "@requires", "@override"])`. Recompose it when they change.
+#
+# Subgraph `consumer`:
+#
+#   type B @key(fields: "id") {
+#     id: ID!
+#     child: Choice @external
+#     score: Int @requires(fields: "child { ... on X { next { zval } } }")
+#   }
+#
+#   union Choice = X | Y
+#
+#   type X @key(fields: "id") {
+#     id: ID!
+#     next: Z @external
+#   }
+#
+#   type Y @key(fields: "id") {
+#     id: ID!
+#   }
+#
+#   type Z @key(fields: "id") {
+#     id: ID!
+#     zval: String @external
+#   }
+#
+# Subgraph `source`:
+#
+#   type Query {
+#     parent: Parent
+#   }
+#
+#   interface Parent {
+#     child: Choice
+#   }
+#
+#   type A implements Parent @key(fields: "id") {
+#     id: ID!
+#     child: X
+#   }
+#
+#   type B implements Parent @key(fields: "id") {
+#     id: ID!
+#     child: Choice
+#   }
+#
+#   union Choice = X | Y
+#
+#   type X @key(fields: "id") {
+#     id: ID!
+#     next: Z
+#   }
+#
+#   type Y @key(fields: "id") {
+#     id: ID!
+#     next: W
+#   }
+#
+#   type Z @key(fields: "id") {
+#     id: ID!
+#   }
+#
+#   type W @key(fields: "id") {
+#     id: ID!
+#   }
+#
+# Subgraph `zed`:
+#
+#   type Z @key(fields: "id") {
+#     id: ID!
+#     zval: String
+#   }
+
+schema @link(url: "https://specs.apollo.dev/link/v1.0") @link(url: "https://specs.apollo.dev/join/v0.4", for: EXECUTION) {
+  query: Query
+}
+
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean, overrideLabel: String) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
+
+enum link__Purpose {
+  """
+  `SECURITY` features provide metadata necessary to securely resolve fields.
+  """
+  SECURITY
+  """
+  `EXECUTION` features provide metadata necessary for operation execution.
+  """
+  EXECUTION
+}
+
+scalar link__Import
+
+enum join__Graph {
+  CONSUMER @join__graph(name: "consumer", url: "http://consumer")
+  SOURCE @join__graph(name: "source", url: "http://source")
+  ZED @join__graph(name: "zed", url: "http://zed")
+}
+
+scalar join__FieldSet
+
+scalar join__DirectiveArguments
+
+type B implements Parent @join__implements(graph: SOURCE, interface: "Parent") @join__type(graph: CONSUMER, key: "id") @join__type(graph: SOURCE, key: "id") {
+  id: ID!
+  child: Choice @join__field(graph: CONSUMER, external: true) @join__field(graph: SOURCE)
+  score: Int @join__field(graph: CONSUMER, requires: "child { ... on X { next { zval } } }")
+}
+
+union Choice @join__type(graph: CONSUMER) @join__type(graph: SOURCE) @join__unionMember(graph: CONSUMER, member: "X") @join__unionMember(graph: SOURCE, member: "X") @join__unionMember(graph: CONSUMER, member: "Y") @join__unionMember(graph: SOURCE, member: "Y") = X | Y
+
+type X @join__type(graph: CONSUMER, key: "id") @join__type(graph: SOURCE, key: "id") {
+  id: ID!
+  next: Z @join__field(graph: CONSUMER, external: true) @join__field(graph: SOURCE)
+}
+
+type Y @join__type(graph: CONSUMER, key: "id") @join__type(graph: SOURCE, key: "id") {
+  id: ID!
+  next: W @join__field(graph: SOURCE)
+}
+
+type Z @join__type(graph: CONSUMER, key: "id") @join__type(graph: SOURCE, key: "id") @join__type(graph: ZED, key: "id") {
+  id: ID!
+  zval: String @join__field(graph: CONSUMER, external: true) @join__field(graph: ZED)
+}
+
+type Query @join__type(graph: CONSUMER) @join__type(graph: SOURCE) @join__type(graph: ZED) {
+  parent: Parent @join__field(graph: SOURCE)
+}
+
+interface Parent @join__type(graph: SOURCE) {
+  child: Choice
+}
+
+type A implements Parent @join__implements(graph: SOURCE, interface: "Parent") @join__type(graph: SOURCE, key: "id") {
+  id: ID!
+  child: X
+}
+
+type W @join__type(graph: SOURCE, key: "id") {
+  id: ID!
+}

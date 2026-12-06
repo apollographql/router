@@ -63,12 +63,16 @@
 //!   narrowed demand.
 //! - **The key comparison and what a fetch can read are built once per buffer**, and shared by
 //!   every entry and every fetch reading that buffer (`representation::ReadableKeyIndex`).
-//! - **What a deferred block's dependencies sent is recorded, not recomputed.** The model walks
-//!   the primary block a second time, in `PrimaryDeferBlock.dependencySelections`, to find what
-//!   the fetches a deferred block `depends` on sent it. Each fetch's response is what the walk
-//!   already returns for it, so it is recorded under the fetch's id as the walk passes, as
-//!   `FetchNode::deferred_fetches` sends it, guarded only by the condition branches inside the
-//!   primary block.
+//! - **What a deferred block's dependencies sent is recorded, and only mounted again.** The model
+//!   walks the primary block a second time, in `PrimaryDeferBlock.readableAdded`, to find what the
+//!   fetches a deferred block `depends` on sent it. Each fetch's response is recorded under its id
+//!   as the walk passes, as `FetchNode::deferred_fetches` sends it, both as it contributes it and
+//!   as what was delivered places it; the second walk only mounts the former into what the block
+//!   reads, its `defer` node's state and the earlier responses alike, checking nothing.
+//! - **What was delivered is what a fetch reads, until it is not.** The model reads each response
+//!   twice, mounted into what a fetch reads and, by path, as what was delivered places it
+//!   (`Readable`). Until a `defer` node the two are the same, so the walk passes no separate
+//!   reading and the fetch reads what was delivered.
 //! - **Each distinct copy of a key, once.** A reproduced copy repeating one already reproduced
 //!   at its level exactly, source locations aside, is kept once, in first-occurrence order
 //!   (`selections::selections_at`). The model's `selectionsUnderKey` keeps every copy, and
@@ -258,11 +262,130 @@ use crate::schema::position::INTROSPECTION_TYPENAME_FIELD_NAME;
 // Walking the plan
 //==================================================================================================
 
-/// What a walk of the plan produced.
+/// What walking a plan node gives (`Walked`): what it adds to what was delivered, and to what later
+/// fetches read.
+#[derive(Default)]
 struct Walked {
-    /// Everything the plan fetches, as one selection set mounted at the query root. Order is
-    /// load-bearing: append, never reorder.
+    /// What the node fetches, mounted at the query root as the client receives it, deferred blocks
+    /// included. Order is load-bearing: append, never reorder.
     fetched: Vec<Selection>,
+    /// What the node adds to what later fetches read; `None` where that is `fetched` itself, its
+    /// responses by path repeating it.
+    readable: Option<Readable>,
+}
+
+impl Walked {
+    /// What the node adds to what later fetches read.
+    fn readable(&self) -> Readable {
+        match &self.readable {
+            Some(readable) => readable.clone(),
+            None => Readable {
+                value: self.fetched.clone(),
+                path_responses: Vec::new(),
+            },
+        }
+    }
+
+    /// `self` followed by `other`.
+    fn extend(&mut self, other: Walked) {
+        if self.readable.is_some() || other.readable.is_some() {
+            let mut readable = self.readable();
+            readable.extend(other.readable());
+            self.readable = Some(readable);
+        }
+        self.fetched.extend(other.fetched);
+    }
+
+    /// The node's additions, guarded by `condition`.
+    fn under(self, condition: &[BooleanLiteral], root_type: &Name) -> Walked {
+        Walked {
+            fetched: under_condition(condition, root_type, self.fetched),
+            readable: self
+                .readable
+                .map(|readable| readable.under(condition, root_type)),
+        }
+    }
+}
+
+/// Selections read only at or below `path` (`PathResponse`): a fetch's response as what was
+/// delivered places it, at the path the fetch runs at, or as an earlier response's fields lead to
+/// it, at that response's path ([`Checker::response_added`]).
+#[derive(Clone)]
+struct PathResponse {
+    path: Vec<FetchDataPathElement>,
+    selections: Vec<Selection>,
+}
+
+/// What a fetch can read at a point in the plan (`Readable`): `value`, what the router's value
+/// holds there, read wherever the fetch runs; and each of `path_responses`, read only at or below
+/// its own path ([`Readable::at_path`]).
+///
+/// The router inserts a response at the objects its fetch ran on (`FetchNode::response_at_path`),
+/// so the fields leading to its path lead a fetch below there to it, but are no data for a fetch
+/// above unless an earlier response wrote them. The two differ inside a deferred block, which
+/// reads what its dependencies sent, and after a `defer` node, whose deferred blocks reach the
+/// client alone. Until then the walk passes none, what was delivered being all a fetch reads.
+#[derive(Clone, Default)]
+struct Readable {
+    value: Vec<Selection>,
+    path_responses: Vec<PathResponse>,
+}
+
+impl Readable {
+    /// All of `delivered`, where nothing has set what is read apart from it.
+    fn of(readable: Option<&Readable>, delivered: &[Selection]) -> Readable {
+        match readable {
+            Some(readable) => readable.clone(),
+            None => Readable {
+                value: delivered.to_vec(),
+                path_responses: Vec::new(),
+            },
+        }
+    }
+
+    fn extend(&mut self, other: Readable) {
+        self.value.extend(other.value);
+        self.path_responses.extend(other.path_responses);
+    }
+
+    /// What a fetch at `path` reads: `value`, and each response whose keys are a prefix of the
+    /// fetch's.
+    fn at_path(&self, path: &[FetchDataPathElement]) -> Vec<Selection> {
+        let keys = key_path(path);
+        let mut read = self.value.clone();
+        for response in &self.path_responses {
+            if keys.starts_with(&key_path(&response.path)) {
+                read.extend(response.selections.iter().cloned());
+            }
+        }
+        read
+    }
+
+    /// What can be read, guarded by `condition`.
+    fn under(self, condition: &[BooleanLiteral], root_type: &Name) -> Readable {
+        Readable {
+            value: under_condition(condition, root_type, self.value),
+            path_responses: self
+                .path_responses
+                .into_iter()
+                .map(|response| PathResponse {
+                    selections: under_condition(condition, root_type, response.selections),
+                    ..response
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The response keys along a path, its indices, type conditions and other elements dropped
+/// (`FetchDataPath.keyPath`).
+fn key_path(path: &[FetchDataPathElement]) -> Vec<&Name> {
+    path.iter()
+        .filter_map(|element| match element {
+            FetchDataPathElement::Key(name, _) => Some(name),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The state a fetch is reached with.
@@ -282,36 +405,14 @@ struct Reached<'a> {
 /// Recorded as the walk passes each fetch, since `FetchNode::deferred_fetches` sends a fetch's own
 /// response rather than everything fetched before it. A nested `defer` node keeps its own, so no
 /// fetch inside one is recorded here.
+#[derive(Default)]
 struct DeferredFetches {
-    /// The condition branches in force at the `defer` node. A response is guarded only by the
-    /// branches inside the primary block; the ones above guard the deferred blocks as well.
-    outer_conditions: usize,
-    /// Each fetch's id and response, in the order the walk passed them.
-    responses: std::cell::RefCell<Vec<(u64, Vec<Selection>)>>,
+    /// Each fetch's response, by id.
+    responses: std::cell::RefCell<IndexMap<u64, DeferredResponse>>,
 }
 
-impl DeferredFetches {
-    fn new(outer_conditions: usize) -> Self {
-        DeferredFetches {
-            outer_conditions,
-            responses: Default::default(),
-        }
-    }
-
-    /// What the fetches a deferred block depends on sent it, in the order they ran. `depends`
-    /// holds fetch ids as strings.
-    fn responses_of(&self, depends: &[DeferredDependency]) -> Vec<Selection> {
-        self.responses
-            .borrow()
-            .iter()
-            .filter(|(id, _)| {
-                let id = id.to_string();
-                depends.iter().any(|dependency| dependency.id == id)
-            })
-            .flat_map(|(_, response)| response.iter().cloned())
-            .collect()
-    }
-}
+/// A fetch's response: as it contributes it, and as what was delivered places it.
+type DeferredResponse = (Vec<Selection>, Vec<Selection>);
 
 pub(crate) struct Checker<'a> {
     supergraph_schema: &'a ValidFederationSchema,
@@ -545,58 +646,69 @@ fn condition_variables(plan: &QueryPlan) -> IndexSet<Name> {
 //==================================================================================================
 
 impl<'a> Checker<'a> {
-    /// Walks a plan node once, returning what it adds to `available`.
+    /// Walks a plan node once, returning what it adds to what was delivered and to what later
+    /// fetches read.
     ///
     /// Each fetch is checked where it is reached, while the state that reached it is in hand, so
     /// no fetch site is ever collected. The threading is the model's: a sequence's children run in
     /// order, parallel children all see the same input, a defer node's deferred blocks start after
-    /// its primary block.
+    /// its primary block and run from the query root.
     ///
-    /// Two states are threaded. `available` is everything fetched before the node, and is what a
-    /// contribution or a requirement is mounted into; `readable` is what of that the node can
-    /// read, and is what a requirement is compared with. They differ only inside a deferred
-    /// block.
+    /// Two states are threaded. `delivered` is everything fetched before the node, deferred blocks
+    /// included, and is what a contribution or a requirement is mounted into; `readable` is what
+    /// of that a fetch can read, `None` where that is all of `delivered`, and is what a requirement
+    /// is compared with.
     fn walk_node(
         &self,
         node: &PlanNode,
         reached: Reached<'_>,
-        available: &[Selection],
-        readable: &[Selection],
-    ) -> Result<Vec<Selection>, ComparisonError> {
+        delivered: &[Selection],
+        readable: Option<&Readable>,
+    ) -> Result<Walked, ComparisonError> {
         match node {
             PlanNode::Fetch(fetch) => {
-                let contributed = self.walk_fetch(fetch, reached, available, readable)?;
+                let read = readable.map(|readable| readable.at_path(reached.path));
+                let contributed = self.walk_fetch(
+                    fetch,
+                    reached,
+                    delivered,
+                    read.as_deref().unwrap_or(delivered),
+                )?;
+                let fetched = self.mounted(delivered, reached.path, &contributed);
+                let readable = readable.map(|readable| {
+                    self.response_added(readable, reached.path, &contributed, &fetched)
+                });
                 if let (Some(deferred), Some(id)) = (reached.deferred, fetch.id) {
-                    deferred.responses.borrow_mut().push((
-                        id,
-                        under_condition(
-                            &reached.condition[deferred.outer_conditions..],
-                            &self.root_type,
-                            contributed.clone(),
-                        ),
-                    ));
+                    deferred
+                        .responses
+                        .borrow_mut()
+                        .insert(id, (contributed, fetched.clone()));
                 }
-                Ok(contributed)
+                Ok(Walked { fetched, readable })
             }
             PlanNode::Sequence(sequence) => {
                 // Each child sees, and can read, what the previous ones added.
-                let mut added: Vec<Selection> = Vec::new();
+                let mut walked = Walked::default();
                 for child in &sequence.nodes {
-                    let mut seen = available.to_vec();
-                    seen.extend(added.iter().cloned());
-                    let mut seen_readable = readable.to_vec();
-                    seen_readable.extend(added.iter().cloned());
-                    added.extend(self.walk_node(child, reached, &seen, &seen_readable)?);
+                    let mut seen = delivered.to_vec();
+                    seen.extend(walked.fetched.iter().cloned());
+                    let seen_readable =
+                        (readable.is_some() || walked.readable.is_some()).then(|| {
+                            let mut seen_readable = Readable::of(readable, delivered);
+                            seen_readable.extend(walked.readable());
+                            seen_readable
+                        });
+                    walked.extend(self.walk_node(child, reached, &seen, seen_readable.as_ref())?);
                 }
-                Ok(added)
+                Ok(walked)
             }
             PlanNode::Parallel(parallel) => {
                 // Every child sees the same input.
-                let mut added: Vec<Selection> = Vec::new();
+                let mut walked = Walked::default();
                 for child in &parallel.nodes {
-                    added.extend(self.walk_node(child, reached, available, readable)?);
+                    walked.extend(self.walk_node(child, reached, delivered, readable)?);
                 }
-                Ok(added)
+                Ok(walked)
             }
             PlanNode::Flatten(flatten) => {
                 if self.options.check_empty_flatten_path_type_condition {
@@ -610,14 +722,14 @@ impl<'a> Checker<'a> {
                         path: &path,
                         ..reached
                     },
-                    available,
+                    delivered,
                     readable,
                 )
             }
             PlanNode::Defer(defer) => {
                 // The primary block's fetches record what they send, for the deferred blocks that
                 // name them.
-                let deferred_fetches = DeferredFetches::new(reached.condition.len());
+                let deferred_fetches = DeferredFetches::default();
                 let primary = match &defer.primary.node {
                     Some(node) => self.walk_node(
                         node,
@@ -625,42 +737,59 @@ impl<'a> Checker<'a> {
                             deferred: Some(&deferred_fetches),
                             ..reached
                         },
-                        available,
+                        delivered,
                         readable,
                     )?,
-                    None => Vec::new(),
+                    None => Walked::default(),
                 };
                 // Every deferred block starts after the whole primary block, so that is what was
-                // fetched before it. What it can read is less: what the `defer` node could read,
+                // delivered before it. What it can read is less: what the `defer` node could read,
                 // and the responses of the fetches it depends on — or the whole primary block
-                // when it names none, `DeferredNode::execute` then waiting for all of it.
-                let mut block_available = available.to_vec();
-                block_available.extend(primary.iter().cloned());
-                let mut added = primary.clone();
+                // when it names none, `DeferredNode::execute` then waiting for all of it. It runs
+                // from the query root, as `DeferredNode::execute` runs it, whatever flatten the
+                // `defer` node is under.
+                let mut block_delivered = delivered.to_vec();
+                block_delivered.extend(primary.fetched.iter().cloned());
+                let mut fetched = primary.fetched.clone();
                 for block in &defer.deferred {
                     let Some(node) = &block.node else {
                         continue;
                     };
-                    let mut block_readable = readable.to_vec();
-                    if block.depends.is_empty() {
-                        block_readable.extend(primary.iter().cloned());
-                    } else {
-                        block_readable.extend(deferred_fetches.responses_of(&block.depends));
-                    }
-                    added.extend(self.walk_node(
-                        node,
-                        Reached {
-                            deferred: None,
-                            ..reached
-                        },
-                        &block_available,
-                        &block_readable,
-                    )?);
+                    let mut block_readable = Readable::of(readable, delivered);
+                    let sent = match &defer.primary.node {
+                        Some(primary_node) if !block.depends.is_empty() => self.readable_added(
+                            primary_node,
+                            &block.depends,
+                            reached.path,
+                            &block_readable,
+                            &deferred_fetches,
+                        ),
+                        _ => primary.readable(),
+                    };
+                    block_readable.extend(sent);
+                    fetched.extend(
+                        self.walk_node(
+                            node,
+                            Reached {
+                                path: &[],
+                                deferred: None,
+                                ..reached
+                            },
+                            &block_delivered,
+                            Some(&block_readable),
+                        )?
+                        .fetched,
+                    );
                 }
-                Ok(added)
+                // What follows reads the primary block alone, the deferred blocks reaching the
+                // client.
+                Ok(Walked {
+                    readable: Some(primary.readable()),
+                    fetched,
+                })
             }
             PlanNode::Condition(node) => {
-                let mut added = Vec::new();
+                let mut walked = Walked::default();
                 let branches = [
                     (
                         &node.if_clause,
@@ -683,18 +812,131 @@ impl<'a> Checker<'a> {
                             condition: &condition,
                             ..reached
                         },
-                        available,
+                        delivered,
                         readable,
                     )?;
-                    added.extend(under_condition(
-                        std::slice::from_ref(&literal),
-                        &self.root_type,
-                        inner,
-                    ));
+                    walked.extend(inner.under(std::slice::from_ref(&literal), &self.root_type));
                 }
-                Ok(added)
+                Ok(walked)
             }
         }
+    }
+
+    /// What the fetches `depends` names in a primary block add to `readable`, the `defer` node's,
+    /// for a deferred block (`PlanNode.readableAdded`): each one's response added as
+    /// [`Self::response_added`] adds it. Each was recorded as the walk passed it; only the mounting
+    /// into what is read is redone, by the primary block's shape, threading only the named
+    /// fetches. A nested `defer` node sends nothing, its fetches reporting to it.
+    fn readable_added(
+        &self,
+        node: &PlanNode,
+        depends: &[DeferredDependency],
+        path: &[FetchDataPathElement],
+        readable: &Readable,
+        recorded: &DeferredFetches,
+    ) -> Readable {
+        match node {
+            PlanNode::Fetch(fetch) => {
+                let named = fetch.id.filter(|id| {
+                    let id = id.to_string();
+                    depends.iter().any(|dependency| dependency.id == id)
+                });
+                let responses = recorded.responses.borrow();
+                let Some((contributed, fetched)) = named.and_then(|id| responses.get(&id)) else {
+                    return Readable::default();
+                };
+                self.response_added(readable, path, contributed, fetched)
+            }
+            PlanNode::Sequence(sequence) => {
+                let mut added = Readable::default();
+                for child in &sequence.nodes {
+                    let mut seen = readable.clone();
+                    seen.extend(added.clone());
+                    added.extend(self.readable_added(child, depends, path, &seen, recorded));
+                }
+                added
+            }
+            PlanNode::Parallel(parallel) => {
+                let mut added = Readable::default();
+                for child in &parallel.nodes {
+                    added.extend(self.readable_added(child, depends, path, readable, recorded));
+                }
+                added
+            }
+            PlanNode::Flatten(flatten) => {
+                let mut path = path.to_vec();
+                path.extend(flatten.path.iter().cloned());
+                self.readable_added(&flatten.node, depends, &path, readable, recorded)
+            }
+            PlanNode::Defer(_) => Readable::default(),
+            PlanNode::Condition(node) => {
+                let mut added = Readable::default();
+                let branches = [
+                    (
+                        &node.if_clause,
+                        BooleanLiteral::Positive(node.condition_variable.clone()),
+                    ),
+                    (
+                        &node.else_clause,
+                        BooleanLiteral::Negative(node.condition_variable.clone()),
+                    ),
+                ];
+                for (clause, literal) in branches {
+                    let Some(clause) = clause else {
+                        continue;
+                    };
+                    added.extend(
+                        self.readable_added(clause, depends, path, readable, recorded)
+                            .under(std::slice::from_ref(&literal), &self.root_type),
+                    );
+                }
+                added
+            }
+        }
+    }
+
+    /// What a fetch's response, `contributed` at `path`, adds to `readable`
+    /// (`Readable.responseAdded`): the response mounted into `value`; `placed`, as what was
+    /// delivered places it, at `path`; and the response mounted into each of `path_responses` at
+    /// or above `path`, kept at that one's path. The mounts into `value` and earlier responses
+    /// follow fields written before the fetch ran below them, so they credit the response only
+    /// where the router's merge puts it (`DeferredNode::execute`).
+    fn response_added(
+        &self,
+        readable: &Readable,
+        path: &[FetchDataPathElement],
+        contributed: &[Selection],
+        placed: &[Selection],
+    ) -> Readable {
+        let keys = key_path(path);
+        let mut path_responses = vec![PathResponse {
+            path: path.to_vec(),
+            selections: placed.to_vec(),
+        }];
+        path_responses.extend(
+            readable
+                .path_responses
+                .iter()
+                .filter(|response| keys.starts_with(&key_path(&response.path)))
+                .map(|response| PathResponse {
+                    path: response.path.clone(),
+                    selections: self.mounted(&response.selections, path, contributed),
+                }),
+        );
+        Readable {
+            value: self.mounted(&readable.value, path, contributed),
+            path_responses,
+        }
+    }
+
+    /// `contributed` placed at `path` inside `base`.
+    fn mounted(
+        &self,
+        base: &[Selection],
+        path: &[FetchDataPathElement],
+        contributed: &[Selection],
+    ) -> Vec<Selection> {
+        selections_at(self.supergraph_schema, base, None, path, contributed)
     }
 
     /// Walks a root plan node. A subscription plan is read as a query, as
@@ -705,39 +947,42 @@ impl<'a> Checker<'a> {
             condition: &[],
             deferred: None,
         };
-        let fetched = match node {
+        match node {
             TopLevelPlanNode::Subscription(subscription) => {
                 // The primary fetch opens the stream, so it precedes the rest of the plan.
-                let primary = self.walk_fetch(&subscription.primary, reached, &[], &[])?;
-                let mut added = primary.clone();
+                let contributed = self.walk_fetch(&subscription.primary, reached, &[], &[])?;
+                let primary = self.mounted(&[], &[], &contributed);
+                let mut walked = Walked {
+                    fetched: primary.clone(),
+                    readable: None,
+                };
                 if let Some(rest) = &subscription.rest {
-                    added.extend(self.walk_node(rest, reached, &primary, &primary)?);
+                    walked.extend(self.walk_node(rest, reached, &primary, None)?);
                 }
-                added
+                Ok(walked)
             }
             TopLevelPlanNode::Fetch(fetch) => {
-                self.walk_node(&PlanNode::Fetch(fetch.clone()), reached, &[], &[])?
+                self.walk_node(&PlanNode::Fetch(fetch.clone()), reached, &[], None)
             }
             TopLevelPlanNode::Sequence(node) => {
-                self.walk_node(&PlanNode::Sequence(node.clone()), reached, &[], &[])?
+                self.walk_node(&PlanNode::Sequence(node.clone()), reached, &[], None)
             }
             TopLevelPlanNode::Parallel(node) => {
-                self.walk_node(&PlanNode::Parallel(node.clone()), reached, &[], &[])?
+                self.walk_node(&PlanNode::Parallel(node.clone()), reached, &[], None)
             }
             TopLevelPlanNode::Flatten(node) => {
-                self.walk_node(&PlanNode::Flatten(node.clone()), reached, &[], &[])?
+                self.walk_node(&PlanNode::Flatten(node.clone()), reached, &[], None)
             }
             TopLevelPlanNode::Defer(node) => {
-                self.walk_node(&PlanNode::Defer(node.clone()), reached, &[], &[])?
+                self.walk_node(&PlanNode::Defer(node.clone()), reached, &[], None)
             }
             TopLevelPlanNode::Condition(node) => {
-                self.walk_node(&PlanNode::Condition(node.clone()), reached, &[], &[])?
+                self.walk_node(&PlanNode::Condition(node.clone()), reached, &[], None)
             }
-        };
-        Ok(Walked { fetched })
+        }
     }
 
-    /// What one fetch contributes, mounted where it runs.
+    /// What one fetch contributes, before it is mounted where it runs.
     ///
     /// An entity fetch is checked here, while the state that reached it is in hand, so no fetch
     /// site is ever collected.
@@ -745,7 +990,7 @@ impl<'a> Checker<'a> {
         &self,
         fetch: &FetchNode,
         reached: Reached<'_>,
-        available: &[Selection],
+        delivered: &[Selection],
         readable: &[Selection],
     ) -> Result<Vec<Selection>, ComparisonError> {
         // Every fetch, root fetches included, is sent to a subgraph that must be there and must
@@ -803,7 +1048,7 @@ impl<'a> Checker<'a> {
                 &uses,
                 &entity_body(fetch, &body)?,
                 reached,
-                available,
+                delivered,
                 readable,
             )?;
             restrict_to_entries(
@@ -832,14 +1077,9 @@ impl<'a> Checker<'a> {
             &fetch.output_rewrites,
             selected,
         );
-        let contributed =
-            remove_context_arguments(&context_variables(&fetch.context_rewrites), contributed);
-        Ok(selections_at(
-            self.supergraph_schema,
-            available,
-            None,
-            reached.path,
-            &contributed,
+        Ok(remove_context_arguments(
+            &context_variables(&fetch.context_rewrites),
+            contributed,
         ))
     }
 
@@ -1040,7 +1280,7 @@ struct CaseSite<'s, 'a> {
     entity_type: &'s Name,
     entity_selections: &'s [Selection],
     reached: Reached<'s>,
-    available: &'s [Selection],
+    delivered: &'s [Selection],
 }
 
 impl Checker<'_> {
@@ -1060,7 +1300,7 @@ impl Checker<'_> {
         uses: &[ContextUse],
         entity_body: &[Selection],
         reached: Reached<'_>,
-        available: &[Selection],
+        delivered: &[Selection],
         readable: &[Selection],
     ) -> Result<(), ComparisonError> {
         let fail = |message: String| {
@@ -1131,7 +1371,7 @@ impl Checker<'_> {
             let read = self.required_at(
                 reached,
                 reached.condition,
-                available,
+                delivered,
                 vec![entry.as_read.clone()],
             );
             // An entry typed at an interface also reads its interface objects' `__typename`.
@@ -1172,15 +1412,15 @@ impl Checker<'_> {
                 entity_type,
                 entity_selections,
                 reached,
-                available,
+                delivered,
                 readable,
                 readable_doc,
             )?;
         }
-        self.check_typenames_readable(fetch, reached, available, readable_doc)?;
+        self.check_typenames_readable(fetch, reached, delivered, readable_doc)?;
         check_context_arguments_pass_variables(fetch, uses)?;
         // Contextual values are read with every `__typename` as the object's type.
-        let available = &*self.read_all_typenames(available);
+        let delivered = &*self.read_all_typenames(delivered);
         let readable = &*self.read_all_typenames(readable);
         check_context_rewrites(
             self.supergraph_schema,
@@ -1189,7 +1429,7 @@ impl Checker<'_> {
             uses,
             reached.path,
             reached.condition,
-            available,
+            delivered,
             readable,
             fetch,
             &requires_types,
@@ -1199,7 +1439,7 @@ impl Checker<'_> {
                 schema: self.supergraph_schema,
                 root_type: &self.root_type,
                 path: reached.path,
-                available,
+                delivered,
                 readable,
                 fetch,
                 requires_types: &requires_types,
@@ -1276,7 +1516,7 @@ impl Checker<'_> {
         &self,
         reached: Reached<'_>,
         condition: &[BooleanLiteral],
-        available: &[Selection],
+        delivered: &[Selection],
         requirement: Vec<Selection>,
     ) -> Vec<Selection> {
         under_condition(
@@ -1284,7 +1524,7 @@ impl Checker<'_> {
             &self.root_type,
             selections_at(
                 self.supergraph_schema,
-                available,
+                delivered,
                 None,
                 reached.path,
                 &requirement,
@@ -1322,7 +1562,7 @@ impl Checker<'_> {
         entity_type: &Name,
         entity_selections: &[Selection],
         reached: Reached<'_>,
-        available: &[Selection],
+        delivered: &[Selection],
         readable: &[Selection],
         readable_doc: &Valid<ExecutableDocument>,
     ) -> Result<(), ComparisonError> {
@@ -1360,7 +1600,7 @@ impl Checker<'_> {
             entity_type,
             entity_selections,
             reached,
-            available,
+            delivered,
         };
         for object_type in object_types {
             let for_type: Vec<&Entry<'_>> = entries
@@ -1451,7 +1691,7 @@ impl Checker<'_> {
             entity_type,
             entity_selections,
             reached,
-            available,
+            delivered,
         } = *case;
         let Some(sent) = sent_typename(self.supergraph_schema, &fetch.input_rewrites, typename)
         else {
@@ -1550,7 +1790,7 @@ impl Checker<'_> {
                 let reason = match outcome {
                     Err(reason) => Some(reason.clone()),
                     Ok(key_demand) => {
-                        self.key_unmet(key_demand, reached, &condition, available, readable_doc)?
+                        self.key_unmet(key_demand, reached, &condition, delivered, readable_doc)?
                     }
                 };
                 match reason {
@@ -1592,11 +1832,11 @@ impl Checker<'_> {
         key_demand: &KeyDemand,
         reached: Reached<'_>,
         condition: &[BooleanLiteral],
-        available: &[Selection],
+        delivered: &[Selection],
         readable_doc: &Valid<ExecutableDocument>,
     ) -> Result<Option<String>, ComparisonError> {
         for required in &key_demand.required_by_entry {
-            let required = self.required_at(reached, condition, available, required.clone());
+            let required = self.required_at(reached, condition, delivered, required.clone());
             if let Err(e) = self.includes(readable_doc, required) {
                 return Ok(Some(format!(
                     "the plan has not fetched what the subgraph demands:\n{}",
@@ -1610,13 +1850,13 @@ impl Checker<'_> {
         let sent_doc = self.operation_with(self.required_at(
             reached,
             condition,
-            available,
+            delivered,
             key_demand.sent.clone(),
         ));
         let narrowed = self.required_at(
             reached,
             condition,
-            available,
+            delivered,
             key_demand.narrowed_demand.clone(),
         );
         if let Err(e) = self.includes(&sent_doc, narrowed) {
@@ -1641,7 +1881,7 @@ impl Checker<'_> {
         &self,
         fetch: &FetchNode,
         reached: Reached<'_>,
-        available: &[Selection],
+        delivered: &[Selection],
         readable_doc: &Valid<ExecutableDocument>,
     ) -> Result<(), ComparisonError> {
         let typename = self.typename_selection()?;
@@ -1651,7 +1891,7 @@ impl Checker<'_> {
                 &self.root_type,
                 selections_at(
                     self.supergraph_schema,
-                    available,
+                    delivered,
                     None,
                     prefix,
                     std::slice::from_ref(&typename),

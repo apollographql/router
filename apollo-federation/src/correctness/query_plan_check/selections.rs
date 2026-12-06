@@ -595,13 +595,13 @@ fn under_type_condition(
     out
 }
 
-/// The selections that `mounted` becomes when placed at `path` inside `available`.
+/// The selections that `mounted` becomes when placed at `path` inside `base`.
 ///
 /// `pending` is the type condition carried from the previous path element. It filters *where* the
 /// next key may be found, or what is mounted where the path ends ([`under_type_condition`]).
 pub(super) fn selections_at(
     schema: &ValidFederationSchema,
-    available: &[Selection],
+    base: &[Selection],
     pending: Option<&TypeCondition>,
     path: &[FetchDataPathElement],
     mounted: &[Selection],
@@ -612,7 +612,7 @@ pub(super) fn selections_at(
     match head {
         FetchDataPathElement::Key(name, type_condition) => selections_under_key(
             schema,
-            available,
+            base,
             pending,
             name,
             type_condition.as_deref(),
@@ -623,13 +623,13 @@ pub(super) fn selections_at(
         // so one carried into an index selects nothing.
         FetchDataPathElement::AnyIndex(_) if pending.is_some() => Vec::new(),
         FetchDataPathElement::AnyIndex(type_condition) => {
-            selections_at(schema, available, type_condition.as_deref(), rest, mounted)
+            selections_at(schema, base, type_condition.as_deref(), rest, mounted)
         }
         FetchDataPathElement::TypenameEquals(_) | FetchDataPathElement::Parent => Vec::new(),
     }
 }
 
-/// Every distinct copy of a response key reachable in `available`, carrying the rest of the path.
+/// Every distinct copy of a response key reachable in `base`, carrying the rest of the path.
 ///
 /// Inline fragments admitted by `pending` are descended into and reproduced, so a reached field
 /// keeps the type condition that guarded it, and `pending` also guards a field written without
@@ -645,7 +645,7 @@ pub(super) fn selections_at(
 #[allow(clippy::too_many_arguments)]
 fn selections_under_key(
     schema: &ValidFederationSchema,
-    available: &[Selection],
+    base: &[Selection],
     pending: Option<&TypeCondition>,
     name: &Name,
     type_condition: Option<&TypeCondition>,
@@ -653,7 +653,7 @@ fn selections_under_key(
     mounted: &[Selection],
 ) -> Vec<Selection> {
     let mut out = IndexSet::default();
-    for selection in available {
+    for selection in base {
         match selection {
             Selection::Field(field) => {
                 if field.response_name() != name {
@@ -702,7 +702,7 @@ fn selections_under_key(
                     inner,
                 ));
             }
-            // Unreachable: `available` holds only what fetches contributed, and
+            // Unreachable: `base` holds only what fetches contributed, and
             // `inline_fragment_spreads` removed their spreads at the mount boundary.
             Selection::FragmentSpread(_) => {}
         }

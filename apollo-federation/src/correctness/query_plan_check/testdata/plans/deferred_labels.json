@@ -1,0 +1,298 @@
+{
+  "Defer": {
+    "primary": {
+      "sub_selection": "{ t { v0 v3 { x } } }",
+      "node": {
+        "Sequence": {
+          "nodes": [
+            {
+              "Fetch": {
+                "subgraph_name": "Subgraph1",
+                "id": 0,
+                "variable_usages": [],
+                "operation_document": "{ t { __typename id v0 } }",
+                "operation_name": null,
+                "operation_kind": "query",
+                "input_rewrites": [],
+                "output_rewrites": [],
+                "context_rewrites": []
+              }
+            },
+            {
+              "Flatten": {
+                "path": [
+                  {
+                    "Key": [
+                      "t",
+                      null
+                    ]
+                  }
+                ],
+                "node": {
+                  "Fetch": {
+                    "subgraph_name": "Subgraph2",
+                    "id": 1,
+                    "variable_usages": [],
+                    "requires": [
+                      {
+                        "kind": "InlineFragment",
+                        "typeCondition": "T",
+                        "selections": [
+                          {
+                            "kind": "Field",
+                            "name": "__typename"
+                          },
+                          {
+                            "kind": "Field",
+                            "name": "id"
+                          }
+                        ]
+                      }
+                    ],
+                    "operation_document": "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on T { v3 { __typename id } } } }",
+                    "operation_name": null,
+                    "operation_kind": "query",
+                    "input_rewrites": [],
+                    "output_rewrites": [],
+                    "context_rewrites": []
+                  }
+                }
+              }
+            },
+            {
+              "Flatten": {
+                "path": [
+                  {
+                    "Key": [
+                      "t",
+                      null
+                    ]
+                  },
+                  {
+                    "Key": [
+                      "v3",
+                      null
+                    ]
+                  }
+                ],
+                "node": {
+                  "Fetch": {
+                    "subgraph_name": "Subgraph3",
+                    "id": null,
+                    "variable_usages": [],
+                    "requires": [
+                      {
+                        "kind": "InlineFragment",
+                        "typeCondition": "U",
+                        "selections": [
+                          {
+                            "kind": "Field",
+                            "name": "__typename"
+                          },
+                          {
+                            "kind": "Field",
+                            "name": "id"
+                          }
+                        ]
+                      }
+                    ],
+                    "operation_document": "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on U { x } } }",
+                    "operation_name": null,
+                    "operation_kind": "query",
+                    "input_rewrites": [],
+                    "output_rewrites": [],
+                    "context_rewrites": []
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "deferred": [
+      {
+        "depends": [
+          {
+            "id": "0"
+          }
+        ],
+        "label": null,
+        "query_path": [
+          {
+            "Field": {
+              "response_key": "t"
+            }
+          }
+        ],
+        "sub_selection": "{ v2 }",
+        "node": {
+          "Flatten": {
+            "path": [
+              {
+                "Key": [
+                  "t",
+                  null
+                ]
+              }
+            ],
+            "node": {
+              "Fetch": {
+                "subgraph_name": "Subgraph2",
+                "id": null,
+                "variable_usages": [],
+                "requires": [
+                  {
+                    "kind": "InlineFragment",
+                    "typeCondition": "T",
+                    "selections": [
+                      {
+                        "kind": "Field",
+                        "name": "__typename"
+                      },
+                      {
+                        "kind": "Field",
+                        "name": "id"
+                      }
+                    ]
+                  }
+                ],
+                "operation_document": "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on T { v2 } } }",
+                "operation_name": null,
+                "operation_kind": "query",
+                "input_rewrites": [],
+                "output_rewrites": [],
+                "context_rewrites": []
+              }
+            }
+          }
+        }
+      },
+      {
+        "depends": [
+          {
+            "id": "0"
+          }
+        ],
+        "label": "defer_v1",
+        "query_path": [
+          {
+            "Field": {
+              "response_key": "t"
+            }
+          }
+        ],
+        "sub_selection": "{ v1 }",
+        "node": {
+          "Flatten": {
+            "path": [
+              {
+                "Key": [
+                  "t",
+                  null
+                ]
+              }
+            ],
+            "node": {
+              "Fetch": {
+                "subgraph_name": "Subgraph1",
+                "id": null,
+                "variable_usages": [],
+                "requires": [
+                  {
+                    "kind": "InlineFragment",
+                    "typeCondition": "T",
+                    "selections": [
+                      {
+                        "kind": "Field",
+                        "name": "__typename"
+                      },
+                      {
+                        "kind": "Field",
+                        "name": "id"
+                      }
+                    ]
+                  }
+                ],
+                "operation_document": "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on T { v1 } } }",
+                "operation_name": null,
+                "operation_kind": "query",
+                "input_rewrites": [],
+                "output_rewrites": [],
+                "context_rewrites": []
+              }
+            }
+          }
+        }
+      },
+      {
+        "depends": [
+          {
+            "id": "1"
+          }
+        ],
+        "label": "defer_in_v3",
+        "query_path": [
+          {
+            "Field": {
+              "response_key": "t"
+            }
+          },
+          {
+            "Field": {
+              "response_key": "v3"
+            }
+          }
+        ],
+        "sub_selection": "{ y }",
+        "node": {
+          "Flatten": {
+            "path": [
+              {
+                "Key": [
+                  "t",
+                  null
+                ]
+              },
+              {
+                "Key": [
+                  "v3",
+                  null
+                ]
+              }
+            ],
+            "node": {
+              "Fetch": {
+                "subgraph_name": "Subgraph3",
+                "id": null,
+                "variable_usages": [],
+                "requires": [
+                  {
+                    "kind": "InlineFragment",
+                    "typeCondition": "U",
+                    "selections": [
+                      {
+                        "kind": "Field",
+                        "name": "__typename"
+                      },
+                      {
+                        "kind": "Field",
+                        "name": "id"
+                      }
+                    ]
+                  }
+                ],
+                "operation_document": "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on U { y } } }",
+                "operation_name": null,
+                "operation_kind": "query",
+                "input_rewrites": [],
+                "output_rewrites": [],
+                "context_rewrites": []
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+}

@@ -549,3 +549,284 @@ fn deferred_block_path_condition_reading_an_unnamed_fetchs_typename_is_rejected(
         "does not select `__typename` on Parent",
     );
 }
+
+//==================================================================================================
+// What a dependency sends, by path
+//
+// A fetch sends a deferred block its own response, inserted at the objects it ran on, so the fields
+// leading to its path come only above those. A fetch of the block at or below that path is led to
+// the response; one above it must find those fields elsewhere: in what its `defer` node could read,
+// or in an earlier dependency's response. In `source`, an `A`'s `child` is an `X` whose `next` is a
+// `Z`, and a `B`'s a `Y`, or in the second fixture either; `zed` resolves a `Z`'s `zval`, and
+// `consumer` a `B`'s `score`.
+
+/// A child's key and its `next`'s.
+const CHILD_KEYS: &str = "__typename id next { __typename id }";
+
+/// Fetch 0, the parents with their children and the children's `next`, a `B`'s child selected by
+/// `b_child`; fetch 1, a `B`'s key again; fetch 2, each `Z`'s `zval`. A deferred block naming
+/// `depends` gives each `B` its `score`, sent its child as `child_entry` selects it.
+fn check_ancestry_scores(
+    fixture: &Fixture,
+    b_child: &str,
+    child_entry: Vec<Value>,
+    depends: &[u64],
+) -> Result<(), CorrectnessError> {
+    let primary = sequence(vec![
+        with_id(
+            fetch(
+                "source",
+                &format!(
+                    "{{ parent {{ __typename ... on A {{ child {{ {CHILD_KEYS} }} }} \
+                     ... on B {{ child {{ {b_child} }} }} }} }}"
+                ),
+            ),
+            0,
+        ),
+        with_id(
+            fetch("source", "{ parent { ... on B { __typename id } } }"),
+            1,
+        ),
+        flatten(
+            "parent.child.next",
+            with_id(
+                entity_fetch(
+                    "zed",
+                    vec![entry("Z", fields(&["__typename", "id"]))],
+                    "... on Z { zval }",
+                ),
+                2,
+            ),
+        ),
+    ]);
+    let mut b_entry = fields(&["__typename", "id"]);
+    b_entry.push(json!({ "kind": "Field", "name": "child", "selections": child_entry }));
+    let score = entity_fetch("consumer", vec![entry("B", b_entry)], "... on B { score }");
+    check(
+        fixture,
+        defer(primary, depends, flatten("parent", score)),
+        "{ parent { ... on B { score } } }",
+    )
+}
+
+/// `score` requiring the child's `id` where it is an `X`, a `B`'s child being a `Y` in `source`.
+fn check_ancestry_ids(depends: &[u64]) -> Result<(), CorrectnessError> {
+    check_ancestry_scores(
+        &Fixture::new(include_str!("../testdata/deferred_ancestry.graphql")),
+        CHILD_KEYS,
+        vec![entry("X", fields(&["id"]))],
+        depends,
+    )
+}
+
+/// `score` requiring the `zval` of the child's `next` where the child is an `X`, which a `B`'s
+/// child can be.
+fn check_ancestry_zvals(depends: &[u64]) -> Result<(), CorrectnessError> {
+    check_ancestry_scores(
+        &Fixture::new(include_str!(
+            "../testdata/deferred_ancestry_through_next.graphql"
+        )),
+        &format!("__typename ... on X {{ {CHILD_KEYS} }} ... on Y {{ {CHILD_KEYS} }}"),
+        vec![entry(
+            "X",
+            vec![json!({ "kind": "Field", "name": "next", "selections": fields(&["zval"]) })],
+        )],
+        depends,
+    )
+}
+
+// Fetch 0 sends the block every parent's `child`, so the `B`s' representations read it. The
+// model's `dependencyWritingTheChildIsRead`; upstream's
+// `a_deferred_dependency_sends_only_the_fields_leading_to_its_additions`.
+#[test]
+fn dependency_writing_the_child_is_read() {
+    check_ancestry_ids(&[0, 1, 2]).unwrap();
+}
+
+// Fetch 2 runs only below a `Z`, which a `B`'s child never leads to, so it sends no `B` a `child`.
+// Its path's fields are credited only to a fetch at or below that path, and the `B`s'
+// representations, at `parent`, cannot read `child`. The model's
+// `fieldsLeadingToADependencyAreNotReadAbove`; upstream's
+// `a_deferred_dependency_sends_only_the_fields_leading_to_its_additions`.
+#[test]
+fn fields_leading_to_a_dependency_are_not_read_above() {
+    expect_rejected(
+        check_ancestry_ids(&[1, 2]),
+        UNFETCHED_KEY,
+        "`child` is not read on B",
+    );
+}
+
+// Fetch 2 sends the fields leading to the `zval` it adds: a `child` for a `B` whose child is an `X`
+// with a `next`, and none for any other `B`. Which `B`s get one depends on the objects, not their
+// types, so naming fetches 1 and 2 is still rejected; naming fetch 0 as well, it is accepted. The
+// model's `fieldsLeadingToADependencyAreNotReadAboveForAnyType`.
+#[test]
+fn fields_leading_to_a_dependency_are_not_read_above_for_any_type() {
+    expect_rejected(
+        check_ancestry_zvals(&[1, 2]),
+        UNFETCHED_KEY,
+        "`child` is not read on B",
+    );
+    check_ancestry_zvals(&[0, 1, 2]).unwrap();
+}
+
+// A block naming only fetch 1, an entity fetch writing each `A`'s child: its own fetch at the
+// children writes their `next`, and a second, below that, reads it. The router sends the first
+// fetch's response along `parent`, and the block's fetches run below it. The model's
+// `fetchesBelowADependencyReadEachOther`.
+#[test]
+fn fetches_below_a_dependency_read_each_other() {
+    let key = || fields(&["__typename", "id"]);
+    let primary = sequence(vec![
+        with_id(
+            fetch(
+                "source",
+                "{ parent { __typename ... on A { __typename id } } }",
+            ),
+            0,
+        ),
+        flatten(
+            "parent",
+            with_id(
+                entity_fetch(
+                    "source",
+                    vec![entry("A", key())],
+                    "... on A { child { __typename id } }",
+                ),
+                1,
+            ),
+        ),
+    ]);
+    let deferred = sequence(vec![
+        flatten(
+            "parent.child",
+            entity_fetch(
+                "source",
+                vec![entry("X", key())],
+                "... on X { next { __typename id } }",
+            ),
+        ),
+        flatten(
+            "parent.child.next",
+            entity_fetch("zed", vec![entry("Z", key())], "... on Z { zval }"),
+        ),
+    ]);
+    check(
+        &Fixture::new(include_str!("../testdata/deferred_ancestry.graphql")),
+        defer(primary, &[1], deferred),
+        "{ parent { ... on A { child { ... on X { next { zval } } } } } }",
+    )
+    .unwrap();
+}
+
+fn deferred_labels() -> Fixture {
+    Fixture::new(include_str!("../testdata/deferred_labels.graphql"))
+}
+
+// The planner's plan for `v1`, `v2` and `v3`'s `y` deferred: the block deferring `y` names only
+// fetch 1, an entity fetch at `t`, whose response leads it to `t.v3`. The model's
+// `dependencyAboveTheDeferredPathIsRead`.
+#[test]
+fn dependency_above_the_deferred_path_is_read() {
+    let fixture = deferred_labels();
+    fixture
+        .check(
+            &fixture.written_plan(include_str!("../testdata/plans/deferred_labels.json")),
+            "{ t { v0 v1 v2 v3 { x y } } }",
+        )
+        .unwrap();
+}
+
+/// A `defer` node under a flatten at `t`: its primary block, fetch 1 at `t`, gives each `T` its
+/// `v3`, and the block naming fetch 1 asks for each `U`'s `y` at `deferred_path`.
+fn check_flattened_defer(deferred_path: &str) -> Result<(), CorrectnessError> {
+    let key = || fields(&["__typename", "id"]);
+    let plan = sequence(vec![
+        fetch("Subgraph1", "{ t { __typename id v0 } }"),
+        flatten(
+            "t",
+            defer(
+                with_id(
+                    entity_fetch(
+                        "Subgraph2",
+                        vec![entry("T", key())],
+                        "... on T { v3 { __typename id } }",
+                    ),
+                    1,
+                ),
+                &[1],
+                flatten(
+                    deferred_path,
+                    entity_fetch("Subgraph3", vec![entry("U", key())], "... on U { y }"),
+                ),
+            ),
+        ),
+    ]);
+    check(&deferred_labels(), plan, "{ t { v0 v3 { y } } }")
+}
+
+// The router runs a deferred block from the query root, whatever flatten its `defer` node is under,
+// so the block's path is read from the root: `t.v3` reaches the `U`s, and `v3`, written from the
+// flatten, reaches nothing. The model's `deferredBlockUnderAFlattenRunsFromTheRoot`.
+#[test]
+fn deferred_block_under_a_flatten_runs_from_the_root() {
+    check_flattened_defer("t.v3").unwrap();
+    assert!(check_flattened_defer("v3").is_err());
+}
+
+/// The planner's plan for `defer_deferred_depends_on_source_with_shared_merge_at_prefix`, its block
+/// naming `depends`: fetch 0 at `start` writes each `T`'s `q` with its `inner`, fetch 1 at
+/// `start.q.inner` each `Inner`'s `data`, and the block sends each `Q` to `D` at `start.q`, keyed
+/// by `id inner { data }`.
+fn check_shared_prefix(depends: &[u64]) -> Result<(), CorrectnessError> {
+    let key = || fields(&["__typename", "id"]);
+    let primary = sequence(vec![
+        fetch("A", "{ start { __typename id } }"),
+        flatten(
+            "start",
+            with_id(
+                entity_fetch(
+                    "B",
+                    vec![entry("T", key())],
+                    "... on T { q { __typename id inner { __typename id } } }",
+                ),
+                0,
+            ),
+        ),
+        flatten(
+            "start.q.inner",
+            with_id(
+                entity_fetch("C", vec![entry("Inner", key())], "... on Inner { data }"),
+                1,
+            ),
+        ),
+    ]);
+    let mut q_entry = key();
+    q_entry.push(json!({ "kind": "Field", "name": "inner", "selections": fields(&["data"]) }));
+    let target = entity_fetch("D", vec![entry("Q", q_entry)], "... on Q { target { x } }");
+    check(
+        &Fixture::new(include_str!("../testdata/deferred_shared_prefix.graphql")),
+        defer(primary, depends, flatten("start.q", target)),
+        "{ start { q { id target { x } } } }",
+    )
+}
+
+// Fetch 1's `data` is read at `start.q` through the `inner` fetch 0 wrote, where the router merges
+// the two responses. Fetch 0 alone sends no `data`, and fetch 1 alone sends `inner` only as a field
+// leading to its path, with no `Q`'s key. The model's
+// `dependencyBelowTheFetchIsReadThroughAnEarlierOne`.
+#[test]
+fn dependency_below_the_fetch_is_read_through_an_earlier_one() {
+    check_shared_prefix(&[0, 1]).unwrap();
+    expect_rejected(
+        check_shared_prefix(&[0]),
+        UNFETCHED_KEY,
+        "in `start`: in `q`: in `inner`: `data` is not read on Inner",
+    );
+    expect_rejected(
+        check_shared_prefix(&[1]),
+        UNFETCHED_KEY,
+        "`start` is not read on Query",
+    );
+}

@@ -67,7 +67,7 @@ fn schema_with_media_a() -> ValidFederationSchema {
 }
 
 /// The selections of an operation against the test schema, which is how every fixture here is
-/// written: the checker reads `available` rooted at the query type.
+/// written: the checker reads `delivered` rooted at the query type.
 fn selections(schema: &ValidFederationSchema, operation: &str) -> Vec<Selection> {
     ExecutableDocument::parse_and_validate(schema.schema(), operation, "op.graphql")
         .unwrap()
@@ -202,15 +202,15 @@ fn no_climb_stays_under_the_fetch() {
 // Reading the value where the fetch runs
 //==================================================================================================
 
-/// What a fetch at `path` needs of `available`, as the checker asks it, every field returning every
+/// What a fetch at `path` needs of `delivered`, as the checker asks it, every field returning every
 /// type it can, the fetch declaring its variable non-null.
 fn context_met(
     path: &[FetchDataPathElement],
     condition: &[BooleanLiteral],
-    available: &str,
+    delivered: &str,
     rewrites: Vec<Arc<FetchDataRewrite>>,
 ) -> bool {
-    context_met_returning(path, condition, available, rewrites, &schema())
+    context_met_returning(path, condition, delivered, rewrites, &schema())
 }
 
 /// [`context_met`], with what the plan returns read in `returning`, a schema whose fields return
@@ -218,14 +218,14 @@ fn context_met(
 fn context_met_returning(
     path: &[FetchDataPathElement],
     condition: &[BooleanLiteral],
-    available: &str,
+    delivered: &str,
     rewrites: Vec<Arc<FetchDataRewrite>>,
     returning: &ValidFederationSchema,
 ) -> bool {
     let schema = schema();
-    let available = selections(&schema, available);
-    let returned = ReturnedTypes::of_selections(&schema, returning, &name!("Query"), &available);
-    context_met_given(path, condition, &available, rewrites, &returned)
+    let delivered = selections(&schema, delivered);
+    let returned = ReturnedTypes::of_selections(&schema, returning, &name!("Query"), &delivered);
+    context_met_given(path, condition, &delivered, rewrites, &returned)
 }
 
 /// [`context_met`], with what the plan returns read off the fetches of `returned`: every field
@@ -233,21 +233,21 @@ fn context_met_returning(
 fn context_met_selecting(
     path: &[FetchDataPathElement],
     condition: &[BooleanLiteral],
-    available: &str,
+    delivered: &str,
     rewrites: Vec<Arc<FetchDataRewrite>>,
     returned: &str,
 ) -> bool {
     let schema = schema();
-    let available = selections(&schema, available);
+    let delivered = selections(&schema, delivered);
     let returned = selections(&schema, returned);
     let returned = ReturnedTypes::of_selections(&schema, &schema, &name!("Query"), &returned);
-    context_met_given(path, condition, &available, rewrites, &returned)
+    context_met_given(path, condition, &delivered, rewrites, &returned)
 }
 
 fn context_met_given(
     path: &[FetchDataPathElement],
     condition: &[BooleanLiteral],
-    available: &[Selection],
+    delivered: &[Selection],
     rewrites: Vec<Arc<FetchDataRewrite>>,
     returned: &ReturnedTypes,
 ) -> bool {
@@ -283,8 +283,8 @@ fn context_met_given(
         &[],
         path,
         condition,
-        available,
-        available,
+        delivered,
+        delivered,
         &fetch,
         &[name!("U")],
     )
