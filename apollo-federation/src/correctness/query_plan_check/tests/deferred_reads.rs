@@ -17,7 +17,7 @@ use super::Fixture;
 // Writing plans
 
 /// A fetch to `subgraph` with no `requires`, selecting `operation`.
-fn fetch(subgraph: &str, operation: &str) -> Value {
+pub(super) fn fetch(subgraph: &str, operation: &str) -> Value {
     json!({ "Fetch": {
         "subgraph_name": subgraph,
         "variable_usages": [],
@@ -30,13 +30,13 @@ fn fetch(subgraph: &str, operation: &str) -> Value {
 }
 
 /// `node` with the fetch id `id`, which a deferred block names in its `depends`.
-fn with_id(mut node: Value, id: u64) -> Value {
+pub(super) fn with_id(mut node: Value, id: u64) -> Value {
     node["Fetch"]["id"] = json!(id);
     node
 }
 
 /// The fields of a `requires` entry, each a name.
-fn fields(names: &[&str]) -> Vec<Value> {
+pub(super) fn fields(names: &[&str]) -> Vec<Value> {
     names
         .iter()
         .map(|name| json!({ "kind": "Field", "name": name }))
@@ -44,12 +44,12 @@ fn fields(names: &[&str]) -> Vec<Value> {
 }
 
 /// A `requires` entry on `type_condition`.
-fn entry(type_condition: &str, selections: Vec<Value>) -> Value {
+pub(super) fn entry(type_condition: &str, selections: Vec<Value>) -> Value {
     json!({ "kind": "InlineFragment", "typeCondition": type_condition, "selections": selections })
 }
 
 /// An entity fetch to `subgraph`, sent `entries` and selecting `cases` under `_entities`.
-fn entity_fetch(subgraph: &str, entries: Vec<Value>, cases: &str) -> Value {
+pub(super) fn entity_fetch(subgraph: &str, entries: Vec<Value>, cases: &str) -> Value {
     json!({ "Fetch": {
         "subgraph_name": subgraph,
         "variable_usages": [],
@@ -65,19 +65,21 @@ fn entity_fetch(subgraph: &str, entries: Vec<Value>, cases: &str) -> Value {
     } })
 }
 
-/// A flatten node at `path`, `.`-separated keys with `|[A]` for a condition.
-fn flatten(path: &str, node: Value) -> Value {
+/// A flatten node at `path`, `.`-separated keys, `@` for an index, with `|[A]` for a condition.
+pub(super) fn flatten(path: &str, node: Value) -> Value {
     let path: Vec<Value> = path
         .split('.')
         .map(|element| match element.split_once("|[") {
+            Some(("@", condition)) => json!({ "AnyIndex": [condition.trim_end_matches(']')] }),
             Some((key, condition)) => json!({ "Key": [key, [condition.trim_end_matches(']')]] }),
+            None if element == "@" => json!({ "AnyIndex": null }),
             None => json!({ "Key": [element, null] }),
         })
         .collect();
     json!({ "Flatten": { "path": path, "node": node } })
 }
 
-fn sequence(nodes: Vec<Value>) -> Value {
+pub(super) fn sequence(nodes: Vec<Value>) -> Value {
     json!({ "Sequence": { "nodes": nodes } })
 }
 
@@ -108,21 +110,25 @@ fn defer(primary: Value, depends: &[u64], deferred: Value) -> Value {
     } })
 }
 
-fn check(fixture: &Fixture, plan: Value, operation: &str) -> Result<(), CorrectnessError> {
+pub(super) fn check(
+    fixture: &Fixture,
+    plan: Value,
+    operation: &str,
+) -> Result<(), CorrectnessError> {
     fixture.check(&fixture.written_plan(&plan.to_string()), operation)
 }
 
 /// Expects a rejection for `reason`, naming `detail`.
 #[track_caller]
-fn expect_rejected(result: Result<(), CorrectnessError>, reason: &str, detail: &str) {
+pub(super) fn expect_rejected(result: Result<(), CorrectnessError>, reason: &str, detail: &str) {
     let error = result
         .expect_err("expected the check to reject this plan")
         .to_string();
     assert!(error.contains(reason) && error.contains(detail), "{error}");
 }
 
-const UNFETCHED_KEY: &str = "reads a key the plan has not fetched";
-const UNSENT_DEMAND: &str = "the plan has not fetched what the subgraph demands";
+pub(super) const UNFETCHED_KEY: &str = "reads a key the plan has not fetched";
+pub(super) const UNSENT_DEMAND: &str = "the plan has not fetched what the subgraph demands";
 
 //==================================================================================================
 // A value fetched for one parent type

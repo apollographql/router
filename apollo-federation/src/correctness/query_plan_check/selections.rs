@@ -595,6 +595,106 @@ fn under_type_condition(
     out
 }
 
+/// Whether a fetch at `path` runs anywhere (`reachesObject`): the router's path reader finds an
+/// object there in data shaped like `delivered`, read from `root_type`, the operation's root type.
+/// A fetch whose path does not follow the lists along it runs nowhere ([`reaches_object_at`]).
+pub(super) fn reaches_object(
+    schema: &ValidFederationSchema,
+    root_type: &Name,
+    delivered: &[Selection],
+    path: &[FetchDataPathElement],
+) -> bool {
+    reaches_object_at(schema, root_type, 0, path, delivered)
+}
+
+/// Whether the router's path reader finds an object where `path` ends, starting at a `parent_type`
+/// object nested in `lists` lists, in data shaped like `selections` (`reachesObjectAt`). A key
+/// reads through any lists above it, as `iterate_path` does; an index steps into one list, and one
+/// with a type condition into one or two. A field is found by response name, as [`selections_at`]
+/// finds it, and its type gives the lists below it.
+///
+/// Where `iterate_path` departs from what it means to do, at a key's type condition below a list
+/// and at an index's two lists down, this follows the intent, as the model does.
+fn reaches_object_at(
+    schema: &ValidFederationSchema,
+    parent_type: &Name,
+    lists: usize,
+    path: &[FetchDataPathElement],
+    selections: &[Selection],
+) -> bool {
+    let Some((head, rest)) = path.split_first() else {
+        return lists == 0;
+    };
+    match head {
+        FetchDataPathElement::Key(name, type_condition) => reaches_object_under_key(
+            schema,
+            parent_type,
+            name,
+            type_condition.is_some(),
+            rest,
+            selections,
+        ),
+        FetchDataPathElement::AnyIndex(None) => {
+            lists != 0 && reaches_object_at(schema, parent_type, lists - 1, rest, selections)
+        }
+        FetchDataPathElement::AnyIndex(Some(_)) => {
+            (lists == 1 || lists == 2)
+                && reaches_object_at(schema, parent_type, 0, rest, selections)
+        }
+        FetchDataPathElement::TypenameEquals(_) | FetchDataPathElement::Parent => false,
+    }
+}
+
+/// Whether some field at response key `name` in `base` leads `path` to an object
+/// (`reachesObjectUnderKey`). A key with a type condition compares the value it holds, so that
+/// value is an object.
+fn reaches_object_under_key(
+    schema: &ValidFederationSchema,
+    parent_type: &Name,
+    name: &Name,
+    conditioned: bool,
+    path: &[FetchDataPathElement],
+    base: &[Selection],
+) -> bool {
+    base.iter().any(|selection| match selection {
+        Selection::Field(field) => {
+            field.response_name() == name
+                && schema
+                    .schema()
+                    .type_field(parent_type, &field.name)
+                    .is_ok_and(|definition| {
+                        let lists = list_depth(&definition.ty);
+                        (!conditioned || lists == 0)
+                            && reaches_object_at(
+                                schema,
+                                definition.ty.inner_named_type(),
+                                lists,
+                                path,
+                                &field.selection_set.selections,
+                            )
+                    })
+        }
+        Selection::InlineFragment(fragment) => reaches_object_under_key(
+            schema,
+            fragment.type_condition.as_ref().unwrap_or(parent_type),
+            name,
+            conditioned,
+            path,
+            &fragment.selection_set.selections,
+        ),
+        // Unreachable: spreads are inlined before a fetch's selections are mounted.
+        Selection::FragmentSpread(_) => false,
+    })
+}
+
+/// The number of list wrappers on a type (`listDepth`).
+fn list_depth(ty: &ast::Type) -> usize {
+    match ty {
+        ast::Type::Named(_) | ast::Type::NonNullNamed(_) => 0,
+        ast::Type::List(inner) | ast::Type::NonNullList(inner) => list_depth(inner) + 1,
+    }
+}
+
 /// The selections that `mounted` becomes when placed at `path` inside `base`.
 ///
 /// `pending` is the type condition carried from the previous path element. It filters *where* the

@@ -1,0 +1,90 @@
+# A fetch with no `requires` reaching its path: `Query.t` is a `T`, whose `q` is the query root
+# again. `Subgraph1` serves `t` and a `T`'s `v0`, `Subgraph2` `m` and a `T`'s `q`, and `Subgraph3`
+# `n`.
+#
+# Composed with `apollo_federation::composition::compose` from the three subgraphs below, each
+# prefixed with `extend schema @link(url: "https://specs.apollo.dev/federation/v2.7", import:
+# ["@key"])`. Recompose it when they change.
+#
+# Subgraph `Subgraph1`:
+#
+#   type Query {
+#     t: T
+#   }
+#
+#   type T @key(fields: "id") {
+#     id: ID!
+#     v0: String
+#   }
+#
+# Subgraph `Subgraph2`:
+#
+#   type Query {
+#     m: Int
+#   }
+#
+#   type T @key(fields: "id") {
+#     id: ID!
+#     q: Query
+#   }
+#
+# Subgraph `Subgraph3`:
+#
+#   type Query {
+#     n: Int
+#   }
+
+schema @link(url: "https://specs.apollo.dev/link/v1.0") @link(url: "https://specs.apollo.dev/join/v0.4", for: EXECUTION) {
+  query: Query
+}
+
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean, overrideLabel: String) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
+
+enum link__Purpose {
+  """
+  `SECURITY` features provide metadata necessary to securely resolve fields.
+  """
+  SECURITY
+  """
+  `EXECUTION` features provide metadata necessary for operation execution.
+  """
+  EXECUTION
+}
+
+scalar link__Import
+
+enum join__Graph {
+  SUBGRAPH1 @join__graph(name: "Subgraph1", url: "http://Subgraph1")
+  SUBGRAPH2 @join__graph(name: "Subgraph2", url: "http://Subgraph2")
+  SUBGRAPH3 @join__graph(name: "Subgraph3", url: "http://Subgraph3")
+}
+
+scalar join__FieldSet
+
+scalar join__DirectiveArguments
+
+type Query @join__type(graph: SUBGRAPH1) @join__type(graph: SUBGRAPH2) @join__type(graph: SUBGRAPH3) {
+  t: T @join__field(graph: SUBGRAPH1)
+  m: Int @join__field(graph: SUBGRAPH2)
+  n: Int @join__field(graph: SUBGRAPH3)
+}
+
+type T @join__type(graph: SUBGRAPH1, key: "id") @join__type(graph: SUBGRAPH2, key: "id") {
+  id: ID!
+  v0: String @join__field(graph: SUBGRAPH1)
+  q: Query @join__field(graph: SUBGRAPH2)
+}

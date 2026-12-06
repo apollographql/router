@@ -778,6 +778,7 @@ mod context_reads;
 mod deferred_reads;
 mod entries;
 mod fetch_operations;
+mod fetch_paths;
 mod formatting_typenames;
 mod growing_families;
 mod inaccessible_types;

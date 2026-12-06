@@ -20,10 +20,12 @@
 //! - **Soundness** — every fetch is sent to a subgraph that is there and selects only what that
 //!   subgraph resolves; every entity fetch's entries are read as they are sent and read only what
 //!   can be read, every entity case is met, and the `__typename` its flatten path tests and the
-//!   contextual values it reads are already fetched. Each is checked where the fetch is reached,
-//!   while the state that reached it is in hand. No fetch site is ever collected, and the model's
-//!   passes over every fetch of the plan (`fetchSubgraphsKnownBool`, `fetchesSelectResolvableBool`)
-//!   are made at each fetch instead.
+//!   contextual values it reads are already fetched; a fetch with no `requires` reaches its path,
+//!   and finds the `__typename` its path tests. Each is checked where the fetch is reached, while
+//!   the state that reached it is in hand. A fetch whose path does not follow the lists along it
+//!   runs nowhere: it adds nothing and is not checked (`reachesObject`). No fetch site is ever
+//!   collected, and the model's passes over every fetch of the plan (`fetchSubgraphsKnownBool`,
+//!   `fetchesSelectResolvableBool`) are made at each fetch instead, one that runs nowhere included.
 //!
 //! Every comparison is made modulo what the plan's fetches return (`returned`): below each field,
 //! nothing is owed at an object type no fetch writing that field at that position can return. The
@@ -238,6 +240,7 @@ use self::selections::collapse_fragments;
 use self::selections::field_output_type;
 use self::selections::inline_fragment_spreads;
 use self::selections::narrow_type_conditions;
+use self::selections::reaches_object;
 use self::selections::selections_at;
 use self::selections::type_filter_meets;
 use self::selections::under_condition;
@@ -667,13 +670,25 @@ impl<'a> Checker<'a> {
     ) -> Result<Walked, ComparisonError> {
         match node {
             PlanNode::Fetch(fetch) => {
+                // A fetch whose path reaches no object runs nowhere: it adds nothing, and only the
+                // checks made of every fetch apply to it.
+                let reaches = reaches_object(
+                    self.supergraph_schema,
+                    &self.root_type,
+                    delivered,
+                    reached.path,
+                );
                 let read = readable.map(|readable| readable.at_path(reached.path));
-                let contributed = self.walk_fetch(
+                let Some(contributed) = self.walk_fetch(
                     fetch,
                     reached,
+                    reaches,
                     delivered,
                     read.as_deref().unwrap_or(delivered),
-                )?;
+                )?
+                else {
+                    return Ok(Walked::default());
+                };
                 let fetched = self.mounted(delivered, reached.path, &contributed);
                 let readable = readable.map(|readable| {
                     self.response_added(readable, reached.path, &contributed, &fetched)
@@ -950,7 +965,9 @@ impl<'a> Checker<'a> {
         match node {
             TopLevelPlanNode::Subscription(subscription) => {
                 // The primary fetch opens the stream, so it precedes the rest of the plan.
-                let contributed = self.walk_fetch(&subscription.primary, reached, &[], &[])?;
+                let contributed = self
+                    .walk_fetch(&subscription.primary, reached, true, &[], &[])?
+                    .unwrap_or_default();
                 let primary = self.mounted(&[], &[], &contributed);
                 let mut walked = Walked {
                     fetched: primary.clone(),
@@ -982,17 +999,21 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// What one fetch contributes, before it is mounted where it runs.
+    /// What one fetch contributes, before it is mounted where it runs; `None` where it runs nowhere,
+    /// its path reaching no object (`reaches`).
     ///
-    /// An entity fetch is checked here, while the state that reached it is in hand, so no fetch
-    /// site is ever collected.
+    /// A fetch is checked here, while the state that reached it is in hand, so no fetch site is
+    /// ever collected. One that runs nowhere is checked only for what the model checks of every
+    /// fetch in passes of their own: its subgraph is there, it selects what it resolves, and a
+    /// root fetch passes no contextual argument.
     fn walk_fetch(
         &self,
         fetch: &FetchNode,
         reached: Reached<'_>,
+        reaches: bool,
         delivered: &[Selection],
         readable: &[Selection],
-    ) -> Result<Vec<Selection>, ComparisonError> {
+    ) -> Result<Option<Vec<Selection>>, ComparisonError> {
         // Every fetch, root fetches included, is sent to a subgraph that must be there and must
         // resolve what the fetch selects.
         let subgraph_schema = self.subgraph_schema(fetch)?;
@@ -1038,8 +1059,14 @@ impl<'a> Checker<'a> {
         } else {
             Vec::new()
         };
-        let selected = if fetch.requires.is_empty() {
+        if fetch.requires.is_empty() {
             check_root_fetch_uses_no_context(fetch, &uses)?;
+        }
+        if !reaches {
+            return Ok(None);
+        }
+        let selected = if fetch.requires.is_empty() {
+            self.check_root_fetch(fetch, reached, delivered, readable)?;
             narrowed
         } else {
             self.check_fetch(
@@ -1077,10 +1104,10 @@ impl<'a> Checker<'a> {
             &fetch.output_rewrites,
             selected,
         );
-        Ok(remove_context_arguments(
+        Ok(Some(remove_context_arguments(
             &context_variables(&fetch.context_rewrites),
             contributed,
-        ))
+        )))
     }
 
     /// The schema of the subgraph a fetch is sent to.
@@ -1868,8 +1895,53 @@ impl Checker<'_> {
         Ok(None)
     }
 
-    /// Every `__typename` the router tests along an entity fetch's path is there for it to read
-    /// wherever the fetch runs.
+    /// A fetch with no `requires` reaches its path (`checkPathReadable`), and reads every
+    /// `__typename` its path tests (`checkTypenamesReadable`).
+    ///
+    /// `Variables::new` sends such a fetch only where its path holds a value, and inside a deferred
+    /// block or after a `defer` node the plan can have fetched data there that the fetch never
+    /// sees. `__typename` stands in for the data: mounted at the path into what was delivered, it
+    /// must be in the same mounted into what the fetch can read. Both sides mount it, so the plan
+    /// need not have fetched it. The model reads every `__typename` as the object's type here.
+    fn check_root_fetch(
+        &self,
+        fetch: &FetchNode,
+        reached: Reached<'_>,
+        delivered: &[Selection],
+        readable: &[Selection],
+    ) -> Result<(), ComparisonError> {
+        // A Rust-only shortcut: at the query root both sides are `__typename` alone.
+        if reached.path.is_empty() {
+            return Ok(());
+        }
+        let readable = &*self.read_all_typenames(readable);
+        let typename = self.typename_selection()?;
+        let reached_in = |selections: &[Selection]| {
+            selections_at(
+                self.supergraph_schema,
+                selections,
+                None,
+                reached.path,
+                std::slice::from_ref(&typename),
+            )
+        };
+        let read = self.operation_with(reached_in(readable));
+        let required = under_condition(reached.condition, &self.root_type, reached_in(delivered));
+        if let Err(e) = self.includes(&read, required) {
+            return Err(ComparisonError::new(format!(
+                "fetch to {}: a fetch with no `requires` does not reach `{}` wherever the plan \
+                 puts it:\n{}",
+                fetch.subgraph_name,
+                display_path(reached.path),
+                indent(&e.to_string())
+            )));
+        }
+        let (readable_doc, _) = self.readable_buffer(readable);
+        self.check_typenames_readable(fetch, reached, delivered, &readable_doc)
+    }
+
+    /// Every `__typename` the router tests along a fetch's path is there for it to read wherever
+    /// the fetch runs.
     ///
     /// `iterate_path` follows a type-conditioned path element into an object only when its
     /// `__typename` is one the condition names, and skips one with none, so a fetch below a

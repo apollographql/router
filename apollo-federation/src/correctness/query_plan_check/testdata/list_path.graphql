@@ -1,0 +1,97 @@
+# The lists along a flatten path: `Query.t` is a `T`, `ts` a list of them and `tss` a list of
+# lists. `top` serves the three and a `T`'s `self`, `values` a `T`'s `v0` and `v1`, and `roots` a
+# `T`'s `q`, the query root again, and `n`.
+#
+# Composed with `apollo_federation::composition::compose` from the three subgraphs below, each
+# prefixed with `extend schema @link(url: "https://specs.apollo.dev/federation/v2.7", import:
+# ["@key"])`. Recompose it when they change.
+#
+# Subgraph `top`:
+#
+#   type Query {
+#     t: T
+#     ts: [T]
+#     tss: [[T]]
+#   }
+#
+#   type T @key(fields: "id") {
+#     id: ID!
+#     self: T
+#   }
+#
+# Subgraph `values`:
+#
+#   type T @key(fields: "id") {
+#     id: ID!
+#     v0: String
+#     v1: String
+#   }
+#
+# Subgraph `roots`:
+#
+#   type Query {
+#     n: Int
+#   }
+#
+#   type T @key(fields: "id") {
+#     id: ID!
+#     q: Query
+#   }
+
+schema @link(url: "https://specs.apollo.dev/link/v1.0") @link(url: "https://specs.apollo.dev/join/v0.4", for: EXECUTION) {
+  query: Query
+}
+
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean, overrideLabel: String) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
+
+enum link__Purpose {
+  """
+  `SECURITY` features provide metadata necessary to securely resolve fields.
+  """
+  SECURITY
+  """
+  `EXECUTION` features provide metadata necessary for operation execution.
+  """
+  EXECUTION
+}
+
+scalar link__Import
+
+enum join__Graph {
+  ROOTS @join__graph(name: "roots", url: "http://roots")
+  TOP @join__graph(name: "top", url: "http://top")
+  VALUES @join__graph(name: "values", url: "http://values")
+}
+
+scalar join__FieldSet
+
+scalar join__DirectiveArguments
+
+type Query @join__type(graph: ROOTS) @join__type(graph: TOP) @join__type(graph: VALUES) {
+  n: Int @join__field(graph: ROOTS)
+  t: T @join__field(graph: TOP)
+  ts: [T] @join__field(graph: TOP)
+  tss: [[T]] @join__field(graph: TOP)
+}
+
+type T @join__type(graph: ROOTS, key: "id") @join__type(graph: TOP, key: "id") @join__type(graph: VALUES, key: "id") {
+  id: ID!
+  q: Query @join__field(graph: ROOTS)
+  self: T @join__field(graph: TOP)
+  v0: String @join__field(graph: VALUES)
+  v1: String @join__field(graph: VALUES)
+}
