@@ -4,44 +4,42 @@ subtitle: Stop sending requests to a failing subgraph or connector until it reco
 description: Configure circuit breaking in GraphOS Router to shed load from a failing subgraph or connector source, per subgraph, per connector source, or for all of them together.
 ---
 
-Circuit breaking prevents cascading failures in your distributed system by temporarily halting requests to a subgraph or connector source that is already failing. This gives the struggling service time to recover instead of being overwhelmed by requests that are unlikely to succeed, and it returns an error to the client immediately rather than making it wait.
+Circuit breaking stops the router sending requests to a subgraph or connector source that is failing. The failing service gets time to recover, and clients get an error at once instead of waiting on calls that are unlikely to succeed.
 
-The router tracks the outcome of every request it makes to each subgraph and each connector source separately. Each of those targets gets its own _circuit_, which is in one of three states:
+Each subgraph and each connector source (a _target_) has its own _circuit_, which tracks the outcomes of the target's requests and is in one of three states:
 
-- **Closed**: requests flow through normally. This is the starting state.
-- **Open**: the target has been failing, so requests are rejected immediately without reaching it.
-- **Half-open**: the circuit has been open long enough to try again, so it lets _trial_ requests through: one by default, or as many as [`recovery.trials`](#recovery-trials-and-ramp) allows. If enough of them succeed the circuit closes; if enough fail it opens again.
-
-After `open_duration`, a [ramp](#recovery-trials-and-ramp) can let traffic back in gradually rather than all at once.
+- **Closed**: requests flow through. Every circuit starts closed.
+- **Open**: the target has been failing, so requests are rejected without reaching it.
+- **Half-open**: after `open_duration`, the circuit lets [trial requests](#recovery-trials-and-ramp) through. It closes if enough succeed and opens again if enough fail. A [ramp](#recovery-trials-and-ramp) can also let traffic back in gradually.
 
 ## Configuration
 
-Circuit breaking is disabled unless you configure it. Add a `circuit_breaker` section to your [router YAML configuration file](/router/configuration/overview/#yaml-config-file):
+Circuit breaking is off until you add a `circuit_breaker` section to your [router YAML configuration file](/router/configuration/overview/#yaml-config-file):
 
 ```yaml title="router.yaml"
 circuit_breaker:
-  all: # Rules applied to every subgraph
-    failure_rate_threshold: 0.5 # Open the circuit once half of the window has failed
-    window_size: 100 # Measure the failure rate over the last 100 requests
-    min_requests: 10 # ...but only once at least 10 requests are in the window
-    open_duration: 30s # Stay open for 30s, then let a trial request through
-    consecutive_failures: 5 # Or open immediately after 5 failures in a row
-  subgraphs: # Rules applied to individual subgraphs, in place of `all`
+  all: # Every subgraph
+    failure_rate_threshold: 0.5 # Open once half the window has failed
+    window_size: 100 # Failure rate over the last 100 requests
+    min_requests: 10 # ...once the window holds at least 10
+    open_duration: 30s # Stay open 30s, then let a trial request through
+    consecutive_failures: 5 # Or open after 5 failures in a row
+  subgraphs: # One subgraph, in place of `all`
     products:
-      consecutive_failures: 2 # Open the products circuit after only 2 failures in a row
+      consecutive_failures: 2 # Open after 2 failures in a row
     reviews:
-      window_size: 20 # Measure the reviews failure rate over a much shorter window
+      window_size: 20 # A shorter window
   connector:
-    all: # Rules applied to every connector source
+    all: # Every connector source
       open_duration: 10s
-    sources: # Rules applied to individual connector sources, in place of `connector.all`
+    sources: # One connector source, in place of `connector.all`
       products.api:
         window_size: 500
 ```
 
-Every option has a default. `circuit_breaker: {}` protects every subgraph and connector source using the defaults in the [Options](#options) table. To turn circuit breaking off, leave the section out or set `enabled: false` at its top level. To leave out some subgraphs or sources, see [Turn circuit breaking off for some targets](#turn-circuit-breaking-off-for-some-targets).
+`circuit_breaker: {}` protects every target with the defaults in [Options](#options). To turn circuit breaking off, remove the section or set `enabled: false` at its top level. To turn it off for some targets, see [Turn circuit breaking off for some targets](#turn-circuit-breaking-off-for-some-targets).
 
-The router checks these options when it loads its configuration, at startup, on a reload, and with `router config validate`. An invalid block, such as a `min_requests` larger than its `window_size`, stops the router from starting and points at the offending key. On a reload, the router keeps running with its last valid configuration.
+The router validates these options at startup, on reload, and with `router config validate`. An invalid value, such as a `min_requests` larger than `window_size`, stops startup with an error naming its key. A reload with an invalid value is rejected, and the router keeps its last valid configuration.
 
 ### Options
 
@@ -62,7 +60,7 @@ The router checks these options when it loads its configuration, at startup, on 
       </td>
       <td>
 
-Set to `false` to leave the subgraph or connector source without a circuit. A block's own `enabled` is never taken from `all`. At the top level of `circuit_breaker`, `enabled: false` turns circuit breaking off for every target, as if the section were left out.
+`false` leaves the block's targets without a circuit. At the top level of `circuit_breaker`, `false` turns circuit breaking off entirely.
 
       </td>
       <td>`true`</td>
@@ -75,7 +73,7 @@ Set to `false` to leave the subgraph or connector source without a circuit. A bl
       </td>
       <td>
 
-Fraction of requests in the window that must fail before the circuit opens. Must be greater than `0.0` and at most `1.0`. Evaluated only after the window holds at least `min_requests` requests. Also decides whether the trials of a recovering circuit pass, unless `recovery.failure_rate_threshold` is set.
+Fraction of requests in the window that must fail to open the circuit. Must be greater than `0.0` and at most `1.0`. Applies once the window holds `min_requests`. Also judges recovery trials unless `recovery.failure_rate_threshold` is set.
 
       </td>
       <td>`0.5`</td>
@@ -88,7 +86,7 @@ Fraction of requests in the window that must fail before the circuit opens. Must
       </td>
       <td>
 
-Number of most recent requests the failure rate is measured over. Older outcomes drop out of the window as new ones arrive, so the rate always reflects how the target behaves now. Must be at least `min_requests` and at most `1000000`.
+Number of recent requests the failure rate is measured over. Must be at least `min_requests` and at most `1000000`.
 
       </td>
       <td>`100`</td>
@@ -101,7 +99,7 @@ Number of most recent requests the failure rate is measured over. Older outcomes
       </td>
       <td>
 
-Minimum number of requests in the window before the failure rate is evaluated. Prevents the circuit from opening on a few early failures. Must be at most `window_size`.
+Requests the window must hold before the failure rate counts, so a few early failures can't open the circuit. Must be at most `window_size`.
 
       </td>
       <td>`10`</td>
@@ -114,7 +112,7 @@ Minimum number of requests in the window before the failure rate is evaluated. P
       </td>
       <td>
 
-How long the circuit stays open before letting trial requests through. Also bounds each trial: a trial still running this long after it was sent counts as a failure. A traffic shaping `timeout` shorter than this duration ends a slow trial sooner, also as a failure.
+How long the circuit stays open before trials start. A trial still running after this long counts as a failure; a shorter traffic shaping `timeout` fails it sooner.
 
       </td>
       <td>`30s`</td>
@@ -127,7 +125,7 @@ How long the circuit stays open before letting trial requests through. Also boun
       </td>
       <td>
 
-Number of consecutive failures that open the circuit immediately, regardless of the overall failure rate. Catches hard failures before the rate window fills.
+Failures in a row that open the circuit whatever the failure rate. Catches hard failures before the window fills.
 
       </td>
       <td>`5`</td>
@@ -140,10 +138,10 @@ Number of consecutive failures that open the circuit immediately, regardless of 
       </td>
       <td>
 
-How old a request's outcome can get and still count. Without it, a target called only a few times an hour can open its circuit on failures from long ago. Outcomes at least this old leave the window, `min_requests` counts only the outcomes left, and the `consecutive_failures` count starts again once its latest failure is this old. Must be at least `1ms` and at most `24h`. A block that names a target doesn't take it from `all`.
+How long an outcome counts. Older outcomes leave the window and stop counting toward `min_requests`, and a run of `consecutive_failures` starts again once its latest failure is this old. Set it for a target called only a few times an hour, which could otherwise open on old failures. Must be at least `1ms` and at most `24h`.
 
       </td>
-      <td>None: outcomes leave the window only as newer ones push them out</td>
+      <td>None: outcomes leave only as newer ones arrive</td>
     </tr>
     <tr>
       <td>
@@ -153,7 +151,7 @@ How old a request's outcome can get and still count. Without it, a target called
       </td>
       <td>
 
-How many trial requests a recovering circuit lets through after `open_duration`. Must be at least `1` and at most `1000000`. See [Recovery: trials and ramp](#recovery-trials-and-ramp).
+Trial requests a recovering circuit lets through. Must be at least `1` and at most `1000000`. See [Recovery: trials and ramp](#recovery-trials-and-ramp).
 
       </td>
       <td>`1`</td>
@@ -166,7 +164,7 @@ How many trial requests a recovering circuit lets through after `open_duration`.
       </td>
       <td>
 
-Fraction of trial requests that must fail for a recovering circuit to open again. Must be greater than `0.0` and at most the block's `failure_rate_threshold`. See [Recovery: trials and ramp](#recovery-trials-and-ramp).
+Fraction of trials that must fail to open the circuit again. Must be greater than `0.0` and at most the block's `failure_rate_threshold`.
 
       </td>
       <td>The block's `failure_rate_threshold`</td>
@@ -179,7 +177,7 @@ Fraction of trial requests that must fail for a recovering circuit to open again
       </td>
       <td>
 
-A schedule for letting traffic back in after `open_duration`: `steps`, the share of requests admitted at each step, and `step_duration`, how long each step lasts. Each step is greater than `0.0` and at most `1.0`, each is greater than the one before, and the last is `1.0`. See [Recovery: trials and ramp](#recovery-trials-and-ramp).
+Schedule for letting traffic back in: `steps`, the share of requests admitted at each step, and `step_duration`, how long each step lasts. Steps must rise, each above `0.0`, and end at `1.0`.
 
       </td>
       <td>None: every request is admitted once the circuit closes</td>
@@ -192,7 +190,7 @@ A schedule for letting traffic back in after `open_duration`: `steps`, the share
       </td>
       <td>
 
-`enforce` turns requests away while the circuit is open or ramping. `measure` sends every request and only reports which ones an enforcing circuit would have turned away. See [Measure mode](#measure-mode).
+`enforce` turns requests away while the circuit is open or ramping. `measure` sends every request and reports what `enforce` would have turned away. See [Measure mode](#measure-mode).
 
       </td>
       <td>`enforce`</td>
@@ -207,17 +205,17 @@ A schedule for letting traffic back in after `open_duration`: `steps`, the share
 - `all` applies to every subgraph.
 - `subgraphs.<subgraph name>` applies to one subgraph.
 - `connector.all` applies to every connector source.
-- `connector.sources` applies to one connector source, keyed by the single string `<subgraph name>.<source name>` — for example `products.api`.
+- `connector.sources` applies to one connector source, keyed by the single string `<subgraph name>.<source name>`, such as `products.api`.
 
 <Note>
 
-A connector declared with `@connect` but no [`@source`](/graphos/schema-design/connectors/) has no source name to be keyed by. Each such `@connect` directive gets a circuit of its own, keyed by a name the router synthesizes from the directive's position — `<subgraph name>.<subgraph name>_<type>_<field>_<index>` for a connector on a field, and `<subgraph name>.<subgraph name>_<type>_<index>` for one on a type, where `<index>` counts the `@connect` directives at that position from zero. A `@connect` on `Query.products` in the `products` subgraph is therefore `products.products_Query_products_0`.
+A `@connect` without a [`@source`](/graphos/schema-design/connectors/) has no source name, so each such directive gets its own circuit, named from its position: `<subgraph name>.<subgraph name>_<type>_<field>_<index>` on a field and `<subgraph name>.<subgraph name>_<type>_<index>` on a type, where `<index>` counts the `@connect` directives at that position from zero. A `@connect` on `Query.products` in the `products` subgraph is `products.products_Query_products_0`.
 
-These names aren't meant for configuration, and they change when you rearrange the directive. Two consequences are worth knowing: `connector.all` is the practical way to configure sourceless connectors, and because each directive counts separately, failures from multiple `@connect` directives calling the same API don't pool into one circuit. Give the connectors a shared `@source` if you want them to trip together.
+These names change when you move the directive, so configure sourceless connectors with `connector.all`. Because each directive has its own circuit, failures from several directives calling the same API don't add up. Give them a shared `@source` to make them trip together.
 
 </Note>
 
-A subgraph or source listed under `subgraphs` or `connector.sources` takes its options from its own block alone. That block stands in for the corresponding `all` block rather than layering over it, so an option the block leaves out falls back to the default and not to the value `all` gives it. In this example, `products` opens after two consecutive failures and measures its failure rate over the default window of 100 requests — `all`'s `window_size` of 200 applies to every other subgraph, not to `products`:
+A target listed under `subgraphs` or `connector.sources` takes its options from its own block only. Options the block leaves out get their defaults, not the values in `all`. Here `products` opens after two failures in a row and uses the default window of 100, not `all`'s 200:
 
 ```yaml title="router.yaml"
 circuit_breaker:
@@ -229,7 +227,7 @@ circuit_breaker:
       consecutive_failures: 2
 ```
 
-To give `products` the larger window as well, set it in the `products` block too:
+To give `products` the larger window too, set it in its block:
 
 ```yaml title="router.yaml"
 circuit_breaker:
@@ -242,24 +240,24 @@ circuit_breaker:
       consecutive_failures: 2
 ```
 
-Subgraphs and connector sources are configured independently: an `all` block under `circuit_breaker` doesn't apply to connectors, and `connector.all` doesn't apply to subgraphs.
+`all` applies only to subgraphs, and `connector.all` only to connector sources.
 
 ### Turn circuit breaking off for some targets
 
-Set `enabled: false` in a block to leave its subgraphs or connector sources without a circuit. A target without a circuit is never turned away, and its requests aren't recorded or counted in the circuit breaker metrics.
+Set `enabled: false` in a block to remove its targets' circuits. Their requests are never turned away and don't appear in circuit breaker metrics.
 
-Because a block that names a target stands in for `all`, its `enabled` is `true` unless it says otherwise. That gives an "off by default, on for these" pattern. Here only `products` has a circuit:
+A named block's `enabled` defaults to `true` like its other options, so you can turn circuit breaking off by default and on for a few targets. Here only `products` has a circuit:
 
 ```yaml title="router.yaml"
 circuit_breaker:
   all:
-    enabled: false # No circuit for subgraphs without a block of their own
+    enabled: false # No circuit for subgraphs without their own block
   subgraphs:
     products:
-      consecutive_failures: 2 # enabled is left out, so products has a circuit
+      consecutive_failures: 2 # enabled defaults to true
 ```
 
-And here every connector source has a circuit except `products.api`:
+Here every connector source has a circuit except `products.api`:
 
 ```yaml title="router.yaml"
 circuit_breaker:
@@ -269,21 +267,21 @@ circuit_breaker:
         enabled: false
 ```
 
-Turning a target off takes effect on the next [reload](#reloads). Its circuit is discarded, so if you turn it on again later, it starts closed.
+Turning a target off discards its circuit at the next [reload](#reloads). If you turn it back on, it starts closed.
 
 ## Recovery: trials and ramp
 
-After a circuit has been open for `open_duration`, it tests whether its target has recovered by letting `recovery.trials` trial requests through. The trials may run at the same time. The circuit judges them against `recovery.failure_rate_threshold`, or against `failure_rate_threshold` when that isn't set, as they finish: it opens again as soon as enough of them fail to reach the threshold, and closes as soon as enough succeed that the rest no longer can. With 10 trials at a threshold of `0.5`, five failures reopen the circuit and six successes close it.
+After `open_duration`, the circuit lets `recovery.trials` trial requests through, possibly at the same time, and judges them as they finish against `recovery.failure_rate_threshold`, or `failure_rate_threshold` if that isn't set. It opens again as soon as enough fail to reach the threshold, and closes as soon as enough succeed that the rest can't. With 10 trials at `0.5`, five failures reopen it and six successes close it.
 
-- A request that arrives while every trial is taken is turned away, as while the circuit is open.
+- A request that arrives while every trial is in flight is turned away.
 - A trial still running `open_duration` after it was sent counts as a failure.
-- A trial that ends without saying anything about the target's health, such as a response cache hit, a coprocessor break, or a client that disconnects, frees its place for the next request. See [What counts as a failure](#what-counts-as-a-failure).
+- A trial that says nothing about the target's health, such as a response cache hit, a coprocessor `break`, or a client disconnect, frees its place for the next request. See [What counts as a failure](#what-counts-as-a-failure).
 
-The default of one trial judges recovery on a single request. A higher value, such as `10`, keeps one slow or unlucky request from deciding recovery for a busy target.
+With the default of one trial, a single request decides recovery. More trials, such as `10`, stop one slow or unlucky request deciding it for a busy target.
 
-Set `recovery.failure_rate_threshold` lower than `failure_rate_threshold` to ask more of a recovering target than of a healthy one. With 10 trials at `0.2`, two failures reopen the circuit and nine successes close it. It can't be higher than `failure_rate_threshold`, because the circuit would then close at failure rates that open it again.
+A `recovery.failure_rate_threshold` below `failure_rate_threshold` holds a recovering target to a higher bar: with 10 trials at `0.2`, two failures reopen the circuit and nine successes close it. It can't be higher than `failure_rate_threshold`, or the circuit would close at failure rates that open it again.
 
-A `recovery.ramp` lets traffic back in gradually instead of all at once:
+A `recovery.ramp` lets traffic back in gradually:
 
 ```yaml title="router.yaml"
 circuit_breaker:
@@ -292,22 +290,22 @@ circuit_breaker:
       trials: 10
       failure_rate_threshold: 0.2
       ramp:
-        # 5% for 30s, then 15%, and so on: every request is admitted after 7 × 30s = 210s
+        # 5% for 30s, then 15%, and so on: all traffic after 7 × 30s = 210s
         steps: [0.05, 0.15, 0.25, 0.40, 0.55, 0.70, 0.85, 1.0]
         step_duration: 30s
 ```
 
-`recovery` is one option, like the others: a block under `subgraphs` or `connector.sources` that leaves it out gets the default recovery, not the one `all` sets.
+A block under `subgraphs` or `connector.sources` without `recovery` gets the default recovery, not the one in `all`.
 
-From the first request after `open_duration`, the circuit admits only the current step's share of requests and turns the rest away with the same error as an open circuit. The share is exact rather than random: at `0.05`, one request in every 20 is admitted. Trials come only from the admitted share. The ramp carries on after the circuit closes and ends at its last step. If the circuit opens again, the ramp is discarded, and the next recovery starts again at the first step.
+The ramp starts with the first request after `open_duration`. It admits the current step's share of requests and turns the rest away with the open-circuit error. The share is exact: at `0.05`, one request in 20 is admitted. Trials come from the admitted share. The ramp continues after the circuit closes and ends at its last step. If the circuit opens again, the next recovery starts the ramp from the first step.
 
-While a ramp is in progress, a request it turns away doesn't run coprocessors, rhai scripts, or native plugins, and isn't answered from the response cache. A subgraph fetch that joins a [subgraph batch](#what-counts-as-a-failure) goes around the circuit, so a ramping subgraph still receives all of its batched traffic.
+A request the ramp turns away doesn't run coprocessors, rhai scripts, or native plugins. The response cache runs behind the circuit too, so fetches it could answer are refused at the ramp's rate: about 95% at a first step of `0.05`, falling with each step. With the example schedule, that lasts the full 210s of the ramp, rather than only while the circuit is open.
 
-Because the response cache runs behind the circuit, fetches it could answer are refused at the ramp's rate too: about 95% at a first step of `0.05`, falling with each step. With the example schedule, that lasts the full 210s of the ramp, rather than only while the circuit is open.
+A subgraph fetch that joins a [subgraph batch](#what-counts-as-a-failure) bypasses the circuit, so a ramping subgraph still receives all of its batched traffic.
 
 ## Measure mode
 
-Set `mode: measure` to try out circuit breaking settings against live traffic before they turn any of it away:
+Set `mode: measure` to try settings against live traffic without turning any of it away:
 
 ```yaml title="router.yaml"
 circuit_breaker:
@@ -316,97 +314,97 @@ circuit_breaker:
     consecutive_failures: 3
 ```
 
-A measuring circuit sends every request to its target, and the client gets the target's answer. It never returns the `REQUEST_CIRCUIT_BREAKER_OPEN` error. It still opens, recovers, and ramps at the moments an enforcing circuit would, and its [metrics](#observability) count the requests an enforcing circuit would have turned away as `rejected` or `throttled`, with `apollo.qos.circuit_breaker.mode` set to `measure`.
+A measuring circuit sends every request to its target and never returns `REQUEST_CIRCUIT_BREAKER_OPEN`. It still opens, recovers, and ramps when an enforcing circuit would, and its [metrics](#observability) count the requests it would have turned away as `rejected` or `throttled`, with `apollo.qos.circuit_breaker.mode` set to `measure`.
 
-A measuring circuit judges its target only on the requests an enforcing circuit would have let through. The outcome of a request it sends in place of turning it away isn't recorded, so the circuit makes the same decisions an enforcing one would.
+It ignores the outcomes of requests an enforcing circuit would have turned away, so it makes the same decisions an enforcing circuit would.
 
-When the numbers look right, set `mode: enforce`, or remove `mode`, and reload. The circuit keeps its state: one that is open while measuring starts turning requests away at once.
+When the numbers look right, set `mode: enforce` (or remove `mode`) and reload. The circuit keeps its state, so an open one starts turning requests away at once.
 
 ## What counts as a failure
 
-Every request to a subgraph or connector source passes through two phases, and the circuit sits between them:
+Each request to a target goes through two phases, with the circuit between them:
 
-- **Admission** is the router deciding whether to send the request at all: a traffic shaping [rate limit](./traffic-shaping#rate-limiting) and the load shedding in front of it, and a connector's [`max_requests`](/graphos/routing/connectors/limits) limit. These run before the circuit, so a request they turn away never reaches it and isn't recorded, as either a failure or a success. The router's own throttling can't open the circuit of a healthy target, and a throttled request can't take one of the trials that close one.
-- **Execution** is everything the router does to fulfill an admitted request: [coprocessors](/router/customizations/coprocessor), [rhai scripts](/graphos/routing/customization/rhai), the [response cache](./caching/response-caching), except for a connector's entity lookups (see [Cached connector entities](#cached-connector-entities)), your own [native Rust plugins](/graphos/routing/customization/native), and the call to the target, all bounded by the target's [traffic shaping timeout](./traffic-shaping#timeouts). These run behind the circuit, so the circuit judges its target by the outcome of all of them together.
+- **Admission** decides whether to send the request: traffic shaping's [rate limit](./traffic-shaping#rate-limiting) and the load shedding in front of it, and a connector's [`max_requests`](/graphos/routing/connectors/limits) limit. A request they turn away never reaches the circuit and isn't recorded, so the router's own throttling can't open a healthy target's circuit or take a trial.
+- **Execution** fulfills an admitted request: [coprocessors](/router/customizations/coprocessor), [rhai scripts](/graphos/routing/customization/rhai), the [response cache](./caching/response-caching) (except a connector's entity lookups; see [Cached connector entities](#cached-connector-entities)), your [native Rust plugins](/graphos/routing/customization/native), and the call to the target, all within the target's [traffic shaping timeout](./traffic-shaping#timeouts). The circuit judges its target by their combined outcome.
 
-Identical requests joined by [query deduplication](./traffic-shaping#query-deduplication) are one call to the target, so they're recorded once, and each of them receives the same answer.
+Requests merged by [query deduplication](./traffic-shaping#query-deduplication) are one call to the target, so they're recorded once and all get the same answer.
 
-The router records a request as a failure when:
+The router records a failure when:
 
-- The response carries a `5xx` or `429` HTTP status. A `429` means the target is overloaded, which is what a circuit protects it from.
-- The request fails with an error. For example, the router can't connect, the connection drops before the whole response arrives, or a coprocessor can't be reached.
+- The response has a `5xx` or `429` status. A `429` means the target is overloaded.
+- The request fails with an error: for example, the router can't connect, the connection drops mid-response, or a coprocessor can't be reached.
 - The request runs past its traffic shaping timeout.
 
-Timeouts count because a target that has stopped responding never returns an error of its own, so the timeout is the only evidence the circuit gets. They count only for a subgraph or connector source that traffic shaping configures, in `traffic_shaping.all`, `traffic_shaping.subgraphs`, `traffic_shaping.connector.all`, or `traffic_shaping.connector.sources`; its timeout is 30 seconds unless that block sets another. Without one, nothing ends a request to a target that has stopped responding except the router-level timeout or the client giving up, and neither of those is recorded. The timeout covers the whole of execution, including time spent in coprocessors and rhai scripts before the request reaches the target.
+Timeouts count because a target that stops responding returns no error of its own. They count only for targets that traffic shaping configures, in `traffic_shaping.all`, `traffic_shaping.subgraphs`, `traffic_shaping.connector.all`, or `traffic_shaping.connector.sources`, where the timeout is 30 seconds unless the block sets another. For other targets, only the router-level timeout or the client giving up ends such a request, and neither is recorded. The timeout covers all of execution, including coprocessors and rhai scripts that run before the call.
 
-Everything else, including any other `4xx` response and GraphQL errors in an otherwise successful response, counts as a success. A `4xx` usually says something about the request rather than the health of the target.
+Any other response counts as a success, including other `4xx` statuses, which usually mean a bad request rather than an unhealthy target, and GraphQL errors in a successful response.
 
-Some responses say nothing about the target's health, so the router records no outcome for them, whatever their status:
+The router records nothing, whatever the status, when the response says nothing about the target's health:
 
-- A coprocessor or rhai script turns the request away before it's sent: a coprocessor `break`, or a rhai script that throws from a subgraph request callback. For example, a coprocessor that rejects unauthenticated requests with a `401` can't change the circuit's state or its failure rate, however many requests it rejects.
+- A coprocessor or rhai script turns the request away before it's sent: a coprocessor `break`, or a rhai script that throws in a subgraph request callback. A coprocessor that rejects unauthenticated requests with `401` can't affect the circuit.
 - A native plugin fails a connector request with `into_error_response`.
 - The router answers the request itself: the response cache returns a cached response or rejects an invalid `Cache-Control` header, or demand control rejects the request as too expensive.
-- A [file upload](/graphos/routing/operations/file-upload) fails part way through because the client's upload stream failed while the router was forwarding it to the subgraph.
+- A [file upload](/graphos/routing/operations/file-upload) fails because the client's upload stream failed while the router was forwarding it.
 
-A `5xx` or `429` from the target still counts as a failure when a coprocessor, rhai script, or native plugin let the request through or ran on its response. A native plugin that answers a subgraph request itself, instead of sending it on, is judged by the status of its answer, like a response from the subgraph.
+A `5xx` or `429` from the target still counts as a failure if a coprocessor, rhai script, or native plugin passed the request on or ran on its response. A native plugin that answers a subgraph request itself is judged by the status of its answer.
 
-Some requests end without the router recording anything, because the target might still have answered them: the client disconnects, the router-level request timeout fires, the operation stops waiting after another fetch fails, or the router shuts down. If a recovery trial ends this way, or with one of the responses above that say nothing about the target's health, it frees its place, and the next request becomes a trial without another wait.
+Some requests end with no outcome because the target might still have answered: the client disconnects, the router-level timeout fires, the operation stops waiting after another fetch fails, or the router shuts down. A recovery trial that ends this way, or with a response that says nothing about the target's health, frees its place, and the next request becomes a trial without waiting.
 
-A mapping-only connector (a `@connect` with no `http` argument) never makes a request, so it's invisible to the circuit and keeps being served while the circuit is open, even when the connector names a `@source`.
+A mapping-only connector (a `@connect` with no `http` argument) makes no request, so the circuit never sees it, and it's served while the circuit is open, even if it names a `@source`.
 
-A subgraph fetch that joins a [subgraph batch](/graphos/routing/performance/query-batching) also goes around the circuit: it is sent while the circuit is open, and its outcome isn't recorded. A batch waits until every fetch in it has arrived, so turning one fetch away would leave the rest of the client's batch waiting. Only fetches to subgraphs with batching enabled join a batch. A batched client request's fetch to a subgraph with batching disabled is sent on its own, so the circuit still turns it away while open.
+A subgraph fetch that joins a [subgraph batch](/graphos/routing/performance/query-batching) bypasses the circuit: it's sent while the circuit is open and its outcome isn't recorded, because a batch waits for every fetch in it and turning one away would hold up the rest. Only subgraphs with batching enabled form batches. A fetch to a subgraph with batching disabled is sent alone and meets the circuit as usual.
 
 <Note>
 
-Because timeouts count as failures, a traffic shaping timeout shorter than a target's normal response time opens its circuit even while the target is healthy. Time a slow coprocessor or rhai script spends before the request reaches the target counts toward that timeout too. Size the timeout, `consecutive_failures`, and `failure_rate_threshold` with that in mind. If the router-level request timeout isn't longer than a target's timeout, that target's timeouts never count.
+Because timeouts count as failures, a traffic shaping timeout shorter than a target's normal response time opens its circuit while the target is healthy, and time spent in coprocessors and rhai scripts before the call counts toward it. Size the timeout, `consecutive_failures`, and `failure_rate_threshold` with that in mind. If the router-level request timeout isn't longer than a target's timeout, that target's timeouts never count.
 
-For the same reason, a coprocessor that is unreachable, a rhai script that throws from a response callback, or a native plugin whose service fails the request with an error (rather than breaking it) counts against the circuit of every target it runs for.
+Likewise, an unreachable coprocessor, a rhai script that throws in a response callback, or a native plugin that fails the request with an error (rather than breaking it) counts against the circuit of every target it runs for.
 
 </Note>
 
 ## Reloads
 
-A circuit keeps its state when the router reloads, as long as the reload leaves that target's circuit options unchanged. That covers a schema update, a new license, and a configuration change to other targets. An open circuit stays open, so a reload during an incident doesn't send full load back to a failing target. A restart starts every circuit closed.
+A circuit keeps its state across a reload that leaves its target's options unchanged, such as a schema update, a new license, or a configuration change to other targets. An open circuit stays open, so a reload during an incident doesn't send full load to a failing target. A restart starts every circuit closed.
 
-The router compares each target's options as they apply to that target: its own block if it has one, and `all` otherwise, with defaults filled in. `mode` is left out of the comparison.
+The router compares the options that apply to each target (its own block, or `all`, with defaults filled in), ignoring `mode`:
 
-- **A reload that changes a target's options resets its circuit.** The target gets a new circuit, which starts closed, whatever state the old one was in. Raising `open_duration` from `30s` to `2m` on an open circuit closes it. A change to `all` resets every target without a block of its own. Leaving out an optional setting counts as different from setting it to its default.
-- **A reload that changes only `mode` keeps the circuit and its state.** Switching a measuring circuit that is open to `mode: enforce` starts turning requests away at once.
-- **Moving an option between `all` and a target's own block** without changing the value that applies to the target keeps the circuit.
+- **Changed options reset the circuit.** The target gets a new, closed circuit, whatever state the old one was in: raising `open_duration` from `30s` to `2m` on an open circuit closes it. A change to `all` resets every target without its own block. Leaving out `recovery.failure_rate_threshold` counts as a change from setting it to the block's `failure_rate_threshold`.
+- **Changing only `mode` keeps the circuit and its state.** An open measuring circuit switched to `mode: enforce` starts turning requests away at once.
+- **Moving an option between `all` and a target's block** keeps the circuit, as long as the value that applies doesn't change.
 
-Each reset is logged at `INFO` with the message `circuit breaker reset because its settings changed`, the target's name, and the state its old circuit was in.
+Each reset is logged at `INFO` as `circuit breaker reset because its settings changed`, with the target's name and the state of its old circuit.
 
 <Caution>
 
-Resetting the circuit of a failing target sends it full load until the circuit opens again. Change a target's options while its circuit reads `closed`. During an incident, set `mode: measure` to stop turning requests away without losing the circuit's state, and change other options once the target has recovered.
+Resetting a failing target's circuit sends it full load until the circuit opens again, so change options while the circuit reads `closed`. During an incident, set `mode: measure` to stop turning requests away without losing the circuit's state, and change other options after the target recovers.
 
 </Caution>
 
 Resets and mode changes take effect as soon as the router has loaded the new configuration, before it warms up the query planner, so a mode change also reaches requests still served with the previous configuration for as long as warm-up takes. Requests the previous configuration is still serving keep using a reset target's old circuit until they finish. A reload that fails before that point leaves every circuit as it was. If the router reports the reload's failure with `error_kind` `fatal`, its resets and mode changes have already happened.
 
-A target loses its circuit when a reload removes or renames it, or [turns it off](#turn-circuit-breaking-off-for-some-targets). If it comes back later, it starts closed. A connector without a `@source` is keyed by its position, so its circuit also starts closed when you rename its type, field, or subgraph, or add or remove a `@connect` before it on the same field or type.
+A reload that removes, renames, or [turns off](#turn-circuit-breaking-off-for-some-targets) a target discards its circuit. If the target comes back, it starts closed. A connector without a `@source` is keyed by its position, so its circuit also starts closed when you rename its type, field, or subgraph, or add or remove a `@connect` before it at the same position.
 
 ## Observability
 
-Each circuit reports itself under the `apollo.qos.circuit_breaker.name` attribute, set to the subgraph name or the `<subgraph name>.<source name>` source key:
+Each circuit reports under `apollo.qos.circuit_breaker.name`, set to the subgraph name or the `<subgraph name>.<source name>` source key:
 
 | Instrument | Description |
 | --- | --- |
-| `apollo.qos.circuit_breaker.state` | Whether the circuit is in the state named by `apollo.qos.circuit_breaker.state`: `1` for the state it is in, `0` for the other two. A circuit reports all three of `closed`, `half_open`, and `open` from its first export, so summing by state gives the complete picture, apart from the overlap during a reload described below. |
-| `apollo.qos.circuit_breaker.requests` | Counter of requests, with `apollo.qos.circuit_breaker.status` set to `accepted`, `rejected` (turned away while open, or while every trial was taken), `throttled` (held back by a ramp), or `probe` (a recovery trial). |
+| `apollo.qos.circuit_breaker.state` | `1` for the state the circuit is in and `0` for the other two, by the `apollo.qos.circuit_breaker.state` attribute. Every circuit reports `closed`, `half_open`, and `open` from its first export, so you can sum by state, apart from the reload overlap described below. |
+| `apollo.qos.circuit_breaker.requests` | Counter of requests, with `apollo.qos.circuit_breaker.status` set to `accepted`, `rejected` (turned away while open, or while every trial was in flight), `throttled` (held back by a ramp), or `probe` (a recovery trial). |
 | `apollo.qos.circuit_breaker.transitions` | Counter of state changes, with `apollo.qos.circuit_breaker.transition.from` and `apollo.qos.circuit_breaker.transition.to`. |
 
-All three instruments carry `apollo.qos.circuit_breaker.mode`, set to `enforce` or `measure`. A [measuring circuit](#measure-mode) counts the requests it would have turned away as `rejected` or `throttled`, though it sent them. To chart or alert on requests the router actually turned away, or to alert on open circuits, filter to `apollo.qos.circuit_breaker.mode=enforce`. For a measuring rollout, put `rejected` and `throttled` with `mode=measure` beside `accepted` for each target.
+All three carry `apollo.qos.circuit_breaker.mode`, set to `enforce` or `measure`. A [measuring circuit](#measure-mode) counts requests it would have turned away as `rejected` or `throttled`, though it sent them, so filter to `apollo.qos.circuit_breaker.mode=enforce` to chart or alert on requests actually turned away or on open circuits. For a measure rollout, compare `rejected` and `throttled` under `mode=measure` with `accepted` for each target.
 
-A reload that keeps a circuit keeps its series. Until the requests already in flight finish, the router reports a kept circuit once for the previous configuration and once for the new one, so its `state` series can read `2`, and one of them can show the state the circuit was in before its latest change. The reading settles once those requests finish, or at the next request to the target. When a reload removes a target, its `state` series drop to `0` once the requests already in flight have finished. When a reload resets a target, its old and new circuits both report under its name until those requests finish, for example `open` at `1` beside `closed` at `1`.
+A circuit kept across a reload keeps its series. Until in-flight requests finish, the router reports it once for each configuration, so its `state` series can read `2`, and one of them can show the state before the circuit's latest change. The reading settles when those requests finish or at the target's next request. A removed target's `state` series drop to `0` once its in-flight requests finish. A reset target reports both its old and new circuits until then, for example `open` at `1` beside `closed` at `1`.
 
-Every request through a circuit also opens an `apollo.qos.circuit_breaker` span carrying the circuit's name and the state it was in. A state change adds an `apollo.qos.circuit_breaker.transition` event to the span, with the same `from` and `to` attributes as the counter.
+Each request through a circuit opens an `apollo.qos.circuit_breaker` span with the circuit's name and state. A state change adds an `apollo.qos.circuit_breaker.transition` event to the span, with the same `from` and `to` attributes as the counter.
 
-Requests turned away by admission never reach the circuit, so they don't appear in these instruments. The router's own traffic shaping and connector telemetry records them.
+Requests turned away at admission never reach the circuit, so they appear only in the router's traffic shaping and connector telemetry.
 
 ## What clients see
 
-While a circuit is open, or its ramp holds a fetch back, the affected fetch fails immediately without the router making a request. Coprocessors, rhai scripts, native plugins, and the response cache don't run for a rejected fetch, so a response the cache holds isn't served while the circuit is open. Connector entity fetches are the exception; see [Cached connector entities](#cached-connector-entities). The traffic shaping rate limit still applies first, so a request it turns away gets its own error instead. The router adds an error to the GraphQL response with the extension code `REQUEST_CIRCUIT_BREAKER_OPEN`:
+While a circuit is open, or its ramp holds a fetch back, the fetch fails at once without a request. Coprocessors, rhai scripts, native plugins, and the response cache don't run for it, so a cached response isn't served; connector entity fetches are the exception (see [Cached connector entities](#cached-connector-entities)). The traffic shaping rate limit runs first, and a request it turns away gets its own error. The router adds this error to the GraphQL response:
 
 ```json
 {
@@ -421,40 +419,36 @@ While a circuit is open, or its ramp holds a fetch back, the affected fetch fail
 }
 ```
 
-An open circuit and a ramp give the same error. A [measuring circuit](#measure-mode) never returns it.
+An open circuit and a ramp return the same error. A [measuring circuit](#measure-mode) never returns it.
 
-Whether the client receives partial data alongside the error depends on the query plan, exactly as it does for any other failing fetch.
+Whether the client also gets partial data depends on the query plan, as for any failed fetch.
 
 <Note>
 
-The error is attached to the subgraph response, so [`include_subgraph_errors`](/router/configuration/subgraph-error-inclusion) applies to it like any other subgraph error. With the default configuration, your client sees `Subgraph errors redacted` instead of the message and code above.
+The error belongs to the subgraph response, so [`include_subgraph_errors`](/router/configuration/subgraph-error-inclusion) applies to it. By default, clients see `Subgraph errors redacted` instead of this message and code.
 
 </Note>
 
 ### Cached connector entities
 
-The router looks up a connector's entities in the [response cache](/graphos/routing/performance/caching/response-caching/overview) before the request reaches the source's circuit. While a connector source's circuit is open:
+The router looks up a connector's entities in the [response cache](/graphos/routing/performance/caching/response-caching/overview) before the request reaches the source's circuit. While that circuit is open:
 
-- An entity fetch whose entities are all cached is served from the cache, with no error.
-- An entity fetch whose entities are only partly cached returns the cached entities. Each entity that isn't cached is `null`, with a `REQUEST_CIRCUIT_BREAKER_OPEN` error.
-- Every other request the router sends to the source fails with `REQUEST_CIRCUIT_BREAKER_OPEN`, including a root field fetch whose response is cached.
+- An entity fetch whose entities are all cached is served from the cache without an error.
+- An entity fetch whose entities are partly cached returns the cached ones. Each uncached entity is `null`, with a `REQUEST_CIRCUIT_BREAKER_OPEN` error.
+- Every other request to the source fails with `REQUEST_CIRCUIT_BREAKER_OPEN`, including a root field fetch whose response is cached.
 
-A fully cached entity fetch never reaches the circuit, whether the circuit is open or closed. It isn't recorded as a success or a failure, isn't counted in `apollo.qos.circuit_breaker.requests`, opens no `apollo.qos.circuit_breaker` span, and can't take a trial. In a partly cached fetch, only the request for the uncached entities reaches the circuit, and it's recorded like any other request.
+A fully cached entity fetch never reaches the circuit, open or closed: it records no outcome, isn't counted in `apollo.qos.circuit_breaker.requests`, opens no `apollo.qos.circuit_breaker` span, and can't take a trial. In a partly cached fetch, only the request for the uncached entities reaches the circuit.
 
-An entity counts as cached only when the response cache would also serve it with the circuit closed. If the cache is skipped, for example because caching is turned off for the source or the client sent `Cache-Control: no-cache`, the request goes to the source's circuit and is rejected.
+An entity counts as cached only if the cache would serve it with the circuit closed. If the cache is skipped, for example because caching is off for the source or the client sent `Cache-Control: no-cache`, the request reaches the circuit and is rejected.
 
 ## Alternatives
 
-Circuit breaking in the router covers the calls the router makes. If you need circuit breaking elsewhere in your architecture, or with different granularity, consider these alternatives, which work alongside the router's own circuit breaking.
+The router's circuit breaking covers the calls the router makes. For circuit breaking elsewhere, or at a different granularity, use one of these alongside it.
 
 ### Service meshes and proxies
 
-Service meshes like [Istio](https://istio.io/) and proxies such as [Envoy](https://www.envoyproxy.io/) and [NGINX](https://www.nginx.com/) provide circuit breaking at the network level, including for traffic that doesn't pass through the router. Many organizations already use this approach for rate limiting and load balancing.
-
-The router's circuit breaking complements this network-level protection with GraphQL-aware, per-connector-source granularity that service meshes typically lack.
+Service meshes such as [Istio](https://istio.io/) and proxies such as [Envoy](https://www.envoyproxy.io/) and [NGINX](https://www.nginx.com/) break circuits at the network level, including for traffic that doesn't pass through the router. The router adds a circuit per subgraph and per connector source, even when several share a host.
 
 ### Application-level circuit breakers
 
-Wrap data sources or resolvers in your subgraph services with circuit breaker logic using libraries like [`opossum`](https://github.com/nodeshift/opossum) (Node.js) or [`resilience4j`](https://github.com/resilience4j/resilience4j) (Java). Use this approach for per-resolver or per-backend-API circuit breaking inside a subgraph.
-
-The router's centralized circuit breaking complements this approach, protecting every subgraph and connector source without duplicating logic across your services.
+Libraries such as [`opossum`](https://github.com/nodeshift/opossum) (Node.js) and [`resilience4j`](https://github.com/resilience4j/resilience4j) (Java) put circuit breakers around data sources or resolvers inside a subgraph, for circuits per resolver or per backend API.
