@@ -28,7 +28,6 @@ use crate::operation::SelectionMap;
 use crate::operation::SelectionSet;
 use crate::query_graph::graph_path::operation::OpGraphPathContext;
 use crate::query_graph::graph_path::operation::OpPathElement;
-use crate::schema::position::CompositeTypeDefinitionPosition;
 
 // ---------------------------------------------------------------------------
 // Free functions
@@ -179,11 +178,14 @@ pub(super) fn path_condition_fragments(
     };
     let (schema, parent_type) = match last.as_ref() {
         OpPathElement::Field(field) => {
-            let Ok(Ok(field_type)) = field
-                .output_base_type()
-                .map(CompositeTypeDefinitionPosition::try_from)
-            else {
+            let Ok(output_type) = field.output_base_type() else {
                 return Vec::new();
+            };
+            let field_type = match output_type {
+                crate::schema::position::TypeDefinitionPosition::Object(pos) => pos.into(),
+                crate::schema::position::TypeDefinitionPosition::Interface(pos) => pos.into(),
+                crate::schema::position::TypeDefinitionPosition::Union(pos) => pos.into(),
+                _ => return Vec::new(),
             };
             (&field.schema, field_type)
         }

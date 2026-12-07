@@ -11,6 +11,9 @@ use apollo_compiler::collections::IndexMap;
 use apollo_compiler::collections::IndexSet;
 use apollo_compiler::schema::NamedType;
 use apollo_compiler::schema::Type;
+use hashbrown::Equivalent;
+use hashbrown::HashMap;
+use hashbrown::hash_map::Entry;
 use petgraph::Direction;
 use petgraph::graph::DiGraph;
 use petgraph::graph::EdgeIndex;
@@ -99,6 +102,53 @@ impl Display for QueryGraphNode {
 pub(crate) enum QueryGraphNodeType {
     SchemaType(OutputTypeDefinitionPosition),
     FederatedRootType(SchemaRootDefinitionKind),
+}
+
+impl QueryGraphNodeType {
+    pub(crate) fn to_composite_type(&self) -> Option<CompositeTypeDefinitionPosition> {
+        match self {
+            QueryGraphNodeType::SchemaType(OutputTypeDefinitionPosition::Object(pos)) => {
+                Some(CompositeTypeDefinitionPosition::Object(pos.clone()))
+            }
+            QueryGraphNodeType::SchemaType(OutputTypeDefinitionPosition::Interface(pos)) => {
+                Some(CompositeTypeDefinitionPosition::Interface(pos.clone()))
+            }
+            QueryGraphNodeType::SchemaType(OutputTypeDefinitionPosition::Union(pos)) => {
+                Some(CompositeTypeDefinitionPosition::Union(pos.clone()))
+            }
+            QueryGraphNodeType::SchemaType(
+                OutputTypeDefinitionPosition::Scalar(_) | OutputTypeDefinitionPosition::Enum(_),
+            )
+            | QueryGraphNodeType::FederatedRootType(_) => None,
+        }
+    }
+
+    pub(crate) fn composite_type_name(&self) -> Option<&Name> {
+        match self {
+            QueryGraphNodeType::SchemaType(OutputTypeDefinitionPosition::Object(pos)) => {
+                Some(&pos.type_name)
+            }
+            QueryGraphNodeType::SchemaType(OutputTypeDefinitionPosition::Interface(pos)) => {
+                Some(&pos.type_name)
+            }
+            QueryGraphNodeType::SchemaType(OutputTypeDefinitionPosition::Union(pos)) => {
+                Some(&pos.type_name)
+            }
+            QueryGraphNodeType::SchemaType(
+                OutputTypeDefinitionPosition::Scalar(_) | OutputTypeDefinitionPosition::Enum(_),
+            )
+            | QueryGraphNodeType::FederatedRootType(_) => None,
+        }
+    }
+
+    pub(crate) fn is_abstract_type(&self) -> bool {
+        matches!(
+            self,
+            QueryGraphNodeType::SchemaType(
+                OutputTypeDefinitionPosition::Interface(_) | OutputTypeDefinitionPosition::Union(_)
+            )
+        )
+    }
 }
 
 impl Display for QueryGraphNodeType {
@@ -219,7 +269,10 @@ impl QueryGraphEdge {
         }
     }
 
-    fn satisfies_override_conditions(&self, conditions_to_check: &OverrideConditions) -> bool {
+    pub(crate) fn satisfies_override_conditions(
+        &self,
+        conditions_to_check: &OverrideConditions,
+    ) -> bool {
         if let Some(override_condition) = &self.override_condition {
             override_condition.check(conditions_to_check)
         } else {
@@ -456,6 +509,305 @@ impl Display for QueryGraphEdgeTransition {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct NodeNameKey {
+    node: NodeIndex,
+    name: Name,
+}
+
+#[derive(Hash)]
+struct NodeNameRef<'a> {
+    node: NodeIndex,
+    name: &'a Name,
+}
+
+impl Equivalent<NodeNameKey> for NodeNameRef<'_> {
+    fn equivalent(&self, key: &NodeNameKey) -> bool {
+        self.node == key.node && self.name == &key.name
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum IndexedFieldEdges {
+    SingleUnconditional(EdgeIndex),
+    SingleConditional(EdgeIndex),
+    Multiple { start: u32, len: u32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum IndexedEdges {
+    Single(EdgeIndex),
+    Multiple { start: u32, len: u32 },
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct SourceTypeKey {
+    pub(super) source: Arc<str>,
+    pub(super) type_name: Name,
+}
+
+#[derive(Hash)]
+pub(super) struct SourceTypeRef<'a> {
+    pub(super) source: &'a str,
+    pub(super) type_name: &'a Name,
+}
+
+impl Equivalent<SourceTypeKey> for SourceTypeRef<'_> {
+    fn equivalent(&self, key: &SourceTypeKey) -> bool {
+        self.source == key.source.as_ref() && self.type_name == &key.type_name
+    }
+}
+
+/// A key-resolution edge leaving a node for another subgraph.
+#[derive(Debug)]
+pub(crate) struct KeyExit {
+    pub(crate) target: NodeIndex,
+    /// Index into `subgraphs_by_name.len() + 1` slots, so visited sets can be
+    /// indexed instead of comparing names.
+    pub(crate) subgraph: usize,
+    pub(crate) subgraph_name: Arc<str>,
+    pub(crate) conditions: Option<Arc<SelectionSet>>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct EdgeLookupIndex {
+    field_edges: HashMap<NodeNameKey, IndexedFieldEdges>,
+    downcast_edges: HashMap<NodeNameKey, IndexedEdges>,
+    fake_downcast_edges: HashMap<NodeNameKey, IndexedEdges>,
+    overflow: Vec<EdgeIndex>,
+    hop_edge_offsets: Vec<u32>,
+    hop_edges: Vec<EdgeIndex>,
+    key_exit_offsets: Vec<u32>,
+    key_exits: Vec<KeyExit>,
+    #[cfg(debug_assertions)]
+    built: bool,
+}
+
+impl EdgeLookupIndex {
+    pub(super) fn build(
+        graph: &DiGraph<QueryGraphNode, QueryGraphEdge>,
+        subgraphs_by_name: &IndexMap<Arc<str>, ValidFederationSchema>,
+    ) -> Self {
+        let node_count = graph.node_count();
+        let mut field_count = 0usize;
+        let mut downcast_count = 0usize;
+        let mut fake_downcast_count = 0usize;
+        let mut hop_counts = vec![0u32; node_count];
+        let mut key_exit_counts = vec![0u32; node_count];
+        for edge_id in graph.edge_indices() {
+            let Some((head, tail)) = graph.edge_endpoints(edge_id) else {
+                continue;
+            };
+            match &graph[edge_id].transition {
+                QueryGraphEdgeTransition::FieldCollection { .. } => field_count += 1,
+                QueryGraphEdgeTransition::Downcast { .. } => downcast_count += 1,
+                QueryGraphEdgeTransition::InterfaceObjectFakeDownCast { .. } => {
+                    fake_downcast_count += 1;
+                }
+                QueryGraphEdgeTransition::KeyResolution if head != tail => {
+                    hop_counts[head.index()] += 1;
+                    key_exit_counts[head.index()] += 1;
+                }
+                QueryGraphEdgeTransition::RootTypeResolution { .. } if head != tail => {
+                    hop_counts[head.index()] += 1;
+                }
+                _ => {}
+            }
+        }
+
+        let mut hop_edge_offsets = Vec::with_capacity(node_count + 1);
+        let mut hop_total = 0u32;
+        hop_edge_offsets.push(0);
+        for &count in &hop_counts {
+            hop_total += count;
+            hop_edge_offsets.push(hop_total);
+        }
+
+        let mut key_exit_offsets = Vec::with_capacity(node_count + 1);
+        let mut key_exit_total = 0u32;
+        key_exit_offsets.push(0);
+        for &count in &key_exit_counts {
+            key_exit_total += count;
+            key_exit_offsets.push(key_exit_total);
+        }
+
+        let mut hop_edges = vec![EdgeIndex::end(); hop_total as usize];
+        let mut hop_cursor = hop_edge_offsets[..node_count].to_vec();
+        let mut key_exit_edge_ids = vec![EdgeIndex::end(); key_exit_total as usize];
+        let mut key_exit_cursor = key_exit_offsets[..node_count].to_vec();
+
+        let mut field_edges = HashMap::with_capacity(field_count);
+        let mut downcast_edges = HashMap::with_capacity(downcast_count);
+        let mut fake_downcast_edges = HashMap::with_capacity(fake_downcast_count);
+        let mut multi_buckets: Vec<Vec<EdgeIndex>> = Vec::new();
+
+        let insert_simple = |map: &mut HashMap<NodeNameKey, IndexedEdges>,
+                             key: NodeNameKey,
+                             edge_id: EdgeIndex,
+                             multi_buckets: &mut Vec<Vec<EdgeIndex>>| {
+            match map.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(IndexedEdges::Single(edge_id));
+                }
+                Entry::Occupied(mut slot) => match *slot.get() {
+                    IndexedEdges::Single(first) => {
+                        let bucket_idx = multi_buckets.len() as u32;
+                        multi_buckets.push(vec![first, edge_id]);
+                        slot.insert(IndexedEdges::Multiple {
+                            start: bucket_idx,
+                            len: 0,
+                        });
+                    }
+                    IndexedEdges::Multiple { start, .. } => {
+                        multi_buckets[start as usize].push(edge_id);
+                    }
+                },
+            }
+        };
+
+        for edge_id in graph.edge_indices() {
+            let Some((head, tail)) = graph.edge_endpoints(edge_id) else {
+                continue;
+            };
+            let edge = &graph[edge_id];
+            match &edge.transition {
+                QueryGraphEdgeTransition::FieldCollection {
+                    field_definition_position,
+                    ..
+                } => {
+                    let key = NodeNameKey {
+                        node: head,
+                        name: field_definition_position.field_name().clone(),
+                    };
+                    match field_edges.entry(key) {
+                        Entry::Vacant(slot) => {
+                            let entry = if edge.override_condition.is_some() {
+                                IndexedFieldEdges::SingleConditional(edge_id)
+                            } else {
+                                IndexedFieldEdges::SingleUnconditional(edge_id)
+                            };
+                            slot.insert(entry);
+                        }
+                        Entry::Occupied(mut slot) => match *slot.get() {
+                            IndexedFieldEdges::SingleUnconditional(first)
+                            | IndexedFieldEdges::SingleConditional(first) => {
+                                let bucket_idx = multi_buckets.len() as u32;
+                                multi_buckets.push(vec![first, edge_id]);
+                                slot.insert(IndexedFieldEdges::Multiple {
+                                    start: bucket_idx,
+                                    len: 0,
+                                });
+                            }
+                            IndexedFieldEdges::Multiple { start, .. } => {
+                                multi_buckets[start as usize].push(edge_id);
+                            }
+                        },
+                    }
+                }
+                QueryGraphEdgeTransition::Downcast {
+                    to_type_position, ..
+                } => {
+                    let key = NodeNameKey {
+                        node: head,
+                        name: to_type_position.type_name().clone(),
+                    };
+                    insert_simple(&mut downcast_edges, key, edge_id, &mut multi_buckets);
+                }
+                QueryGraphEdgeTransition::InterfaceObjectFakeDownCast { to_type_name, .. } => {
+                    let key = NodeNameKey {
+                        node: head,
+                        name: to_type_name.clone(),
+                    };
+                    insert_simple(&mut fake_downcast_edges, key, edge_id, &mut multi_buckets);
+                }
+                QueryGraphEdgeTransition::KeyResolution if head != tail => {
+                    let h = head.index();
+                    hop_edges[hop_cursor[h] as usize] = edge_id;
+                    hop_cursor[h] += 1;
+                    key_exit_edge_ids[key_exit_cursor[h] as usize] = edge_id;
+                    key_exit_cursor[h] += 1;
+                }
+                QueryGraphEdgeTransition::RootTypeResolution { .. } if head != tail => {
+                    let h = head.index();
+                    hop_edges[hop_cursor[h] as usize] = edge_id;
+                    hop_cursor[h] += 1;
+                }
+                _ => {}
+            }
+        }
+
+        let fallback_subgraph = subgraphs_by_name.len();
+        let key_exits: Vec<KeyExit> = key_exit_edge_ids
+            .into_iter()
+            .map(|edge_id| {
+                let (_, target) = graph.edge_endpoints(edge_id).expect("indexed edge exists");
+                let source = &graph[target].source;
+                let subgraph = subgraphs_by_name
+                    .get_index_of(source.as_ref())
+                    .unwrap_or(fallback_subgraph);
+                KeyExit {
+                    target,
+                    subgraph,
+                    subgraph_name: source.clone(),
+                    conditions: graph[edge_id].conditions.clone(),
+                }
+            })
+            .collect();
+
+        let mut overflow = Vec::new();
+        if !multi_buckets.is_empty() {
+            let total: usize = multi_buckets.iter().map(Vec::len).sum();
+            overflow.reserve_exact(total);
+            let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(multi_buckets.len());
+            for bucket in multi_buckets {
+                let start = overflow.len() as u32;
+                let len = bucket.len() as u32;
+                overflow.extend(bucket);
+                ranges.push((start, len));
+            }
+            for entry in field_edges.values_mut() {
+                if let IndexedFieldEdges::Multiple { start, len } = entry {
+                    let (new_start, new_len) = ranges[*start as usize];
+                    *start = new_start;
+                    *len = new_len;
+                }
+            }
+            for entry in downcast_edges.values_mut() {
+                if let IndexedEdges::Multiple { start, len } = entry {
+                    let (new_start, new_len) = ranges[*start as usize];
+                    *start = new_start;
+                    *len = new_len;
+                }
+            }
+            for entry in fake_downcast_edges.values_mut() {
+                if let IndexedEdges::Multiple { start, len } = entry {
+                    let (new_start, new_len) = ranges[*start as usize];
+                    *start = new_start;
+                    *len = new_len;
+                }
+            }
+        }
+
+        Self {
+            field_edges,
+            downcast_edges,
+            fake_downcast_edges,
+            overflow,
+            hop_edge_offsets,
+            hop_edges,
+            key_exit_offsets,
+            key_exits,
+            #[cfg(debug_assertions)]
+            built: true,
+        }
+    }
+
+    fn overflow_slice(&self, start: u32, len: u32) -> &[EdgeIndex] {
+        let start = start as usize;
+        &self.overflow[start..start + len as usize]
+    }
+}
+
 #[derive(Debug)]
 pub struct QueryGraph {
     /// The "current" source of the query graph. For query graphs representing a single source
@@ -518,6 +870,8 @@ pub struct QueryGraph {
     /// To speed up the estimation of counting non-local selections, we precompute specific metadata
     /// about the query graph and store that here.
     non_local_selection_metadata: non_local_selections_estimation::QueryGraphMetadata,
+    edge_index: EdgeLookupIndex,
+    locally_satisfiable_keys: Option<HashMap<SourceTypeKey, Arc<SelectionSet>>>,
 }
 
 impl QueryGraph {
@@ -718,7 +1072,7 @@ impl QueryGraph {
     /// The outward edges from the given node, minus self-key and self-root-type-resolution edges,
     /// in petgraph's unspecified iteration order. The sole definition of which edges
     /// [`Self::out_edges`] considers.
-    fn out_edges_unsorted(
+    pub(crate) fn out_edges_unsorted(
         &self,
         node: NodeIndex,
     ) -> impl Iterator<Item = EdgeReference<'_, QueryGraphEdge>> {
@@ -760,7 +1114,10 @@ impl QueryGraph {
     }
 
     pub(crate) fn is_terminal(&self, node: NodeIndex) -> bool {
-        self.graph.edges_directed(node, Direction::Outgoing).count() == 0
+        self.graph
+            .edges_directed(node, Direction::Outgoing)
+            .next()
+            .is_none()
     }
 
     pub(crate) fn is_self_key_or_root_edge(
@@ -787,7 +1144,8 @@ impl QueryGraph {
         condition_resolver: &mut impl ConditionResolver,
         max_cost: QueryPlanCost,
     ) -> Result<bool, FederationError> {
-        for edge_ref in self.out_edges(from_node) {
+        let mut matching_edges: Vec<EdgeIndex> = Vec::new();
+        for edge_ref in self.out_edges_unsorted(from_node) {
             let edge_weight = edge_ref.weight();
             if !matches!(
                 edge_weight.transition,
@@ -802,8 +1160,13 @@ impl QueryGraph {
                 continue;
             }
 
+            matching_edges.push(edge_ref.id());
+        }
+        matching_edges.sort_unstable();
+
+        for edge_id in matching_edges {
             let condition_resolution = condition_resolver.resolve(
-                edge_ref.id(),
+                edge_id,
                 &OpGraphPathContext::default(),
                 &ExcludedDestinations::default(),
                 &ExcludedConditions::default(),
@@ -869,45 +1232,80 @@ impl QueryGraph {
             .find_ok(|selection| !external_metadata.selects_any_external_field(selection))
     }
 
+    pub(crate) fn hop_edges(&self, node: NodeIndex) -> &[EdgeIndex] {
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            self.edge_index.built,
+            "EdgeLookupIndex queried before QueryGraph construction completed",
+        );
+        let idx = node.index();
+        if idx + 1 >= self.edge_index.hop_edge_offsets.len() {
+            return &[];
+        }
+        let start = self.edge_index.hop_edge_offsets[idx] as usize;
+        let end = self.edge_index.hop_edge_offsets[idx + 1] as usize;
+        &self.edge_index.hop_edges[start..end]
+    }
+
+    pub(crate) fn key_exits(&self, node: NodeIndex) -> &[KeyExit] {
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            self.edge_index.built,
+            "EdgeLookupIndex queried before QueryGraph construction completed",
+        );
+        let idx = node.index();
+        if idx + 1 >= self.edge_index.key_exit_offsets.len() {
+            return &[];
+        }
+        let start = self.edge_index.key_exit_offsets[idx] as usize;
+        let end = self.edge_index.key_exit_offsets[idx + 1] as usize;
+        &self.edge_index.key_exits[start..end]
+    }
+
     pub(crate) fn edge_for_field(
         &self,
         node: NodeIndex,
         field: &Field,
         override_conditions: &OverrideConditions,
     ) -> Option<EdgeIndex> {
-        let mut candidates = self.out_edges(node).into_iter().filter_map(|edge_ref| {
-            let edge_weight = edge_ref.weight();
-            let QueryGraphEdgeTransition::FieldCollection {
-                field_definition_position,
-                ..
-            } = &edge_weight.transition
-            else {
-                return None;
-            };
-
-            if !edge_weight.satisfies_override_conditions(override_conditions) {
-                return None;
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            self.edge_index.built,
+            "EdgeLookupIndex queried before QueryGraph construction completed",
+        );
+        // We explicitly avoid comparing parent type's here, to allow interface object
+        // fields to match operation fields with the same name but differing types.
+        let key = NodeNameRef {
+            node,
+            name: field.field_position.field_name(),
+        };
+        match *self.edge_index.field_edges.get(&key)? {
+            IndexedFieldEdges::SingleUnconditional(edge_id) => Some(edge_id),
+            IndexedFieldEdges::SingleConditional(edge_id) => self.graph[edge_id]
+                .satisfies_override_conditions(override_conditions)
+                .then_some(edge_id),
+            IndexedFieldEdges::Multiple { start, len } => {
+                let mut candidates = self
+                    .edge_index
+                    .overflow_slice(start, len)
+                    .iter()
+                    .copied()
+                    .filter(|&edge_id| {
+                        self.graph[edge_id].satisfies_override_conditions(override_conditions)
+                    });
+                if let Some(candidate) = candidates.next() {
+                    // PORT_NOTE: The JS codebase used an assertion rather than a debug assertion here. We
+                    // consider it unlikely for there to be more than one candidate given all the code paths
+                    // that create edges, so we've downgraded this to a debug assertion.
+                    debug_assert!(
+                        candidates.next().is_none(),
+                        "Unexpectedly found multiple candidates",
+                    );
+                    Some(candidate)
+                } else {
+                    None
+                }
             }
-
-            // We explicitly avoid comparing parent type's here, to allow interface object
-            // fields to match operation fields with the same name but differing types.
-            if field.field_position.field_name() == field_definition_position.field_name() {
-                Some(edge_ref.id())
-            } else {
-                None
-            }
-        });
-        if let Some(candidate) = candidates.next() {
-            // PORT_NOTE: The JS codebase used an assertion rather than a debug assertion here. We
-            // consider it unlikely for there to be more than one candidate given all the code paths
-            // that create edges, so we've downgraded this to a debug assertion.
-            debug_assert!(
-                candidates.next().is_none(),
-                "Unexpectedly found multiple candidates",
-            );
-            Some(candidate)
-        } else {
-            None
         }
     }
 
@@ -916,38 +1314,60 @@ impl QueryGraph {
         node: NodeIndex,
         inline_fragment: &InlineFragment,
     ) -> Option<EdgeIndex> {
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            self.edge_index.built,
+            "EdgeLookupIndex queried before QueryGraph construction completed",
+        );
         let Some(type_condition_pos) = &inline_fragment.type_condition_position else {
             // No type condition means the type hasn't changed, meaning there is no edge to take.
             return None;
         };
-        let mut candidates = self.out_edges(node).into_iter().filter_map(|edge_ref| {
-            let edge_weight = edge_ref.weight();
-            let QueryGraphEdgeTransition::Downcast {
-                to_type_position, ..
-            } = &edge_weight.transition
-            else {
-                return None;
-            };
-            // We explicitly avoid comparing type kinds, to allow interface object types to
-            // match operation inline fragments (where the supergraph type kind is interface,
-            // but the subgraph type kind is object).
-            if type_condition_pos.type_name() == to_type_position.type_name() {
-                Some(edge_ref.id())
-            } else {
-                None
+        if self.edge_index.downcast_edges.is_empty() {
+            return None;
+        }
+        // We explicitly avoid comparing type kinds, to allow interface object types to
+        // match operation inline fragments (where the supergraph type kind is interface,
+        // but the subgraph type kind is object).
+        let key = NodeNameRef {
+            node,
+            name: type_condition_pos.type_name(),
+        };
+        match *self.edge_index.downcast_edges.get(&key)? {
+            IndexedEdges::Single(edge_id) => Some(edge_id),
+            IndexedEdges::Multiple { start, len } => {
+                let edges = self.edge_index.overflow_slice(start, len);
+                // PORT_NOTE: The JS codebase used an assertion rather than a debug assertion here. We
+                // consider it unlikely for there to be more than one candidate given all the code paths
+                // that create edges, so we've downgraded this to a debug assertion.
+                debug_assert!(edges.len() <= 1, "Unexpectedly found multiple candidates",);
+                edges.first().copied()
             }
-        });
-        if let Some(candidate) = candidates.next() {
-            // PORT_NOTE: The JS codebase used an assertion rather than a debug assertion here. We
-            // consider it unlikely for there to be more than one candidate given all the code paths
-            // that create edges, so we've downgraded this to a debug assertion.
-            debug_assert!(
-                candidates.next().is_none(),
-                "Unexpectedly found multiple candidates",
-            );
-            Some(candidate)
-        } else {
-            None
+        }
+    }
+
+    pub(crate) fn edge_for_interface_object_fake_downcast(
+        &self,
+        node: NodeIndex,
+        to_type_name: &Name,
+    ) -> Option<EdgeIndex> {
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            self.edge_index.built,
+            "EdgeLookupIndex queried before QueryGraph construction completed",
+        );
+        if self.edge_index.fake_downcast_edges.is_empty() {
+            return None;
+        }
+        let key = NodeNameRef {
+            node,
+            name: to_type_name,
+        };
+        match *self.edge_index.fake_downcast_edges.get(&key)? {
+            IndexedEdges::Single(edge_id) => Some(edge_id),
+            IndexedEdges::Multiple { start, len } => {
+                self.edge_index.overflow_slice(start, len).first().copied()
+            }
         }
     }
 
@@ -975,23 +1395,104 @@ impl QueryGraph {
         }
     }
 
+    fn first_matching_indexed_edge(
+        &self,
+        map: &HashMap<NodeNameKey, IndexedEdges>,
+        node: NodeIndex,
+        name: &Name,
+        override_conditions: &OverrideConditions,
+    ) -> Option<EdgeIndex> {
+        if map.is_empty() {
+            return None;
+        }
+        let key = NodeNameRef { node, name };
+        match *map.get(&key)? {
+            IndexedEdges::Single(edge_id) => self.graph[edge_id]
+                .satisfies_override_conditions(override_conditions)
+                .then_some(edge_id),
+            IndexedEdges::Multiple { start, len } => self
+                .edge_index
+                .overflow_slice(start, len)
+                .iter()
+                .copied()
+                .find(|&edge_id| {
+                    self.graph[edge_id].satisfies_override_conditions(override_conditions)
+                }),
+        }
+    }
+
     pub(crate) fn edge_for_transition_graph_path_trigger(
         &self,
         node: NodeIndex,
         transition_graph_path_trigger: &QueryGraphEdgeTransition,
         override_conditions: &OverrideConditions,
     ) -> Result<Option<EdgeIndex>, FederationError> {
-        for edge_ref in self.out_edges(node) {
-            let edge_weight = edge_ref.weight();
-            if edge_weight
-                .transition
-                .matches_supergraph_transition(transition_graph_path_trigger)?
-                && edge_weight.satisfies_override_conditions(override_conditions)
-            {
-                return Ok(Some(edge_ref.id()));
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            self.edge_index.built,
+            "EdgeLookupIndex queried before QueryGraph construction completed",
+        );
+        if !transition_graph_path_trigger.collect_operation_elements() {
+            if self.out_edges_unsorted(node).next().is_some() {
+                return Err(internal_error!(
+                    "Supergraphs shouldn't have a transition that doesn't collect elements; got {}",
+                    transition_graph_path_trigger,
+                ));
             }
+            return Ok(None);
         }
-        Ok(None)
+
+        match transition_graph_path_trigger {
+            QueryGraphEdgeTransition::FieldCollection {
+                field_definition_position,
+                ..
+            } => {
+                let key = NodeNameRef {
+                    node,
+                    name: field_definition_position.field_name(),
+                };
+                let Some(&indexed) = self.edge_index.field_edges.get(&key) else {
+                    return Ok(None);
+                };
+                Ok(match indexed {
+                    IndexedFieldEdges::SingleUnconditional(edge_id) => Some(edge_id),
+                    IndexedFieldEdges::SingleConditional(edge_id) => self.graph[edge_id]
+                        .satisfies_override_conditions(override_conditions)
+                        .then_some(edge_id),
+                    IndexedFieldEdges::Multiple { start, len } => self
+                        .edge_index
+                        .overflow_slice(start, len)
+                        .iter()
+                        .copied()
+                        .find(|&edge_id| {
+                            self.graph[edge_id].satisfies_override_conditions(override_conditions)
+                        }),
+                })
+            }
+            QueryGraphEdgeTransition::Downcast {
+                to_type_position, ..
+            } => {
+                let to_name = to_type_position.type_name();
+                let downcast = self.first_matching_indexed_edge(
+                    &self.edge_index.downcast_edges,
+                    node,
+                    to_name,
+                    override_conditions,
+                );
+                let fake_downcast = self.first_matching_indexed_edge(
+                    &self.edge_index.fake_downcast_edges,
+                    node,
+                    to_name,
+                    override_conditions,
+                );
+                Ok(match (downcast, fake_downcast) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                })
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Given the possible runtime types at the head of the given edge, returns the possible runtime
@@ -1020,7 +1521,12 @@ impl QueryGraph {
                 field_definition_position,
                 ..
             } => {
-                if CompositeTypeDefinitionPosition::try_from(tail_type_pos.clone()).is_err() {
+                if !matches!(
+                    tail_type_pos,
+                    OutputTypeDefinitionPosition::Object(_)
+                        | OutputTypeDefinitionPosition::Interface(_)
+                        | OutputTypeDefinitionPosition::Union(_)
+                ) {
                     return Ok(IndexSet::default());
                 }
                 let schema = self.schema_by_source(source)?;
@@ -1086,18 +1592,41 @@ impl QueryGraph {
         &self,
         node_index: NodeIndex,
     ) -> Result<Option<SelectionSet>, FederationError> {
+        Ok(self
+            .get_locally_satisfiable_key_arc(node_index)?
+            .map(|key| (*key).clone()))
+    }
+
+    pub(crate) fn get_locally_satisfiable_key_arc(
+        &self,
+        node_index: NodeIndex,
+    ) -> Result<Option<Arc<SelectionSet>>, FederationError> {
         let node = self.node_weight(node_index)?;
-        let type_name = match &node.type_ {
-            QueryGraphNodeType::SchemaType(ty) => {
-                CompositeTypeDefinitionPosition::try_from(ty.clone())?
-            }
-            QueryGraphNodeType::FederatedRootType(_) => {
-                return Err(FederationError::internal(format!(
-                    "get_locally_satisfiable_key must be called on a composite type, got {}",
-                    node.type_
-                )));
-            }
+        let Some(composite_type_name) = node.type_.composite_type_name() else {
+            return match &node.type_ {
+                QueryGraphNodeType::SchemaType(ty) => {
+                    CompositeTypeDefinitionPosition::try_from(ty.clone())?;
+                    unreachable!()
+                }
+                QueryGraphNodeType::FederatedRootType(_) => {
+                    Err(FederationError::internal(format!(
+                        "get_locally_satisfiable_key must be called on a composite type, got {}",
+                        node.type_
+                    )))
+                }
+            };
         };
+        if let Some(precomputed) = &self.locally_satisfiable_keys {
+            let key = SourceTypeRef {
+                source: &node.source,
+                type_name: composite_type_name,
+            };
+            return Ok(precomputed.get(&key).cloned());
+        }
+        let type_name = node
+            .type_
+            .to_composite_type()
+            .expect("composite type already checked");
         let schema = self.schema_by_source(&node.source)?;
         let Some(metadata) = schema.subgraph_metadata() else {
             return Err(FederationError::internal(format!(
@@ -1111,18 +1640,25 @@ impl QueryGraph {
 
         let ty = type_name.get(schema.schema())?;
 
-        ty.directives()
+        Ok(ty
+            .directives()
             .get_all(&key_directive_definition.name)
+            // A key with `resolvable: false` cannot be used to re-enter the
+            // subgraph through `_entities`.
             .filter_map(|key| {
-                key.specified_argument_by_name("fields")
-                    .and_then(|arg| arg.as_str())
+                let args = metadata
+                    .federation_spec_definition()
+                    .key_directive_arguments(key)
+                    .ok()?;
+                args.resolvable.then_some(args.fields)
             })
             .map(|value| parse_field_set(schema, ty.name().clone(), value, true))
             .find_ok(|selection| {
                 !metadata
                     .external_metadata()
                     .selects_any_external_field(selection)
-            })
+            })?
+            .map(Arc::new))
     }
 
     pub(crate) fn is_cross_subgraph_edge(&self, edge: EdgeIndex) -> Result<bool, FederationError> {
@@ -1175,11 +1711,802 @@ impl QueryGraph {
         &self,
         node: NodeIndex,
     ) -> impl Iterator<Item = EdgeReference<'_, QueryGraphEdge>> {
-        self.out_edges(node).into_iter().filter(|edge_ref| {
+        Self::sorted_edges(self.out_edges_unsorted(node).filter(|edge_ref| {
             matches!(
                 edge_ref.weight().transition,
                 QueryGraphEdgeTransition::SubgraphEnteringTransition
             )
+        }))
+        .into_iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use apollo_compiler::name;
+
+    use super::*;
+    use crate::Supergraph;
+    use crate::operation::SelectionId;
+    use crate::schema::position::InterfaceTypeDefinitionPosition;
+    use crate::schema::position::ObjectFieldDefinitionPosition;
+
+    fn make_inline_fragment(
+        schema: &ValidFederationSchema,
+        parent: CompositeTypeDefinitionPosition,
+        type_condition: Option<CompositeTypeDefinitionPosition>,
+    ) -> InlineFragment {
+        InlineFragment {
+            schema: schema.clone(),
+            parent_type_position: parent,
+            type_condition_position: type_condition,
+            directives: Default::default(),
+            selection_id: SelectionId::new(),
+        }
+    }
+
+    fn linear_edge_for_field(
+        qg: &QueryGraph,
+        node: NodeIndex,
+        field_name: &Name,
+        override_conditions: &OverrideConditions,
+    ) -> Option<EdgeIndex> {
+        qg.out_edges(node).into_iter().find_map(|edge_ref| {
+            let edge_weight = edge_ref.weight();
+            let QueryGraphEdgeTransition::FieldCollection {
+                field_definition_position,
+                ..
+            } = &edge_weight.transition
+            else {
+                return None;
+            };
+            if edge_weight.satisfies_override_conditions(override_conditions)
+                && field_definition_position.field_name() == field_name
+            {
+                Some(edge_ref.id())
+            } else {
+                None
+            }
         })
+    }
+
+    fn linear_edge_for_downcast(
+        qg: &QueryGraph,
+        node: NodeIndex,
+        type_name: &Name,
+    ) -> Option<EdgeIndex> {
+        qg.out_edges(node).into_iter().find_map(|edge_ref| {
+            let QueryGraphEdgeTransition::Downcast {
+                to_type_position, ..
+            } = &edge_ref.weight().transition
+            else {
+                return None;
+            };
+            (to_type_position.type_name() == type_name).then_some(edge_ref.id())
+        })
+    }
+
+    #[test]
+    fn edge_for_field_respects_progressive_override_conditions() {
+        let supergraph_sdl = r#"
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.4", for: EXECUTION)
+{
+  query: Query
+}
+
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean, overrideLabel: String) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+scalar join__DirectiveArguments
+scalar join__FieldSet
+
+enum join__Graph {
+  A @join__graph(name: "A", url: "http://a")
+  B @join__graph(name: "B", url: "http://b")
+}
+
+scalar link__Import
+
+enum link__Purpose {
+  SECURITY
+  EXECUTION
+}
+
+type Query
+  @join__type(graph: A)
+  @join__type(graph: B)
+{
+  item: Item @join__field(graph: A)
+}
+
+type Item
+  @join__type(graph: A, key: "id")
+  @join__type(graph: B, key: "id")
+{
+  id: ID!
+  price: Int!
+    @join__field(graph: B, override: "A", overrideLabel: "percent(50)")
+    @join__field(graph: A, overrideLabel: "percent(50)")
+}
+"#;
+        let supergraph = Supergraph::new_with_router_specs(supergraph_sdl).unwrap();
+        let api_schema = supergraph.to_api_schema(Default::default()).unwrap();
+
+        let item_id = Field::from_position(
+            &api_schema,
+            ObjectFieldDefinitionPosition {
+                type_name: name!("Item"),
+                field_name: name!("id"),
+            }
+            .into(),
+        );
+        let item_price = Field::from_position(
+            &api_schema,
+            ObjectFieldDefinitionPosition {
+                type_name: name!("Item"),
+                field_name: name!("price"),
+            }
+            .into(),
+        );
+        let item_missing = Field::from_position(
+            &api_schema,
+            ObjectFieldDefinitionPosition {
+                type_name: name!("Item"),
+                field_name: name!("nonexistent"),
+            }
+            .into(),
+        );
+
+        // Federated query graph: A has price with condition=false, B has price with condition=true.
+        let fed_qg =
+            build_federated_query_graph(supergraph.schema.clone(), api_schema.clone(), None, None)
+                .unwrap();
+        let node_a = *fed_qg
+            .types_to_nodes_by_source("A")
+            .unwrap()
+            .get(&name!("Item"))
+            .unwrap()
+            .first()
+            .unwrap();
+        let node_b = *fed_qg
+            .types_to_nodes_by_source("B")
+            .unwrap()
+            .get(&name!("Item"))
+            .unwrap()
+            .first()
+            .unwrap();
+
+        let enabled =
+            OverrideConditions::new(&fed_qg, &IndexSet::from_iter(["percent(50)".into()]));
+        let disabled = OverrideConditions::new(&fed_qg, &IndexSet::default());
+        let empty = OverrideConditions::default();
+
+        assert!(fed_qg.edge_for_field(node_a, &item_id, &empty).is_some());
+        assert!(fed_qg.edge_for_field(node_b, &item_id, &empty).is_some());
+        assert_eq!(fed_qg.edge_for_field(node_a, &item_missing, &enabled), None);
+
+        assert_eq!(fed_qg.edge_for_field(node_a, &item_price, &enabled), None);
+        assert!(
+            fed_qg
+                .edge_for_field(node_b, &item_price, &enabled)
+                .is_some()
+        );
+        assert!(
+            fed_qg
+                .edge_for_field(node_a, &item_price, &disabled)
+                .is_some()
+        );
+        assert_eq!(fed_qg.edge_for_field(node_b, &item_price, &disabled), None);
+        assert_eq!(fed_qg.edge_for_field(node_a, &item_price, &empty), None);
+        assert_eq!(fed_qg.edge_for_field(node_b, &item_price, &empty), None);
+
+        // Supergraph API query graph: single Item node has TWO edges for `price`
+        // (condition=true and condition=false), exercising the `Multiple` overflow path.
+        let api_qg =
+            build_supergraph_api_query_graph(supergraph.schema.clone(), api_schema.clone())
+                .unwrap();
+        let api_item_node = *api_qg
+            .nodes_for_type(&name!("Item"))
+            .unwrap()
+            .first()
+            .unwrap();
+
+        let edge_when_enabled = api_qg.edge_for_field(api_item_node, &item_price, &enabled);
+        let edge_when_disabled = api_qg.edge_for_field(api_item_node, &item_price, &disabled);
+        let edge_when_empty = api_qg.edge_for_field(api_item_node, &item_price, &empty);
+
+        assert!(edge_when_enabled.is_some());
+        assert!(edge_when_disabled.is_some());
+        assert_ne!(edge_when_enabled, edge_when_disabled);
+        assert_eq!(edge_when_empty, None);
+
+        let true_weight = api_qg.edge_weight(edge_when_enabled.unwrap()).unwrap();
+        let false_weight = api_qg.edge_weight(edge_when_disabled.unwrap()).unwrap();
+        assert_eq!(
+            true_weight.override_condition.as_deref(),
+            Some(&OverrideCondition {
+                label: "percent(50)".into(),
+                condition: true,
+            })
+        );
+        assert_eq!(
+            false_weight.override_condition.as_deref(),
+            Some(&OverrideCondition {
+                label: "percent(50)".into(),
+                condition: false,
+            })
+        );
+
+        let trigger = QueryGraphEdgeTransition::FieldCollection {
+            source: "supergraph".into(),
+            field_definition_position: item_price.field_position.clone(),
+            is_part_of_provides: false,
+        };
+        assert_eq!(
+            api_qg
+                .edge_for_transition_graph_path_trigger(api_item_node, &trigger, &enabled)
+                .unwrap(),
+            edge_when_enabled
+        );
+        assert_eq!(
+            api_qg
+                .edge_for_transition_graph_path_trigger(api_item_node, &trigger, &disabled)
+                .unwrap(),
+            edge_when_disabled
+        );
+        assert_eq!(
+            api_qg
+                .edge_for_transition_graph_path_trigger(api_item_node, &trigger, &empty)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn edge_for_inline_fragment_and_interface_object_lookups() {
+        let supergraph_sdl = r#"
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.4", for: EXECUTION)
+{
+  query: Query
+}
+
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean, overrideLabel: String) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+scalar join__DirectiveArguments
+scalar join__FieldSet
+
+enum join__Graph {
+  MEDIA @join__graph(name: "media", url: "http://media")
+  REVIEWS @join__graph(name: "reviews", url: "http://reviews")
+}
+
+scalar link__Import
+
+enum link__Purpose {
+  SECURITY
+  EXECUTION
+}
+
+type Query
+  @join__type(graph: MEDIA)
+  @join__type(graph: REVIEWS)
+{
+  media: Media @join__field(graph: MEDIA)
+}
+
+interface Media
+  @join__type(graph: MEDIA, key: "id")
+  @join__type(graph: REVIEWS, key: "id", isInterfaceObject: true)
+{
+  id: ID!
+  title: String! @join__field(graph: MEDIA)
+  rating: Int! @join__field(graph: REVIEWS)
+}
+
+type Book implements Media
+  @join__implements(graph: MEDIA, interface: "Media")
+  @join__type(graph: MEDIA, key: "id")
+{
+  id: ID!
+  title: String!
+  rating: Int! @join__field
+  pages: Int!
+}
+
+type Movie implements Media
+  @join__implements(graph: MEDIA, interface: "Media")
+  @join__type(graph: MEDIA, key: "id")
+{
+  id: ID!
+  title: String!
+  rating: Int! @join__field
+  duration: Int!
+}
+"#;
+        let supergraph = Supergraph::new_with_router_specs(supergraph_sdl).unwrap();
+        let api_schema = supergraph.to_api_schema(Default::default()).unwrap();
+        let qg =
+            build_federated_query_graph(supergraph.schema.clone(), api_schema.clone(), None, None)
+                .unwrap();
+
+        let media_iface_node = *qg
+            .types_to_nodes_by_source("media")
+            .unwrap()
+            .get(&name!("Media"))
+            .unwrap()
+            .first()
+            .unwrap();
+        let reviews_iface_obj_node = *qg
+            .types_to_nodes_by_source("reviews")
+            .unwrap()
+            .get(&name!("Media"))
+            .unwrap()
+            .first()
+            .unwrap();
+
+        let media_pos: CompositeTypeDefinitionPosition = InterfaceTypeDefinitionPosition {
+            type_name: name!("Media"),
+        }
+        .into();
+        let book_pos: CompositeTypeDefinitionPosition = ObjectTypeDefinitionPosition {
+            type_name: name!("Book"),
+        }
+        .into();
+        let movie_pos: CompositeTypeDefinitionPosition = ObjectTypeDefinitionPosition {
+            type_name: name!("Movie"),
+        }
+        .into();
+        let unknown_pos: CompositeTypeDefinitionPosition = ObjectTypeDefinitionPosition {
+            type_name: name!("Unknown"),
+        }
+        .into();
+
+        // Interface field matches @interfaceObject's ObjectField edge despite differing parent kinds.
+        let rating_field = Field::from_position(
+            &api_schema,
+            InterfaceFieldDefinitionPosition {
+                type_name: name!("Media"),
+                field_name: name!("rating"),
+            }
+            .into(),
+        );
+        let overrides = OverrideConditions::default();
+        assert!(
+            qg.edge_for_field(reviews_iface_obj_node, &rating_field, &overrides)
+                .is_some()
+        );
+        assert_eq!(
+            qg.edge_for_field(media_iface_node, &rating_field, &overrides),
+            None
+        );
+
+        // Downcast edges on Media interface in `media` subgraph.
+        let frag_book =
+            make_inline_fragment(&api_schema, media_pos.clone(), Some(book_pos.clone()));
+        let frag_movie =
+            make_inline_fragment(&api_schema, media_pos.clone(), Some(movie_pos.clone()));
+        let frag_untyped = make_inline_fragment(&api_schema, media_pos.clone(), None);
+        let frag_unknown = make_inline_fragment(&api_schema, media_pos.clone(), Some(unknown_pos));
+
+        let book_downcast = qg.edge_for_inline_fragment(media_iface_node, &frag_book);
+        assert!(book_downcast.is_some());
+        assert_eq!(
+            book_downcast,
+            linear_edge_for_downcast(&qg, media_iface_node, &name!("Book"))
+        );
+        assert!(
+            qg.edge_for_inline_fragment(media_iface_node, &frag_movie)
+                .is_some()
+        );
+        assert_eq!(
+            qg.edge_for_inline_fragment(media_iface_node, &frag_untyped),
+            None
+        );
+        assert_eq!(
+            qg.edge_for_inline_fragment(media_iface_node, &frag_unknown),
+            None
+        );
+
+        // On @interfaceObject node, `edge_for_inline_fragment` returns None (no real Downcast),
+        // while `edge_for_interface_object_fake_downcast` finds the fake downcast self-edge.
+        assert_eq!(
+            qg.edge_for_inline_fragment(reviews_iface_obj_node, &frag_book),
+            None
+        );
+        let fake_book_edge = qg
+            .edge_for_interface_object_fake_downcast(reviews_iface_obj_node, &name!("Book"))
+            .expect("expected fake downcast edge for Book");
+        assert!(matches!(
+            qg.edge_weight(fake_book_edge).unwrap().transition,
+            QueryGraphEdgeTransition::InterfaceObjectFakeDownCast { ref to_type_name, .. }
+                if to_type_name == &name!("Book")
+        ));
+        assert_eq!(
+            qg.edge_for_interface_object_fake_downcast(media_iface_node, &name!("Book")),
+            None
+        );
+
+        // `edge_for_transition_graph_path_trigger` matches both real Downcast and fake downcast.
+        let downcast_trigger = QueryGraphEdgeTransition::Downcast {
+            source: "supergraph".into(),
+            from_type_position: media_pos,
+            to_type_position: book_pos,
+        };
+        assert_eq!(
+            qg.edge_for_transition_graph_path_trigger(
+                media_iface_node,
+                &downcast_trigger,
+                &overrides
+            )
+            .unwrap(),
+            book_downcast
+        );
+        assert_eq!(
+            qg.edge_for_transition_graph_path_trigger(
+                reviews_iface_obj_node,
+                &downcast_trigger,
+                &overrides
+            )
+            .unwrap(),
+            Some(fake_book_edge)
+        );
+
+        // Non-element transitions error on non-terminal nodes and return Ok(None) on terminal nodes.
+        assert!(
+            qg.edge_for_transition_graph_path_trigger(
+                media_iface_node,
+                &QueryGraphEdgeTransition::KeyResolution,
+                &overrides
+            )
+            .is_err()
+        );
+        let scalar_node = *qg
+            .types_to_nodes_by_source("media")
+            .unwrap()
+            .get(&name!("String"))
+            .unwrap()
+            .first()
+            .unwrap();
+        assert!(qg.is_terminal(scalar_node));
+        assert_eq!(
+            qg.edge_for_transition_graph_path_trigger(
+                scalar_node,
+                &QueryGraphEdgeTransition::KeyResolution,
+                &overrides
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn edge_index_matches_linear_out_edges_scan_with_provides() {
+        let supergraph_sdl = r#"
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.4", for: EXECUTION)
+{
+  query: Query
+}
+
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean, overrideLabel: String) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+scalar join__DirectiveArguments
+scalar join__FieldSet
+
+enum join__Graph {
+  PRODUCTS @join__graph(name: "products", url: "http://products")
+  REVIEWS @join__graph(name: "reviews", url: "http://reviews")
+}
+
+scalar link__Import
+
+enum link__Purpose {
+  SECURITY
+  EXECUTION
+}
+
+type Query
+  @join__type(graph: PRODUCTS)
+  @join__type(graph: REVIEWS)
+{
+  product: Product @join__field(graph: PRODUCTS)
+  review: Review @join__field(graph: REVIEWS)
+}
+
+type Product
+  @join__type(graph: PRODUCTS, key: "id")
+  @join__type(graph: REVIEWS, key: "id")
+{
+  id: ID!
+  name: String! @join__field(graph: PRODUCTS) @join__field(graph: REVIEWS, external: true)
+  price: Int! @join__field(graph: PRODUCTS)
+}
+
+type Review
+  @join__type(graph: REVIEWS, key: "id")
+{
+  id: ID!
+  product: Product! @join__field(graph: REVIEWS, provides: "name")
+}
+"#;
+        let supergraph = Supergraph::new_with_router_specs(supergraph_sdl).unwrap();
+        let api_schema = supergraph.to_api_schema(Default::default()).unwrap();
+        let qg =
+            build_federated_query_graph(supergraph.schema.clone(), api_schema.clone(), None, None)
+                .unwrap();
+        let overrides = OverrideConditions::default();
+
+        let field_names = [
+            name!("id"),
+            name!("name"),
+            name!("price"),
+            name!("product"),
+            name!("__typename"),
+            name!("missing"),
+        ];
+        let mut saw_provides_node = false;
+
+        for node in qg.graph.node_indices() {
+            if qg.node_weight(node).unwrap().provide_id.is_some() {
+                saw_provides_node = true;
+            }
+            for field_name in &field_names {
+                let field = Field::from_position(
+                    &api_schema,
+                    ObjectFieldDefinitionPosition {
+                        type_name: name!("Product"),
+                        field_name: field_name.clone(),
+                    }
+                    .into(),
+                );
+                let indexed = qg.edge_for_field(node, &field, &overrides);
+                let linear = linear_edge_for_field(&qg, node, field_name, &overrides);
+                assert_eq!(
+                    indexed, linear,
+                    "mismatch for node {:?} field {}",
+                    node, field_name
+                );
+            }
+        }
+        assert!(
+            saw_provides_node,
+            "expected at least one @provides copied node"
+        );
+    }
+
+    #[test]
+    fn node_type_composite_helpers_match_try_from() {
+        use crate::schema::position::EnumTypeDefinitionPosition;
+        use crate::schema::position::ScalarTypeDefinitionPosition;
+        use crate::schema::position::UnionTypeDefinitionPosition;
+
+        let cases = [
+            (
+                QueryGraphNodeType::SchemaType(OutputTypeDefinitionPosition::Object(
+                    ObjectTypeDefinitionPosition {
+                        type_name: name!("Product"),
+                    },
+                )),
+                Some(name!("Product")),
+                false,
+            ),
+            (
+                QueryGraphNodeType::SchemaType(OutputTypeDefinitionPosition::Interface(
+                    InterfaceTypeDefinitionPosition {
+                        type_name: name!("Node"),
+                    },
+                )),
+                Some(name!("Node")),
+                true,
+            ),
+            (
+                QueryGraphNodeType::SchemaType(OutputTypeDefinitionPosition::Union(
+                    UnionTypeDefinitionPosition {
+                        type_name: name!("SearchResult"),
+                    },
+                )),
+                Some(name!("SearchResult")),
+                true,
+            ),
+            (
+                QueryGraphNodeType::SchemaType(OutputTypeDefinitionPosition::Scalar(
+                    ScalarTypeDefinitionPosition {
+                        type_name: name!("String"),
+                    },
+                )),
+                None,
+                false,
+            ),
+            (
+                QueryGraphNodeType::SchemaType(OutputTypeDefinitionPosition::Enum(
+                    EnumTypeDefinitionPosition {
+                        type_name: name!("Status"),
+                    },
+                )),
+                None,
+                false,
+            ),
+            (
+                QueryGraphNodeType::FederatedRootType(SchemaRootDefinitionKind::Query),
+                None,
+                false,
+            ),
+        ];
+
+        for (ty, expected_name, expected_abstract) in cases {
+            let expected_composite = CompositeTypeDefinitionPosition::try_from(ty.clone()).ok();
+            assert_eq!(ty.to_composite_type(), expected_composite);
+            assert_eq!(ty.composite_type_name(), expected_name.as_ref());
+            assert_eq!(ty.is_abstract_type(), expected_abstract);
+        }
+    }
+
+    #[test]
+    fn preindexed_hop_edges_key_exits_and_locally_satisfiable_keys_match_linear() {
+        let supergraph_sdl = r#"
+schema
+  @link(url: "https://specs.apollo.dev/link/v1.0")
+  @link(url: "https://specs.apollo.dev/join/v0.4", for: EXECUTION)
+{
+  query: Query
+}
+
+directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on SCHEMA | OBJECT | INTERFACE | FIELD_DEFINITION
+directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
+directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean, overrideLabel: String) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
+directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+directive @join__implements(graph: join__Graph!, interface: String!) repeatable on OBJECT | INTERFACE
+directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+directive @join__unionMember(graph: join__Graph!, member: String!) repeatable on UNION
+directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+
+scalar join__DirectiveArguments
+scalar join__FieldSet
+
+enum join__Graph {
+  PRODUCTS @join__graph(name: "products", url: "http://products")
+  REVIEWS @join__graph(name: "reviews", url: "http://reviews")
+  INVENTORY @join__graph(name: "inventory", url: "http://inventory")
+}
+
+scalar link__Import
+
+enum link__Purpose {
+  SECURITY
+  EXECUTION
+}
+
+type Query
+  @join__type(graph: PRODUCTS)
+  @join__type(graph: REVIEWS)
+  @join__type(graph: INVENTORY)
+{
+  product: Product @join__field(graph: PRODUCTS)
+  review: Review @join__field(graph: REVIEWS)
+  stock: Int @join__field(graph: INVENTORY)
+  selfQuery: Query @join__field(graph: PRODUCTS)
+}
+
+type Product
+  @join__type(graph: PRODUCTS, key: "id")
+  @join__type(graph: REVIEWS, key: "id", resolvable: false)
+  @join__type(graph: INVENTORY, key: "id")
+{
+  id: ID!
+  name: String! @join__field(graph: PRODUCTS) @join__field(graph: REVIEWS, external: true)
+  inStock: Boolean! @join__field(graph: INVENTORY)
+}
+
+type Review
+  @join__type(graph: REVIEWS, key: "id")
+{
+  id: ID!
+  product: Product! @join__field(graph: REVIEWS, provides: "name")
+}
+"#;
+        let supergraph = Supergraph::new_with_router_specs(supergraph_sdl).unwrap();
+        let api_schema = supergraph.to_api_schema(Default::default()).unwrap();
+        let qg =
+            build_federated_query_graph(supergraph.schema.clone(), api_schema, None, None).unwrap();
+
+        let mut saw_hop_edges = false;
+        let mut saw_key_exits = false;
+        let mut saw_root_hop = false;
+
+        for node in qg.graph.node_indices() {
+            let mut expected_hops: Vec<EdgeIndex> = qg
+                .out_edges_unsorted(node)
+                .filter(|edge| {
+                    matches!(
+                        edge.weight().transition,
+                        QueryGraphEdgeTransition::KeyResolution
+                            | QueryGraphEdgeTransition::RootTypeResolution { .. }
+                    )
+                })
+                .map(|edge| edge.id())
+                .collect();
+            expected_hops.sort_unstable();
+            assert_eq!(qg.hop_edges(node), expected_hops.as_slice());
+            if !expected_hops.is_empty() {
+                saw_hop_edges = true;
+            }
+
+            let mut expected_key_edges: Vec<_> = qg
+                .out_edges_unsorted(node)
+                .filter(|edge| {
+                    matches!(
+                        edge.weight().transition,
+                        QueryGraphEdgeTransition::KeyResolution
+                    )
+                })
+                .collect();
+            expected_key_edges.sort_by_key(|edge| edge.id());
+            let exits = qg.key_exits(node);
+            assert_eq!(exits.len(), expected_key_edges.len());
+            if expected_hops.len() > exits.len() {
+                saw_root_hop = true;
+            }
+            if !exits.is_empty() {
+                saw_key_exits = true;
+            }
+            for (exit, edge) in exits.iter().zip(expected_key_edges.iter()) {
+                let target = edge.target();
+                let source = &qg.node_weight(target).unwrap().source;
+                let expected_subgraph = qg
+                    .subgraph_schemas()
+                    .get_index_of(source.as_ref())
+                    .unwrap_or(qg.subgraph_schemas().len());
+                assert_eq!(exit.target, target);
+                assert_eq!(exit.subgraph, expected_subgraph);
+                assert_eq!(exit.subgraph_name, *source);
+                assert_eq!(exit.conditions, edge.weight().conditions);
+            }
+
+            let node_weight = qg.node_weight(node).unwrap();
+            if node_weight.type_.composite_type_name().is_some() {
+                let key = qg.get_locally_satisfiable_key_arc(node).unwrap();
+                if node_weight.source.as_ref() == "reviews"
+                    && node_weight.type_.composite_type_name() == Some(&name!("Product"))
+                {
+                    assert!(
+                        key.is_none(),
+                        "non-resolvable @key must not be locally satisfiable"
+                    );
+                } else if node_weight.type_.composite_type_name() == Some(&name!("Product")) {
+                    assert_eq!(key.as_ref().map(|k| k.to_string()), Some("{ id }".into()));
+                }
+            } else {
+                assert!(qg.get_locally_satisfiable_key_arc(node).is_err());
+            }
+        }
+
+        assert!(saw_hop_edges);
+        assert!(saw_key_exits);
+        assert!(saw_root_hop);
     }
 }

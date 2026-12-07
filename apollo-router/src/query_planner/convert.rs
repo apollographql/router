@@ -37,9 +37,65 @@ impl From<&'_ next::PlanNode> for plan::PlanNode {
             next::PlanNode::Flatten(node) => node.into(),
             next::PlanNode::Defer(node) => node.into(),
             next::PlanNode::Condition(node) => node.as_ref().into(),
+            next::PlanNode::EntityBatch(node) => node.as_ref().into(),
         }
     }
 }
+
+impl From<&'_ next::EntityBatchNode> for plan::PlanNode {
+    fn from(value: &'_ next::EntityBatchNode) -> Self {
+        let next::EntityBatchNode {
+            subgraph_name,
+            operation_document,
+            operation_name,
+            variable_usages,
+            parts,
+            node_id,
+        } = value;
+        let fetch = super::fetch::FetchNode {
+            service_name: subgraph_name.clone(),
+            // The batch has no `requires` of its own: its parts do.
+            kind: super::fetch::FetchKind::Root,
+            variable_usages: variable_usages.iter().map(|v| v.clone().into()).collect(),
+            operation: operation_document.clone(),
+            operation_name: operation_name.clone().map(|n| n.into()),
+            operation_kind: super::fetch::OperationKind::Query,
+            id: None,
+            output_rewrites: None,
+            schema_aware_hash: Default::default(),
+            authorization: Default::default(),
+            node_id: *node_id,
+        };
+        let parts = parts
+            .iter()
+            .map(|part| {
+                let plan::PlanNode::Fetch(fetch) = (&part.fetch).into() else {
+                    unreachable!("a fetch node converts to a fetch node")
+                };
+                plan::EntityBatchPart {
+                    alias: part.alias.to_string(),
+                    representations_variable: part.representations_variable.to_string(),
+                    path: crate::json_ext::Path(vec(&part.path)),
+                    fetch,
+                    conditions: part
+                        .conditions
+                        .iter()
+                        .map(|condition| plan::EntityBatchCondition {
+                            variable: condition.variable.to_string(),
+                            value: condition.value,
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        Self::EntityBatch(plan::EntityBatchNode {
+            fetch,
+            parts,
+            node_id: *node_id,
+        })
+    }
+}
+
 impl From<&'_ Box<next::PlanNode>> for plan::PlanNode {
     fn from(value: &'_ Box<next::PlanNode>) -> Self {
         value.as_ref().into()

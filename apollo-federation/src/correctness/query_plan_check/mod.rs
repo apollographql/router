@@ -318,7 +318,7 @@ fn check_path_reaches_a_type(path: &[FetchDataPathElement]) -> Result<(), Compar
 fn condition_variables(plan: &QueryPlan) -> IndexSet<Name> {
     fn walk(node: &PlanNode, out: &mut IndexSet<Name>) {
         match node {
-            PlanNode::Fetch(_) | PlanNode::Flatten(_) => {}
+            PlanNode::Fetch(_) | PlanNode::Flatten(_) | PlanNode::EntityBatch(_) => {}
             PlanNode::Sequence(sequence) => sequence.nodes.iter().for_each(|n| walk(n, out)),
             PlanNode::Parallel(parallel) => parallel.nodes.iter().for_each(|n| walk(n, out)),
             PlanNode::Defer(defer) => {
@@ -390,6 +390,9 @@ impl<'a> Checker<'a> {
         readable: &[Selection],
     ) -> Result<Vec<Selection>, ComparisonError> {
         match node {
+            PlanNode::EntityBatch(batch) => {
+                self.walk_node(&batch.unbatched(), reached, available, readable)
+            }
             PlanNode::Fetch(fetch) => {
                 let contributed = self.walk_fetch(fetch, reached, available, readable)?;
                 if let (Some(deferred), Some(id)) = (reached.deferred, fetch.id) {

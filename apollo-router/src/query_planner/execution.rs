@@ -32,6 +32,7 @@ use crate::query_planner::CONDITION_SPAN_NAME;
 use crate::query_planner::DEFER_DEFERRED_SPAN_NAME;
 use crate::query_planner::DEFER_PRIMARY_SPAN_NAME;
 use crate::query_planner::DEFER_SPAN_NAME;
+use crate::query_planner::ENTITY_BATCH_SPAN_NAME;
 use crate::query_planner::FLATTEN_SPAN_NAME;
 use crate::query_planner::PARALLEL_SPAN_NAME;
 use crate::query_planner::Primary;
@@ -296,6 +297,17 @@ impl PlanNode {
                 PlanNode::Fetch(fetch_node) => {
                     (value, errors) = fetch_node
                         .execute(parameters, current_dir, parent_value)
+                        .await;
+                }
+                PlanNode::EntityBatch(batch) => {
+                    (value, errors) = batch
+                        .execute(parameters, current_dir, parent_value)
+                        .instrument(tracing::info_span!(
+                            ENTITY_BATCH_SPAN_NAME,
+                            "otel.kind" = "INTERNAL",
+                            "apollo.subgraph.name" = batch.fetch.service_name.as_ref(),
+                            "graphql.path" = %current_dir,
+                        ))
                         .await;
                 }
                 PlanNode::Defer {
@@ -693,4 +705,33 @@ impl DeferredNode {
             };
         }
     }
+}
+
+/// When a subgraph returns an unexpected response (ie not a body with at
+/// least one of errors or data), the errors surfaced by the router include an
+/// @ in the path. This indicates the error should be applied to all elements
+/// in the array: it is copied to every path the fetch's entities are at.
+pub(super) fn expand_flattened_error_paths(
+    raw_errors: Vec<Error>,
+    inverted_paths: &[Vec<Path>],
+) -> Vec<Error> {
+    let mut errors = Vec::with_capacity(raw_errors.len());
+    for err in raw_errors {
+        if let Some(err_path) = err.path.as_ref()
+            && err_path
+                .iter()
+                .any(|elem| matches!(elem, PathElement::Flatten(_)))
+        {
+            for path in inverted_paths.iter().flatten() {
+                if err_path.equal_if_flattened(path) {
+                    let mut err = err.clone();
+                    err.path = Some(path.clone());
+                    errors.push(err);
+                }
+            }
+            continue;
+        }
+        errors.push(err);
+    }
+    errors
 }

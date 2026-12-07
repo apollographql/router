@@ -4244,6 +4244,10 @@ fn collect_fetch_ids(node: &PlanNode, ids: &mut Vec<String>) {
                 .iter()
                 .filter_map(|member| member.fetch.id.map(|id| id.to_string())),
         ),
+        PlanNode::EntityBatch(batch) => batch
+            .parts
+            .iter()
+            .for_each(|part| ids.extend(part.fetch.id.map(|id| id.to_string()))),
         PlanNode::Sequence(sequence) => sequence
             .nodes
             .iter()

@@ -185,6 +185,8 @@ fn plan_node_query_hashes(
                 }
                 // A flatten's fetches merge into data an earlier fetch returns.
                 PlanNode::Flatten(_) => {}
+                // Entity fetches, like those with `requires`: never batched.
+                PlanNode::EntityBatch(_) => {}
                 PlanNode::Defer { .. } | PlanNode::Subscription { .. } => {
                     return Err(BatchingUnsupportedError);
                 }

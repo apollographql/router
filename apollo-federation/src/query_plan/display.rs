@@ -45,7 +45,65 @@ impl PlanNode {
             Self::Flatten(node) => node.write_indented(state),
             Self::Defer(node) => node.write_indented(state),
             Self::Condition(node) => node.write_indented(state),
+            Self::EntityBatch(node) => node.write_indented(state),
         }
+    }
+}
+
+impl EntityBatchNode {
+    fn write_indented(&self, state: &mut State<'_, '_>) -> fmt::Result {
+        let Self {
+            subgraph_name,
+            operation_document: _,
+            operation_name: _,
+            variable_usages: _,
+            parts,
+            node_id: _,
+        } = self;
+        state.write(format_args!("EntityBatch(service: {subgraph_name:?}) {{"))?;
+        write_indented_lines(state, parts, |state, part| {
+            let EntityBatchPart {
+                alias,
+                representations_variable: _,
+                path,
+                fetch,
+                conditions,
+            } = part;
+            state.write(format_args!("{alias}(path: \""))?;
+            for (i, element) in path.iter().enumerate() {
+                if i != 0 {
+                    state.write(".")?;
+                }
+                state.write(element)?;
+            }
+            state.write("\"")?;
+            if let Some(id) = fetch.id {
+                state.write(format_args!(", id: {id:?}"))?;
+            }
+            for condition in conditions {
+                let not = if condition.value { "" } else { "!" };
+                state.write(format_args!(", if: {not}${}", condition.variable))?;
+            }
+            state.write(") {")?;
+            state.indent()?;
+            if let Some(selection) = fetch.kind.entity_selection()
+                && !selection.requires.is_empty()
+            {
+                write_requires_selections(state, &selection.requires)?;
+                state.write(" =>")?;
+                state.new_line()?;
+            }
+            write_operation(
+                state,
+                fetch
+                    .operation_document
+                    .as_parsed()
+                    .map_err(|_| fmt::Error)?,
+            )?;
+            state.dedent()?;
+            state.write("},")
+        })?;
+        state.write("},")
     }
 }
 

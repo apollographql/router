@@ -7,7 +7,6 @@ use std::sync::Arc;
 use apollo_compiler::Name;
 use hashbrown::DefaultHashBuilder;
 use hashbrown::HashTable;
-use itertools::Itertools;
 use serde::Serialize;
 use serde::ser::SerializeSeq;
 
@@ -19,6 +18,7 @@ use crate::operation::SelectionSet;
 use crate::operation::SiblingTypename;
 use crate::operation::field_selection::FieldSelection;
 use crate::operation::inline_fragment_selection::InlineFragmentSelection;
+use crate::query_graph::graph_path::operation::OpPathElement;
 
 /// A selection "key" (unrelated to the federation `@key` directive) is an identifier of a selection
 /// (field, inline fragment, or fragment spread) that is used to determine whether two selections
@@ -200,9 +200,18 @@ impl Eq for SelectionMap {}
 
 impl Hash for SelectionMap {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.values()
-            .sorted()
-            .for_each(|hash_key| hash_key.hash(state));
+        let mut sum: u64 = 0;
+        let mut xor: u64 = 0;
+        for selection in self.values() {
+            let mut hasher = ahash::AHasher::default();
+            selection.hash(&mut hasher);
+            let h = hasher.finish();
+            sum = sum.wrapping_add(h);
+            xor ^= h;
+        }
+        self.len().hash(state);
+        sum.hash(state);
+        xor.hash(state);
     }
 }
 
@@ -390,6 +399,47 @@ impl SelectionMap {
         }
     }
 
+    /// Insert `value` if its key is not already present; otherwise return the
+    /// existing entry along with `value` so the caller can merge without
+    /// hashing the key twice or cloning on the insert path.
+    pub(super) fn insert_or_conflict(
+        &mut self,
+        value: Selection,
+    ) -> Result<(), (SelectionValue<'_>, Selection)> {
+        let hash = {
+            let key = value.key();
+            let hash = self.hash_key(key);
+            if let Some(bucket) = self.table.find(hash, key_eq(&self.selections, key)) {
+                let index = bucket.index;
+                return Err((SelectionValue::new(&mut self.selections[index]), value));
+            }
+            hash
+        };
+        self.raw_insert(hash, value);
+        Ok(())
+    }
+
+    /// Look up by `element.key()`; if absent, insert `produce(element)` without
+    /// allocating an `OwnedSelectionKey`.
+    pub(super) fn get_or_insert_element(
+        &mut self,
+        element: OpPathElement,
+        produce: impl FnOnce(OpPathElement) -> Result<Selection, FederationError>,
+    ) -> Result<SelectionValue<'_>, FederationError> {
+        let hash = {
+            let key = element.key();
+            let hash = self.hash_key(key);
+            if let Some(bucket) = self.table.find(hash, key_eq(&self.selections, key)) {
+                let index = bucket.index;
+                return Ok(SelectionValue::new(&mut self.selections[index]));
+            }
+            hash
+        };
+        let value = produce(element)?;
+        debug_assert_eq!(hash, self.hash_key(value.key()));
+        Ok(SelectionValue::new(self.raw_insert(hash, value)))
+    }
+
     /// Add selections from another selection map to this one. If there are key collisions, the
     /// selections are *overwritten*.
     pub(crate) fn extend(&mut self, other: SelectionMap) {
@@ -551,6 +601,10 @@ impl<'a> FieldSelectionValue<'a> {
     pub(crate) fn get_selection_set_mut(&mut self) -> Option<&mut SelectionSet> {
         Arc::make_mut(self.0).selection_set.as_mut()
     }
+
+    pub(crate) fn into_selection_set_mut(self) -> Option<&'a mut SelectionSet> {
+        Arc::make_mut(self.0).selection_set.as_mut()
+    }
 }
 
 #[derive(Debug)]
@@ -566,6 +620,10 @@ impl<'a> InlineFragmentSelectionValue<'a> {
     }
 
     pub(crate) fn get_selection_set_mut(&mut self) -> &mut SelectionSet {
+        &mut Arc::make_mut(self.0).selection_set
+    }
+
+    pub(crate) fn into_selection_set_mut(self) -> &'a mut SelectionSet {
         &mut Arc::make_mut(self.0).selection_set
     }
 }

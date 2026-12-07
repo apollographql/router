@@ -16,6 +16,7 @@ mod conditions;
 mod connect;
 pub(super) mod context;
 mod fork;
+mod greedy;
 mod requires;
 pub(super) mod response_keys;
 mod routing;
@@ -25,9 +26,11 @@ mod test_support;
 mod type_conditions;
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use apollo_compiler::Name;
+use apollo_compiler::schema::ExtendedType;
 use cached_query_graph::CachedQueryGraph;
 use hashbrown::HashMap;
 use hashbrown::HashSet;
@@ -43,6 +46,7 @@ use super::bulb_search::AdvanceResult;
 use super::bulb_search::BulbSearchSpace;
 use super::shared_path::SharedPath;
 use crate::error::FederationError;
+use crate::error::SingleFederationError;
 use crate::operation::Field;
 use crate::operation::InlineFragment;
 use crate::operation::Selection;
@@ -53,6 +57,37 @@ use crate::query_plan::QueryPlanCost;
 use crate::schema::ValidFederationSchema;
 use crate::schema::position::CompositeTypeDefinitionPosition;
 
+pub(super) fn try_get_composite_type(
+    schema: &ValidFederationSchema,
+    type_name: &Name,
+) -> Option<CompositeTypeDefinitionPosition> {
+    use crate::schema::position::InterfaceTypeDefinitionPosition;
+    use crate::schema::position::ObjectTypeDefinitionPosition;
+    use crate::schema::position::UnionTypeDefinitionPosition;
+
+    match schema.schema().types.get(type_name)? {
+        ExtendedType::Object(_) => Some(
+            ObjectTypeDefinitionPosition {
+                type_name: type_name.clone(),
+            }
+            .into(),
+        ),
+        ExtendedType::Interface(_) => Some(
+            InterfaceTypeDefinitionPosition {
+                type_name: type_name.clone(),
+            }
+            .into(),
+        ),
+        ExtendedType::Union(_) => Some(
+            UnionTypeDefinitionPosition {
+                type_name: type_name.clone(),
+            }
+            .into(),
+        ),
+        ExtendedType::Scalar(_) | ExtendedType::Enum(_) | ExtendedType::InputObject(_) => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Cache key types
 // ---------------------------------------------------------------------------
@@ -60,7 +95,7 @@ use crate::schema::position::CompositeTypeDefinitionPosition;
 /// Cache key comparing/hashing by `Arc` pointer identity while owning the
 /// `Arc`: ownership keeps the allocation alive for the cache's lifetime, so
 /// the address can't be reused after a drop.
-pub(super) struct ArcKey<T>(Arc<T>);
+pub(super) struct ArcKey<T>(pub(super) Arc<T>);
 
 impl<T> ArcKey<T> {
     pub(super) fn new(value: &Arc<T>) -> Self {
@@ -155,6 +190,9 @@ pub(super) struct PlannerCaches {
     /// Whether a field resolves in more than one subgraph, by (parent
     /// type, field). Asked on every dispatch along a shareable path.
     pub(super) fields_in_multiple_subgraphs: RefCell<HashMap<(Name, Name), bool>>,
+    /// Greedy planner: steps until each field is ready, per query graph
+    /// node (see `greedy::RouteCosts`).
+    pub(super) route_costs: RefCell<HashMap<NodeIndex, Arc<greedy::RouteCosts>>>,
 }
 
 impl PlannerCaches {
@@ -169,6 +207,7 @@ impl PlannerCaches {
             guard_hits: std::cell::Cell::new(0),
             possible_type_names: RefCell::new(HashMap::new()),
             fields_in_multiple_subgraphs: RefCell::new(HashMap::new()),
+            route_costs: RefCell::new(HashMap::new()),
         }
     }
 }
@@ -320,8 +359,7 @@ impl FieldRoutingSearchSpace {
             return None;
         }
         let schema = self.qg().schema_by_source(subgraph).ok()?;
-        let ty = schema.get_type(type_name).ok()?;
-        let pos = CompositeTypeDefinitionPosition::try_from(ty).ok()?;
+        let pos = try_get_composite_type(schema, type_name)?;
         let types = schema.possible_runtime_types(pos).ok()?;
         Some(Arc::new(types.into_iter().map(|t| t.type_name).collect()))
     }
@@ -336,7 +374,14 @@ impl FieldRoutingSearchSpace {
     /// failing its commit is often avoidable only by routing an ancestor
     /// condition differently, and no BULB decision frame exists between
     /// forced commits to recover through.
-    fn fast_forward(&self, state: &mut PlanState) -> Result<(), FederationError> {
+    ///
+    /// `check_for_cancellation` runs before every step: a forced chain can
+    /// be long, and no decision is made until it ends.
+    fn fast_forward(
+        &self,
+        state: &mut PlanState,
+        check_for_cancellation: &dyn Fn() -> Result<(), SingleFederationError>,
+    ) -> Result<(), FederationError> {
         let mut trail = ForcedTrail::default();
         // Lift-scan cursor: stack entries above it were already inspected
         // this call and found unliftable, and an entry's routing options are
@@ -346,6 +391,7 @@ impl FieldRoutingSearchSpace {
         // rewind the stack.
         let mut lift_scan_floor = usize::MAX;
         while let Some(top) = state.pending.last() {
+            check_for_cancellation()?;
             if !trail.doomed.is_empty() && trail.doomed.contains(&pending_site(top)) {
                 self.recover_doomed(state, &mut trail);
                 lift_scan_floor = usize::MAX;
@@ -495,7 +541,7 @@ impl FieldRoutingSearchSpace {
     /// across rollbacks, like `effort`): the greedy pass has no effort
     /// budget, so a genuinely unplannable operation must not retry forever.
     fn backtrack_forced(&self, state: &mut PlanState, trail: &mut ForcedTrail) -> bool {
-        let mut parked: Option<(Arc<PendingSelection>, RoutingChoice)> = None;
+        let mut parked: Option<(Rc<PendingSelection>, RoutingChoice)> = None;
         loop {
             while trail
                 .frames
@@ -578,7 +624,7 @@ const FORCED_BACKTRACK_CAP: u64 = 256;
 /// One multi-option forced commit on the fast-forward path, kept so a later
 /// drop can rewind to it and try the next-ranked option.
 struct ForcedFrame {
-    pending: Arc<PendingSelection>,
+    pending: Rc<PendingSelection>,
     options: Arc<Vec<RoutingChoice>>,
     /// Next untried option index; `options[0]` was the greedy choice.
     next_option: usize,
@@ -616,32 +662,52 @@ fn pending_site(pending: &PendingSelection) -> PendingSite {
     }
 }
 
+impl FieldRoutingSearchSpace {
+    /// [`BulbSearchSpace::advance`], running `check_for_cancellation` before
+    /// every forced commit. Fails only when planning is cancelled.
+    pub(super) fn advance_checked(
+        &self,
+        candidate: &mut PlanState,
+        check_for_cancellation: &dyn Fn() -> Result<(), SingleFederationError>,
+    ) -> Result<AdvanceResult<Rc<PendingSelection>>, SingleFederationError> {
+        match self.fast_forward(candidate, check_for_cancellation) {
+            Ok(()) => {}
+            Err(FederationError::SingleFederationError(
+                SingleFederationError::PlanningCancelled,
+            )) => return Err(SingleFederationError::PlanningCancelled),
+            Err(e) => {
+                debug!(error = %e, "fast_forward error, completing candidate early");
+                // Count every unplanned selection as dropped so cost() keeps
+                // this failed candidate below any genuinely complete plan.
+                candidate.dropped_fields += candidate.pending.len().max(1);
+                while candidate.pop_pending().is_some() {}
+                return Ok(AdvanceResult::Complete);
+            }
+        }
+        Ok(match candidate.pending.last().cloned() {
+            Some(decision) => AdvanceResult::Decision(decision),
+            None => AdvanceResult::Complete,
+        })
+    }
+}
+
 impl BulbSearchSpace for FieldRoutingSearchSpace {
     type Candidate = PlanState;
-    /// `Arc` so advance() hands out the stack top in O(1).
-    type Decision = Arc<PendingSelection>;
+    /// `Rc` so advance() hands out the stack top in O(1).
+    type Decision = Rc<PendingSelection>;
     type Choice = RoutingChoice;
     type Checkpoint = PlanCheckpoint;
 
     /// Advance past all single-option fields (fast-forward) in place.
     /// Returns the first multi-option decision point, or Complete.
-    fn advance(&self, candidate: &mut PlanState) -> AdvanceResult<Arc<PendingSelection>> {
-        if let Err(e) = self.fast_forward(candidate) {
-            debug!(error = %e, "fast_forward error, completing candidate early");
-            // Count every unplanned selection as dropped so cost() keeps
-            // this failed candidate below any genuinely complete plan.
-            candidate.dropped_fields += candidate.pending.len().max(1);
-            while candidate.pop_pending().is_some() {}
-            return AdvanceResult::Complete;
-        }
-        match candidate.pending.last().cloned() {
-            Some(decision) => AdvanceResult::Decision(decision),
-            None => AdvanceResult::Complete,
-        }
+    fn advance(&self, candidate: &mut PlanState) -> AdvanceResult<Rc<PendingSelection>> {
+        // BULB checks for cancellation between expansions, not within one.
+        self.advance_checked(candidate, &|| Ok(()))
+            .unwrap_or(AdvanceResult::Complete)
     }
 
     /// Enumerate routing options for a decision.
-    fn options(&self, decision: &Arc<PendingSelection>) -> Vec<RoutingChoice> {
+    fn options(&self, decision: &Rc<PendingSelection>) -> Vec<RoutingChoice> {
         self.cached_routing_options(decision)
             .map(|options| options.as_ref().clone())
             .unwrap_or_default()
@@ -652,7 +718,7 @@ impl BulbSearchSpace for FieldRoutingSearchSpace {
     fn apply(
         &self,
         candidate: &mut PlanState,
-        decision: &Arc<PendingSelection>,
+        decision: &Rc<PendingSelection>,
         choice: &RoutingChoice,
     ) {
         // A choice is a unit of effort even when the commit pushes no
@@ -669,7 +735,7 @@ impl BulbSearchSpace for FieldRoutingSearchSpace {
             return;
         };
         debug_assert!(
-            Arc::ptr_eq(&pending, decision),
+            Rc::ptr_eq(&pending, decision),
             "apply must pop the decision that advance returned",
         );
 

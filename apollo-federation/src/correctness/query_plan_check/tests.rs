@@ -97,7 +97,9 @@ impl Fixture {
                     }
                 }
             }
-            PlanNode::Condition(_) => unimplemented!("not needed by the written plans"),
+            PlanNode::Condition(_) | PlanNode::EntityBatch(_) => {
+                unimplemented!("not needed by the written plans")
+            }
         }
     }
 
@@ -128,7 +130,9 @@ impl Fixture {
             PlanNode::Parallel(node) => TopLevelPlanNode::Parallel(node),
             PlanNode::Flatten(node) => TopLevelPlanNode::Flatten(node),
             PlanNode::Defer(node) => TopLevelPlanNode::Defer(node),
-            PlanNode::Condition(_) => unreachable!("only the variants matched above"),
+            PlanNode::Condition(_) | PlanNode::EntityBatch(_) => {
+                unreachable!("only the variants matched above")
+            }
         };
         QueryPlan {
             node: Some(node),

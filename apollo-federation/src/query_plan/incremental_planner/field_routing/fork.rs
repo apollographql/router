@@ -217,6 +217,13 @@ impl FieldRoutingSearchSpace {
                     .edge_for_inline_fragment(node, &frag.inline_fragment)
                 {
                     Some(edge) => self.qg().edge_endpoints(edge)?.1,
+                    // A member this subgraph's union or interface lacks has
+                    // no objects in its data: the fragment matches nothing
+                    // here, so the parent field is not fetched again
+                    // elsewhere to serve it.
+                    None if self.is_foreign_type_condition(node, &frag.inline_fragment)? => {
+                        return Ok(None);
+                    }
                     None => node,
                 };
                 let inner = self.stranded_at(frag_node, &frag.selection_set)?;
@@ -226,6 +233,23 @@ impl FieldRoutingSearchSpace {
                 Ok(Some(rewrap(sel, inner.iter().cloned())?))
             }
         }
+    }
+
+    /// Whether `fragment` is on a type other than the one at `node`, which
+    /// the fragment cannot be entered from there.
+    fn is_foreign_type_condition(
+        &self,
+        node: NodeIndex,
+        fragment: &crate::operation::InlineFragment,
+    ) -> Result<bool, FederationError> {
+        let Some(condition) = &fragment.type_condition_position else {
+            return Ok(false);
+        };
+        let node_type = match &self.qg().node_weight(node)?.type_ {
+            crate::query_graph::QueryGraphNodeType::SchemaType(ty) => ty.type_name().clone(),
+            _ => return Ok(false),
+        };
+        Ok(*condition.type_name() != node_type)
     }
 
     /// Key hops from `node` that reach a position defining `field`.

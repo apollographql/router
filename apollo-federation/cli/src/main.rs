@@ -87,6 +87,13 @@ struct QueryPlannerArgs {
     /// BULB search timeout in milliseconds (implies --incremental).
     #[arg(long)]
     timeout_ms: Option<u64>,
+    /// Plan with the incremental planner's greedy strategy (implies --incremental).
+    #[arg(long, default_value_t = false)]
+    greedy: bool,
+    /// With --greedy, run every fetch at the first step it can instead of
+    /// moving entity fetches to one subgraph onto the same step.
+    #[arg(long, default_value_t = false)]
+    asap: bool,
 }
 
 /// CLI arguments. See <https://docs.rs/clap/latest/clap/_derive/index.html>
@@ -204,8 +211,16 @@ impl QueryPlannerArgs {
             config.debug.max_evaluated_plans = max_evaluated_plans;
         }
         config.debug.paths_limit = self.paths_limit;
-        if self.incremental || self.fuel.is_some() || self.timeout_ms.is_some() {
+        if self.incremental || self.greedy || self.fuel.is_some() || self.timeout_ms.is_some() {
             config.incremental_planner.enabled = true;
+        }
+        if self.greedy {
+            config.incremental_planner.strategy =
+                apollo_federation::query_plan::query_planner::IncrementalPlannerStrategy::Greedy;
+        }
+        if self.asap {
+            config.incremental_planner.merge =
+                apollo_federation::query_plan::query_planner::GreedyMerge::Asap;
         }
         if let Some(fuel) = self.fuel {
             config.incremental_planner.fuel = fuel;

@@ -1,0 +1,3 @@
+### Do not refetch a shared field for a union or interface member its subgraph lacks
+
+When the incremental query planner resolves a shared (`@shareable`) value field in a subgraph, a fragment on a union or interface member that this subgraph does not define matches nothing in the subgraph's data. The planner used to fetch the parent field again from a subgraph that defines the member, and the second response was merged over the first by list position, which could replace items the first subgraph returned. The fragment is now left out of the field's fetch and the parent field is not fetched again for it.

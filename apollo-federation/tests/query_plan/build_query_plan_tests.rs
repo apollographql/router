@@ -40,6 +40,7 @@ mod entities;
 mod fetch_operation_names;
 mod field_merging_with_skip_and_include;
 mod fragment_autogeneration;
+mod greedy_planner;
 mod handles_fragments_with_directive_conditions;
 mod handles_operations_with_directives;
 mod incremental_planner;
@@ -1473,6 +1474,10 @@ fn each_node_in_a_plan_has_its_own_id() {
             PlanNode::Flatten(flatten) => {
                 ids.push(flatten.node_id);
                 ids.extend(flatten.members.iter().map(|member| member.fetch.node_id));
+            }
+            PlanNode::EntityBatch(batch) => {
+                ids.push(batch.node_id);
+                ids.extend(batch.parts.iter().map(|part| part.fetch.node_id));
             }
             PlanNode::Sequence(sequence) => {
                 ids.push(sequence.node_id);

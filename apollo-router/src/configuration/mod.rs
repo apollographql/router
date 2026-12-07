@@ -528,6 +528,18 @@ impl Configuration {
                         .beam_width,
                     fuel: self.supergraph.query_planning.incremental_planner.fuel,
                     timeout: self.supergraph.query_planning.incremental_planner.timeout,
+                    strategy: self
+                        .supergraph
+                        .query_planning
+                        .incremental_planner
+                        .strategy
+                        .into(),
+                    merge: self
+                        .supergraph
+                        .query_planning
+                        .incremental_planner
+                        .merge
+                        .into(),
                 },
         }
     }
@@ -1102,6 +1114,14 @@ pub(crate) struct IncrementalPlanner {
     #[serde(deserialize_with = "humantime_serde::deserialize", default)]
     #[schemars(with = "Option<String>", default)]
     pub(crate) timeout: Option<Duration>,
+
+    /// How the planner decides which subgraph each field is fetched from.
+    pub(crate) strategy: IncrementalPlannerStrategy,
+
+    /// With `strategy: greedy`, which step each fetch runs at. The plan runs
+    /// in steps, and entity fetches to one subgraph at the same step are sent
+    /// as one request.
+    pub(crate) merge: GreedyMerge,
 }
 
 impl Default for IncrementalPlanner {
@@ -1111,6 +1131,60 @@ impl Default for IncrementalPlanner {
             beam_width: 16,
             fuel: 5_000,
             timeout: None,
+            strategy: Default::default(),
+            merge: Default::default(),
+        }
+    }
+}
+
+/// How the incremental planner decides which subgraph each field is fetched
+/// from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum IncrementalPlannerStrategy {
+    /// Beam search with bounded backtracking. `beam_width`, `fuel` and
+    /// `timeout` apply.
+    #[default]
+    Bulb,
+    /// A single pass with no search: each field stays in the subgraph that
+    /// fetched its parent when it can, and otherwise goes to the subgraph
+    /// that can have it ready in the fewest fetch steps, preferring one
+    /// already fetched from at that place in the response. Operations the
+    /// pass cannot plan are planned by the beam search instead.
+    Greedy,
+}
+
+impl From<IncrementalPlannerStrategy>
+    for apollo_federation::query_plan::query_planner::IncrementalPlannerStrategy
+{
+    fn from(strategy: IncrementalPlannerStrategy) -> Self {
+        match strategy {
+            IncrementalPlannerStrategy::Bulb => Self::Bulb,
+            IncrementalPlannerStrategy::Greedy => Self::Greedy,
+        }
+    }
+}
+
+/// With the greedy strategy, which step each fetch runs at. A fetch can run
+/// at any step from just after the fetches it depends on to just before the
+/// fetches that depend on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GreedyMerge {
+    /// Every fetch runs at the first step it can.
+    Asap,
+    /// Terminal entity fetches to the same subgraph are moved within their
+    /// available steps to batch them. Fetches with dependents keep their
+    /// earliest step. The plan has as many steps as with `asap`.
+    #[default]
+    Slack,
+}
+
+impl From<GreedyMerge> for apollo_federation::query_plan::query_planner::GreedyMerge {
+    fn from(merge: GreedyMerge) -> Self {
+        match merge {
+            GreedyMerge::Asap => Self::Asap,
+            GreedyMerge::Slack => Self::Slack,
         }
     }
 }

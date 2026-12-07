@@ -43,6 +43,9 @@ pub(crate) struct FetchRequest {
     /// plan. Propagated to `subgraph::Request` so telemetry selectors can split
     /// primary vs deferred fetches.
     pub(crate) is_deferred: bool,
+    /// The fetch is an entity batch: its operation has one aliased
+    /// `_entities` field per part of the batch.
+    pub(crate) is_entity_batch: bool,
 }
 
 #[buildstructor::buildstructor]
@@ -58,6 +61,7 @@ impl FetchRequest {
         variables: Variables,
         current_dir: Path,
         is_deferred: bool,
+        is_entity_batch: Option<bool>,
     ) -> Self {
         Self {
             context,
@@ -66,6 +70,7 @@ impl FetchRequest {
             variables,
             current_dir,
             is_deferred,
+            is_entity_batch: is_entity_batch.unwrap_or_default(),
         }
     }
 }

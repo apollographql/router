@@ -135,7 +135,7 @@ impl RoutingChoice {
     }
 
     /// Key hop metadata, `None` for direct, root, and non-edge choices.
-    fn key_opt(&self) -> Option<&KeyHopInfo> {
+    pub(super) fn key_opt(&self) -> Option<&KeyHopInfo> {
         match self {
             Self::KeyHopWithLocalKey { key, .. }
             | Self::KeyHopWithProvidedKey { key, .. }
@@ -365,7 +365,7 @@ impl FieldRoutingSearchSpace {
         force_hop: bool,
     ) -> Result<(), FederationError> {
         let in_place = self.requires_conditions_resolvable_in_place(node, edge_idx)?;
-        let key = self.qg().get_locally_satisfiable_key(node)?;
+        let key = self.qg().get_locally_satisfiable_key_arc(node)?;
         if in_place && !(force_hop && key.is_some()) {
             options.push(self.direct_choice(edge_idx, target_subgraph.clone())?);
         }
@@ -376,7 +376,7 @@ impl FieldRoutingSearchSpace {
                     target_subgraph: target_subgraph.clone(),
                 },
                 key: KeyHopInfo {
-                    key_conditions: Arc::new(key),
+                    key_conditions: key,
                     requires_resolvable_in_place: in_place,
                     conditions_unroutable: false,
                     self_entity_reentry: true,
@@ -395,27 +395,14 @@ impl FieldRoutingSearchSpace {
     ) -> Result<(), FederationError> {
         let current_node = self.qg().node_weight(pending_node)?;
         let current_source = current_node.source.clone();
-        let source_type: Option<CompositeTypeDefinitionPosition> =
-            current_node.type_.clone().try_into().ok();
+        let source_type = current_node.type_.to_composite_type();
         let source_schema = self.qg().schema_by_source(&current_source).ok();
 
         let mut candidates: Vec<KeyHopCandidate> = Vec::new();
         let mut need_chain: Vec<(NodeIndex, EdgeIndex)> = Vec::new();
 
-        for key_edge_idx in self
-            .qg()
-            .out_edges(pending_node)
-            .into_iter()
-            .map(|e| e.id())
-        {
+        for &key_edge_idx in self.cached_query_graph.hop_edges(pending_node) {
             let key_edge = self.qg().edge_weight(key_edge_idx)?;
-            if !matches!(
-                key_edge.transition,
-                QueryGraphEdgeTransition::KeyResolution
-                    | QueryGraphEdgeTransition::RootTypeResolution { .. }
-            ) {
-                continue;
-            }
             let (_, key_target) = self.qg().edge_endpoints(key_edge_idx)?;
             let key_target_node = self.qg().node_weight(key_target)?;
             if key_target_node.source == current_source
@@ -430,7 +417,7 @@ impl FieldRoutingSearchSpace {
                     key_edge,
                     key_target_node.source.clone(),
                     provides_anchor,
-                    (&source_type, &source_schema),
+                    (&current_source, &source_type, &source_schema),
                 )?;
                 KeyHopCandidate::insert_or_replace(&mut candidates, candidate);
             } else if !matches!(
@@ -492,7 +479,9 @@ impl FieldRoutingSearchSpace {
     ) -> Result<Vec<RoutingChoice>, FederationError> {
         let first_conditions_local = match (&first_key_edge.conditions, origin_type, origin_schema)
         {
-            (Some(conds), Some(st), Some(ss)) => self.can_satisfy(conds, st, ss),
+            (Some(conds), Some(st), Some(ss)) => {
+                self.cached_can_satisfy(conds, st, origin_source, ss)
+            }
             (None, _, _) => true,
             _ => false,
         };
@@ -539,7 +528,7 @@ impl FieldRoutingSearchSpace {
             if hops.len() >= MAX_CHAIN_DEPTH {
                 continue;
             }
-            for next in self.chain_exits(current, &mut visited)? {
+            for next in self.chain_exits(current, &mut visited) {
                 match edge_finder(next.target_node) {
                     Some(found_edge) => {
                         let edge = EdgeInfo {
@@ -591,13 +580,9 @@ impl FieldRoutingSearchSpace {
 
     /// Entry-keyed hops over key-resolution edges from `current` into
     /// subgraphs not yet visited and not disabled; marks them visited.
-    fn chain_exits(
-        &self,
-        current: NodeIndex,
-        visited: &mut [bool],
-    ) -> Result<Vec<IntermediateKeyHop>, FederationError> {
+    fn chain_exits(&self, current: NodeIndex, visited: &mut [bool]) -> Vec<IntermediateKeyHop> {
         let mut exits = Vec::new();
-        for exit in self.cached_query_graph.key_exits(current)?.iter() {
+        for exit in self.cached_query_graph.key_exits(current) {
             if visited[exit.subgraph] || self.disabled_subgraphs.contains(&exit.subgraph_name) {
                 continue;
             }
@@ -607,7 +592,7 @@ impl FieldRoutingSearchSpace {
                 entry_key: exit.conditions.clone(),
             });
         }
-        Ok(exits)
+        exits
     }
 
     /// Dedup candidate for a single-hop key edge whose target has the
@@ -620,7 +605,8 @@ impl FieldRoutingSearchSpace {
         key_edge: &crate::query_graph::QueryGraphEdge,
         target_subgraph: Arc<str>,
         provides_anchor: Option<NodeIndex>,
-        (source_type, source_schema): (
+        (current_source, source_type, source_schema): (
+            &Arc<str>,
             &Option<CompositeTypeDefinitionPosition>,
             &Option<&crate::schema::ValidFederationSchema>,
         ),
@@ -633,7 +619,9 @@ impl FieldRoutingSearchSpace {
             true
         } else {
             match (&key_edge.conditions, source_type, source_schema) {
-                (Some(conds), Some(st), Some(ss)) => self.can_satisfy(conds, st, ss),
+                (Some(conds), Some(st), Some(ss)) => {
+                    self.cached_can_satisfy(conds, st, current_source, ss)
+                }
                 (None, _, _) => true,
                 _ => false,
             }
@@ -771,6 +759,7 @@ impl FieldRoutingSearchSpace {
         if pending.provides_anchor.is_some() {
             return Ok(Arc::new(self.routing_options(pending)?));
         }
+        let context_used = self.qg().is_context_used();
         let key = (
             pending.query_graph_node,
             super::SelectionArcKey::new(&pending.selection),
@@ -779,10 +768,14 @@ impl FieldRoutingSearchSpace {
                 .intersection_filter
                 .as_ref()
                 .map(super::ArcKey::new),
-            (
-                super::context::boundary_type_name(pending),
-                pending.context_anchor.fetch.is_some(),
-            ),
+            if context_used {
+                (
+                    super::context::boundary_type_name(pending),
+                    pending.context_anchor.fetch.is_some(),
+                )
+            } else {
+                (None, false)
+            },
         );
         let unfiltered = if let Some(cached) = self.caches.routing_options.borrow().get(&key) {
             cached.clone()
@@ -944,23 +937,24 @@ impl FieldRoutingSearchSpace {
         // reach here; routing_options dispatches them to
         // federated_root_options, which owns the root connector block.
         let current_node_data = self.qg().node_weight(pending.query_graph_node)?;
-        if let Ok(type_pos) =
-            CompositeTypeDefinitionPosition::try_from(current_node_data.type_.clone())
-        {
-            self.push_connector_options(
-                &mut options,
-                type_pos.type_name(),
-                field_selection.field.name(),
-                false,
-            );
-        }
-        // Drop unexecutable connector-subgraph edges before the connector
-        // early return; an edge into another connector's subgraph must not
-        // outrank the connector option that can actually serve the field.
-        self.drop_connector_subgraph_edges(&mut options);
+        let current_type_name = current_node_data.type_.composite_type_name();
+        if !self.connector_index.is_empty() {
+            if let Some(type_name) = current_type_name {
+                self.push_connector_options(
+                    &mut options,
+                    type_name,
+                    field_selection.field.name(),
+                    false,
+                );
+            }
+            // Drop unexecutable connector-subgraph edges before the connector
+            // early return; an edge into another connector's subgraph must not
+            // outrank the connector option that can actually serve the field.
+            self.drop_connector_subgraph_edges(&mut options);
 
-        if options.iter().any(|opt| opt.is_connector()) {
-            return Ok(options);
+            if options.iter().any(|opt| opt.is_connector()) {
+                return Ok(options);
+            }
         }
 
         let key = RoutingSiteKey::Field(field_selection.field.name().clone());
@@ -975,19 +969,15 @@ impl FieldRoutingSearchSpace {
         )?;
         options.extend(hops.iter().cloned());
 
-        // Key hops into connector-backed subgraphs are equally
-        // unexecutable; entity-resolver connector hops replace them.
-        self.drop_connector_subgraph_edges(&mut options);
+        if !self.connector_index.is_empty() {
+            // Key hops into connector-backed subgraphs are equally
+            // unexecutable; entity-resolver connector hops replace them.
+            self.drop_connector_subgraph_edges(&mut options);
 
-        // Entity-resolver connector hops.
-        if let Ok(type_pos) =
-            CompositeTypeDefinitionPosition::try_from(current_node_data.type_.clone())
-        {
-            self.push_entity_resolver_options(
-                &mut options,
-                type_pos.type_name(),
-                &pending.selection,
-            );
+            // Entity-resolver connector hops.
+            if let Some(type_name) = current_type_name {
+                self.push_entity_resolver_options(&mut options, type_name, &pending.selection);
+            }
         }
 
         // Offer type explosion at abstract positions. When other options
@@ -995,11 +985,7 @@ impl FieldRoutingSearchSpace {
         // branching for fully-local interfaces. When no options exist,
         // any abstract type may need explosion (some implementers may
         // define the field while others don't).
-        let is_abstract = matches!(
-            CompositeTypeDefinitionPosition::try_from(current_node_data.type_.clone()),
-            Ok(pos) if pos.is_abstract_type()
-        );
-        if is_abstract {
+        if current_node_data.type_.is_abstract_type() {
             options.push(RoutingChoice::TypeExplosion);
         }
 
@@ -1055,53 +1041,43 @@ impl FieldRoutingSearchSpace {
 
         // @interfaceObject fake downcast: the concrete type doesn't exist in
         // this subgraph.
-        for edge_idx in self
-            .qg()
-            .out_edges(pending.query_graph_node)
-            .into_iter()
-            .map(|e| e.id())
-        {
-            let edge_weight = self.qg().edge_weight(edge_idx)?;
-            if let QueryGraphEdgeTransition::InterfaceObjectFakeDownCast { to_type_name, .. } =
-                &edge_weight.transition
-                && type_cond.type_name() == to_type_name
+        if let Some(edge_idx) = self.qg().edge_for_interface_object_fake_downcast(
+            pending.query_graph_node,
+            type_cond.type_name(),
+        ) {
+            let (_, target) = self.qg().edge_endpoints(edge_idx)?;
+            let target_node = self.qg().node_weight(target)?;
+            // Only offer the fake downcast when the target subgraph can
+            // resolve at least one non-__typename field under it. A
+            // downcast to a subgraph that owns none of the requested
+            // fields would produce an empty fetch.
+            //
+            // Every child must also be local: the downcast drops the type
+            // condition, so a child that hops elsewhere would land under
+            // the interface without it. Such fragments take a key hop to
+            // a subgraph that defines the concrete type instead.
+            let all_children_local =
+                fragment_selection
+                    .selection_set
+                    .selections
+                    .values()
+                    .all(|sel| match sel {
+                        Selection::Field(f) => {
+                            *f.field.name() == TYPENAME_FIELD
+                                || self
+                                    .cached_query_graph
+                                    .edge_for_field(target, &f.field)
+                                    .is_some()
+                        }
+                        Selection::InlineFragment(_) => false,
+                    });
+            if all_children_local
+                && self.count_local_sub_selections(target, &fragment_selection.selection_set) > 0
             {
-                let (_, target) = self.qg().edge_endpoints(edge_idx)?;
-                let target_node = self.qg().node_weight(target)?;
-                // Only offer the fake downcast when the target subgraph can
-                // resolve at least one non-__typename field under it. A
-                // downcast to a subgraph that owns none of the requested
-                // fields would produce an empty fetch.
-                //
-                // Every child must also be local: the downcast drops the type
-                // condition, so a child that hops elsewhere would land under
-                // the interface without it. Such fragments take a key hop to
-                // a subgraph that defines the concrete type instead.
-                let all_children_local =
-                    fragment_selection
-                        .selection_set
-                        .selections
-                        .values()
-                        .all(|sel| match sel {
-                            Selection::Field(f) => {
-                                *f.field.name() == TYPENAME_FIELD
-                                    || self
-                                        .cached_query_graph
-                                        .edge_for_field(target, &f.field)
-                                        .is_some()
-                            }
-                            Selection::InlineFragment(_) => false,
-                        });
-                if all_children_local
-                    && self.count_local_sub_selections(target, &fragment_selection.selection_set)
-                        > 0
-                {
-                    options.push(RoutingChoice::Local(EdgeInfo {
-                        edge_index: edge_idx,
-                        target_subgraph: target_node.source.clone(),
-                    }));
-                }
-                break;
+                options.push(RoutingChoice::Local(EdgeInfo {
+                    edge_index: edge_idx,
+                    target_subgraph: target_node.source.clone(),
+                }));
             }
         }
 
@@ -1163,6 +1139,18 @@ impl FieldRoutingSearchSpace {
         }
         let current_type: CompositeTypeDefinitionPosition =
             current_node.type_.clone().try_into()?;
+        if let CompositeTypeDefinitionPosition::Object(current_obj) = &current_type {
+            return Ok(match type_cond {
+                CompositeTypeDefinitionPosition::Object(cond_obj) => {
+                    current_obj.type_name == cond_obj.type_name
+                }
+                CompositeTypeDefinitionPosition::Interface(_)
+                | CompositeTypeDefinitionPosition::Union(_) => self
+                    .possible_type_names(type_cond)?
+                    .binary_search(&current_obj.type_name)
+                    .is_ok(),
+            });
+        }
         let current_schema = self.qg().schema_by_source(&current_node.source)?;
         let current_runtime_types = current_schema.possible_runtime_types(current_type)?;
         let cond_runtime_types = self
@@ -1283,6 +1271,9 @@ impl FieldRoutingSearchSpace {
 
     /// Drop subgraph-edge options landing in a connector-backed subgraph.
     fn drop_connector_subgraph_edges(&self, options: &mut Vec<RoutingChoice>) {
+        if self.connector_index.is_empty() {
+            return;
+        }
         options.retain(|opt| {
             opt.edge().is_none_or(|e| {
                 !self
@@ -1307,8 +1298,16 @@ impl FieldRoutingSearchSpace {
         key: RoutingSiteKey,
         edge_finder: impl Fn(NodeIndex) -> Option<EdgeIndex>,
     ) -> Result<Arc<Vec<RoutingChoice>>, FederationError> {
+        #[derive(Hash)]
+        struct KeyHopLookup<'a>(NodeIndex, &'a RoutingSiteKey);
+        impl hashbrown::Equivalent<(NodeIndex, RoutingSiteKey)> for KeyHopLookup<'_> {
+            fn equivalent(&self, other: &(NodeIndex, RoutingSiteKey)) -> bool {
+                self.0 == other.0 && self.1 == &other.1
+            }
+        }
+
         if provides_anchor.is_none()
-            && let Some(cached) = self.caches.key_hops.borrow().get(&(node, key.clone()))
+            && let Some(cached) = self.caches.key_hops.borrow().get(&KeyHopLookup(node, &key))
         {
             return Ok(cached.clone());
         }
@@ -1334,7 +1333,7 @@ impl FieldRoutingSearchSpace {
         self.caches
             .key_hops_in_flight
             .borrow_mut()
-            .remove(&(node, key.clone()));
+            .remove(&KeyHopLookup(node, &key));
         result?;
         let hops = Arc::new(hops);
         if provides_anchor.is_none() && (outermost || self.caches.guard_hits.get() == hits_before) {
@@ -1652,7 +1651,7 @@ mod tests {
         let s1_t = test_support::node_for(&space, "S1", "T");
         let s2_t = test_support::node_for(&space, "S2", "T");
 
-        let exits = qg.key_exits(s1_t).expect("key exits");
+        let exits = qg.key_exits(s1_t);
         assert_eq!(exits.len(), 1);
         assert_eq!(exits[0].target, s2_t);
         assert_eq!(exits[0].subgraph_name.as_ref(), "S2");
@@ -1666,7 +1665,7 @@ mod tests {
                 .to_string(),
             "{ k }",
         );
-        assert!(Arc::ptr_eq(&exits, &qg.key_exits(s1_t).expect("key exits")));
+        assert!(std::ptr::eq(exits, qg.key_exits(s1_t)));
     }
 
     fn key_selection(space: &FieldRoutingSearchSpace, text: &str) -> Arc<SelectionSet> {

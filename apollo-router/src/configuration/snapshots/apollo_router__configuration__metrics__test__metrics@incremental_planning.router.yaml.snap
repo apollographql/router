@@ -9,4 +9,6 @@ expression: "& metrics.non_zero()"
         attributes:
           opt.beam_width: true
           opt.fuel: true
+          opt.merge.asap: false
+          opt.strategy.greedy: false
           opt.timeout: true

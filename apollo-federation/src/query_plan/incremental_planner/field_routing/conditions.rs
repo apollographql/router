@@ -12,14 +12,20 @@
 use std::sync::Arc;
 
 use apollo_compiler::Name;
+use apollo_compiler::schema::ExtendedType;
+use hashbrown::Equivalent;
 use petgraph::graph::NodeIndex;
 
 use super::super::shared_path::SharedPath;
+use super::ConditionsKey;
 use super::FieldRoutingSearchSpace;
 use super::state::PendingSelection;
 use super::state::PlanState;
 use crate::error::FederationError;
+use crate::link::federation_spec_definition::FEDERATION_OVERRIDE_DIRECTIVE_NAME_IN_SPEC;
+use crate::link::federation_spec_definition::FederationSpecDefinition;
 use crate::link::federation_spec_definition::get_federation_spec_definition_from_subgraph;
+use crate::link::spec_definition::SpecDefinition;
 use crate::operation::FieldSelection;
 use crate::operation::Selection;
 use crate::operation::SelectionSet;
@@ -27,6 +33,16 @@ use crate::operation::TYPENAME_FIELD;
 use crate::query_plan::FetchDataPathElement;
 use crate::schema::ValidFederationSchema;
 use crate::schema::position::CompositeTypeDefinitionPosition;
+use crate::schema::position::FieldDefinitionPosition;
+
+#[derive(Hash)]
+struct CanSatisfyKeyRef<'a>(usize, &'a Name, &'a str);
+
+impl Equivalent<(ConditionsKey, Name, Arc<str>)> for CanSatisfyKeyRef<'_> {
+    fn equivalent(&self, key: &(ConditionsKey, Name, Arc<str>)) -> bool {
+        self.0 == Arc::as_ptr(&key.0.0) as usize && self.1 == &key.1 && self.2 == key.2.as_ref()
+    }
+}
 
 impl FieldRoutingSearchSpace {
     /// Can this subgraph resolve every field in `conditions` at `type_pos`?
@@ -36,7 +52,14 @@ impl FieldRoutingSearchSpace {
         type_pos: &CompositeTypeDefinitionPosition,
         schema: &ValidFederationSchema,
     ) -> bool {
-        can_satisfy_conditions(conditions, type_pos, schema)
+        let mut override_ctx = None;
+        can_satisfy_conditions_inner(
+            conditions,
+            type_pos,
+            schema,
+            !self.qg().override_condition_labels().is_empty(),
+            &mut override_ctx,
+        )
     }
 
     /// Cached wrapper around `can_satisfy`: keyed by (Arc pointer of
@@ -49,15 +72,20 @@ impl FieldRoutingSearchSpace {
         subgraph: &Arc<str>,
         schema: &ValidFederationSchema,
     ) -> bool {
-        let key = (
-            super::ConditionsKey::new(conditions),
-            type_pos.type_name().clone(),
-            subgraph.clone(),
+        let key_ref = CanSatisfyKeyRef(
+            Arc::as_ptr(conditions) as usize,
+            type_pos.type_name(),
+            subgraph.as_ref(),
         );
-        if let Some(&cached) = self.caches.can_satisfy.borrow().get(&key) {
+        if let Some(&cached) = self.caches.can_satisfy.borrow().get(&key_ref) {
             return cached;
         }
         let result = self.can_satisfy(conditions, type_pos, schema);
+        let key = (
+            ConditionsKey::new(conditions),
+            type_pos.type_name().clone(),
+            subgraph.clone(),
+        );
         self.caches.can_satisfy.borrow_mut().insert(key, result);
         result
     }
@@ -163,6 +191,32 @@ pub(super) fn can_satisfy_conditions(
     type_pos: &CompositeTypeDefinitionPosition,
     schema: &ValidFederationSchema,
 ) -> bool {
+    let mut override_ctx = None;
+    can_satisfy_conditions_inner(conditions, type_pos, schema, true, &mut override_ctx)
+}
+
+type OverrideDirectiveCtx = Option<(&'static FederationSpecDefinition, Name)>;
+
+fn can_satisfy_conditions_inner(
+    conditions: &SelectionSet,
+    type_pos: &CompositeTypeDefinitionPosition,
+    schema: &ValidFederationSchema,
+    check_progressive_override: bool,
+    override_ctx: &mut Option<OverrideDirectiveCtx>,
+) -> bool {
+    let parent_fields = match (type_pos, schema.schema().types.get(type_pos.type_name())) {
+        (CompositeTypeDefinitionPosition::Object(_), Some(ExtendedType::Object(obj))) => {
+            Some(&obj.fields)
+        }
+        (CompositeTypeDefinitionPosition::Interface(_), Some(ExtendedType::Interface(itf))) => {
+            Some(&itf.fields)
+        }
+        _ => None,
+    };
+    let external_metadata = schema
+        .subgraph_metadata()
+        .map(|meta| meta.external_metadata());
+
     for selection in conditions.selections.values() {
         match selection {
             Selection::Field(field_sel) => {
@@ -170,48 +224,80 @@ pub(super) fn can_satisfy_conditions(
                 if field_name.as_str() == "__typename" {
                     continue;
                 }
-                let Ok(field_pos) = type_pos.field(field_name.clone()) else {
+                let Some(definition) = parent_fields.and_then(|fields| fields.get(field_name))
+                else {
                     return false;
                 };
-                let Ok(definition) = field_pos.get(schema.schema()) else {
-                    return false;
-                };
-                if needs_graph_check_for_satisfiability(&field_pos, definition, schema) {
+                if let Some(ext) = external_metadata {
+                    let field_pos = match type_pos {
+                        CompositeTypeDefinitionPosition::Object(obj) => {
+                            FieldDefinitionPosition::Object(obj.field(field_name.clone()))
+                        }
+                        CompositeTypeDefinitionPosition::Interface(itf) => {
+                            FieldDefinitionPosition::Interface(itf.field(field_name.clone()))
+                        }
+                        CompositeTypeDefinitionPosition::Union(_) => {
+                            unreachable!("union types have no parent_fields")
+                        }
+                    };
+                    if ext.is_external(&field_pos) {
+                        return false;
+                    }
+                }
+                if check_progressive_override
+                    && !definition.directives.is_empty()
+                    && has_progressive_override(definition, schema, override_ctx)
+                {
                     return false;
                 }
                 if let Some(sub) = &field_sel.selection_set {
-                    let inner_pos = schema
-                        .get_type(definition.ty.inner_named_type())
-                        .ok()
-                        .and_then(|ty| CompositeTypeDefinitionPosition::try_from(ty).ok());
-                    match inner_pos {
-                        Some(pos) => {
-                            if !can_satisfy_conditions(sub, &pos, schema) {
-                                return false;
-                            }
-                        }
-                        None => return false,
+                    let Some(pos) =
+                        super::try_get_composite_type(schema, definition.ty.inner_named_type())
+                    else {
+                        return false;
+                    };
+                    if !can_satisfy_conditions_inner(
+                        sub,
+                        &pos,
+                        schema,
+                        check_progressive_override,
+                        override_ctx,
+                    ) {
+                        return false;
                     }
                 }
             }
             Selection::InlineFragment(frag_sel) => {
                 // FIXME: this does not compare runtime type sets between
                 // the subgraph and supergraph. Type explosion addresses this.
-                let inner_pos = match &frag_sel.inline_fragment.type_condition_position {
+                match &frag_sel.inline_fragment.type_condition_position {
                     Some(type_cond) => {
-                        let Some(pos) = schema
-                            .get_type(type_cond.type_name())
-                            .ok()
-                            .and_then(|ty| CompositeTypeDefinitionPosition::try_from(ty).ok())
+                        let Some(pos) =
+                            super::try_get_composite_type(schema, type_cond.type_name())
                         else {
                             return false;
                         };
-                        pos
+                        if !can_satisfy_conditions_inner(
+                            &frag_sel.selection_set,
+                            &pos,
+                            schema,
+                            check_progressive_override,
+                            override_ctx,
+                        ) {
+                            return false;
+                        }
                     }
-                    None => type_pos.clone(),
-                };
-                if !can_satisfy_conditions(&frag_sel.selection_set, &inner_pos, schema) {
-                    return false;
+                    None => {
+                        if !can_satisfy_conditions_inner(
+                            &frag_sel.selection_set,
+                            type_pos,
+                            schema,
+                            check_progressive_override,
+                            override_ctx,
+                        ) {
+                            return false;
+                        }
+                    }
                 }
             }
         }
@@ -219,36 +305,33 @@ pub(super) fn can_satisfy_conditions(
     true
 }
 
-/// Whether the schema-only check cannot determine satisfiability for this
-/// field and must defer to the query graph. Covers cases where the field
-/// exists in the schema but is not locally resolvable without graph context.
-///
-/// FIXME: does not detect interface fields whose implementing object fields
-/// are @external or carry @requires. The graph-based check catches this, but
-/// `can_satisfy || graph_check` short-circuits when this returns false.
-fn needs_graph_check_for_satisfiability(
-    field_pos: &crate::schema::position::FieldDefinitionPosition,
-    definition: &apollo_compiler::schema::FieldDefinition,
-    schema: &ValidFederationSchema,
-) -> bool {
-    schema
+fn resolve_override_directive_ctx(schema: &ValidFederationSchema) -> OverrideDirectiveCtx {
+    let spec = schema
         .subgraph_metadata()
-        .is_some_and(|meta| meta.external_metadata().is_external(field_pos))
-        || has_progressive_override(definition, schema)
+        .map(|meta| meta.federation_spec_definition())
+        .or_else(|| get_federation_spec_definition_from_subgraph(schema).ok())?;
+    let name =
+        spec.directive_name_in_schema(schema, &FEDERATION_OVERRIDE_DIRECTIVE_NAME_IN_SPEC)?;
+    schema
+        .schema()
+        .directive_definitions
+        .contains_key(&name)
+        .then_some((spec, name))
 }
 
 fn has_progressive_override(
     definition: &apollo_compiler::schema::FieldDefinition,
     schema: &ValidFederationSchema,
+    override_ctx: &mut Option<OverrideDirectiveCtx>,
 ) -> bool {
-    let Ok(spec) = get_federation_spec_definition_from_subgraph(schema) else {
-        return false;
-    };
-    let Ok(directive_definition) = spec.override_directive_definition(schema) else {
+    let Some((spec, directive_name)) = override_ctx
+        .get_or_insert_with(|| resolve_override_directive_ctx(schema))
+        .as_ref()
+    else {
         return false;
     };
     definition.directives.iter().any(|d| {
-        d.name == directive_definition.name
+        d.name == *directive_name
             && spec
                 .override_directive_arguments(d)
                 .is_ok_and(|args| args.label.is_some())
@@ -848,5 +931,35 @@ mod tests {
         let selected = project(&conditions, &[name!("related")], Some(within))
             .expect("related is a condition");
         assert_eq!(selected.to_string(), conditions.to_string());
+    }
+
+    #[test]
+    fn cached_can_satisfy_respects_progressive_override_and_externals() {
+        let (space, s1, s2) = space_and_schemas();
+        let t_pos = CompositeTypeDefinitionPosition::Object(ObjectTypeDefinitionPosition {
+            type_name: name!("T"),
+        });
+        let s1_name: Arc<str> = Arc::from("S1");
+        let s2_name: Arc<str> = Arc::from("S2");
+
+        let cond_xo =
+            Arc::new(SelectionSet::parse(s2.clone(), t_pos.clone(), "xo").expect("xo parses"));
+        let cond_x =
+            Arc::new(SelectionSet::parse(s2.clone(), t_pos.clone(), "x").expect("x parses"));
+        let cond_k =
+            Arc::new(SelectionSet::parse(s2.clone(), t_pos.clone(), "k").expect("k parses"));
+
+        // Progressive @override on S2.T.xo must return false both on miss and cached hit.
+        assert!(!space.cached_can_satisfy(&cond_xo, &t_pos, &s2_name, &s2));
+        assert!(!space.cached_can_satisfy(&cond_xo, &t_pos, &s2_name, &s2));
+
+        // @external on S2.T.x must return false, while S1.T.x returns true.
+        assert!(!space.cached_can_satisfy(&cond_x, &t_pos, &s2_name, &s2));
+        assert!(space.cached_can_satisfy(&cond_x, &t_pos, &s1_name, &s1));
+        assert!(space.cached_can_satisfy(&cond_x, &t_pos, &s1_name, &s1));
+
+        // Plain key field k is satisfiable in both subgraphs.
+        assert!(space.cached_can_satisfy(&cond_k, &t_pos, &s2_name, &s2));
+        assert!(space.cached_can_satisfy(&cond_k, &t_pos, &s2_name, &s2));
     }
 }

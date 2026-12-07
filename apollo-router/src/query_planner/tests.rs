@@ -44,6 +44,674 @@ use crate::services::supergraph;
 use crate::spec::Query;
 use crate::spec::Schema;
 
+#[tokio::test]
+async fn polymorphic_merge_runtime_dependencies() {
+    use apollo_federation::Supergraph;
+    use apollo_federation::subgraph::Subgraph;
+
+    let subgraphs: Vec<_> = [
+        (
+            "local",
+            r#"
+            type Query { blocks: [Block] block: Block }
+            interface Block { id: ID! }
+            type Education implements Block @key(fields: "id") { id: ID! variant: Variant }
+            type Verified implements Block @key(fields: "id") { id: ID! }
+            type Variant @key(fields: "id") { id: ID! }
+        "#,
+        ),
+        (
+            "marketplace",
+            r#"
+            type Variant @key(fields: "id") { id: ID! listing: Listing }
+            type Listing @key(fields: "id") { id: ID! }
+        "#,
+        ),
+        (
+            "cache",
+            r#"
+            type Listing @key(fields: "id") { id: ID! classId: Int }
+        "#,
+        ),
+        (
+            "blocks",
+            r#"
+            type Education @key(fields: "id") {
+                id: ID!
+                variant: Variant @external
+                details: String @requires(fields: "variant { listing { classId } }")
+            }
+            type Verified @key(fields: "id") { id: ID! children: [Variant] }
+            type Variant @key(fields: "id") { id: ID! listing: Listing @external }
+            type Listing @key(fields: "id") { id: ID! classId: Int @external }
+        "#,
+        ),
+        (
+            "value",
+            r#"
+            type Listing @key(fields: "id") { id: ID! value: String }
+        "#,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, schema)| {
+        Subgraph::parse_and_expand(name, &format!("http://{name}"), schema).unwrap()
+    })
+    .collect();
+    let schema = Supergraph::compose(subgraphs.iter().collect())
+        .unwrap()
+        .schema
+        .schema()
+        .to_string();
+    let education = serde_json::json!({
+        "__typename": "Education", "id": "e",
+        "variant": { "__typename": "Variant", "id": "ve" }
+    });
+    let verified = serde_json::json!({ "__typename": "Verified", "id": "v" });
+    for case in ["mixed", "education", "verified"] {
+        for strategy in ["legacy", "greedy"] {
+            let mixed = case == "mixed";
+            let query = if mixed {
+                "{ blocks { ... on Education { details } ... on Verified { children { listing { value } } } } }"
+            } else {
+                "{ block { ... on Education { details } ... on Verified { children { listing { value } } } } }"
+            };
+            let local = if mixed {
+                serde_json::json!({ "blocks": [education.clone(), verified.clone()] })
+            } else {
+                serde_json::json!({ "block": if case == "education" { education.clone() } else { verified.clone() } })
+            };
+            let planner = if strategy == "legacy" {
+                serde_json::json!({ "enabled": false })
+            } else {
+                serde_json::json!({ "enabled": true, "strategy": strategy })
+            };
+            let config = serde_json::json!({
+                "supergraph": { "query_planning": { "incremental_planner": planner } },
+                "include_subgraph_errors": { "all": true },
+                "experimental_mock_subgraphs": {
+                    "local": { "query": local },
+                    "marketplace": { "entities": [
+                        { "__typename": "Variant", "id": "ve", "listing": { "__typename": "Listing", "id": "le" } },
+                        { "__typename": "Variant", "id": "vv", "listing": { "__typename": "Listing", "id": "lv" } }
+                    ] },
+                    "cache": { "entities": [{ "__typename": "Listing", "id": "le", "classId": 42 }] },
+                    "blocks": { "entities": [
+                        { "__typename": "Education", "id": "e", "variant": { "listing": { "classId": 42 } }, "details": "education" },
+                        { "__typename": "Verified", "id": "v", "children": [{ "__typename": "Variant", "id": "vv" }] }
+                    ] },
+                    "value": { "entities": [{ "__typename": "Listing", "id": "lv", "value": "verified" }] }
+                }
+            });
+            let trace = Arc::new(std::sync::Mutex::new(
+                Vec::<(String, Vec<serde_json::Value>)>::new(),
+            ));
+            let observed = trace.clone();
+            let verified_started = Arc::new(tokio::sync::Notify::new());
+            let gate_cache = mixed;
+            let service = TestHarness::builder()
+                .configuration_json(config)
+                .unwrap()
+                .schema(&schema)
+                .subgraph_hook(move |name, service| {
+                    let trace = observed.clone();
+                    let verified_started = verified_started.clone();
+                    let name = name.to_string();
+                    tower::service_fn(move |request: subgraph::Request| {
+                        let service = service.clone();
+                        let trace = trace.clone();
+                        let verified_started = verified_started.clone();
+                        let name = name.clone();
+                        async move {
+                            let representations: Vec<serde_json::Value> = request
+                                .subgraph_request
+                                .body()
+                                .variables
+                                .values()
+                                .filter_map(|value| value.as_array())
+                                .flatten()
+                                .map(|value| serde_json::to_value(value).unwrap())
+                                .collect();
+                            trace
+                                .lock()
+                                .unwrap()
+                                .push((name.clone(), representations.clone()));
+                            if name == "blocks"
+                                && representations
+                                    .iter()
+                                    .any(|r| r["__typename"] == "Verified")
+                            {
+                                verified_started.notify_one();
+                            }
+                            if name == "cache" && gate_cache {
+                                verified_started.notified().await;
+                            }
+                            let response = service.oneshot(request).await;
+                            if name == "cache" {
+                                trace
+                                    .lock()
+                                    .unwrap()
+                                    .push(("cache_done".to_owned(), Vec::new()));
+                            }
+                            response
+                        }
+                    })
+                    .boxed_clone()
+                })
+                .build_supergraph()
+                .await
+                .unwrap();
+            let request = supergraph::Request::fake_builder()
+                .query(query)
+                .build()
+                .unwrap();
+            let (response, calls) =
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    let mut stream = service.oneshot(request).await.unwrap();
+                    let response = stream.next_response().await.unwrap();
+                    let calls: HashMap<String, u64> = stream
+                        .context
+                        .get("apollo::experimental_mock_subgraphs::subgraph_call_count")
+                        .unwrap()
+                        .unwrap_or_default();
+                    (serde_json::to_value(response).unwrap(), calls)
+                })
+                .await
+                .expect(
+                    "execution must finish while the mixed case gates cache on Verified starting",
+                );
+            let expected_education = serde_json::json!({ "details": "education" });
+            let expected_verified =
+                serde_json::json!({ "children": [{ "listing": { "value": "verified" } }] });
+            let expected = if mixed {
+                serde_json::json!({ "data": { "blocks": [expected_education, expected_verified] } })
+            } else {
+                serde_json::json!({ "data": { "block": if case == "education" { expected_education } else { expected_verified } } })
+            };
+            assert_eq!(response, expected, "{case}/{strategy}");
+            let trace = trace.lock().unwrap();
+            let block_requests: Vec<_> =
+                trace.iter().filter(|(name, _)| name == "blocks").collect();
+            assert_eq!(
+                calls.get("blocks"),
+                Some(&(if mixed { 2 } else { 1 })),
+                "{case}/{strategy}"
+            );
+            assert_eq!(block_requests.len() as u64, calls["blocks"]);
+            let expected_calls = if mixed { 7 } else { 4 };
+            assert_eq!(
+                calls.values().sum::<u64>(),
+                expected_calls,
+                "{case}/{strategy}"
+            );
+            if mixed {
+                let verified_index = trace
+                    .iter()
+                    .position(|(name, reps)| {
+                        name == "blocks" && reps.iter().any(|r| r["__typename"] == "Verified")
+                    })
+                    .unwrap();
+                let cache_done = trace
+                    .iter()
+                    .position(|(name, _)| name == "cache_done")
+                    .unwrap();
+                assert!(
+                    verified_index < cache_done,
+                    "Verified must progress before cache finishes: {trace:?}"
+                );
+                let education = block_requests
+                    .iter()
+                    .flat_map(|(_, reps)| reps)
+                    .find(|r| r["__typename"] == "Education")
+                    .unwrap();
+                assert_eq!(education["variant"]["listing"]["classId"], 42);
+            } else if case == "education" {
+                assert_eq!(calls.get("marketplace"), Some(&1));
+                assert_eq!(calls.get("cache"), Some(&1));
+                assert!(!calls.contains_key("value"));
+                assert_eq!(block_requests[0].1.len(), 1);
+                assert_eq!(block_requests[0].1[0]["__typename"], "Education");
+            } else {
+                assert_eq!(calls.get("marketplace"), Some(&1));
+                assert_eq!(calls.get("value"), Some(&1));
+                assert!(!calls.contains_key("cache"));
+                assert_eq!(block_requests[0].1.len(), 1);
+                assert_eq!(block_requests[0].1[0]["__typename"], "Verified");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn consecutive_polymorphic_merge_runtime_readiness() {
+    use apollo_federation::Supergraph;
+    use apollo_federation::subgraph::Subgraph;
+
+    let subgraphs: Vec<_> = [
+        (
+            "local",
+            r#"
+            type Query { messages: [Message] }
+            interface Message { id: ID! }
+            type Loyalty implements Message @key(fields: "id") { id: ID! variant: Variant }
+            type Financing implements Message @key(fields: "id") { id: ID! }
+            type Variant @key(fields: "id") { id: ID! }
+        "#,
+        ),
+        (
+            "marketplace",
+            r#"
+            type Variant @key(fields: "id") { id: ID! specialty: String }
+        "#,
+        ),
+        (
+            "decisions",
+            r#"
+            type Loyalty @key(fields: "id") {
+                id: ID!
+                variant: Variant @external
+                block: LoyaltyBlock @requires(fields: "variant { specialty }")
+            }
+            type Variant @key(fields: "id") { id: ID! specialty: String @external }
+            type Financing @key(fields: "id") { id: ID! block: FinancingBlock }
+            type LoyaltyBlock @key(fields: "id") { id: ID! }
+            type FinancingBlock @key(fields: "id") { id: ID! }
+            type Provider @key(fields: "id") { id: ID! publicKey: String }
+        "#,
+        ),
+        (
+            "blocks",
+            r#"
+            type LoyaltyBlock @key(fields: "id") { id: ID! text: String }
+            type FinancingBlock @key(fields: "id") { id: ID! provider: Provider }
+            type Provider @key(fields: "id") { id: ID! }
+        "#,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, schema)| {
+        Subgraph::parse_and_expand(name, &format!("http://{name}"), schema).unwrap()
+    })
+    .collect();
+    let schema = Supergraph::compose(subgraphs.iter().collect())
+        .unwrap()
+        .schema
+        .schema()
+        .to_string();
+    let loyalty = serde_json::json!({ "__typename": "Loyalty", "id": "l", "variant": { "__typename": "Variant", "id": "v" } });
+    let financing = serde_json::json!({ "__typename": "Financing", "id": "f" });
+    for case in ["mixed", "loyalty", "financing"] {
+        for strategy in ["legacy", "greedy"] {
+            let messages = match case {
+                "mixed" => vec![loyalty.clone(), financing.clone()],
+                "loyalty" => vec![loyalty.clone()],
+                _ => vec![financing.clone()],
+            };
+            let planner = if strategy == "legacy" {
+                serde_json::json!({ "enabled": false })
+            } else {
+                serde_json::json!({ "enabled": true, "strategy": "greedy", "merge": "slack" })
+            };
+            let config = serde_json::json!({
+                "supergraph": { "query_planning": { "incremental_planner": planner } },
+                "include_subgraph_errors": { "all": true },
+                "experimental_mock_subgraphs": {
+                    "local": { "query": { "messages": messages } },
+                    "marketplace": { "entities": [{ "__typename": "Variant", "id": "v", "specialty": "standard" }] },
+                    "decisions": { "entities": [
+                        { "__typename": "Loyalty", "id": "l", "variant": { "specialty": "standard" }, "block": { "__typename": "LoyaltyBlock", "id": "lb" } },
+                        { "__typename": "Financing", "id": "f", "block": { "__typename": "FinancingBlock", "id": "fb" } },
+                        { "__typename": "Provider", "id": "p", "publicKey": "fixture-public-key" }
+                    ] },
+                    "blocks": { "entities": [
+                        { "__typename": "LoyaltyBlock", "id": "lb", "text": "rewards" },
+                        { "__typename": "FinancingBlock", "id": "fb", "provider": { "__typename": "Provider", "id": "p" } }
+                    ] }
+                }
+            });
+            let trace = Arc::new(std::sync::Mutex::new(
+                Vec::<(String, Vec<serde_json::Value>)>::new(),
+            ));
+            let observed = trace.clone();
+            let financing_ready = Arc::new(tokio::sync::Notify::new());
+            let gate_marketplace = case == "mixed";
+            let service = TestHarness::builder()
+                .configuration_json(config)
+                .unwrap()
+                .schema(&schema)
+                .subgraph_hook(move |name, service| {
+                    let trace = observed.clone();
+                    let financing_ready = financing_ready.clone();
+                    let name = name.to_string();
+                    tower::service_fn(move |request: subgraph::Request| {
+                        let trace = trace.clone();
+                        let financing_ready = financing_ready.clone();
+                        let service = service.clone();
+                        let name = name.clone();
+                        async move {
+                            let reps: Vec<serde_json::Value> = request
+                                .subgraph_request
+                                .body()
+                                .variables
+                                .values()
+                                .filter_map(|v| v.as_array())
+                                .flatten()
+                                .map(|v| serde_json::to_value(v).unwrap())
+                                .collect();
+                            trace.lock().unwrap().push((name.clone(), reps.clone()));
+                            if name == "decisions"
+                                && reps.iter().any(|r| r["__typename"] == "Provider")
+                            {
+                                financing_ready.notify_one();
+                            }
+                            if name == "marketplace" && gate_marketplace {
+                                financing_ready.notified().await;
+                            }
+                            let response = service.oneshot(request).await;
+                            if name == "marketplace" {
+                                trace
+                                    .lock()
+                                    .unwrap()
+                                    .push(("marketplace_done".to_owned(), Vec::new()));
+                            }
+                            response
+                        }
+                    })
+                    .boxed_clone()
+                })
+                .build_supergraph()
+                .await
+                .unwrap();
+            let request = supergraph::Request::fake_builder()
+                .query("{ messages { ... on Loyalty { block { text } } ... on Financing { block { provider { publicKey } } } } }")
+                .build().unwrap();
+            let (response, calls) =
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    let mut stream = service.oneshot(request).await.unwrap();
+                    let response = stream.next_response().await.unwrap();
+                    let calls: HashMap<String, u64> = stream
+                        .context
+                        .get("apollo::experimental_mock_subgraphs::subgraph_call_count")
+                        .unwrap()
+                        .unwrap_or_default();
+                    (serde_json::to_value(response).unwrap(), calls)
+                })
+                .await
+                .expect("financing must finish its lookups without waiting for marketplace");
+            let l = serde_json::json!({ "block": { "text": "rewards" } });
+            let f = serde_json::json!({ "block": { "provider": { "publicKey": "fixture-public-key" } } });
+            let expected = match case {
+                "mixed" => vec![l, f],
+                "loyalty" => vec![l],
+                _ => vec![f],
+            };
+            assert_eq!(
+                response,
+                serde_json::json!({ "data": { "messages": expected } }),
+                "{case}/{strategy}"
+            );
+            assert_eq!(calls.get("local"), Some(&1));
+            assert_eq!(
+                calls.get("marketplace").copied().unwrap_or(0),
+                u64::from(case != "financing")
+            );
+            assert_eq!(
+                calls.get("blocks"),
+                Some(&(if case == "mixed" { 2 } else { 1 }))
+            );
+            assert_eq!(
+                calls.get("decisions"),
+                Some(
+                    &(match case {
+                        "mixed" => 3,
+                        "loyalty" => 1,
+                        _ => 2,
+                    })
+                )
+            );
+            let trace = trace.lock().unwrap();
+            for (name, count) in &calls {
+                assert_eq!(
+                    trace.iter().filter(|(service, _)| service == name).count() as u64,
+                    *count
+                );
+            }
+            if case != "financing" {
+                let mut reps = trace
+                    .iter()
+                    .filter(|(name, _)| name == "decisions")
+                    .flat_map(|(_, reps)| reps);
+                let input = reps.find(|r| r["__typename"] == "Loyalty").unwrap();
+                assert_eq!(input["variant"]["specialty"], "standard");
+            }
+            if case == "mixed" {
+                let provider = trace
+                    .iter()
+                    .position(|(name, reps)| {
+                        name == "decisions" && reps.iter().any(|r| r["__typename"] == "Provider")
+                    })
+                    .unwrap();
+                let marketplace = trace
+                    .iter()
+                    .position(|(name, _)| name == "marketplace_done")
+                    .unwrap();
+                assert!(
+                    provider < marketplace,
+                    "both financing merge layers must advance independently: {trace:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn slack_batch_readiness_runtime() {
+    use apollo_federation::Supergraph;
+    use apollo_federation::subgraph::Subgraph;
+
+    let subgraphs: Vec<_> = [
+        ("local", r#"
+            type Query { page: Page }
+            type Page { main: Variant experience: Experience }
+            type Variant @key(fields: "id") { id: ID! }
+            type Experience @key(fields: "id") { id: ID! }
+            type Layout @key(fields: "id") { id: ID! variant: Variant }
+            type Item @key(fields: "id") { id: ID! done: String }
+        "#),
+        ("blocks", r#"
+            type Experience @key(fields: "id") { id: ID! layout: Layout @provides(fields: "variant { id }") }
+            type Layout @key(fields: "id") {
+                id: ID!
+                variant: Variant @external
+                items: [Item] @requires(fields: "variant { listing { classId } }")
+            }
+            type Variant @key(fields: "id") { id: ID! @external listing: Listing @external }
+            type Listing @key(fields: "id") { id: ID! classId: Int @external }
+            type Item @key(fields: "id") { id: ID! }
+        "#),
+        ("marketplace", r#"
+            type Variant @key(fields: "id") { id: ID! listing: Listing }
+            type Listing @key(fields: "id") { id: ID! }
+        "#),
+        ("cache", r#"
+            type Listing @key(fields: "id") { id: ID! classId: Int }
+        "#),
+        ("category", r#"
+            type Listing @key(fields: "id") {
+                id: ID!
+                classId: Int @external
+                categoryName: String @requires(fields: "classId")
+            }
+        "#),
+        ("url", r#"
+            type Variant @key(fields: "id") {
+                id: ID!
+                listing: Listing @external
+                url: String @requires(fields: "listing { categoryName }")
+            }
+            type Listing @key(fields: "id") { id: ID! categoryName: String @external }
+        "#),
+    ].into_iter().map(|(name, schema)| {
+        Subgraph::parse_and_expand(name, &format!("http://{name}"), schema).unwrap()
+    }).collect();
+    let schema = Supergraph::compose(subgraphs.iter().collect())
+        .unwrap()
+        .schema
+        .schema()
+        .to_string();
+    for strategy in ["legacy", "slack"] {
+        let legacy = strategy == "legacy";
+        let planner = if legacy {
+            serde_json::json!({ "enabled": false })
+        } else {
+            serde_json::json!({ "enabled": true, "strategy": "greedy", "merge": "slack" })
+        };
+        let config = serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "supergraph": { "query_planning": { "incremental_planner": planner } },
+            "experimental_mock_subgraphs": {
+                "local": {
+                    "query": { "page": {
+                        "main": { "__typename": "Variant", "id": "main" },
+                        "experience": { "__typename": "Experience", "id": "experience" }
+                    } },
+                    "entities": [{ "__typename": "Item", "id": "item", "done": "ready" }]
+                },
+                "blocks": { "entities": [
+                    { "__typename": "Experience", "id": "experience", "layout": {
+                        "__typename": "Layout", "id": "layout",
+                        "variant": { "__typename": "Variant", "id": "late" }
+                    } },
+                    { "__typename": "Layout", "id": "layout",
+                        "variant": { "listing": { "classId": 2 } },
+                        "items": [{ "__typename": "Item", "id": "item" }]
+                    }
+                ] },
+                "marketplace": { "entities": [
+                    { "__typename": "Variant", "id": "main", "listing": { "__typename": "Listing", "id": "main-listing" } },
+                    { "__typename": "Variant", "id": "late", "listing": { "__typename": "Listing", "id": "late-listing" } }
+                ] },
+                "cache": { "entities": [
+                    { "__typename": "Listing", "id": "main-listing", "classId": 1 },
+                    { "__typename": "Listing", "id": "late-listing", "classId": 2 }
+                ] },
+                "category": { "entities": [{ "__typename": "Listing", "id": "main-listing", "classId": 1, "categoryName": "category" }] },
+                "url": { "entities": [{ "__typename": "Variant", "id": "main", "listing": { "categoryName": "category" }, "url": "/main" }] }
+            }
+        });
+        let trace = Arc::new(std::sync::Mutex::new(
+            Vec::<(String, Vec<serde_json::Value>)>::new(),
+        ));
+        let observed = trace.clone();
+        let main_started = Arc::new(tokio::sync::Notify::new());
+        let service = TestHarness::builder()
+            .configuration_json(config)
+            .unwrap()
+            .schema(&schema)
+            .subgraph_hook(move |name, service| {
+                let trace = observed.clone();
+                let main_started = main_started.clone();
+                let name = name.to_string();
+                tower::service_fn(move |request: subgraph::Request| {
+                    let service = service.clone();
+                    let trace = trace.clone();
+                    let main_started = main_started.clone();
+                    let name = name.clone();
+                    async move {
+                        let representations: Vec<serde_json::Value> = request
+                            .subgraph_request
+                            .body()
+                            .variables
+                            .values()
+                            .filter_map(|value| value.as_array())
+                            .flatten()
+                            .map(|value| serde_json::to_value(value).unwrap())
+                            .collect();
+                        let experience = name == "blocks"
+                            && representations
+                                .iter()
+                                .any(|r| r["__typename"] == "Experience");
+                        trace
+                            .lock()
+                            .unwrap()
+                            .push((name.clone(), representations.clone()));
+                        if name == "marketplace"
+                            && representations.iter().any(|r| r["id"] == "main")
+                        {
+                            main_started.notify_one();
+                        }
+                        if experience {
+                            main_started.notified().await;
+                        }
+                        let response = service.oneshot(request).await;
+                        if experience {
+                            trace
+                                .lock()
+                                .unwrap()
+                                .push(("experience_done".to_owned(), Vec::new()));
+                        }
+                        response
+                    }
+                })
+                .boxed_clone()
+            })
+            .build_supergraph()
+            .await
+            .unwrap();
+        let request = supergraph::Request::fake_builder()
+            .query("{ page { main { url } experience { layout { items { done } } } } }")
+            .build()
+            .unwrap();
+        let (response, calls) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let mut stream = service.oneshot(request).await.unwrap();
+            let response = stream.next_response().await.unwrap();
+            let calls: HashMap<String, u64> = stream
+                .context
+                .get("apollo::experimental_mock_subgraphs::subgraph_call_count")
+                .unwrap()
+                .unwrap_or_default();
+            (serde_json::to_value(response).unwrap(), calls)
+        })
+        .await
+        .expect("main-listing work must start while the experience response is gated");
+        assert_eq!(
+            response,
+            serde_json::json!({ "data": { "page": {
+            "main": { "url": "/main" },
+            "experience": { "layout": { "items": [{ "done": "ready" }] } }
+        } } }),
+            "{strategy}"
+        );
+        let trace = trace.lock().unwrap();
+        let mut observed_calls = HashMap::new();
+        for (name, _) in trace.iter().filter(|(name, _)| name != "experience_done") {
+            *observed_calls.entry(name.clone()).or_insert(0u64) += 1;
+        }
+        assert_eq!(calls, observed_calls, "{strategy}");
+        assert_eq!(calls["local"], 2, "{strategy}");
+        assert_eq!(calls["blocks"], 2, "{strategy}");
+        assert_eq!(calls["category"], 1, "{strategy}");
+        assert_eq!(calls["url"], 1, "{strategy}");
+        assert_eq!(calls["marketplace"], 2, "{strategy}");
+        assert_eq!(calls["cache"], 2, "{strategy}");
+        let main_index = trace
+            .iter()
+            .position(|(name, reps)| {
+                name == "marketplace" && reps.iter().any(|r| r["id"] == "main")
+            })
+            .unwrap();
+        let experience_done = trace
+            .iter()
+            .position(|(name, _)| name == "experience_done")
+            .unwrap();
+        assert!(
+            main_index < experience_done,
+            "main-listing work must not wait for experience: {strategy}: {trace:?}"
+        );
+        assert_eq!(trace[main_index].1.len(), 1, "{strategy}");
+    }
+}
+
 macro_rules! test_query_plan {
     () => {
         include_str!("testdata/query_plan.json")
@@ -3120,4 +3788,928 @@ async fn conditional_key_and_requires_inputs_next_to_unconditional_hop() {
             }
         }
     }
+}
+
+/// `o` has different types in `T2` and `T3`, and `x` has different types in `A` and `B`, so the
+/// Subgraph1 fetch aliases one occurrence of each and renames them back in its output rewrites.
+/// The legacy planner aliases `x` under `... on A` and the incremental planner under `... on B`
+/// (it selects the members in the other order). Either is right as long as the renames match the
+/// operation: the representations sent to Subgraph2 must carry every `x` with its own value. The
+/// mock would match a representation that lacks `x`, so they are recorded and compared.
+#[tokio::test]
+async fn conflicting_requires_under_an_aliased_field_reach_the_requires_subgraph() {
+    let schema = supergraph_schema(
+        r#"
+        enum join__Graph {
+            SUBGRAPH1 @join__graph(name: "Subgraph1", url: "http://localhost/s1")
+            SUBGRAPH2 @join__graph(name: "Subgraph2", url: "http://localhost/s2")
+        }
+
+        type Query @join__type(graph: SUBGRAPH1) @join__type(graph: SUBGRAPH2) {
+            is: [I!]! @join__field(graph: SUBGRAPH1)
+        }
+
+        interface I @join__type(graph: SUBGRAPH1) {
+            id: ID!
+            o: P
+            g: Int
+            h: Int
+        }
+
+        type T1 implements I @join__implements(graph: SUBGRAPH1, interface: "I") @join__type(graph: SUBGRAPH1) {
+            id: ID!
+            o: P
+            g: Int
+            h: Int
+        }
+
+        type T2 implements I @join__implements(graph: SUBGRAPH1, interface: "I") @join__type(graph: SUBGRAPH1, key: "id") @join__type(graph: SUBGRAPH2, key: "id") {
+            id: ID!
+            o: P! @join__field(graph: SUBGRAPH1) @join__field(graph: SUBGRAPH2, external: true)
+            g: Int @join__field(graph: SUBGRAPH1, external: true) @join__field(graph: SUBGRAPH2, requires: "o { u { ... on A { x } } }")
+            h: Int @join__field(graph: SUBGRAPH1, external: true) @join__field(graph: SUBGRAPH2, requires: "o { u { ... on B { x } } }")
+        }
+
+        type T3 implements I @join__implements(graph: SUBGRAPH1, interface: "I") @join__type(graph: SUBGRAPH1, key: "id") @join__type(graph: SUBGRAPH2, key: "id") {
+            id: ID!
+            o: P @join__field(graph: SUBGRAPH1) @join__field(graph: SUBGRAPH2, external: true)
+            g: Int @join__field(graph: SUBGRAPH1, external: true) @join__field(graph: SUBGRAPH2, requires: "o { u { ... on A { x } } }")
+            h: Int @join__field(graph: SUBGRAPH1, external: true) @join__field(graph: SUBGRAPH2, requires: "o { u { ... on B { x } } }")
+        }
+
+        type P @join__type(graph: SUBGRAPH1) @join__type(graph: SUBGRAPH2) {
+            u: [U!]! @join__field(graph: SUBGRAPH1) @join__field(graph: SUBGRAPH2, external: true)
+        }
+
+        union U @join__type(graph: SUBGRAPH1) @join__type(graph: SUBGRAPH2) @join__unionMember(graph: SUBGRAPH1, member: "A") @join__unionMember(graph: SUBGRAPH2, member: "A") @join__unionMember(graph: SUBGRAPH1, member: "B") @join__unionMember(graph: SUBGRAPH2, member: "B") = A | B
+
+        type A @join__type(graph: SUBGRAPH1) @join__type(graph: SUBGRAPH2) {
+            x: Int! @join__field(graph: SUBGRAPH1) @join__field(graph: SUBGRAPH2, external: true)
+        }
+
+        type B @join__type(graph: SUBGRAPH1) @join__type(graph: SUBGRAPH2) {
+            x: Int @join__field(graph: SUBGRAPH1) @join__field(graph: SUBGRAPH2, external: true)
+        }
+        "#,
+    );
+    let u = |a: i64, b: i64| {
+        serde_json::json!([
+            { "__typename": "A", "x": a },
+            { "__typename": "B", "x": b },
+        ])
+    };
+    let subgraph2_entities = serde_json::json!([
+        { "__typename": "T2", "id": "2", "o": { "u": u(21, 22) }, "g": 200, "h": 201 },
+        { "__typename": "T3", "id": "3", "o": { "u": u(31, 32) }, "g": 300, "h": 301 },
+    ]);
+
+    for planner in ["legacy", "bulb", "greedy"] {
+        let incremental_planner = match planner {
+            "legacy" => serde_json::json!({ "enabled": false }),
+            strategy => serde_json::json!({ "enabled": true, "strategy": strategy }),
+        };
+        let config = serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "supergraph": {
+                "query_planning": { "incremental_planner": incremental_planner },
+            },
+            "experimental_mock_subgraphs": {
+                "Subgraph1": {
+                    "query": {
+                        "is": [
+                            { "__typename": "T1", "id": "1", "o": null, "g": 1, "h": 2 },
+                            { "__typename": "T2", "id": "2", "o": { "u": u(21, 22) } },
+                            { "__typename": "T3", "id": "3", "o": { "u": u(31, 32) } },
+                        ],
+                    },
+                },
+                "Subgraph2": { "entities": subgraph2_entities },
+            },
+        });
+        let representations_to_subgraph2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = representations_to_subgraph2.clone();
+        let service = TestHarness::builder()
+            .configuration_json(config)
+            .unwrap()
+            .schema(&schema)
+            .subgraph_hook(move |name, service| {
+                let recorded = recorded.clone();
+                let is_subgraph2 = name == "Subgraph2";
+                service
+                    .map_request(move |request: subgraph::Request| {
+                        if is_subgraph2 {
+                            let representations = request
+                                .subgraph_request
+                                .body()
+                                .variables
+                                .get("representations")
+                                .and_then(|r| r.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            recorded.lock().unwrap().push(representations);
+                        }
+                        request
+                    })
+                    .boxed_clone()
+            })
+            .build_supergraph()
+            .await
+            .unwrap();
+        let request = supergraph::Request::fake_builder()
+            .context(Context::new())
+            .query("{ is { g h } }")
+            .build()
+            .unwrap();
+        let response = service
+            .oneshot(request)
+            .await
+            .unwrap()
+            .next_response()
+            .await
+            .unwrap();
+        let response = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            response,
+            serde_json::json!({ "data": { "is": [
+                { "g": 1, "h": 2 },
+                { "g": 200, "h": 201 },
+                { "g": 300, "h": 301 },
+            ] } }),
+            "{planner}"
+        );
+        let calls_to_subgraph2 = representations_to_subgraph2.lock().unwrap().clone();
+        let representations = serde_json::to_value(&calls_to_subgraph2).unwrap();
+        // The members are in the order of the Subgraph1 response, whichever way the requires
+        // selection lists them.
+        let expected = serde_json::json!([[
+            { "__typename": "T2", "id": "2", "o": { "u": [{ "x": 21 }, { "x": 22 }] } },
+            { "__typename": "T3", "id": "3", "o": { "u": [{ "x": 31 }, { "x": 32 }] } },
+        ]]);
+        assert_eq!(representations, expected, "{planner}");
+    }
+}
+
+/// Two entity fetches to `b`, at `ts` and `ts.u`, that can run at the same
+/// time: the greedy strategy batches them.
+fn entity_batch_schema() -> String {
+    supergraph_schema(
+        r#"
+        enum join__Graph {
+            A @join__graph(name: "a", url: "http://localhost/a")
+            B @join__graph(name: "b", url: "http://localhost/b")
+        }
+
+        type Query @join__type(graph: A) @join__type(graph: B) {
+            ts: [T!]! @join__field(graph: A)
+        }
+
+        type T @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+            id: ID!
+            u: U @join__field(graph: A)
+            x: Int @join__field(graph: B)
+        }
+
+        type U @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+            id: ID!
+            y: Int @join__field(graph: B)
+        }
+        "#,
+    )
+}
+
+/// Entity fetches the greedy strategy batches into one request must give the
+/// client the same response as the same fetches sent one by one: same data,
+/// same errors at the same paths. Each case runs the query with the BULB
+/// strategy, which sends one request per fetch, and with the greedy strategy,
+/// which sends the fetches to `b` as one `EntityBatch`.
+#[tokio::test]
+async fn entity_batch_gives_the_same_response_as_separate_fetches() {
+    let schema = entity_batch_schema();
+    let query = "{ ts { id x u { id y } } }";
+
+    async fn run(
+        schema: &str,
+        query: &str,
+        strategy: &str,
+        a_query: serde_json::Value,
+        b_entities: serde_json::Value,
+    ) -> (serde_json::Value, HashMap<String, u64>) {
+        let config = serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "supergraph": {
+                "query_planning": {
+                    "incremental_planner": { "enabled": true, "strategy": strategy },
+                },
+            },
+            "experimental_mock_subgraphs": {
+                "a": { "query": a_query },
+                "b": { "entities": b_entities },
+            },
+        });
+        let service = TestHarness::builder()
+            .configuration_json(config)
+            .unwrap()
+            .schema(schema)
+            .build_supergraph()
+            .await
+            .unwrap();
+        let request = supergraph::Request::fake_builder()
+            .context(Context::new())
+            .query(query)
+            .build()
+            .unwrap();
+        let mut stream = service.oneshot(request).await.unwrap();
+        let response = stream.next_response().await.unwrap();
+        let subgraph_calls = stream
+            .context
+            .get("apollo::experimental_mock_subgraphs::subgraph_call_count")
+            .unwrap()
+            .unwrap_or_default();
+        (serde_json::to_value(&response).unwrap(), subgraph_calls)
+    }
+
+    let all_entities = serde_json::json!([
+        { "__typename": "T", "id": "1", "x": 10 },
+        { "__typename": "T", "id": "2", "x": 20 },
+        { "__typename": "U", "id": "u1", "y": 100 },
+    ]);
+    let cases = [
+        (
+            "every entity found, two T sharing one U",
+            serde_json::json!({ "ts": [
+                { "__typename": "T", "id": "1", "u": { "__typename": "U", "id": "u1" } },
+                { "__typename": "T", "id": "2", "u": { "__typename": "U", "id": "u1" } },
+            ] }),
+            all_entities.clone(),
+            serde_json::json!({ "data": { "ts": [
+                { "id": "1", "x": 10, "u": { "id": "u1", "y": 100 } },
+                { "id": "2", "x": 20, "u": { "id": "u1", "y": 100 } },
+            ] } }),
+            (2, 1),
+        ),
+        (
+            // `b` has no `U`: the error is the second part's, and lands at
+            // the paths of the `U` objects; the first part's data is merged.
+            "an entity of one part missing",
+            serde_json::json!({ "ts": [
+                { "__typename": "T", "id": "1", "u": { "__typename": "U", "id": "u1" } },
+            ] }),
+            serde_json::json!([{ "__typename": "T", "id": "1", "x": 10 }]),
+            serde_json::Value::Null,
+            (2, 1),
+        ),
+        (
+            // No `U` anywhere: the second part has no representations.
+            "one part with no entities",
+            serde_json::json!({ "ts": [
+                { "__typename": "T", "id": "1", "u": null },
+                { "__typename": "T", "id": "2", "u": null },
+            ] }),
+            all_entities.clone(),
+            serde_json::json!({ "data": { "ts": [
+                { "id": "1", "x": 10, "u": null },
+                { "id": "2", "x": 20, "u": null },
+            ] } }),
+            // Neither strategy sends the fetch for `U`.
+            (1, 1),
+        ),
+    ];
+
+    for (case, a_query, b_entities, expected, (separate_b_calls, batched_b_calls)) in cases {
+        let (separate, separate_calls) =
+            run(&schema, query, "bulb", a_query.clone(), b_entities.clone()).await;
+        let (batched, batched_calls) = run(&schema, query, "greedy", a_query, b_entities).await;
+        if !expected.is_null() {
+            assert_eq!(separate, expected, "{case}");
+        }
+        assert_eq!(batched, separate, "{case}");
+        assert_eq!(separate_calls.get("b"), Some(&separate_b_calls), "{case}");
+        assert_eq!(batched_calls.get("b"), Some(&batched_b_calls), "{case}");
+    }
+}
+
+/// Runs `{ ts { id x u { id y } } }` against `entity_batch_schema` with the
+/// given strategy, and returns `is_aliased_entities_fetch` of every request
+/// sent to `b`, as the subgraph service saw it.
+async fn entity_batch_requests_to_b(strategy: &str) -> Vec<bool> {
+    let config = serde_json::json!({
+        "supergraph": {
+            "query_planning": {
+                "incremental_planner": { "enabled": true, "strategy": strategy },
+            },
+        },
+        "experimental_mock_subgraphs": {
+            "a": { "query": { "ts": [
+                { "__typename": "T", "id": "1", "u": { "__typename": "U", "id": "u1" } },
+            ] } },
+            "b": { "entities": [
+                { "__typename": "T", "id": "1", "x": 10 },
+                { "__typename": "U", "id": "u1", "y": 100 },
+            ] },
+        },
+    });
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let service = TestHarness::builder()
+        .configuration_json(config)
+        .unwrap()
+        .schema(&entity_batch_schema())
+        .subgraph_hook({
+            let recorded = recorded.clone();
+            move |name, service| {
+                if name != "b" {
+                    return service;
+                }
+                let recorded = recorded.clone();
+                service
+                    .map_request(move |request: subgraph::Request| {
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push(request.is_aliased_entities_fetch);
+                        request
+                    })
+                    .boxed_clone()
+            }
+        })
+        .build_supergraph()
+        .await
+        .unwrap();
+    let request = supergraph::Request::fake_builder()
+        .context(Context::new())
+        .query("{ ts { id x u { id y } } }")
+        .build()
+        .unwrap();
+    let mut stream = service.oneshot(request).await.unwrap();
+    let response = stream.next_response().await.unwrap();
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let recorded = recorded.lock().unwrap().clone();
+    recorded
+}
+
+/// A batch has aliased `_entities` fields, which the response cache cannot
+/// key: the request must reach the subgraph plugins marked as an aliased
+/// entities fetch, so the response cache passes it through.
+#[tokio::test]
+async fn entity_batch_request_bypasses_the_response_cache() {
+    assert_eq!(entity_batch_requests_to_b("bulb").await, [false, false]);
+    assert_eq!(entity_batch_requests_to_b("greedy").await, [true]);
+}
+
+/// The batch's request to `b` is made inside an `entity_batch` span naming
+/// the subgraph.
+#[tokio::test]
+async fn entity_batch_request_runs_in_an_entity_batch_span() {
+    {
+        let _guard = crate::test_harness::tracing_test::dispatcher_guard();
+        entity_batch_requests_to_b("greedy").await;
+    }
+    // The log buffer is shared with other tests in this process, so look
+    // for the batch's line rather than counting lines.
+    crate::test_harness::tracing_test::logs_assert(|lines| {
+        let fetches: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|line| line.contains("subgraph fetch to b:"))
+            .collect();
+        let in_span = fetches.iter().any(|line| {
+            line.contains("_entities_0")
+                && line.contains(r#":entity_batch{otel.kind="INTERNAL" apollo.subgraph.name="b" "#)
+        });
+        if in_span {
+            Ok(())
+        } else {
+            Err(format!(
+                "no fetch to b inside an entity_batch span: {fetches:#?}"
+            ))
+        }
+    })
+    .unwrap();
+}
+
+/// `ts.u` and `ts.v` are both `U` objects that want `y` from `b`. The greedy
+/// strategy asks `b` for them in one `_entities` field, with the
+/// representations of both places merged and deduplicated, and gives each
+/// place its own entities back: same data, same errors at the same paths as
+/// the two separate fetches of the BULB strategy.
+#[tokio::test]
+async fn shared_entities_field_gives_the_same_response_as_separate_fetches() {
+    let schema = supergraph_schema(
+        r#"
+        enum join__Graph {
+            A @join__graph(name: "a", url: "http://localhost/a")
+            B @join__graph(name: "b", url: "http://localhost/b")
+        }
+
+        type Query @join__type(graph: A) @join__type(graph: B) {
+            ts: [T!]! @join__field(graph: A)
+        }
+
+        type T @join__type(graph: A) {
+            id: ID!
+            u: U
+            v: U
+        }
+
+        type U @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+            id: ID!
+            y: Int @join__field(graph: B)
+        }
+        "#,
+    );
+    let query = "{ ts { id u { id y } v { id y } } }";
+
+    async fn run(
+        schema: &str,
+        query: &str,
+        strategy: &str,
+        a_query: serde_json::Value,
+        b_entities: serde_json::Value,
+    ) -> (serde_json::Value, HashMap<String, u64>) {
+        let config = serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "supergraph": {
+                "query_planning": {
+                    "incremental_planner": { "enabled": true, "strategy": strategy },
+                },
+            },
+            "experimental_mock_subgraphs": {
+                "a": { "query": a_query },
+                "b": { "entities": b_entities },
+            },
+        });
+        let service = TestHarness::builder()
+            .configuration_json(config)
+            .unwrap()
+            .schema(schema)
+            .build_supergraph()
+            .await
+            .unwrap();
+        let request = supergraph::Request::fake_builder()
+            .context(Context::new())
+            .query(query)
+            .build()
+            .unwrap();
+        let mut stream = service.oneshot(request).await.unwrap();
+        let response = stream.next_response().await.unwrap();
+        let subgraph_calls = stream
+            .context
+            .get("apollo::experimental_mock_subgraphs::subgraph_call_count")
+            .unwrap()
+            .unwrap_or_default();
+        (serde_json::to_value(&response).unwrap(), subgraph_calls)
+    }
+
+    let u = |id: &str| serde_json::json!({ "__typename": "U", "id": id });
+    let cases = [
+        (
+            // `u1` is at three places and `u2` at one: two representations.
+            "every entity found, one at several places",
+            serde_json::json!({ "ts": [
+                { "id": "1", "u": u("u1"), "v": u("u2") },
+                { "id": "2", "u": u("u1"), "v": u("u1") },
+            ] }),
+            serde_json::json!([
+                { "__typename": "U", "id": "u1", "y": 100 },
+                { "__typename": "U", "id": "u2", "y": 200 },
+            ]),
+            serde_json::json!({ "data": { "ts": [
+                { "id": "1", "u": { "id": "u1", "y": 100 }, "v": { "id": "u2", "y": 200 } },
+                { "id": "2", "u": { "id": "u1", "y": 100 }, "v": { "id": "u1", "y": 100 } },
+            ] } }),
+        ),
+        (
+            // `b` has no `u2`, which is only at `v`: the error is at `v`
+            // and `u` is unaffected.
+            "an entity missing at one place",
+            serde_json::json!({ "ts": [
+                { "id": "1", "u": u("u1"), "v": u("u2") },
+            ] }),
+            serde_json::json!([{ "__typename": "U", "id": "u1", "y": 100 }]),
+            serde_json::Value::Null,
+        ),
+        (
+            // `v` has no objects, so only `u` sends representations.
+            "one place with no entities",
+            serde_json::json!({ "ts": [
+                { "id": "1", "u": u("u1"), "v": null },
+            ] }),
+            serde_json::json!([{ "__typename": "U", "id": "u1", "y": 100 }]),
+            serde_json::json!({ "data": { "ts": [
+                { "id": "1", "u": { "id": "u1", "y": 100 }, "v": null },
+            ] } }),
+        ),
+    ];
+
+    for (case, a_query, b_entities, expected) in cases {
+        let (separate, separate_calls) =
+            run(&schema, query, "bulb", a_query.clone(), b_entities.clone()).await;
+        let (shared, shared_calls) = run(&schema, query, "greedy", a_query, b_entities).await;
+        if !expected.is_null() {
+            assert_eq!(separate, expected, "{case}");
+        }
+        assert_eq!(shared, separate, "{case}");
+        // Neither strategy sends a fetch that has no representations.
+        let places = if case == "one place with no entities" {
+            1
+        } else {
+            2
+        };
+        assert_eq!(separate_calls.get("b"), Some(&places), "{case}");
+        assert_eq!(shared_calls.get("b"), Some(&1), "{case}");
+    }
+}
+
+/// With `generate_query_fragments`, each fetch from `b` repeats a selection
+/// on `P` and gets a generated fragment named `a`. The greedy strategy still
+/// batches them, renaming the fragments of `w`'s ask (which differ from
+/// `u`'s and `v`'s) so the names do not clash: same response as the BULB
+/// strategy's separate fetches, in one request to `b`.
+#[tokio::test]
+async fn batch_with_generated_fragments_gives_the_same_response_as_separate_fetches() {
+    let schema = supergraph_schema(
+        r#"
+        enum join__Graph {
+            A @join__graph(name: "a", url: "http://localhost/a")
+            B @join__graph(name: "b", url: "http://localhost/b")
+        }
+
+        type Query @join__type(graph: A) @join__type(graph: B) {
+            ts: [T!]! @join__field(graph: A)
+        }
+
+        type T @join__type(graph: A) {
+            id: ID!
+            u: U
+            v: U
+            w: U
+        }
+
+        type U @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+            id: ID!
+            p: P @join__field(graph: B)
+            q: P @join__field(graph: B)
+        }
+
+        type P @join__type(graph: B) {
+            x: Int
+            y: Int
+            z: Int
+        }
+        "#,
+    );
+    let query = "{ ts { id u { id p { x y } q { x y } } v { id p { x y } q { x y } } w { id p { x z } q { x z } } } }";
+
+    async fn run(
+        schema: &str,
+        query: &str,
+        strategy: &str,
+    ) -> (serde_json::Value, HashMap<String, u64>, Vec<String>) {
+        let u = |id: &str| serde_json::json!({ "__typename": "U", "id": id });
+        let entity = |id: &str, n: i64| {
+            let p = serde_json::json!({ "x": n, "y": n + 1, "z": n + 2 });
+            serde_json::json!({ "__typename": "U", "id": id, "p": p, "q": p })
+        };
+        let config = serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "supergraph": {
+                "generate_query_fragments": true,
+                "query_planning": {
+                    "incremental_planner": { "enabled": true, "strategy": strategy },
+                },
+            },
+            "experimental_mock_subgraphs": {
+                "a": { "query": { "ts": [
+                    { "id": "1", "u": u("u1"), "v": u("u2"), "w": u("u3") },
+                ] } },
+                "b": { "entities": [entity("u1", 10), entity("u2", 20), entity("u3", 30)] },
+            },
+        });
+        let queries_to_b = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = queries_to_b.clone();
+        let service = TestHarness::builder()
+            .configuration_json(config)
+            .unwrap()
+            .schema(schema)
+            .subgraph_hook(move |name, service| {
+                let recorded = recorded.clone();
+                let is_b = name == "b";
+                service
+                    .map_request(move |request: subgraph::Request| {
+                        if is_b {
+                            let query = request.subgraph_request.body().query.clone();
+                            recorded.lock().unwrap().push(query.unwrap_or_default());
+                        }
+                        request
+                    })
+                    .boxed_clone()
+            })
+            .build_supergraph()
+            .await
+            .unwrap();
+        let request = supergraph::Request::fake_builder()
+            .context(Context::new())
+            .query(query)
+            .build()
+            .unwrap();
+        let mut stream = service.oneshot(request).await.unwrap();
+        let response = stream.next_response().await.unwrap();
+        let subgraph_calls = stream
+            .context
+            .get("apollo::experimental_mock_subgraphs::subgraph_call_count")
+            .unwrap()
+            .unwrap_or_default();
+        let queries_to_b = queries_to_b.lock().unwrap().clone();
+        (
+            serde_json::to_value(&response).unwrap(),
+            subgraph_calls,
+            queries_to_b,
+        )
+    }
+
+    let (separate, separate_calls, _) = run(&schema, query, "bulb").await;
+    let (batched, batched_calls, batched_queries) = run(&schema, query, "greedy").await;
+    let p = |x: i64, y: i64| serde_json::json!({ "x": x, "y": y });
+    let pz = |x: i64, z: i64| serde_json::json!({ "x": x, "z": z });
+    assert_eq!(
+        separate,
+        serde_json::json!({ "data": { "ts": [{
+            "id": "1",
+            "u": { "id": "u1", "p": p(10, 11), "q": p(10, 11) },
+            "v": { "id": "u2", "p": p(20, 21), "q": p(20, 21) },
+            "w": { "id": "u3", "p": pz(30, 32), "q": pz(30, 32) },
+        }] } })
+    );
+    assert_eq!(batched, separate);
+    assert_eq!(separate_calls.get("b"), Some(&3));
+    assert_eq!(batched_calls.get("b"), Some(&1));
+    let [batched_query] = batched_queries.as_slice() else {
+        panic!("expected one request to b, got {batched_queries:?}");
+    };
+    assert!(
+        batched_query.contains("fragment a ") && batched_query.contains("fragment a__b1 "),
+        "{batched_query}"
+    );
+}
+
+/// `v.y` is under an `@include` and `w.z` under a `@skip`, so the fetches of
+/// those fields from `b` are gated on those conditions. The greedy strategy
+/// batches them with `u`'s fetch anyway, and a part whose conditions do not
+/// hold sends no representations. `a` ignores the conditions and always
+/// returns the keys of `v` and `w`, and `b` has neither `u2` nor `w2`, so a
+/// part that sent them when its field is not included would add an error
+/// the BULB strategy does not have.
+#[tokio::test]
+async fn conditioned_batch_parts_give_the_same_response_as_separate_fetches() {
+    let schema = supergraph_schema(
+        r#"
+        enum join__Graph {
+            A @join__graph(name: "a", url: "http://localhost/a")
+            B @join__graph(name: "b", url: "http://localhost/b")
+        }
+
+        type Query @join__type(graph: A) @join__type(graph: B) {
+            ts: [T!]! @join__field(graph: A)
+        }
+
+        type T @join__type(graph: A) {
+            id: ID!
+            u: U
+            v: U
+            w: U
+        }
+
+        type U @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") {
+            id: ID!
+            y: Int @join__field(graph: B)
+            z: Int @join__field(graph: B)
+        }
+        "#,
+    );
+    let query = "query($withV: Boolean!, $skipW: Boolean!) { ts { id u { id y } v { id y @include(if: $withV) } w { id z @skip(if: $skipW) } } }";
+
+    async fn run(
+        schema: &str,
+        query: &str,
+        strategy: &str,
+        with_v: bool,
+        skip_w: bool,
+    ) -> (serde_json::Value, HashMap<String, u64>) {
+        let u = |id: &str| json!({ "__typename": "U", "id": id });
+        let a_data = json!({ "ts": [
+            { "id": "1", "u": u("u1"), "v": u("u2"), "w": u("w2") },
+        ] });
+        let config = serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "supergraph": {
+                "query_planning": {
+                    "incremental_planner": { "enabled": true, "strategy": strategy },
+                },
+            },
+            "experimental_mock_subgraphs": {
+                "a": { "query": {} },
+                "b": { "entities": [{ "__typename": "U", "id": "u1", "y": 100 }] },
+            },
+        });
+        let service = TestHarness::builder()
+            .configuration_json(config)
+            .unwrap()
+            .schema(schema)
+            .subgraph_hook(move |name, service| {
+                if name != "a" {
+                    return service;
+                }
+                let a_data = a_data.clone();
+                service
+                    .map_response(move |mut response: subgraph::Response| {
+                        let body = response.response.body_mut();
+                        body.data = Some(a_data.clone());
+                        body.errors.clear();
+                        response
+                    })
+                    .boxed_clone()
+            })
+            .build_supergraph()
+            .await
+            .unwrap();
+        let request = supergraph::Request::fake_builder()
+            .context(Context::new())
+            .query(query)
+            .variables(
+                serde_json_bytes::json! {{ "withV": with_v, "skipW": skip_w }}
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .build()
+            .unwrap();
+        let mut stream = service.oneshot(request).await.unwrap();
+        let response = stream.next_response().await.unwrap();
+        let subgraph_calls = stream
+            .context
+            .get("apollo::experimental_mock_subgraphs::subgraph_call_count")
+            .unwrap()
+            .unwrap_or_default();
+        (serde_json::to_value(&response).unwrap(), subgraph_calls)
+    }
+
+    for (with_v, skip_w) in [(true, false), (false, false), (true, true), (false, true)] {
+        let case = format!("withV: {with_v}, skipW: {skip_w}");
+        let (separate, separate_calls) = run(&schema, query, "bulb", with_v, skip_w).await;
+        let (batched, batched_calls) = run(&schema, query, "greedy", with_v, skip_w).await;
+        assert_eq!(batched, separate, "{case}");
+        assert_eq!(separate["data"]["ts"][0]["u"]["y"], 100, "{case}");
+        // `b` is asked for `u2` and `w2`, and errors, only when their fields
+        // are included.
+        let errors = separate["errors"].as_array().map_or(0, Vec::len);
+        assert_eq!(errors, usize::from(with_v) + usize::from(!skip_w), "{case}");
+        // `u`, and `v` and `w` when they run, are one fetch each for BULB.
+        let places = 1 + u64::from(with_v) + u64::from(!skip_w);
+        assert_eq!(separate_calls.get("b"), Some(&places), "{case}");
+        assert_eq!(batched_calls.get("b"), Some(&1), "{case}");
+    }
+}
+
+/// `b` returns `ts.u`; `c` resolves `T.z` and `U.y`. The fetch of `z` can run
+/// beside `b`'s fetch or after it, beside the fetch of `u.y`: only
+/// `merge: slack` moves it there and batches the two fetches to `c`.
+#[tokio::test]
+async fn slack_batch_gives_the_same_response_as_separate_fetches() {
+    let schema = supergraph_schema(
+        r#"
+        enum join__Graph {
+            A @join__graph(name: "a", url: "http://localhost/a")
+            B @join__graph(name: "b", url: "http://localhost/b")
+            C @join__graph(name: "c", url: "http://localhost/c")
+        }
+
+        type Query @join__type(graph: A) @join__type(graph: B) @join__type(graph: C) {
+            ts: [T!]! @join__field(graph: A)
+        }
+
+        type T
+            @join__type(graph: A, key: "id")
+            @join__type(graph: B, key: "id")
+            @join__type(graph: C, key: "id")
+        {
+            id: ID!
+            u: U @join__field(graph: B)
+            z: Int @join__field(graph: C)
+        }
+
+        type U @join__type(graph: B, key: "id") @join__type(graph: C, key: "id") {
+            id: ID!
+            y: Int @join__field(graph: C)
+        }
+        "#,
+    );
+
+    async fn run(
+        schema: &str,
+        incremental_planner: serde_json::Value,
+    ) -> (serde_json::Value, HashMap<String, u64>) {
+        let config = serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "supergraph": {
+                "query_planning": { "incremental_planner": incremental_planner },
+            },
+            "experimental_mock_subgraphs": {
+                "a": { "query": { "ts": [
+                    { "__typename": "T", "id": "1" },
+                    { "__typename": "T", "id": "2" },
+                ] } },
+                "b": { "entities": [
+                    { "__typename": "T", "id": "1", "u": { "__typename": "U", "id": "u1" } },
+                    { "__typename": "T", "id": "2", "u": null },
+                ] },
+                "c": { "entities": [
+                    { "__typename": "T", "id": "1", "z": 1 },
+                    { "__typename": "T", "id": "2", "z": 2 },
+                    { "__typename": "U", "id": "u1", "y": 100 },
+                ] },
+            },
+        });
+        let service = TestHarness::builder()
+            .configuration_json(config)
+            .unwrap()
+            .schema(schema)
+            .build_supergraph()
+            .await
+            .unwrap();
+        let request = supergraph::Request::fake_builder()
+            .context(Context::new())
+            .query("{ ts { id z u { id y } } }")
+            .build()
+            .unwrap();
+        let mut stream = service.oneshot(request).await.unwrap();
+        let response = stream.next_response().await.unwrap();
+        let subgraph_calls = stream
+            .context
+            .get("apollo::experimental_mock_subgraphs::subgraph_call_count")
+            .unwrap()
+            .unwrap_or_default();
+        (serde_json::to_value(&response).unwrap(), subgraph_calls)
+    }
+
+    let expected = serde_json::json!({ "data": { "ts": [
+        { "id": "1", "z": 1, "u": { "id": "u1", "y": 100 } },
+        { "id": "2", "z": 2, "u": null },
+    ] } });
+    let cases = [
+        ("bulb", serde_json::json!({ "enabled": true }), 2),
+        (
+            "greedy, asap",
+            serde_json::json!({ "enabled": true, "strategy": "greedy", "merge": "asap" }),
+            2,
+        ),
+        (
+            "greedy, slack",
+            serde_json::json!({ "enabled": true, "strategy": "greedy", "merge": "slack" }),
+            1,
+        ),
+    ];
+    for (case, incremental_planner, c_calls) in cases {
+        let (response, calls) = run(&schema, incremental_planner).await;
+        assert_eq!(response, expected, "{case}");
+        assert_eq!(calls.get("c"), Some(&c_calls), "{case}");
+    }
+}
+
+/// A plan with an entity batch read back from the plan cache is the plan
+/// that was stored.
+#[test]
+fn entity_batch_survives_the_plan_cache() {
+    let config: Configuration = serde_json::from_value(serde_json::json!({
+        "supergraph": {
+            "query_planning": {
+                "incremental_planner": { "enabled": true, "strategy": "greedy" },
+            },
+        },
+    }))
+    .unwrap();
+    let schema = Schema::parse(&entity_batch_schema(), &config).unwrap();
+    let planner = query_planner::QueryPlannerService::create_planner(&schema, &config).unwrap();
+    let document = apollo_compiler::ExecutableDocument::parse_and_validate(
+        planner.api_schema().schema(),
+        "{ ts { id x u { id y } } }",
+        "query.graphql",
+    )
+    .unwrap();
+    let plan = planner
+        .build_query_plan(&document, None, Default::default())
+        .unwrap();
+    let node = super::convert::convert_root_query_plan_node(&plan).unwrap();
+    let PlanNode::Sequence { nodes, .. } = &node else {
+        panic!("expected a sequence: {node:?}");
+    };
+    let PlanNode::EntityBatch(batch) = &nodes[1] else {
+        panic!("expected an entity batch: {:?}", nodes[1]);
+    };
+    assert_eq!(batch.parts.len(), 2);
+
+    let json = serde_json::to_string(&node).unwrap();
+    let mut cached: PlanNode = serde_json::from_str(&json).unwrap();
+    cached
+        .init_parsed_operations(&query_planner::build_subgraph_schemas(&planner))
+        .unwrap();
+    assert_eq!(cached, node);
 }

@@ -1082,7 +1082,7 @@ mod tests {
                         check_query_plan_coverage(node, parent_label, subselections)
                     }
                 }
-                PlanNode::Fetch(_) | PlanNode::Flatten(_) => {}
+                PlanNode::Fetch(_) | PlanNode::Flatten(_) | PlanNode::EntityBatch(_) => {}
                 PlanNode::Condition {
                     condition: _,
                     if_clause,
@@ -1435,6 +1435,29 @@ mod tests {
 
             assert_histogram_exists!("apollo.router.query_planning.plan.fuel_consumed", u64);
             assert_histogram_exists!("apollo.router.query_planning.plan.fuel_remaining", u64);
+        }
+        .with_metrics()
+        .await;
+    }
+
+    #[test(tokio::test)]
+    async fn test_greedy_strategy_evaluates_one_plan_and_spends_no_fuel() {
+        async {
+            let config = Configuration::from_str(indoc::indoc! {"
+                supergraph:
+                  query_planning:
+                    incremental_planner:
+                      enabled: true
+                      strategy: greedy
+            "})
+            .expect("valid configuration");
+            plan_example_query(config).await;
+
+            // The greedy pass plans the example query on its own, without
+            // falling back to the search.
+            assert_histogram_sum!("apollo.router.query_planning.plan.evaluated_plans", 1);
+            assert_histogram_not_exists!("apollo.router.query_planning.plan.fuel_consumed", u64);
+            assert_histogram_not_exists!("apollo.router.query_planning.plan.fuel_remaining", u64);
         }
         .with_metrics()
         .await;

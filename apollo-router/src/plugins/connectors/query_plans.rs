@@ -91,6 +91,15 @@ pub(crate) fn replace_connector_service_names(
                     }
                 }
             }
+            PlanNode::EntityBatch(batch) => {
+                for node in std::iter::once(&mut batch.fetch)
+                    .chain(batch.parts.iter_mut().map(|part| &mut part.fetch))
+                {
+                    if let Some(service_name) = replacements.get(&node.service_name) {
+                        node.service_name = service_name.clone().into();
+                    }
+                }
+            }
             PlanNode::Defer {
                 primary, deferred, ..
             } => {

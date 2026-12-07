@@ -8899,3 +8899,123 @@ fn fragment_applied_once_per_list_element() {
         ]))
         .test();
 }
+
+#[test]
+fn visited_fragments_inline_to_set_transition() {
+    let mut visited = VisitedFragments::Empty;
+
+    assert!(visited.insert("F1"));
+    assert!(matches!(visited, VisitedFragments::Inline { len: 1, .. }));
+    assert!(!visited.insert("F1"));
+
+    assert!(visited.insert("F2"));
+    assert!(visited.insert("F3"));
+    assert!(visited.insert("F4"));
+    assert!(matches!(visited, VisitedFragments::Inline { len: 4, .. }));
+    for name in ["F1", "F2", "F3", "F4"] {
+        assert!(!visited.insert(name));
+    }
+
+    // 5th distinct fragment spills to HashSet and preserves prior entries.
+    assert!(visited.insert("F5"));
+    assert!(matches!(visited, VisitedFragments::Set(_)));
+    for name in ["F1", "F2", "F3", "F4", "F5"] {
+        assert!(!visited.insert(name));
+    }
+    assert!(visited.insert("F6"));
+    assert!(!visited.insert("F6"));
+
+    // Empty string must not collide with unused inline slots.
+    let mut empty_str_visited = VisitedFragments::Empty;
+    assert!(empty_str_visited.insert("A"));
+    assert!(empty_str_visited.insert(""));
+    assert!(!empty_str_visited.insert(""));
+}
+
+#[test]
+fn fragment_dedup_across_inline_to_set_spill_and_nested_isolation() {
+    // 6 distinct named fragments on each list element (>4 inline capacity) plus
+    // duplicates of both early (inline) and late (spilled) fragments. Each list
+    // element must apply each fragment exactly once without leaking into sibling
+    // elements.
+    FormatTest::builder()
+        .schema(VISIT_COUNT_SCHEMA)
+        .query(
+            "query { nodes { ...F1 ...F2 ...F3 ...F4 ...F5 ...F6 ...F1 ...F6 } }
+            fragment F1 on Node { a }
+            fragment F2 on Node { b }
+            fragment F3 on Node { a }
+            fragment F4 on Node { b }
+            fragment F5 on Node { a }
+            fragment F6 on Node { c }",
+        )
+        .response(json!({ "nodes": [{"a": "1", "b": "2"}, {"a": "3", "b": "4"}] }))
+        .expected(json!({
+            "nodes": [
+                {"a": "1", "b": "2", "c": null},
+                {"a": "3", "b": "4", "c": null}
+            ]
+        }))
+        .expected_errors(json!([
+            {
+                "message": "Missing field",
+                "path": ["nodes", 0, "c"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Missing field",
+                "path": ["nodes", 1, "c"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            }
+        ]))
+        .test();
+}
+
+#[test]
+fn format_non_nullable_list_explicit_null_error_message() {
+    let schema = "
+        type Query {
+            holder: Holder
+        }
+        type Holder {
+            tags: [String!]!
+            label: String!
+        }
+    ";
+
+    FormatTest::builder()
+        .schema(schema)
+        .query("query { holder { tags } }")
+        .response(json!({ "holder": { "tags": null } }))
+        .expected(json!({ "holder": null }))
+        .expected_errors(json!([{
+            "message": "Null value found for non-nullable type [String!]",
+            "path": ["holder", "tags"],
+            "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+        }]))
+        .expected_extensions(json!({
+            "valueCompletion": [{
+                "message": "Null value found for non-nullable type [String!]",
+                "path": ["holder", "tags"]
+            }]
+        }))
+        .test();
+
+    FormatTest::builder()
+        .schema(schema)
+        .query("query { holder { label } }")
+        .response(json!({ "holder": { "label": null } }))
+        .expected(json!({ "holder": null }))
+        .expected_errors(json!([{
+            "message": "Null value found for non-nullable type String",
+            "path": ["holder", "label"],
+            "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+        }]))
+        .expected_extensions(json!({
+            "valueCompletion": [{
+                "message": "Null value found for non-nullable type String",
+                "path": ["holder", "label"]
+            }]
+        }))
+        .test();
+}

@@ -979,6 +979,18 @@ fn collect_fetches<'a>(
                 })
                 .collect(),
         ),
+        // One request, but it costs what its parts cost on their own: each part's entity fetch
+        // at its path.
+        PlanNode::EntityBatch(batch) => PlanCost::Sum(
+            batch
+                .parts
+                .iter()
+                .map(|part| {
+                    entity_counts.insert(&part.path);
+                    collect_fetch(&part.fetch, Some(&part.path), fetches)
+                })
+                .collect(),
+        ),
         // TODO: Evaluate the condition using the variables.
         PlanNode::Condition {
             condition: _,
