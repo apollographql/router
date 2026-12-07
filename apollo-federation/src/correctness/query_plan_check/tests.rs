@@ -781,6 +781,7 @@ mod fetch_operations;
 mod fetch_paths;
 mod formatting_typenames;
 mod growing_families;
+mod inaccessible_inputs;
 mod inaccessible_types;
 mod input_renamers;
 mod input_rewrites;
