@@ -355,11 +355,14 @@ impl PluginPrivate for CircuitBreaker {
 
 impl CircuitBreaker {
     /// Returns a layer that puts a subgraph's service behind the circuit named after it.
-    pub(crate) fn subgraph_circuit_layer(&self, name: &str) -> CircuitLayer<SubgraphTarget> {
+    pub(crate) fn subgraph_circuit_layer(
+        &self,
+        name: &str,
+    ) -> Option<CircuitLayer<SubgraphTarget>> {
         let target = SubgraphTarget {
             name: Arc::from(name),
         };
-        CircuitLayer::new(self.subgraphs.layer(name), target)
+        Some(CircuitLayer::new(self.subgraphs.layer(name), target))
     }
 
     /// Returns a layer that puts a connector source's service behind the circuit named by its
@@ -367,8 +370,11 @@ impl CircuitBreaker {
     pub(crate) fn connector_source_circuit_layer(
         &self,
         source: &str,
-    ) -> CircuitLayer<SourceTarget> {
-        CircuitLayer::new(self.connectors.layer(source), SourceTarget)
+    ) -> Option<CircuitLayer<SourceTarget>> {
+        Some(CircuitLayer::new(
+            self.connectors.layer(source),
+            SourceTarget,
+        ))
     }
 }
 

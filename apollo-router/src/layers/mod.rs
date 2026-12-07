@@ -521,6 +521,18 @@ pub(crate) trait InternalServiceBuilderExt<L>: Sized {
     where
         P: PluginPrivate;
 
+    /// Apply a plugin layer to a service stack, if the plugin has one for that stack.
+    ///
+    /// Like [`Self::apply_plugin_layer`], for a plugin that may leave a stack alone: the getter
+    /// returns `None` for a stack the plugin does not apply to.
+    fn apply_optional_plugin_layer<P, OutLayer>(
+        self,
+        plugins: &Plugins,
+        get_layer: impl FnOnce(&P) -> Option<OutLayer>,
+    ) -> ServiceBuilder<Stack<OptionLayer<OutLayer>, L>>
+    where
+        P: PluginPrivate;
+
     /// Apply the layer of a *mandatory* plugin to a service stack.
     ///
     /// Unlike [`Self::apply_plugin_layer`], the layer is applied as the getter returns it,
@@ -569,6 +581,17 @@ impl<L> InternalServiceBuilderExt<L> for ServiceBuilder<L> {
         P: PluginPrivate,
     {
         self.option_layer(find_plugin::<P>(plugins).map(get_layer))
+    }
+
+    fn apply_optional_plugin_layer<P, OutLayer>(
+        self,
+        plugins: &Plugins,
+        get_layer: impl FnOnce(&P) -> Option<OutLayer>,
+    ) -> ServiceBuilder<Stack<OptionLayer<OutLayer>, L>>
+    where
+        P: PluginPrivate,
+    {
+        self.option_layer(find_plugin::<P>(plugins).and_then(get_layer))
     }
 
     fn apply_required_plugin_layer<P, OutLayer>(
