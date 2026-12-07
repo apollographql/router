@@ -100,7 +100,7 @@ async fn test_basic() -> Result<(), BoxError> {
 /// SIGTERM must produce a clean exit, not a panic on the way out.
 ///
 /// The OTel batch span processor runs its background loop on a `spawn_blocking` thread via
-/// `Handle::block_on` (see `BlockingSafeTokioRuntime`), and that loop only terminates on an
+/// `Handle::block_on` (see `TelemetryRuntime`), and that loop only terminates on an
 /// explicit shutdown — a closed message channel is not enough, because its interval ticker keeps
 /// the stream alive. Nothing dropped the last clone of the installed tracer provider, so the
 /// processor was still polling `tokio::time::sleep` when the runtime was torn down, tripping

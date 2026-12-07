@@ -4,7 +4,7 @@
 //! - [`NamedSpanExporter`]: Prefixes export error messages with the exporter name.
 //!
 //! For the blocking-safe Tokio runtime (used for both tracing and metrics background tasks),
-//! see [`crate::plugins::telemetry::metrics::runtime::BlockingSafeTokioRuntime`].
+//! see [`crate::plugins::telemetry::metrics::runtime::TelemetryRuntime`].
 
 use opentelemetry_sdk::error::OTelSdkError;
 use opentelemetry_sdk::error::OTelSdkResult;

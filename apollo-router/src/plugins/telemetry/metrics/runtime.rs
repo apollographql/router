@@ -6,7 +6,7 @@
 //! under high concurrency it can even deadlock (every thread occupied by a blocked caller,
 //! none left to run the background task they are waiting on).
 //!
-//! [`BlockingSafeTokioRuntime`] spawns onto `tokio::task::spawn_blocking`'s dedicated thread
+//! [`TelemetryRuntime`] spawns onto `tokio::task::spawn_blocking`'s dedicated thread
 //! pool instead, where blocking is expected and safe.
 use std::fmt::Debug;
 use std::future::Future;
@@ -29,12 +29,12 @@ use opentelemetry_sdk::runtime::TrySendError;
 /// [`new_for_metrics`][Self::new_for_metrics] for `PeriodicReader` (no channel name needed,
 /// as `PeriodicReader` does not use the `RuntimeChannel` interface).
 #[derive(Debug, Clone)]
-pub(crate) struct BlockingSafeTokioRuntime {
+pub(crate) struct TelemetryRuntime {
     /// Exporter name used in error metrics; `None` for the metrics-reader variant.
     name: Option<&'static str>,
 }
 
-impl BlockingSafeTokioRuntime {
+impl TelemetryRuntime {
     /// Creates a runtime for a `BatchSpanProcessor`.
     ///
     /// `name` is attached to `apollo.router.telemetry.batch_processor.errors` metrics
@@ -52,7 +52,7 @@ impl BlockingSafeTokioRuntime {
     }
 }
 
-impl Runtime for BlockingSafeTokioRuntime {
+impl Runtime for TelemetryRuntime {
     fn spawn<F>(&self, future: F)
     where
         F: Future<Output = ()> + Send + 'static,
@@ -68,7 +68,7 @@ impl Runtime for BlockingSafeTokioRuntime {
     }
 }
 
-impl RuntimeChannel for BlockingSafeTokioRuntime {
+impl RuntimeChannel for TelemetryRuntime {
     type Receiver<T: Debug + Send> = tokio_stream::wrappers::ReceiverStream<T>;
     type Sender<T: Debug + Send> = BatchSender<T>;
 
@@ -86,7 +86,7 @@ impl RuntimeChannel for BlockingSafeTokioRuntime {
 
 /// Sender for the batch processor channel that optionally emits metrics on send failures.
 ///
-/// When `name` is `Some` (i.e. created via [`BlockingSafeTokioRuntime::new_for_tracing`]),
+/// When `name` is `Some` (i.e. created via [`TelemetryRuntime::new_for_tracing`]),
 /// records `apollo.router.telemetry.batch_processor.errors` labelled with the exporter name
 /// when the channel is full or closed.  Metrics are skipped for the nameless metrics-reader
 /// variant.
@@ -142,7 +142,7 @@ mod tests {
     use super::*;
     use crate::metrics::FutureMetricsExt;
 
-    /// How long the `blocking_safe_*` tests allow for every flush to complete.
+    /// How long the `telemetry_runtime_*` tests allow for every flush to complete.
     const FLUSH_COMPLETION_BOUND: Duration = Duration::from_secs(2);
 
     /// How long the `regular_tokio_runtime_deadlocks_*` tests wait before concluding the
@@ -205,7 +205,7 @@ mod tests {
     async fn spawn_does_not_block_other_tasks_on_the_same_worker() {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
 
-        BlockingSafeTokioRuntime::new_for_metrics().spawn(async {
+        TelemetryRuntime::new_for_metrics().spawn(async {
             // Mirrors `PeriodicReader`'s real, synchronous block inside its background
             // loop - not just an await.
             std::thread::sleep(Duration::from_millis(300));
@@ -293,17 +293,16 @@ mod tests {
     }
 
     #[test]
-    fn blocking_safe_tokio_runtime_does_not_deadlock_metrics_force_flush_on_a_single_worker_thread()
-    {
+    fn telemetry_runtime_does_not_deadlock_metrics_force_flush_on_a_single_worker_thread() {
         assert!(
             metrics_force_flush_completes_within(
-                BlockingSafeTokioRuntime::new_for_metrics(),
+                TelemetryRuntime::new_for_metrics(),
                 1,
                 1,
                 Duration::ZERO,
                 FLUSH_COMPLETION_BOUND
             ),
-            "BlockingSafeTokioRuntime should not deadlock PeriodicReader::force_flush \
+            "TelemetryRuntime should not deadlock PeriodicReader::force_flush \
              on a single-worker-thread runtime"
         );
     }
@@ -325,17 +324,16 @@ mod tests {
     }
 
     #[test]
-    fn blocking_safe_tokio_runtime_does_not_deadlock_metrics_force_flush_when_demand_exceeds_a_larger_pool()
-     {
+    fn telemetry_runtime_does_not_deadlock_metrics_force_flush_when_demand_exceeds_a_larger_pool() {
         assert!(
             metrics_force_flush_completes_within(
-                BlockingSafeTokioRuntime::new_for_metrics(),
+                TelemetryRuntime::new_for_metrics(),
                 4,
                 8,
                 Duration::ZERO,
                 FLUSH_COMPLETION_BOUND
             ),
-            "BlockingSafeTokioRuntime should not deadlock PeriodicReader::force_flush \
+            "TelemetryRuntime should not deadlock PeriodicReader::force_flush \
              even when 8 readers concurrently flush on a 4-worker-thread runtime"
         );
     }
@@ -347,7 +345,7 @@ mod tests {
     fn deadlock_probe_budget_excludes_a_slow_start_for_metrics_force_flush() {
         assert!(
             metrics_force_flush_completes_within(
-                BlockingSafeTokioRuntime::new_for_metrics(),
+                TelemetryRuntime::new_for_metrics(),
                 4,
                 8,
                 DEADLOCK_PROBE_BOUND + Duration::from_millis(100),
@@ -417,17 +415,16 @@ mod tests {
     }
 
     #[test]
-    fn blocking_safe_tokio_runtime_does_not_deadlock_tracing_force_flush_on_a_single_worker_thread()
-    {
+    fn telemetry_runtime_does_not_deadlock_tracing_force_flush_on_a_single_worker_thread() {
         assert!(
             tracing_force_flush_completes_within(
-                BlockingSafeTokioRuntime::new_for_tracing("test"),
+                TelemetryRuntime::new_for_tracing("test"),
                 1,
                 1,
                 Duration::ZERO,
                 FLUSH_COMPLETION_BOUND
             ),
-            "BlockingSafeTokioRuntime should not deadlock BatchSpanProcessor::force_flush \
+            "TelemetryRuntime should not deadlock BatchSpanProcessor::force_flush \
              on a single-worker-thread runtime"
         );
     }
@@ -449,17 +446,16 @@ mod tests {
     }
 
     #[test]
-    fn blocking_safe_tokio_runtime_does_not_deadlock_tracing_force_flush_when_demand_exceeds_a_larger_pool()
-     {
+    fn telemetry_runtime_does_not_deadlock_tracing_force_flush_when_demand_exceeds_a_larger_pool() {
         assert!(
             tracing_force_flush_completes_within(
-                BlockingSafeTokioRuntime::new_for_tracing("test"),
+                TelemetryRuntime::new_for_tracing("test"),
                 4,
                 8,
                 Duration::ZERO,
                 FLUSH_COMPLETION_BOUND
             ),
-            "BlockingSafeTokioRuntime should not deadlock BatchSpanProcessor::force_flush \
+            "TelemetryRuntime should not deadlock BatchSpanProcessor::force_flush \
              even when 8 processors concurrently flush on a 4-worker-thread runtime"
         );
     }
@@ -471,7 +467,7 @@ mod tests {
     fn deadlock_probe_budget_excludes_a_slow_start_for_tracing_force_flush() {
         assert!(
             tracing_force_flush_completes_within(
-                BlockingSafeTokioRuntime::new_for_tracing("test"),
+                TelemetryRuntime::new_for_tracing("test"),
                 4,
                 8,
                 DEADLOCK_PROBE_BOUND + Duration::from_millis(100),
@@ -487,7 +483,7 @@ mod tests {
     #[tokio::test]
     async fn batch_sender_channel_full_emits_metric() {
         async {
-            let runtime = BlockingSafeTokioRuntime::new_for_tracing("test_processor");
+            let runtime = TelemetryRuntime::new_for_tracing("test_processor");
             let (sender, _receiver) = runtime.batch_message_channel::<&str>(1);
 
             sender.try_send("first").expect("should send first message");
@@ -508,7 +504,7 @@ mod tests {
     #[tokio::test]
     async fn batch_sender_channel_closed_emits_metric() {
         async {
-            let runtime = BlockingSafeTokioRuntime::new_for_tracing("test_processor");
+            let runtime = TelemetryRuntime::new_for_tracing("test_processor");
             let (sender, receiver) = runtime.batch_message_channel::<&str>(1);
 
             drop(receiver);
@@ -529,7 +525,7 @@ mod tests {
     #[tokio::test]
     async fn batch_sender_successful_send_emits_no_metric() {
         async {
-            let runtime = BlockingSafeTokioRuntime::new_for_tracing("test_processor");
+            let runtime = TelemetryRuntime::new_for_tracing("test_processor");
             let (sender, _receiver) = runtime.batch_message_channel::<&str>(1);
 
             assert!(sender.try_send("message").is_ok());
@@ -548,7 +544,7 @@ mod tests {
     #[tokio::test]
     async fn batch_sender_for_metrics_variant_emits_no_metric_on_failure() {
         async {
-            let runtime = BlockingSafeTokioRuntime::new_for_metrics();
+            let runtime = TelemetryRuntime::new_for_metrics();
             let (sender, receiver) = runtime.batch_message_channel::<&str>(1);
 
             drop(receiver);
