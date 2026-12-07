@@ -6138,6 +6138,11 @@ expression: "&schema"
       ],
       "type": "object"
     },
+    "InstallsMeterProviderConfig": {
+      "additionalProperties": false,
+      "description": "`test.installs_meter_provider` takes no settings.",
+      "type": "object"
+    },
     "Instrument": {
       "additionalProperties": false,
       "properties": {
@@ -7303,6 +7308,9 @@ expression: "&schema"
         },
         "test.counts_builds": {
           "$ref": "#/$defs/CountsBuildsConfig"
+        },
+        "test.installs_meter_provider": {
+          "$ref": "#/$defs/InstallsMeterProviderConfig"
         },
         "test.records_previous_config": {
           "$ref": "#/$defs/Conf"

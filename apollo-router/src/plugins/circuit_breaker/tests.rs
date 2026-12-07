@@ -23,6 +23,7 @@ use tower::ServiceExt;
 use super::*;
 use crate::Context;
 use crate::metrics::FutureMetricsExt as _;
+use crate::plugin::PluginState;
 use crate::plugins::connectors::request_limit::RequestLimits;
 use crate::plugins::test::PluginTestHarness;
 use crate::plugins::test::ServiceHandle;
@@ -33,6 +34,7 @@ use crate::services::http::HttpRequest as SourceHttpRequest;
 use crate::services::http::HttpResponse as SourceHttpResponse;
 use crate::services::router;
 use crate::services::subgraph;
+use crate::test_harness::tracing_test;
 
 // --- helpers -------------------------------------------------------------------------------
 
@@ -2951,6 +2953,486 @@ async fn a_request_a_plugin_breaks_records_nothing() {
         assert_eq!(connector_error_code(&response), Some("UPSTREAM_UNHEALTHY"));
     }
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+// --- reloads -------------------------------------------------------------------------------
+
+/// Subgraph `name` behind its circuit in `plugin`, answering every request with `status` and
+/// counting the requests that reach it in `calls`.
+fn subgraph_answering(
+    plugin: &CircuitBreaker,
+    name: &str,
+    status: StatusCode,
+    calls: &Arc<AtomicUsize>,
+) -> ServiceHandle<subgraph::Request, subgraph::BoxCloneService> {
+    let calls = calls.clone();
+    protected_subgraph(plugin, name, move |req: subgraph::Request| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        async move { Ok(subgraph_response(status, &req)) }
+    })
+}
+
+fn products_answering(
+    plugin: &CircuitBreaker,
+    status: StatusCode,
+    calls: &Arc<AtomicUsize>,
+) -> ServiceHandle<subgraph::Request, subgraph::BoxCloneService> {
+    subgraph_answering(plugin, "products", status, calls)
+}
+
+async fn status_of(
+    service: &ServiceHandle<subgraph::Request, subgraph::BoxCloneService>,
+) -> StatusCode {
+    service
+        .call(subgraph::Request::fake_builder().build())
+        .await
+        .expect("answered")
+        .response
+        .status()
+}
+
+/// The circuit breaker a pipeline builds for `config` while `running` serves, before it is
+/// activated: it starts from a copy of `running`'s circuits. Returns it with its own circuits,
+/// which the next reload copies.
+async fn built(
+    config: &str,
+    running: &CircuitStore,
+) -> (PluginTestHarness<CircuitBreaker>, Arc<CircuitStore>) {
+    let plugin = PluginTestHarness::<CircuitBreaker>::builder()
+        .config(config)
+        .previous_state(Arc::new(running.clone()) as PluginState)
+        .build()
+        .await
+        .expect("plugin should be configured");
+    let store = plugin.state::<CircuitStore>();
+    (plugin, store)
+}
+
+/// As [`built`], once the pipeline is activated.
+async fn reload(
+    config: &str,
+    running: &CircuitStore,
+) -> (PluginTestHarness<CircuitBreaker>, Arc<CircuitStore>) {
+    let (plugin, store) = built(config, running).await;
+    plugin.activate();
+    (plugin, store)
+}
+
+/// The circuit breaker the first pipeline builds for `config`.
+async fn first(config: &str) -> (PluginTestHarness<CircuitBreaker>, Arc<CircuitStore>) {
+    reload(config, &CircuitStore::default()).await
+}
+
+/// A plugin whose `products` circuit was opened by one failure, and its circuits.
+async fn opened_products(config: &str) -> (PluginTestHarness<CircuitBreaker>, Arc<CircuitStore>) {
+    let (plugin, store) = first(config).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let failing = products_answering(&plugin, StatusCode::INTERNAL_SERVER_ERROR, &calls);
+    assert_eq!(status_of(&failing).await, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(status_of(&failing).await, StatusCode::SERVICE_UNAVAILABLE);
+    (plugin, store)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reload_keeps_an_open_circuit_open() {
+    let config = r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+        "#;
+    let (_previous, store) = opened_products(config).await;
+
+    let (plugin, _) = reload(config, &store).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service = products_answering(&plugin, StatusCode::OK, &calls);
+
+    assert_eq!(status_of(&service).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the open circuit sends nothing"
+    );
+}
+
+/// Opens subgraph `name`'s circuit in `plugin`, whose settings open it on one failure.
+async fn open(plugin: &CircuitBreaker, name: &str) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let failing = subgraph_answering(plugin, name, StatusCode::INTERNAL_SERVER_ERROR, &calls);
+    assert_eq!(status_of(&failing).await, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(status_of(&failing).await, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// Reloads from the circuits in `store` to `config`, building a layer for each of `targets`,
+/// and returns whether each target's circuit came through the reload open, with the new store.
+async fn reload_and_check_open(
+    store: &CircuitStore,
+    config: &str,
+    targets: &[&str],
+) -> (Vec<bool>, Arc<CircuitStore>) {
+    let (plugin, store) = reload(config, store).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let services: Vec<_> = targets
+        .iter()
+        .map(|target| subgraph_answering(&plugin, target, StatusCode::OK, &calls))
+        .collect();
+    let mut open = Vec::new();
+    for service in &services {
+        open.push(status_of(service).await == StatusCode::SERVICE_UNAVAILABLE);
+    }
+    (open, store)
+}
+
+/// A reload that changes another target's settings, or moves a value between `all` and a named
+/// block without changing what it resolves to, leaves the circuit as it was.
+#[tokio::test(start_paused = true)]
+async fn a_reload_that_leaves_a_targets_settings_alone_keeps_its_circuit() {
+    let (_previous, store) = opened_products(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            open_duration: 60s
+        "#,
+    )
+    .await;
+
+    let (open, _) = reload_and_check_open(
+        &store,
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 2
+          subgraphs:
+            products:
+              consecutive_failures: 1
+              open_duration: 60s
+        "#,
+        &["products"],
+    )
+    .await;
+
+    assert_eq!(open, [true]);
+}
+
+/// A changed value in `all` resets every target that takes its settings from `all`, and no
+/// target with a block of its own.
+#[tokio::test(start_paused = true)]
+async fn a_reload_resets_only_the_targets_whose_settings_changed() {
+    let config = r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+        "#;
+    let (previous, store) = first(config).await;
+    open(&previous, "products").await;
+    open(&previous, "reviews").await;
+
+    let (open, _) = reload_and_check_open(
+        &store,
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            open_duration: 2m
+          subgraphs:
+            reviews:
+              consecutive_failures: 1
+        "#,
+        &["products", "reviews"],
+    )
+    .await;
+
+    assert_eq!(
+        open,
+        [false, true],
+        "products takes the changed `all` and starts closed; reviews keeps its open circuit"
+    );
+}
+
+/// Leaving out an optional setting differs from setting it to the value it falls back to.
+#[tokio::test(start_paused = true)]
+async fn setting_an_optional_value_to_its_fallback_resets_the_circuit() {
+    let (_previous, store) = opened_products(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            failure_rate_threshold: 0.5
+        "#,
+    )
+    .await;
+
+    let (open, _) = reload_and_check_open(
+        &store,
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            failure_rate_threshold: 0.5
+            recovery:
+              failure_rate_threshold: 0.5
+        "#,
+        &["products"],
+    )
+    .await;
+
+    assert_eq!(open, [false]);
+}
+
+/// A reload that changes only `mode` keeps the circuit and its state, and the new mode applies
+/// once the new pipeline is activated, to the pipeline still serving traffic too.
+#[tokio::test(start_paused = true)]
+async fn a_reload_that_changes_only_the_mode_keeps_the_circuit() {
+    let (previous, store) = opened_products(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+        "#,
+    )
+    .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let serving = products_answering(&previous, StatusCode::OK, &calls);
+
+    let (plugin, _) = built(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            mode: measure
+        "#,
+        &store,
+    )
+    .await;
+    assert_eq!(
+        status_of(&serving).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the kept circuit enforces until the new pipeline is activated"
+    );
+    plugin.activate();
+    let service = products_answering(&plugin, StatusCode::OK, &calls);
+
+    assert_eq!(status_of(&service).await, StatusCode::OK);
+    assert_eq!(status_of(&serving).await, StatusCode::OK);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the open circuit forwards both"
+    );
+}
+
+/// A target that is reset gets a new circuit in the new pipeline only: the pipeline still
+/// serving traffic keeps judging it with the old circuit until it drains.
+#[tokio::test(start_paused = true)]
+async fn a_reset_reaches_only_the_new_pipeline() {
+    let (previous, store) = opened_products(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            open_duration: 60s
+        "#,
+    )
+    .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let serving = products_answering(&previous, StatusCode::OK, &calls);
+
+    let (open, _) = reload_and_check_open(
+        &store,
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            open_duration: 10s
+        "#,
+        &["products"],
+    )
+    .await;
+
+    assert_eq!(open, [false], "the new pipeline's circuit starts closed");
+    assert_eq!(
+        status_of(&serving).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the old pipeline's circuit is still open"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+/// Each reset logs once, as the new pipeline is activated, naming the target and the state its
+/// old circuit was in. A kept circuit and a mode change log nothing.
+#[tokio::test(start_paused = true)]
+async fn each_reset_is_logged_once() {
+    let config = r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+        "#;
+    let (previous, store) = first(config).await;
+    open(&previous, "products").await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let _ = subgraph_answering(&previous, "reviews", StatusCode::OK, &calls);
+    let _ = subgraph_answering(&previous, "inventory", StatusCode::OK, &calls);
+    let _ = subgraph_answering(&previous, "accounts", StatusCode::OK, &calls);
+
+    let (plugin, _) = built(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            open_duration: 2m
+          subgraphs:
+            inventory:
+              consecutive_failures: 1
+            accounts:
+              consecutive_failures: 1
+              mode: measure
+        "#,
+        &store,
+    )
+    .await;
+    let _guard = tracing_test::dispatcher_guard();
+    plugin.activate();
+    for target in ["products", "reviews", "inventory", "accounts"] {
+        let _ = subgraph_answering(&plugin, target, StatusCode::OK, &calls);
+    }
+
+    tracing_test::logs_assert(|lines| {
+        let resets: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|line| line.contains("circuit breaker reset because its settings changed"))
+            .collect();
+        if resets.len() != 2 {
+            return Err(format!("expected two resets: {resets:#?}"));
+        }
+        for (name, state) in [("products", "open"), ("reviews", "closed")] {
+            let name_field = format!("apollo.qos.circuit_breaker.name={name} ");
+            let line = resets
+                .iter()
+                .find(|line| line.contains(&name_field))
+                .ok_or_else(|| format!("no reset logged for {name}: {resets:#?}"))?;
+            if !(line.contains(" INFO ")
+                && line.contains(&format!("apollo.qos.circuit_breaker.state={state}")))
+            {
+                return Err(format!("unexpected reset line: {line}"));
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A target the new pipeline does not protect is left out of its store, so if a later reload
+/// brings it back, its circuit starts closed.
+#[tokio::test(start_paused = true)]
+async fn a_target_a_reload_leaves_out_starts_closed_when_it_returns() {
+    let config = r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+        "#;
+    let (_previous, store) = opened_products(config).await;
+
+    let (without_products, store) = reload(config, &store).await;
+    let _ = without_products.subgraph_circuit_layer("reviews");
+
+    let (plugin, _) = reload(config, &store).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service = products_answering(&plugin, StatusCode::OK, &calls);
+
+    assert_eq!(status_of(&service).await, StatusCode::OK);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// Opens `products`, then reloads to `config`, whose pipeline builds layers for `targets` but
+/// gives `products` none. Once the previous pipeline and its store are gone, every `products`
+/// state series reads 0, though the new pipeline is still serving.
+async fn assert_reload_releases_products(config: &'static str, targets: &'static [&'static str]) {
+    async move {
+        let (previous, store) = first(
+            r#"
+            circuit_breaker:
+              all:
+                consecutive_failures: 1
+            "#,
+        )
+        .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        // A circuit reports its state through the layers built on it, so the previous
+        // pipeline's `products` service has to outlive the reload.
+        let failing = products_answering(&previous, StatusCode::INTERNAL_SERVER_ERROR, &calls);
+        assert_eq!(status_of(&failing).await, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(status_of(&failing).await, StatusCode::SERVICE_UNAVAILABLE);
+
+        let (plugin, _next) = reload(config, &store).await;
+        for target in targets {
+            let _ = plugin.subgraph_circuit_layer(target);
+        }
+        assert_up_down_counter!(
+            "apollo.qos.circuit_breaker.state",
+            1,
+            "apollo.qos.circuit_breaker.name" = "products",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
+            "apollo.qos.circuit_breaker.state" = "open"
+        );
+
+        drop((previous, failing, store));
+        for state in ["closed", "half_open", "open"] {
+            assert_up_down_counter!(
+                "apollo.qos.circuit_breaker.state",
+                0,
+                "apollo.qos.circuit_breaker.name" = "products",
+                "apollo.qos.circuit_breaker.mode" = "enforce",
+                "apollo.qos.circuit_breaker.state" = state
+            );
+        }
+        drop(plugin);
+    }
+    .with_metrics()
+    .await;
+}
+
+#[tokio::test]
+async fn a_target_a_reload_removes_stops_reporting_its_state() {
+    assert_reload_releases_products(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+        "#,
+        &["reviews"],
+    )
+    .await;
+}
+
+/// A subgraph and a connector source can have the same key; each keeps its own circuit across
+/// a reload.
+#[tokio::test(start_paused = true)]
+async fn a_subgraph_and_a_source_with_the_same_key_keep_separate_circuits() {
+    let config = r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+          connector:
+            all:
+              consecutive_failures: 1
+        "#;
+    let (_previous, store) = opened_products(config).await;
+
+    let (plugin, _) = reload(config, &store).await;
+    let (mut source, calls) = connector_service(&plugin, "products", |req: &ConnectorRequest| {
+        connector_response(StatusCode::OK, req)
+    });
+
+    let response = source
+        .ready()
+        .await
+        .expect("ready")
+        .call(connector_request())
+        .await
+        .expect("answered");
+    assert_eq!(connector_error_code(&response), None);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 // --- through the whole router --------------------------------------------------------------
