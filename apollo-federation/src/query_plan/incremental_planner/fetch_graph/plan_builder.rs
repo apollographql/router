@@ -92,9 +92,9 @@ pub(crate) struct PlanBuildContext<'a> {
     /// When true, generated subgraph operations skip document validation
     /// and selection-set validation (valid by construction).
     pub(crate) skip_validation: bool,
-    /// Set for the greedy strategy: plan in steps (a Sequence of Parallel
-    /// steps) rather than starting each fetch as soon as its own
-    /// dependencies are done. The value picks each fetch's step.
+    /// Set for the greedy strategy: group compatible entity fetches by step
+    /// before scheduling batches according to their own dependencies.
+    /// The value picks each fetch's batching step.
     pub(crate) steps: Option<GreedyMerge>,
 }
 
@@ -231,6 +231,95 @@ fn is_within_defer_block<'a>(
 enum BranchAssignment {
     Branch(usize),
     Shared,
+}
+
+struct BatchSchedule {
+    parents: Vec<Vec<usize>>,
+    levels: Vec<u32>,
+    plans: Vec<Option<PlanNode>>,
+}
+
+impl BatchSchedule {
+    fn plan(&mut self, nodes: &[usize], ids: &FetchIdGenerator) -> Option<PlanNode> {
+        let positions: HashMap<_, _> = nodes.iter().enumerate().map(|(i, &n)| (n, i)).collect();
+        let mut parts = UnionFind::new(nodes.len());
+        for (i, &node) in nodes.iter().enumerate() {
+            for parent in &self.parents[node] {
+                if let Some(&j) = positions.get(parent) {
+                    parts.union(i, j);
+                }
+            }
+        }
+        let mut components: IndexMap<_, Vec<_>> = IndexMap::new();
+        for (i, &node) in nodes.iter().enumerate() {
+            components.entry(parts.find_mut(i)).or_default().push(node);
+        }
+        let mut parallel = Vec::new();
+        for component in components.into_values() {
+            if let Some(plan) = self.plan_component(&component, ids) {
+                push_into_parallel(&mut parallel, plan);
+            }
+        }
+        reduce_parallel(parallel, ids)
+    }
+
+    fn plan_component(&mut self, nodes: &[usize], ids: &FetchIdGenerator) -> Option<PlanNode> {
+        let level = nodes.iter().map(|&n| self.levels[n]).min()?;
+        let (wavefront, rest): (Vec<_>, Vec<_>) = nodes
+            .iter()
+            .copied()
+            .partition(|&n| self.levels[n] == level);
+        let mut assignments: HashMap<_, _> = wavefront
+            .iter()
+            .enumerate()
+            .map(|(i, &node)| (node, BranchAssignment::Branch(i)))
+            .collect();
+        for &node in &rest {
+            let assignment = self.parents[node]
+                .iter()
+                .filter_map(|parent| assignments.get(parent).copied())
+                .reduce(|a, b| if a == b { a } else { BranchAssignment::Shared });
+            assignments.insert(node, assignment.unwrap_or(BranchAssignment::Shared));
+        }
+        let shared_level = rest
+            .iter()
+            .filter(|node| assignments[node] == BranchAssignment::Shared)
+            .map(|&node| self.levels[node])
+            .min();
+        let mut branches = vec![Vec::new(); wavefront.len()];
+        let mut after = Vec::new();
+        for node in rest {
+            match assignments[&node] {
+                BranchAssignment::Branch(i)
+                    if shared_level.is_none_or(|level| self.levels[node] < level) =>
+                {
+                    branches[i].push(node);
+                }
+                _ => after.push(node),
+            }
+        }
+        let mut parallel = Vec::new();
+        for (node, branch) in wavefront.into_iter().zip(branches) {
+            let mut sequence = Vec::new();
+            if let Some(plan) = self.plans[node].take() {
+                push_into_sequence(&mut sequence, plan);
+            }
+            if let Some(plan) = self.plan(&branch, ids) {
+                push_into_sequence(&mut sequence, plan);
+            }
+            if let Some(plan) = reduce_sequence(sequence, ids) {
+                push_into_parallel(&mut parallel, plan);
+            }
+        }
+        let mut sequence = Vec::new();
+        if let Some(plan) = reduce_parallel(parallel, ids) {
+            push_into_sequence(&mut sequence, plan);
+        }
+        if let Some(plan) = self.plan(&after, ids) {
+            push_into_sequence(&mut sequence, plan);
+        }
+        reduce_sequence(sequence, ids)
+    }
 }
 
 /// Push onto a Sequence child list, splicing a nested Sequence's children
@@ -619,10 +708,10 @@ impl FetchGraph {
         Ok(blocks)
     }
 
-    /// Plan `nodes` as a Sequence of steps, each a Parallel of the fetches
-    /// that run at that step. Fetches to one subgraph at one step are
-    /// siblings, so the batch pass can send entity fetches among them as one
-    /// request.
+    /// Group batchable fetches to one subgraph at one step as siblings,
+    /// then schedule each group after its own dependencies. The batch pass
+    /// can send each group as one request without making unrelated groups
+    /// wait for a whole step to finish.
     fn plan_by_step(
         &self,
         ctx: &mut PlanBuildContext<'_>,
@@ -633,20 +722,59 @@ impl FetchGraph {
         cache: &mut MaterializeCache,
     ) -> Result<Option<PlanNode>, FederationError> {
         let node_steps = self.steps(nodes, merge);
-        let step_count = node_steps.iter().max().map_or(0, |last| last + 1);
-        let mut steps: Vec<Vec<PlanNode>> = (0..step_count).map(|_| Vec::new()).collect();
+        let mut batches = IndexMap::new();
+        let mut groups: Vec<Vec<PlanNode>> = Vec::new();
+        let mut group_for_node = HashMap::with_capacity(nodes.len());
+        let mut group_steps = Vec::new();
         for (&node, &step) in nodes.iter().zip(&node_steps) {
-            if let Some(plan_node) = self.materialize(ctx, node, scope, cost, cache)? {
-                push_into_parallel(&mut steps[step as usize], plan_node);
+            let plan = self.materialize(ctx, node, scope, cost, cache)?;
+            let subgraph = plan
+                .as_ref()
+                .and_then(crate::query_plan::entity_batch::batchable_subgraph);
+            let next = groups.len();
+            let group = match subgraph {
+                Some(subgraph) => *batches.entry((step, subgraph)).or_insert(next),
+                None => next,
+            };
+            if group == next {
+                groups.push(Vec::new());
+                group_steps.push(step);
+            }
+            if let Some(plan) = plan {
+                groups[group].push(plan);
+            }
+            group_for_node.insert(node, group);
+        }
+        let mut parents = vec![Vec::new(); groups.len()];
+        for &node in nodes {
+            let child = group_for_node[&node];
+            for edge in self.graph.edges_directed(node, Direction::Incoming) {
+                if let Some(&parent) = group_for_node.get(&edge.source()) {
+                    parents[child].push(parent);
+                }
             }
         }
-        let mut sequence = Vec::new();
-        for step in steps {
-            if let Some(plan_node) = reduce_parallel(step, &ctx.fetch_id_generator) {
-                push_into_sequence(&mut sequence, plan_node);
-            }
+        let mut order: Vec<_> = (0..groups.len()).collect();
+        order.sort_by_key(|&group| group_steps[group]);
+        let mut levels = vec![0; groups.len()];
+        for &group in &order {
+            parents[group].sort_unstable();
+            parents[group].dedup();
+            levels[group] = parents[group]
+                .iter()
+                .map(|&parent| levels[parent] + 1)
+                .max()
+                .unwrap_or(0);
         }
-        Ok(reduce_sequence(sequence, &ctx.fetch_id_generator))
+        let mut schedule = BatchSchedule {
+            parents,
+            levels,
+            plans: groups
+                .into_iter()
+                .map(|group| reduce_parallel(group, &ctx.fetch_id_generator))
+                .collect(),
+        };
+        Ok(schedule.plan(&order, &ctx.fetch_id_generator))
     }
 
     /// Plan `nodes` so each fetch starts at its level, the length of its

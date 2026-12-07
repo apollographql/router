@@ -5610,7 +5610,7 @@ expression: "&schema"
         },
         {
           "const": "slack",
-          "description": "Entity fetches to the same subgraph are moved within the steps they\ncan run at so that as many as possible run at the same step and are\nsent as one request. The plan has as many steps as with `asap`.",
+          "description": "Terminal entity fetches to the same subgraph are moved within their\navailable steps to batch them. Fetches with dependents keep their\nearliest step. The plan has as many steps as with `asap`.",
           "type": "string"
         }
       ]
