@@ -463,13 +463,19 @@ pub(crate) fn split_response(
 
 /// For a response to `fetches` sent together whose data an execution error nulled, whether each
 /// fetch owns one of its errors. None when no fetch does, since the router cannot tell which
-/// one failed. A response without data failed before execution, so it is not retried.
+/// one failed. A response without data was rejected before execution, for example over an alias
+/// limit the shared operation exceeds, so every fetch is blamed and goes out again on its own.
 pub(crate) fn blamed_fetches(
     fetches: &[FetchWithVariables],
     response: &graphql::Response,
 ) -> Option<Vec<bool>> {
-    if fetches.len() < 2 || response.data != Some(Value::Null) {
+    if fetches.len() < 2 {
         return None;
+    }
+    match &response.data {
+        None => return Some(vec![true; fetches.len()]),
+        Some(Value::Null) => {}
+        Some(_) => return None,
     }
     let mut blamed = vec![false; fetches.len()];
     for error in &response.errors {
