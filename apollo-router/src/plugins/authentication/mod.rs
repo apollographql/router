@@ -251,7 +251,7 @@ impl PluginPrivate for AuthenticationPlugin {
         .collect()
     }
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
         let subgraph = Self::init_subgraph(&init).await?;
         let router = Self::init_router(&init).await?;
         let connector = Self::init_connector(init).await?;

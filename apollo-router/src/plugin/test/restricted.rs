@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use tower::BoxError;
 
@@ -39,7 +41,7 @@ impl PluginPrivate for Restricted {
         }
     }
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError>
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError>
     where
         Self: Sized,
     {

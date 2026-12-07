@@ -7,6 +7,7 @@ pub(crate) mod operation_limits_layer;
 pub(crate) mod response_size_limit;
 
 use std::error::Error;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytesize::ByteSize;
@@ -348,7 +349,7 @@ impl PluginPrivate for LimitsPlugin {
         .collect()
     }
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError>
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError>
     where
         Self: Sized,
     {

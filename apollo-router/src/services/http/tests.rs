@@ -1220,7 +1220,7 @@ mod plugin_loading {
         }
 
         // `new` is never called – the plugin is injected directly via `extra_private_plugin`.
-        async fn new(_init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+        async fn new(_init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
             Err("error".to_string().into())
         }
     }

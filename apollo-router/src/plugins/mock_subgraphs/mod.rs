@@ -119,7 +119,7 @@ impl PluginPrivate for MockSubgraphsPlugin {
 
     const HIDDEN_FROM_CONFIG_JSON_SCHEMA: bool = true;
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
         Ok(Self {
             subgraph_schemas: init.subgraph_schemas.clone(),
             per_subgraph_config: init.config,

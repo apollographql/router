@@ -79,7 +79,7 @@ Construction is slow enough to need its own observability — a reload blocks on
 
 ### Plugin state across reloads
 
-Every reload builds new plugin instances, so a plugin that must keep something across reloads, such as a circuit's failure history, declares it as its `PluginPrivate::State` (`()` for the stateless plugins). The running `Pipeline` keeps each plugin's state by name. While a reload builds plugins, each new instance gets a clone of the state its running instance holds, or `Default` when the running pipeline didn't build it, and reads it from `PluginInit::state` in `new()`. A plugin updates its state in place while it serves.
+Every reload builds new plugin instances, so a plugin that must keep something across reloads, such as a circuit's failure history, declares it as its `PluginPrivate::State` (`()` for the stateless plugins). The running `Pipeline` keeps each plugin's state by name. While a reload builds plugins, each new instance gets a clone of the state its running instance holds, or `Default` when the running pipeline didn't build it, and receives it as the `state` argument of `PluginPrivate::new`. A plugin updates its state in place while it serves.
 
 The rules follow from that:
 
@@ -87,7 +87,7 @@ The rules follow from that:
 - A reload that fails drops its clones, so the running pipeline's state is untouched, and the next attempt clones it again. `new()` can therefore read, reset or rewrite its copy freely.
 - The running pipeline keeps serving while the new one activates, assembles and warms up. What it learns after its state was cloned doesn't reach the new pipeline.
 - A plugin the reload doesn't build has no state in the new pipeline, so it starts from `Default` when a later reload builds it again.
-- Every plugin the router builds gets a state its pipeline keeps, including the telemetry instance activated early on first boot. `PluginInit::state` panics when an init has no state, unless it came from `PluginInit::fake_builder` in a unit test.
+- Every plugin the router builds gets a state its pipeline keeps, including the telemetry instance activated early on first boot: `PluginFactory::create_from_config` builds the state and returns it with the plugin. A unit test that calls `new()` directly passes `Default::default()`.
 - The telemetry plugin's `activate` can install new meter providers after plugins are built, so a `State` holds no telemetry instruments; a plugin creates them when it builds its service stacks.
 
 `pipeline/tests/plugin_state.rs` covers these with a test plugin that counts its builds in its state and carries a value it learned while serving.

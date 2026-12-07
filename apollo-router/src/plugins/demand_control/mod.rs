@@ -516,7 +516,7 @@ impl PluginPrivate for DemandControl {
         }
     }
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
         if !init.config.enabled {
             return Ok(DemandControl {
                 strategy_factory: StrategyFactory::new(

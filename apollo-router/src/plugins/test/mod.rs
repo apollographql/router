@@ -116,7 +116,7 @@ impl<T: Into<Box<dyn DynPlugin + 'static>> + 'static> PluginTestHarness<T> {
             .clone()
             .filter(|_| name == "telemetry");
 
-        let mut plugin_init = if let Some(schema) = schema {
+        let plugin_init = if let Some(schema) = schema {
             let schema = Schema::parse(schema, &config).unwrap();
             let qp_arc = QueryPlannerService::create_planner(&schema, &config).unwrap();
             let subgraph_schemas = crate::query_planner::build_subgraph_schemas(&qp_arc);
@@ -135,7 +135,6 @@ impl<T: Into<Box<dyn DynPlugin + 'static>> + 'static> PluginTestHarness<T> {
                 .and_full_config(full_config)
                 .build()
         };
-        plugin_init.state = Some(factory.new_state(None));
 
         let plugin = factory.create_instance(plugin_init).await?;
 

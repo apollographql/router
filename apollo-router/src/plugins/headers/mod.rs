@@ -325,7 +325,7 @@ impl PluginPrivate for Headers {
     type Config = Config;
     type State = ();
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
         use crate::services::header_masking::DirectionRules;
         use crate::services::header_masking::HeaderMaskingRules;
 

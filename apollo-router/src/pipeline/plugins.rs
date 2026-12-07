@@ -313,13 +313,15 @@ impl PluginRegistrar<'_> {
         previous_config: Option<PluginConfig>,
         full_config: Option<Value>,
     ) {
-        let state = factory.new_state(self.previous_states.and_then(|states| states.get(&name)));
+        let previous_state = self.previous_states.and_then(|states| states.get(&name));
         let mut plugin_init = self.context.with_config(plugin_config, previous_config);
         plugin_init.full_config = full_config;
-        plugin_init.state = Some(state.clone());
 
-        match factory.create_from_config(plugin_init).await {
-            Ok(plugin) => {
+        match factory
+            .create_from_config(plugin_init, previous_state)
+            .await
+        {
+            Ok((plugin, state)) => {
                 let _ = self.plugin_states.insert(name.clone(), state);
                 let _ = self.plugin_instances.insert(name, plugin);
             }

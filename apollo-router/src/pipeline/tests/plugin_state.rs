@@ -50,8 +50,7 @@ impl PluginPrivate for CountsBuilds {
     type Config = CountsBuildsConfig;
     type State = Counts;
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
-        let state = init.state::<Counts>();
+    async fn new(_init: PluginInit<Self::Config>, state: Arc<Counts>) -> Result<Self, BoxError> {
         state.builds.fetch_add(1, Ordering::Relaxed);
         Ok(Self { state })
     }

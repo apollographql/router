@@ -122,8 +122,7 @@ pub(super) async fn maybe_bootstrap_telemetry(
     {
         // No previous config: this branch only runs on first boot (`previous_config`
         // is `None` per the guard above).
-        let state = factory.new_state(None);
-        let mut telemetry_init = PluginInit::router_builder()
+        let telemetry_init = PluginInit::router_builder()
             .config(())
             .schema(schema)
             .notify(configuration.notify.clone())
@@ -131,10 +130,9 @@ pub(super) async fn maybe_bootstrap_telemetry(
             .and_original_config_yaml(configuration.raw_yaml.clone())
             .build()
             .with_config(plugin_config.clone(), None);
-        telemetry_init.state = Some(state.clone());
 
-        match factory.create_from_config(telemetry_init).await {
-            Ok(plugin) => {
+        match factory.create_from_config(telemetry_init, None).await {
+            Ok((plugin, state)) => {
                 if let Some(telemetry) = plugin
                     .as_any()
                     .downcast_ref::<crate::plugins::telemetry::Telemetry>()

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::time::Duration;
 
 use multimap::MultiMap;
@@ -284,7 +285,7 @@ impl PluginPrivate for Subscription {
         }
     }
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
         let mut callback_hmac_key = None;
         if let Some(callback) = &init.config.mode.callback {
             callback_hmac_key = Some(

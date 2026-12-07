@@ -201,7 +201,7 @@ impl PluginPrivate for CoprocessorPlugin<HTTPClientService> {
         }]
     }
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
         let client_config = init.config.client.clone().unwrap_or_default();
 
         // Validate all coprocessor URLs
