@@ -77,21 +77,6 @@ Construction is slow enough to need its own observability — a reload blocks on
 - **Spans.** `prepare_pipeline` covers everything before activation, with per-step spans inside it (`query_planner_creation`, `plugins` with one child span per plugin, `http_client_inputs`, `query_plan_redis_connect`, `apq_redis_connect`, `persisted_queries_manifest`); `activate` has its own span; `apply_pipeline` covers everything after, containing `supergraph_creation` and `warmup`. A slow reload decomposes directly: a stalled Redis connect, a slow persisted-query manifest fetch, and a long warmup each show up as their own span. `maybe_bootstrap_telemetry` runs before any span is created, so on first boot every construction span is created against the real tracer provider and exports as one connected trace. The span tree is pinned by a snapshot test in `pipeline/tests.rs`.
 - **Duration metrics.** `apollo.router.query_planning.warmup.duration` (histogram) for warmup, and `apollo.router.schema.load.duration` (histogram) for the schema parse that precedes construction in `try_start`. `apollo.router.lifecycle.query_planner.init` counts planner-initialization attempts with success/error attributes.
 
-### Plugin state across reloads
-
-Every reload builds new plugin instances, so a plugin that must keep something across reloads, such as a circuit's failure history, declares it as its `PluginPrivate::State` (`()` for the stateless plugins). The running `Pipeline` keeps each plugin's state by name. While a reload builds plugins, each new instance gets a clone of the state its running instance holds, or `Default` when the running pipeline didn't build it, and receives it as the `state` argument of `PluginPrivate::new`. A plugin updates its state in place while it serves.
-
-The rules follow from that:
-
-- `clone()` must return an independent copy, so the running pipeline and the one being built never share state. A derived `Clone` on a state holding `Arc<Mutex<_>>` shares the handle; such a state implements `Clone` by copying what is inside.
-- A reload that fails drops its clones, so the running pipeline's state is untouched, and the next attempt clones it again. `new()` can therefore read, reset or rewrite its copy freely.
-- The running pipeline keeps serving while the new one activates, assembles and warms up. What it learns after its state was cloned doesn't reach the new pipeline.
-- A plugin the reload doesn't build has no state in the new pipeline, so it starts from `Default` when a later reload builds it again.
-- Every plugin the router builds gets a state its pipeline keeps, including the telemetry instance activated early on first boot: `PluginFactory::create_from_config` builds the state and returns it with the plugin. A unit test that calls `new()` directly passes `Default::default()`.
-- The telemetry plugin's `activate` can install new meter providers after plugins are built, so a `State` holds no telemetry instruments; a plugin creates them when it builds its service stacks.
-
-`pipeline/tests/plugin_state.rs` covers these with a test plugin that counts its builds in its state and carries a value it learned while serving.
-
 ### Plugin ordering
 
 `create_plugins` processes plugins in a fixed sequence; the order sets the relative order of plugin hooks at each service. The general constraint stands above the list: telemetry must precede any plugin that can reject a request at the router service, so rejections are recorded. Two plugins whose hooked services don't overlap can be reordered relative to each other — check each plugin's service hooks before moving an entry. `PluginRegistrar::finish` panics if any registered Apollo plugin is missing from the sequence, so a new plugin cannot ship without an explicit position.
