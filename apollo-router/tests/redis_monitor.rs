@@ -12,26 +12,6 @@ use futures::stream::BoxStream;
 use tokio::sync::RwLock;
 use tokio::task::JoinSet;
 
-/// Represents a Redis command, which includes the actual command (ie GET) and any arguments (ie key1).
-#[derive(Clone, Debug)]
-struct Command {
-    command: String,
-    args: Vec<String>,
-}
-
-impl From<MonitorCommand> for Command {
-    fn from(monitor_command: MonitorCommand) -> Self {
-        Self {
-            command: monitor_command.command,
-            args: monitor_command
-                .args
-                .iter()
-                .map(|arg| arg.as_str_lossy().unwrap_or_default().into_owned())
-                .collect(),
-        }
-    }
-}
-
 /// Records the commands each Redis node receives, from when [`Monitor::new`] returns until
 /// [`Monitor::collect`] is called.
 ///
@@ -68,7 +48,7 @@ impl Monitor {
 
             tasks.spawn(async move {
                 while let Some(command) = stream.next().await {
-                    output.write().await.commands.push(command.into());
+                    output.write().await.commands.push(command);
                 }
                 output.write().await.closed = true;
             });
@@ -140,6 +120,7 @@ impl MonitorOutput {
                 command
                     .args
                     .first()
+                    .and_then(|arg| arg.as_str())
                     .is_some_and(|arg| arg.starts_with(namespace))
             });
         }
@@ -187,7 +168,7 @@ impl MonitorOutput {
 struct SingleMonitorOutput {
     port: String,
     is_replica: bool,
-    commands: Vec<Command>,
+    commands: Vec<MonitorCommand>,
     /// Whether the `MONITOR` connection ended before the monitor was collected.
     closed: bool,
 }
@@ -198,9 +179,13 @@ impl SingleMonitorOutput {
     }
 
     fn command_with_arg_sent(&self, cmd: &str, arg: &str) -> bool {
-        self.commands
-            .iter()
-            .any(|command| command.command == cmd && command.args.iter().any(|a| a == arg))
+        self.commands.iter().any(|command| {
+            command.command == cmd
+                && command
+                    .args
+                    .iter()
+                    .any(|a| a.as_str().is_some_and(|a| a == arg))
+        })
     }
 }
 
