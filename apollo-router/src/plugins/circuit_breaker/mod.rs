@@ -440,7 +440,7 @@ impl Target for SubgraphTarget {
     fn reject(&self, request: subgraph::Request) -> subgraph::Response {
         SubgraphResponse::error_builder()
             .status_code(StatusCode::SERVICE_UNAVAILABLE)
-            .error(circuit_breaker_open_error())
+            .error(turned_away_error())
             .context(request.context)
             .subgraph_name(self.name.to_string())
             .id(request.id)
@@ -474,7 +474,7 @@ impl Target for SourceTarget {
             request.context,
             request.connector.id.subgraph_name.clone(),
             Error::CircuitBreakerOpen,
-            CIRCUIT_BREAKER_OPEN_MESSAGE,
+            TURNED_AWAY_MESSAGE,
             request.key,
         )
     }
@@ -546,14 +546,14 @@ fn status_is_failure(status: StatusCode) -> bool {
     status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
 }
 
-const CIRCUIT_BREAKER_OPEN_MESSAGE: &str =
+const TURNED_AWAY_MESSAGE: &str =
     "Your request was rejected because the circuit breaker for this service is open";
 
 /// The error returned while a circuit is open. Its code comes from the connector error, so that
 /// rejected subgraph and connector requests cannot drift apart.
-fn circuit_breaker_open_error() -> graphql::Error {
+fn turned_away_error() -> graphql::Error {
     graphql::Error::builder()
-        .message(CIRCUIT_BREAKER_OPEN_MESSAGE)
+        .message(TURNED_AWAY_MESSAGE)
         .extension_code(Error::CircuitBreakerOpen.code())
         .build()
 }
