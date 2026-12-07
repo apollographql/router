@@ -32,6 +32,7 @@ use super::utils::ConnectionRouterService;
 use super::utils::PropagatingMakeSpan;
 use super::utils::connection_router_service;
 use crate::axum_factory::Endpoint;
+use crate::axum_factory::graphql_route::CancellationOptions;
 use crate::axum_factory::listeners::get_extra_listeners;
 use crate::axum_factory::listeners::serve_router_on_listen_addr;
 use crate::configuration::Configuration;
@@ -347,7 +348,10 @@ fn main_router(
         .layer(MethodCheckLayer)
         .layer(StripHeadBodyLayer)
         .layer(set_content_length())
-        .layer(HttpToRouterRequestLayer::new(&configuration.supergraph))
+        .layer(HttpToRouterRequestLayer::new(CancellationOptions {
+            early_cancel: configuration.supergraph.early_cancel,
+            log_on_broken_pipe: configuration.supergraph.log_on_broken_pipe,
+        }))
         .service(pipeline);
     let mut router = Router::new().route_service(
         &configuration.supergraph.sanitized_path(),

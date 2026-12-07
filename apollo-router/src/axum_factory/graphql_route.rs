@@ -1,4 +1,4 @@
-//! The tower layers on the main listener's GraphQL route.
+//! Tower layers for taking in HTTP requests to the router pipeline.
 
 use std::convert::Infallible;
 use std::fmt::Display;
@@ -32,15 +32,13 @@ use tracing::instrument::WithSubscriber;
 
 use crate::Context;
 use crate::axum_factory::compression::Compressor;
-use crate::configuration::Supergraph;
 use crate::graphql;
 use crate::plugins::telemetry::config_new::router::instruments::ResponseBodySizeRecording;
 use crate::plugins::telemetry::config_new::router::instruments::ResponseBodySizeRecordingStream;
 use crate::services::router;
 
-/// Lets `GET`, `HEAD` and `POST` requests through to the GraphQL route and answers any other
-/// method with `405 Method Not Allowed` and `Allow: GET,HEAD,POST`, without calling the inner
-/// service.
+/// Allows only `GET`, `HEAD` and `POST` requests through to the inner service,
+/// and rejects the rest with HTTP 405.
 #[derive(Clone, Copy, Default)]
 pub(super) struct MethodCheckLayer;
 
@@ -86,6 +84,9 @@ fn method_not_allowed() -> Response {
         .expect("the status and headers are valid")
 }
 
+/// Returns a layer that sets the `Content-Length` header for bodies with a fixed size.
+///
+/// If the header is already present or the body does not have a fixed size, does nothing.
 pub(super) fn set_content_length<B: Body>()
 -> SetResponseHeaderLayer<impl Fn(&http::Response<B>) -> Option<HeaderValue> + Clone> {
     SetResponseHeaderLayer::if_not_present(CONTENT_LENGTH, |response: &http::Response<B>| {
@@ -135,23 +136,33 @@ fn without_body(response: Response) -> Response {
     response.map(|_| axum::body::Body::empty())
 }
 
-/// Calls the router pipeline for each HTTP request on the GraphQL route and turns its result
-/// into the HTTP response.
-///
-/// The service it produces is always ready and never fails: each request waits for the
-/// pipeline's readiness inside its own call, and a pipeline error becomes a 500 GraphQL response.
+/// Options for how to handle cancellation of requests.
 #[derive(Clone, Copy)]
+pub(crate) struct CancellationOptions {
+    /// Whether to drop the inner response future as soon as the request goes away.
+    ///
+    /// If set to `false`, the response future will be driven to completion even if the client went
+    /// away. A `CanceledRequest` value will be added to request extensions so downstream services
+    /// can avoid doing additional expensive work in this case and return early.
+    pub(crate) early_cancel: bool,
+    /// Log an error if the client went away before we could write a response.
+    pub(crate) log_on_broken_pipe: bool,
+}
+
+/// Translates incoming HTTP requests to router requests, and the inverse for responses.
+///
+/// Currently, this also handles:
+/// - Cancellation of the request (i.e. client goes away)
+/// - Compression of the response
+/// - Metrics for response body size
+#[derive(Clone)]
 pub(super) struct HttpToRouterRequestLayer {
-    early_cancel: bool,
-    log_on_broken_pipe: bool,
+    options: CancellationOptions,
 }
 
 impl HttpToRouterRequestLayer {
-    pub(super) fn new(supergraph: &Supergraph) -> Self {
-        Self {
-            early_cancel: supergraph.early_cancel,
-            log_on_broken_pipe: supergraph.log_on_broken_pipe,
-        }
+    pub(super) fn new(options: CancellationOptions) -> Self {
+        Self { options }
     }
 }
 
@@ -161,7 +172,7 @@ impl<S> Layer<S> for HttpToRouterRequestLayer {
     fn layer(&self, inner: S) -> Self::Service {
         HttpToRouterRequestService {
             inner,
-            options: *self,
+            options: self.options,
         }
     }
 }
@@ -169,7 +180,7 @@ impl<S> Layer<S> for HttpToRouterRequestLayer {
 #[derive(Clone)]
 pub(super) struct HttpToRouterRequestService<S> {
     inner: S,
-    options: HttpToRouterRequestLayer,
+    options: CancellationOptions,
 }
 
 impl<S> Service<Request<axum::body::Body>> for HttpToRouterRequestService<S>
@@ -194,7 +205,7 @@ where
 }
 
 async fn handle_graphql<S>(
-    options: HttpToRouterRequestLayer,
+    options: CancellationOptions,
     service: S,
     http_request: Request<axum::body::Body>,
 ) -> Response
@@ -202,7 +213,7 @@ where
     S: Service<router::Request, Response = router::Response, Error = BoxError> + Send + 'static,
     S::Future: Send,
 {
-    let HttpToRouterRequestLayer {
+    let CancellationOptions {
         early_cancel,
         log_on_broken_pipe,
     } = options;
@@ -415,10 +426,10 @@ mod tests {
                 .unwrap();
 
             let service = ServiceBuilder::new()
-                .layer(HttpToRouterRequestLayer {
+                .layer(HttpToRouterRequestLayer::new(CancellationOptions {
                     early_cancel,
                     log_on_broken_pipe: false,
-                })
+                }))
                 .service(pipeline);
             let response = service.oneshot(request).await.unwrap();
 
@@ -446,10 +457,10 @@ mod tests {
             .unwrap();
 
         let service = ServiceBuilder::new()
-            .layer(HttpToRouterRequestLayer {
+            .layer(HttpToRouterRequestLayer::new(CancellationOptions {
                 early_cancel: true,
                 log_on_broken_pipe: false,
-            })
+            }))
             .service(pipeline);
         let response = service.oneshot(request).await.unwrap();
 
