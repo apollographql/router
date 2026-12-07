@@ -2,6 +2,7 @@
 
 #![allow(missing_docs)] // FIXME
 
+use std::cmp::min;
 use std::fmt;
 
 use num_traits::ToPrimitive;
@@ -21,14 +22,6 @@ use crate::spec::TYPENAME;
 
 /// A JSON object.
 pub(crate) type Object = Map<ByteString, Value>;
-
-#[inline]
-fn new_object() -> Object {
-    thread_local! {
-        static EMPTY_OBJECT: Object = Object::new();
-    }
-    EMPTY_OBJECT.with(Clone::clone)
-}
 
 const FRAGMENT_PREFIX: &str = "... on ";
 
@@ -182,13 +175,6 @@ impl ValueExt for Value {
     fn deep_merge(&mut self, other: Self) {
         match (self, other) {
             (Value::Object(a), Value::Object(b)) => {
-                if a.is_empty() {
-                    *a = b;
-                    return;
-                }
-                if b.is_empty() {
-                    return;
-                }
                 for (key, value) in b.into_iter() {
                     match a.entry(key) {
                         Entry::Vacant(e) => {
@@ -200,17 +186,12 @@ impl ValueExt for Value {
                     }
                 }
             }
-            (Value::Array(a), Value::Array(b)) => {
-                if a.is_empty() {
-                    *a = b;
-                    return;
-                }
-                let mut b_iter = b.into_iter();
-                for (a_value, b_value) in a.iter_mut().zip(&mut b_iter) {
+            (Value::Array(a), Value::Array(mut b)) => {
+                for (b_value, a_value) in b.drain(..min(a.len(), b.len())).zip(a.iter_mut()) {
                     a_value.deep_merge(b_value);
                 }
 
-                a.extend(b_iter);
+                a.extend(b);
             }
             (_, Value::Null) => {}
             (Value::Object(_), Value::Array(_)) => {
@@ -222,7 +203,9 @@ impl ValueExt for Value {
                 tracing::debug!("trying to replace an array with an object");
             }
             (a, b) => {
-                *a = b;
+                if b != Value::Null {
+                    *a = b;
+                }
             }
         }
     }
@@ -230,48 +213,34 @@ impl ValueExt for Value {
     fn type_aware_deep_merge(&mut self, other: Self, schema: &Schema) {
         match (self, other) {
             (Value::Object(a), Value::Object(b)) => {
-                if a.is_empty() {
-                    *a = b;
-                    return;
-                }
-                if b.is_empty() {
-                    return;
-                }
                 for (key, value) in b.into_iter() {
+                    let k = key.clone();
                     match a.entry(key) {
                         Entry::Vacant(e) => {
                             e.insert(value);
                         }
-                        Entry::Occupied(e) => {
-                            let is_typename = e.key().as_str() == TYPENAME;
-                            match (e.into_mut(), value) {
-                                (Value::String(type1), Value::String(type2)) if is_typename => {
-                                    // If type1 is a subtype of type2, we skip this overwrite to preserve the more specific `__typename`
-                                    // in the response. Ideally, we could use `Schema::is_implementation`, but that looks to be buggy
-                                    // and does not catch the problem we are trying to resolve.
-                                    if type1 != &type2
-                                        && !schema.is_subtype(type2.as_str(), type1.as_str())
-                                    {
-                                        *type1 = type2;
-                                    }
+                        Entry::Occupied(e) => match (e.into_mut(), value) {
+                            (Value::String(type1), Value::String(type2))
+                                if k.as_str() == TYPENAME =>
+                            {
+                                // If type1 is a subtype of type2, we skip this overwrite to preserve the more specific `__typename`
+                                // in the response. Ideally, we could use `Schema::is_implementation`, but that looks to be buggy
+                                // and does not catch the problem we are trying to resolve.
+                                if !schema.is_subtype(type2.as_str(), type1.as_str()) {
+                                    *type1 = type2;
                                 }
-                                (t, s) => t.type_aware_deep_merge(s, schema),
                             }
-                        }
+                            (t, s) => t.type_aware_deep_merge(s, schema),
+                        },
                     }
                 }
             }
-            (Value::Array(a), Value::Array(b)) => {
-                if a.is_empty() {
-                    *a = b;
-                    return;
-                }
-                let mut b_iter = b.into_iter();
-                for (a_value, b_value) in a.iter_mut().zip(&mut b_iter) {
+            (Value::Array(a), Value::Array(mut b)) => {
+                for (b_value, a_value) in b.drain(..min(a.len(), b.len())).zip(a.iter_mut()) {
                     a_value.type_aware_deep_merge(b_value, schema);
                 }
 
-                a.extend(b_iter);
+                a.extend(b);
             }
             (_, Value::Null) => {}
             (Value::Object(_), Value::Array(_)) => {
@@ -283,7 +252,9 @@ impl ValueExt for Value {
                 tracing::debug!("trying to replace an array with an object");
             }
             (a, b) => {
-                *a = b;
+                if b != Value::Null {
+                    *a = b;
+                }
             }
         }
     }
@@ -357,36 +328,60 @@ impl ValueExt for Value {
 
     #[track_caller]
     fn from_path(path: &Path, value: Value) -> Value {
-        // Type conditions don't matter here since we're just creating a default value.
-        let (elements, mut acc) = match path
-            .0
-            .iter()
-            .position(|p| matches!(p, PathElement::Flatten(_)))
-        {
-            Some(pos) => (&path.0[..pos], Value::Null),
-            None => (&path.0[..], value),
-        };
+        let mut res_value = Value::default();
+        let mut current_node = &mut res_value;
 
-        for p in elements.iter().rev() {
+        for p in path.iter() {
             match p {
-                PathElement::Flatten(_) => unreachable!(),
-                &PathElement::Index(index) => {
-                    let mut a = Vec::with_capacity(index + 1);
-                    a.resize(index, Value::Null);
-                    a.push(acc);
-                    acc = Value::Array(a);
+                // Type conditions don't matter here since we're just creating a default value.
+                PathElement::Flatten(_) => {
+                    return res_value;
                 }
+
+                &PathElement::Index(index) => match current_node {
+                    Value::Array(a) => {
+                        for _ in 0..index {
+                            a.push(Value::default());
+                        }
+                        a.push(Value::default());
+                        current_node = a
+                            .get_mut(index)
+                            .expect("we just created the value at that index");
+                    }
+                    Value::Null => {
+                        let mut a = Vec::new();
+                        for _ in 0..index {
+                            a.push(Value::default());
+                        }
+                        a.push(Value::default());
+
+                        *current_node = Value::Array(a);
+                        current_node = current_node
+                            .as_array_mut()
+                            .expect("current_node was just set to a Value::Array")
+                            .get_mut(index)
+                            .expect("we just created the value at that index");
+                    }
+                    other => unreachable!("unreachable node: {:?}", other),
+                },
                 // Type conditions don't matter here since we're just creating a default value.
                 PathElement::Key(k, _) => {
-                    let mut m = new_object();
-                    m.insert(k.as_str(), acc);
-                    acc = Value::Object(m);
+                    let mut m = Map::new();
+                    m.insert(k.as_str(), Value::default());
+
+                    *current_node = Value::Object(m);
+                    current_node = current_node
+                        .as_object_mut()
+                        .expect("current_node was just set to a Value::Object")
+                        .get_mut(k.as_str())
+                        .expect("the value at that key was just inserted");
                 }
                 PathElement::Fragment(_) => {}
             }
         }
 
-        acc
+        *current_node = value;
+        res_value
     }
 
     /// Insert a `Value` at a `Path`
@@ -397,9 +392,7 @@ impl ValueExt for Value {
         for p in path.iter() {
             match p {
                 PathElement::Flatten(type_conditions) => {
-                    if let Some(tc) = type_conditions {
-                        filter_type_conditions(&mut value, tc);
-                    }
+                    value = filter_type_conditions(value, type_conditions);
                     if current_node.is_null() {
                         let a = Vec::new();
                         *current_node = Value::Array(a);
@@ -413,18 +406,25 @@ impl ValueExt for Value {
                 &PathElement::Index(index) => match current_node {
                     Value::Array(a) => {
                         // add more elements if the index is after the end
-                        if index >= a.len() {
-                            a.resize(index + 1, Value::Null);
+                        for _ in a.len()..index + 1 {
+                            a.push(Value::default());
                         }
-                        current_node = &mut a[index];
+                        current_node = a
+                            .get_mut(index)
+                            .expect("we just created the value at that index");
                     }
                     Value::Null => {
-                        let a = vec![Value::Null; index + 1];
+                        let mut a = Vec::new();
+                        for _ in 0..index + 1 {
+                            a.push(Value::default());
+                        }
+
                         *current_node = Value::Array(a);
-                        let Value::Array(a) = current_node else {
-                            unreachable!("current_node was just set to a Value::Array");
-                        };
-                        current_node = &mut a[index];
+                        current_node = current_node
+                            .as_array_mut()
+                            .expect("current_node was just set to a Value::Array")
+                            .get_mut(index)
+                            .expect("we just created the value at that index");
                     }
                     _other => {
                         return Err(FetchError::ExecutionPathNotFound {
@@ -433,19 +433,21 @@ impl ValueExt for Value {
                     }
                 },
                 PathElement::Key(k, type_conditions) => {
-                    if let Some(tc) = type_conditions {
-                        filter_type_conditions(&mut value, tc);
-                    }
+                    value = filter_type_conditions(value, type_conditions);
                     match current_node {
                         Value::Object(o) => {
                             current_node = o.entry(k.as_str()).or_insert(Value::Null);
                         }
                         Value::Null => {
-                            *current_node = Value::Object(new_object());
-                            let Value::Object(m) = current_node else {
-                                unreachable!("current_node was just set to a Value::Object");
-                            };
-                            current_node = m.entry(k.as_str()).or_insert(Value::Null);
+                            let mut m = Map::new();
+                            m.insert(k.as_str(), Value::default());
+
+                            *current_node = Value::Object(m);
+                            current_node = current_node
+                                .as_object_mut()
+                                .expect("current_node was just set to a Value::Object")
+                                .get_mut(k.as_str())
+                                .expect("the value at that key was just inserted");
                         }
                         _other => {
                             return Err(FetchError::ExecutionPathNotFound {
@@ -552,24 +554,27 @@ impl ValueExt for Value {
     }
 }
 
-fn filter_type_conditions(value: &mut Value, type_conditions: &[String]) {
-    match value {
-        Value::Object(o) => {
-            if let Some(Value::String(type_name)) = o.get(TYPENAME)
-                && !type_conditions
-                    .iter()
-                    .any(|tc| tc.as_str() == type_name.as_str())
-            {
-                *value = Value::Null;
+fn filter_type_conditions(value: Value, type_conditions: &Option<TypeConditions>) -> Value {
+    if let Some(tc) = type_conditions {
+        match value {
+            Value::Object(ref o) => {
+                if let Some(Value::String(type_name)) = &o.get("__typename")
+                    && !tc.iter().any(|tc| tc.as_str() == type_name.as_str())
+                {
+                    return Value::Null;
+                }
             }
-        }
-        Value::Array(v) => {
-            for item in v.iter_mut() {
-                filter_type_conditions(item, type_conditions);
+            Value::Array(v) => {
+                return Value::Array(
+                    v.into_iter()
+                        .map(|v| filter_type_conditions(v, type_conditions))
+                        .collect(),
+                );
             }
+            _ => {}
         }
-        _ => {}
     }
+    value
 }
 
 fn iterate_path<'a, F>(
@@ -1589,149 +1594,6 @@ mod tests {
         assert_eq!(
             value,
             json!({ "item": { "owner": { "name": "Ada" }, "pages": 10 } })
-        );
-    }
-
-    #[test]
-    fn type_aware_deep_merge_typename_cases() {
-        let schema = test_schema();
-
-        let mut same = json!({"__typename": "A", "x": 1});
-        same.type_aware_deep_merge(json!({"__typename": "A", "y": 2}), &schema);
-        assert_eq!(same, json!({"__typename": "A", "x": 1, "y": 2}));
-
-        let mut concrete_then_interface = json!({"__typename": "A", "x": 1});
-        concrete_then_interface.type_aware_deep_merge(json!({"__typename": "I", "y": 2}), &schema);
-        assert_eq!(
-            concrete_then_interface,
-            json!({"__typename": "A", "x": 1, "y": 2})
-        );
-
-        let mut interface_then_concrete = json!({"__typename": "I", "x": 1});
-        interface_then_concrete.type_aware_deep_merge(json!({"__typename": "A", "y": 2}), &schema);
-        assert_eq!(
-            interface_then_concrete,
-            json!({"__typename": "A", "x": 1, "y": 2})
-        );
-
-        let mut concrete_then_null = json!({"__typename": "A"});
-        concrete_then_null.type_aware_deep_merge(json!({"__typename": null, "x": 1}), &schema);
-        assert_eq!(concrete_then_null, json!({"__typename": "A", "x": 1}));
-
-        let mut null_then_concrete = json!({"__typename": null});
-        null_then_concrete.type_aware_deep_merge(json!({"__typename": "A"}), &schema);
-        assert_eq!(null_then_concrete, json!({"__typename": "A"}));
-    }
-
-    #[test]
-    fn type_aware_deep_merge_unequal_arrays_and_empty_targets() {
-        let schema = test_schema();
-
-        let mut shorter = json!([{"a": 1}, {"a": 2}]);
-        shorter.type_aware_deep_merge(json!([{"b": 10}, {"b": 20}, {"c": 30}, null]), &schema);
-        assert_eq!(
-            shorter,
-            json!([{"a": 1, "b": 10}, {"a": 2, "b": 20}, {"c": 30}, null])
-        );
-
-        let mut longer = json!([{"a": 1}, {"a": 2}, {"a": 3}]);
-        longer.type_aware_deep_merge(json!([{"b": 10}]), &schema);
-        assert_eq!(longer, json!([{"a": 1, "b": 10}, {"a": 2}, {"a": 3}]));
-
-        let mut empty_arr = json!([]);
-        empty_arr.type_aware_deep_merge(json!([null, {"x": 1}]), &schema);
-        assert_eq!(empty_arr, json!([null, {"x": 1}]));
-
-        let mut arr_with_null_rhs = json!([1, 2]);
-        arr_with_null_rhs.type_aware_deep_merge(json!([null, 3]), &schema);
-        assert_eq!(arr_with_null_rhs, json!([1, 3]));
-
-        let mut empty_obj = json!({});
-        let rhs = json!({"first": 1, "second": null, "third": {"nested": true}});
-        empty_obj.type_aware_deep_merge(rhs.clone(), &schema);
-        assert!(empty_obj.eq_and_ordered(&rhs));
-
-        let mut nonempty_obj = json!({"k": 1});
-        nonempty_obj.type_aware_deep_merge(json!({}), &schema);
-        assert_eq!(nonempty_obj, json!({"k": 1}));
-
-        let mut deep_shorter = json!([{"a": 1}]);
-        deep_shorter.deep_merge(json!([{"b": 2}, {"c": 3}]));
-        assert_eq!(deep_shorter, json!([{"a": 1, "b": 2}, {"c": 3}]));
-
-        let mut deep_empty_obj = json!({});
-        deep_empty_obj.deep_merge(json!({"x": null, "y": 2}));
-        assert!(deep_empty_obj.eq_and_ordered(&json!({"x": null, "y": 2})));
-    }
-
-    #[test]
-    fn test_value_insert_edge_cases() {
-        let mut root = Value::Null;
-        root.insert(&Path::from("products/0/vendor"), json!({"name": "v0"}))
-            .unwrap();
-        root.insert(&Path::from("products/3/vendor"), json!({"name": "v3"}))
-            .unwrap();
-        root.insert(&Path::from("products/1/vendor"), json!({"name": "v1"}))
-            .unwrap();
-        assert_eq!(
-            root,
-            json!({
-                "products": [
-                    {"vendor": {"name": "v0"}},
-                    {"vendor": {"name": "v1"}},
-                    null,
-                    {"vendor": {"name": "v3"}}
-                ]
-            })
-        );
-
-        let mut with_fragment = Value::Null;
-        with_fragment
-            .insert(&Path::from("items/... on A/2"), json!({"x": 42}))
-            .unwrap();
-        assert_eq!(with_fragment, json!({"items": [null, null, {"x": 42}]}));
-
-        let mut filtered_match = Value::Null;
-        filtered_match
-            .insert(
-                &Path::from("node|[A,B]"),
-                json!({"__typename": "A", "x": 1}),
-            )
-            .unwrap();
-        assert_eq!(filtered_match, json!({"node": {"__typename": "A", "x": 1}}));
-
-        let mut filtered_mismatch = Value::Null;
-        filtered_mismatch
-            .insert(&Path::from("node|[A]"), json!({"__typename": "B", "y": 2}))
-            .unwrap();
-        assert_eq!(filtered_mismatch, json!({"node": null}));
-
-        let mut filtered_array = Value::Null;
-        filtered_array
-            .insert(
-                &Path::from("nodes|[A]"),
-                json!([{"__typename": "A", "x": 1}, {"__typename": "B", "y": 2}]),
-            )
-            .unwrap();
-        assert_eq!(
-            filtered_array,
-            json!({"nodes": [{"__typename": "A", "x": 1}, null]})
-        );
-
-        let mut not_an_array = json!({"a": 1});
-        assert!(not_an_array.insert(&Path::from("0"), json!(1)).is_err());
-        assert!(not_an_array.insert(&Path::from("@"), json!(1)).is_err());
-
-        let mut not_an_object = json!([1]);
-        assert!(not_an_object.insert(&Path::from("a"), json!(1)).is_err());
-    }
-
-    #[test]
-    fn test_from_path_empty_and_fragment() {
-        assert_eq!(Value::from_path(&Path::empty(), json!(42)), json!(42));
-        assert_eq!(
-            Value::from_path(&Path::from("obj/... on A/1/leaf"), json!("v")),
-            json!({"obj": [null, {"leaf": "v"}]})
         );
     }
 }

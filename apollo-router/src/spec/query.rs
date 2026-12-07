@@ -364,9 +364,24 @@ impl Query {
         // for every type, if we have an invalid value, we will replace it with null
         // and return Ok(()), because values are optional by default
         match field_type {
-            executable::Type::Named(name) => {
-                self.format_named_value(parameters, name, input, output, path, selection_set)?
-            }
+            executable::Type::Named(name) => match name.as_str() {
+                // Scalar formatters return `Err` on coercion failure.  Propagating `Err` here
+                // avoids redundant "Null value found for non-nullable" errors.
+                "Int" => self.format_integer(parameters, path, input, output)?,
+                "Float" => self.format_float(parameters, path, input, output)?,
+                "Boolean" => self.format_boolean(parameters, path, input, output)?,
+                "String" => self.format_string(parameters, path, input, output)?,
+                "Id" => self.format_id(parameters, path, input, output)?,
+                _ => self.format_named_type(
+                    parameters,
+                    field_type,
+                    input,
+                    name,
+                    output,
+                    path,
+                    selection_set,
+                )?,
+            },
             // if the list contains nonnullable types, we will receive a Err(InvalidValue)
             // and should replace the entire list with null
             // if the types are nullable, the inner call to filter_errors will take care
@@ -390,28 +405,6 @@ impl Query {
         Ok(())
     }
 
-    #[inline]
-    fn format_named_value<'a: 'b, 'b>(
-        &'a self,
-        parameters: &mut FormatParameters,
-        name: &Name,
-        input: &mut Value,
-        output: &mut Value,
-        path: &mut Vec<ResponsePathElement<'b>>,
-        selection_set: &'a [Selection],
-    ) -> Result<(), InvalidValue> {
-        match name.as_str() {
-            // Scalar formatters return `Err` on coercion failure.  Propagating `Err` here
-            // avoids redundant "Null value found for non-nullable" errors.
-            "Int" => self.format_integer(parameters, path, input, output),
-            "Float" => self.format_float(parameters, path, input, output),
-            "Boolean" => self.format_boolean(parameters, path, input, output),
-            "String" => self.format_string(parameters, path, input, output),
-            "Id" => self.format_id(parameters, path, input, output),
-            _ => self.format_named_type(parameters, input, name, output, path, selection_set),
-        }
-    }
-
     /// Format a non-null field's value.
     /// - Returns Err(InvalidValue) if formatting fails and error(s) have been emitted.
     #[inline]
@@ -424,13 +417,9 @@ impl Query {
         path: &mut Vec<ResponsePathElement<'b>>,
         selection_set: &'a [Selection],
     ) -> Result<(), InvalidValue> {
-        let inner_result = match field_type {
-            executable::Type::NonNullList(ty) => {
-                self.format_list(parameters, input, ty, output, path, selection_set)
-            }
-            executable::Type::NonNullNamed(name) => {
-                self.format_named_value(parameters, name, input, output, path, selection_set)
-            }
+        let inner_type = match field_type {
+            executable::Type::NonNullList(ty) => ty.clone().list(),
+            executable::Type::NonNullNamed(name) => executable::Type::Named(name.clone()),
             // This function should never be called for non-nullable types
             _ => {
                 tracing::error!("`format_non_nullable_value` was called with a nullable type!!");
@@ -439,16 +428,11 @@ impl Query {
             }
         };
 
+        let inner_result =
+            self.format_value(parameters, &inner_type, input, output, path, selection_set);
+
         if output.is_null() {
-            let message = match field_type {
-                executable::Type::NonNullList(ty) => {
-                    format!("Null value found for non-nullable type [{ty}]")
-                }
-                executable::Type::NonNullNamed(name) => {
-                    format!("Null value found for non-nullable type {name}")
-                }
-                _ => unreachable!(),
-            };
+            let message = format!("Null value found for non-nullable type {inner_type}");
             match inner_result {
                 Ok(()) => {
                     // Null value from the subgraph (explicit null for a non-null position) without
@@ -477,16 +461,15 @@ impl Query {
                     //   - Otherwise (primitive scalar / Enum / custom scalar): the scalar
                     //     formatter emitted coercion errors but does not know it sits in a
                     //     non-null position; Emit a valueCompletion error here.
-                    let inner_emitted_error =
-                        matches!(field_type, executable::Type::NonNullList(_))
-                            || matches!(
-                                parameters.schema.types.get(field_type.inner_named_type()),
-                                Some(
-                                    ExtendedType::Object(_)
-                                        | ExtendedType::Interface(_)
-                                        | ExtendedType::Union(_)
-                                )
-                            );
+                    let inner_emitted_error = inner_type.is_list()
+                        || matches!(
+                            parameters.schema.types.get(inner_type.inner_named_type()),
+                            Some(
+                                ExtendedType::Object(_)
+                                    | ExtendedType::Interface(_)
+                                    | ExtendedType::Union(_)
+                            )
+                        );
                     if !inner_emitted_error {
                         parameters.errors.push(
                             Error::builder()
@@ -570,17 +553,16 @@ impl Query {
     fn format_named_type<'a: 'b, 'b>(
         &'a self,
         parameters: &mut FormatParameters,
+        field_type: &executable::Type,
         input: &mut Value,
         type_name: &Name,
         output: &mut Value,
         path: &mut Vec<ResponsePathElement<'b>>,
         selection_set: &'a [Selection],
     ) -> Result<(), InvalidValue> {
-        let schema = parameters.schema;
-        let resolved_type = schema.types.get(type_name);
         // we cannot know about the expected format of custom scalars
         // so we must pass them directly to the client
-        match resolved_type {
+        match parameters.schema.types.get(type_name) {
             Some(ExtendedType::Scalar(_)) => {
                 *output = input.clone();
                 return Ok(());
@@ -597,51 +579,47 @@ impl Query {
         }
 
         if let Value::Object(input_object) = input {
-            let resolved_input_typename =
-                if let Some(input_type) = input_object.get(TYPENAME).and_then(|val| val.as_str()) {
-                    // If there is a __typename, make sure the pointed type is a valid type of the
-                    // schema. Otherwise, something is wrong, and in case we might be inadvertently
-                    // leaking some data for an @inacessible type or something, nullify the whole
-                    // object. However, do note that due to `@interfaceObject`, some subgraph can have
-                    // returned a __typename that is the name of an interface in the supergraph, and
-                    // this is fine (that is, we should not return such a __typename to the user, but
-                    // as long as it's not returned, having it in the internal data is ok and sometimes
-                    // expected).
-                    let resolved_input_type = if input_type == type_name.as_str() {
-                        resolved_type
-                    } else {
-                        schema.types.get(input_type)
-                    };
-                    match resolved_input_type {
-                        Some(ExtendedType::Object(o)) => Some(o.name.as_str()),
-                        Some(ExtendedType::Interface(i)) => Some(i.name.as_str()),
-                        _ => {
-                            parameters.nullified.push(Path::from_response_slice(path));
-                            *output = Value::Null;
-                            return Ok(());
-                        }
-                    }
-                } else {
-                    None
+            if let Some(input_type) = input_object.get(TYPENAME).and_then(|val| val.as_str()) {
+                // If there is a __typename, make sure the pointed type is a valid type of the
+                // schema. Otherwise, something is wrong, and in case we might be inadvertently
+                // leaking some data for an @inacessible type or something, nullify the whole
+                // object. However, do note that due to `@interfaceObject`, some subgraph can have
+                // returned a __typename that is the name of an interface in the supergraph, and
+                // this is fine (that is, we should not return such a __typename to the user, but
+                // as long as it's not returned, having it in the internal data is ok and sometimes
+                // expected).
+                let Some(ExtendedType::Object(_) | ExtendedType::Interface(_)) =
+                    parameters.schema.types.get(input_type)
+                else {
+                    parameters.nullified.push(Path::from_response_slice(path));
+                    *output = Value::Null;
+                    return Ok(());
                 };
+            }
 
             if output.is_null() {
                 *output = Value::Object(Object::with_capacity(selection_set.len()));
             }
             let output_object = output.as_object_mut().ok_or(InvalidValue)?;
 
-            let current_type = match resolved_type {
+            let typename = input_object
+                .get(TYPENAME)
+                .and_then(|val| val.as_str())
+                .and_then(|s| apollo_compiler::ast::NamedType::new(s).ok())
+                .map(apollo_compiler::ast::Type::Named);
+
+            let current_type = match parameters.schema.types.get(field_type.inner_named_type()) {
                 Some(ExtendedType::Interface(..) | ExtendedType::Union(..)) => {
-                    resolved_input_typename.unwrap_or(type_name.as_str())
+                    typename.as_ref().unwrap_or(field_type)
                 }
-                _ => type_name.as_str(),
+                _ => field_type,
             };
 
             // The spec's `CollectFields` step 1: "if visitedFragments is not provided,
             // initialize it to the empty set". Each object gets a fresh set, so a
             // fragment applied on a nested object can neither suppress nor be
             // suppressed by the same fragment on an ancestor.
-            let mut visited_fragments = VisitedFragments::Empty;
+            let mut visited_fragments = HashSet::new();
 
             if let Err(err) = self.apply_selection_set(
                 selection_set,
@@ -821,12 +799,12 @@ impl Query {
         output: &mut Object,
         path: &mut Vec<ResponsePathElement<'b>>,
         // the type under which we apply selections
-        current_type: &str,
+        current_type: &executable::Type,
         // The spec's `visitedFragments` (CollectFields, step 3.d): shared with the
         // recursive calls for inline fragments and fragment bodies on the same
         // object; each new object gets a fresh set from its caller in
         // `format_named_type`.
-        visited_fragments: &mut VisitedFragments<'a>,
+        visited_fragments: &mut HashSet<&'a str>,
     ) -> Result<(), InvalidValue> {
         // For skip and include, using .unwrap_or is legit here because
         // validate_variables should have already checked that
@@ -846,8 +824,10 @@ impl Query {
                     }
 
                     if name.as_str() == TYPENAME {
-                        let object_type =
-                            parameters.schema.get_object(current_type).or_else(|| {
+                        let object_type = parameters
+                            .schema
+                            .get_object(current_type.inner_named_type())
+                            .or_else(|| {
                                 let input_value = input.get(field_name.as_str())?.as_str()?;
                                 parameters.schema.get_object(input_value)
                             });
@@ -946,8 +926,11 @@ impl Query {
                     // This formatter processes fragments sequentially rather than pre-merging them
                     // via CollectFields (as the GraphQL spec prescribes) — root cause of several
                     // correctness bugs, tracked in ROUTER-740.
-                    let is_apply = current_type == type_condition.as_str()
-                        || parameters.schema.is_subtype(type_condition, current_type);
+                    let is_apply = current_type.inner_named_type().as_str()
+                        == type_condition.as_str()
+                        || parameters
+                            .schema
+                            .is_subtype(type_condition, current_type.inner_named_type().as_str());
 
                     if is_apply {
                         // if this is the filtered query, we must keep the __typename field because the original query must know the type
@@ -1001,8 +984,12 @@ impl Query {
                     {
                         // NOTE: This subtype logic is a bit strange. See the InlineFragment
                         // branch for why its done this way.
-                        let is_apply = current_type == type_condition.as_str()
-                            || parameters.schema.is_subtype(type_condition, current_type);
+                        let is_apply = current_type.inner_named_type().as_str()
+                            == type_condition.as_str()
+                            || parameters.schema.is_subtype(
+                                type_condition,
+                                current_type.inner_named_type().as_str(),
+                            );
 
                         if is_apply {
                             // if this is the filtered query, we must keep the __typename field because the original query must know the type
@@ -1056,7 +1043,7 @@ impl Query {
         // the second application can be skipped. This collapses exponential
         // fragment-of-fragment blowups (e.g. `L1 = ...L0 ...L0`, `L2 = ...L1 ...L1`,
         // ...) into linear work.
-        let mut visited_fragments = VisitedFragments::Empty;
+        let mut visited_fragments: HashSet<&'a str> = HashSet::new();
         self.apply_root_selection_set_cached(
             root_type_name,
             selection_set,
@@ -1077,7 +1064,7 @@ impl Query {
         input: &mut Object,
         output: &mut Object,
         path: &mut Vec<ResponsePathElement<'b>>,
-        visited_fragments: &mut VisitedFragments<'a>,
+        visited_fragments: &mut HashSet<&'a str>,
     ) -> Result<(), InvalidValue> {
         for selection in selection_set {
             match selection {
@@ -1477,6 +1464,7 @@ impl Query {
         let mut output = Value::Null;
         let _ = self.format_named_type(
             parameters,
+            &executable::Type::Named(type_name.clone()),
             &mut Value::Object(input),
             &type_name,
             &mut output,
@@ -1581,45 +1569,6 @@ struct FormatParameters<'a> {
     coercion_errors: Option<Vec<Error>>,
     nullified: Vec<Path>,
     schema: &'a ApiSchema,
-}
-
-enum VisitedFragments<'a> {
-    Empty,
-    Inline { entries: [&'a str; 4], len: u8 },
-    Set(HashSet<&'a str>),
-}
-
-impl<'a> VisitedFragments<'a> {
-    #[inline]
-    fn insert(&mut self, name: &'a str) -> bool {
-        match self {
-            Self::Empty => {
-                *self = Self::Inline {
-                    entries: [name, "", "", ""],
-                    len: 1,
-                };
-                true
-            }
-            Self::Inline { entries, len } => {
-                let current_len = *len as usize;
-                if entries[..current_len].contains(&name) {
-                    return false;
-                }
-                if current_len < entries.len() {
-                    entries[current_len] = name;
-                    *len += 1;
-                    true
-                } else {
-                    let mut set = HashSet::with_capacity(entries.len() + 4);
-                    set.extend(entries.iter().copied());
-                    set.insert(name);
-                    *self = Self::Set(set);
-                    true
-                }
-            }
-            Self::Set(set) => set.insert(name),
-        }
-    }
 }
 
 impl FormatParameters<'_> {

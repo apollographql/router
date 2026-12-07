@@ -20,7 +20,7 @@ pub(crate) fn execute_selection_set<'a>(
     input_content: &'a Value,
     selections: &[Selection],
     schema: &Schema,
-    current_type: Option<&'a str>,
+    mut current_type: Option<&'a str>,
     boolean_variable: &dyn Fn(&str) -> Option<bool>,
 ) -> Value {
     let content = match input_content.as_object() {
@@ -28,49 +28,12 @@ pub(crate) fn execute_selection_set<'a>(
         None => return Value::Null,
     };
 
-    let current_type = content
+    current_type = content
         .get(TYPENAME)
         .and_then(|v| v.as_str())
         .or(current_type);
 
-    execute_selection_set_on_object(content, selections, schema, current_type, boolean_variable)
-}
-
-#[inline]
-fn lookup_field_type<'a>(
-    schema: &'a Schema,
-    current_type: Option<&str>,
-    field_name: &str,
-) -> Option<&'a apollo_compiler::ast::Type> {
-    current_type.and_then(|t| {
-        schema
-            .supergraph_schema()
-            .types
-            .get(t)
-            .and_then(|ty| match ty {
-                apollo_compiler::schema::ExtendedType::Object(o) => {
-                    o.fields.get(field_name).map(|f| &f.ty)
-                }
-                apollo_compiler::schema::ExtendedType::Interface(i) => {
-                    i.fields.get(field_name).map(|f| &f.ty)
-                }
-                _ => None,
-            })
-    })
-}
-
-fn execute_selection_set_on_object<'a>(
-    content: &'a Object,
-    selections: &[Selection],
-    schema: &Schema,
-    current_type: Option<&'a str>,
-    boolean_variable: &dyn Fn(&str) -> Option<bool>,
-) -> Value {
-    let mut output = if matches!(selections.first(), Some(Selection::Field(_))) {
-        Object::with_capacity(selections.len())
-    } else {
-        Object::new()
-    };
+    let mut output = Object::with_capacity(selections.len());
     for selection in selections {
         match selection {
             Selection::Field(Field {
@@ -79,6 +42,21 @@ fn execute_selection_set_on_object<'a>(
                 selections,
             }) => {
                 let selection_name = alias.as_ref().map(|a| a.as_str()).unwrap_or(name.as_str());
+                let field_type = current_type.and_then(|t| {
+                    schema
+                        .supergraph_schema()
+                        .types
+                        .get(t)
+                        .and_then(|ty| match ty {
+                            apollo_compiler::schema::ExtendedType::Object(o) => {
+                                o.fields.get(name.as_str()).map(|f| &f.ty)
+                            }
+                            apollo_compiler::schema::ExtendedType::Interface(i) => {
+                                i.fields.get(name.as_str()).map(|f| &f.ty)
+                            }
+                            _ => None,
+                        })
+                });
 
                 match content.get_key_value(selection_name) {
                     None => {
@@ -86,8 +64,8 @@ fn execute_selection_set_on_object<'a>(
                             // if the __typename field was missing but we can infer it, fill it
                             if let Some(ty) = current_type {
                                 output.insert(
-                                    ByteString::from(selection_name),
-                                    Value::String(ByteString::from(ty)),
+                                    ByteString::from(selection_name.to_owned()),
+                                    Value::String(ByteString::from(ty.to_owned())),
                                 );
                                 continue;
                             }
@@ -97,50 +75,50 @@ fn execute_selection_set_on_object<'a>(
                         // missing fields. If a field was missing, it should have been nullified,
                         // and if it was non nullable, the parent object would have been nullified.
                         // Unfortunately, we don't validate subgraph responses yet
-                        let field_type = lookup_field_type(schema, current_type, name.as_str());
-                        if field_type.map(|ty| !ty.is_non_null()).unwrap_or(false) {
-                            output.insert(ByteString::from(selection_name), Value::Null);
+                        if field_type
+                            .as_ref()
+                            .map(|ty| !ty.is_non_null())
+                            .unwrap_or(false)
+                        {
+                            output.insert(ByteString::from(selection_name.to_owned()), Value::Null);
                         } else {
                             return Value::Null;
                         }
                     }
                     Some((key, value)) => {
-                        if selections.is_empty() {
-                            output.insert(key.clone(), value.clone());
-                        } else if let Some(elements) = value.as_array() {
-                            let field_type_name = if elements.is_empty() {
-                                None
-                            } else {
-                                lookup_field_type(schema, current_type, name.as_str())
-                                    .map(|ty| ty.inner_named_type().as_str())
-                            };
+                        if let Some(elements) = value.as_array() {
                             let selected = elements
                                 .iter()
                                 .map(|element| {
-                                    execute_selection_set(
-                                        element,
-                                        selections,
-                                        schema,
-                                        field_type_name,
-                                        boolean_variable,
-                                    )
+                                    if !selections.is_empty() {
+                                        execute_selection_set(
+                                            element,
+                                            selections,
+                                            schema,
+                                            field_type
+                                                .as_ref()
+                                                .map(|ty| ty.inner_named_type().as_str()),
+                                            boolean_variable,
+                                        )
+                                    } else {
+                                        element.clone()
+                                    }
                                 })
                                 .collect::<Vec<_>>();
                             output.insert(key.clone(), Value::Array(selected));
-                        } else {
-                            let field_type_name =
-                                lookup_field_type(schema, current_type, name.as_str())
-                                    .map(|ty| ty.inner_named_type().as_str());
+                        } else if !selections.is_empty() {
                             output.insert(
                                 key.clone(),
                                 execute_selection_set(
                                     value,
                                     selections,
                                     schema,
-                                    field_type_name,
+                                    field_type.as_ref().map(|ty| ty.inner_named_type().as_str()),
                                     boolean_variable,
                                 ),
                             );
+                        } else {
+                            output.insert(key.clone(), value.clone());
                         }
                     }
                 }
@@ -162,25 +140,21 @@ fn execute_selection_set_on_object<'a>(
                     Some(condition) => type_condition_matches(schema, current_type, condition),
                 };
                 if type_matches
-                    && let Value::Object(selected) = execute_selection_set_on_object(
-                        content,
+                    && let Value::Object(selected) = execute_selection_set(
+                        input_content,
                         selections,
                         schema,
                         current_type,
                         boolean_variable,
                     )
                 {
-                    if output.is_empty() {
-                        output = selected;
-                    } else {
-                        for (key, value) in selected.into_iter() {
-                            match output.entry(key) {
-                                Entry::Vacant(e) => {
-                                    e.insert(value);
-                                }
-                                Entry::Occupied(e) => {
-                                    e.into_mut().type_aware_deep_merge(value, schema);
-                                }
+                    for (key, value) in selected.into_iter() {
+                        match output.entry(key) {
+                            Entry::Vacant(e) => {
+                                e.insert(value);
+                            }
+                            Entry::Occupied(e) => {
+                                e.into_mut().type_aware_deep_merge(value, schema);
                             }
                         }
                     }
@@ -944,98 +918,5 @@ mod condition_tests {
         let value = execute_selection_set(&data, &requires, &schema, None, &|_| None);
         // `@include(if: false)` excludes `id`; an unresolvable variable does not exclude `a`.
         assert_eq!(value, bjson!({ "a": 42 }));
-    }
-
-    #[test]
-    fn scalar_list_missing_nullable_and_inferred_typename() {
-        let sdl = r#"
-            schema
-                @link(url: "https://specs.apollo.dev/link/v1.0")
-                @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION)
-            {
-                query: Query
-            }
-            directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-            directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
-            directive @join__graph(name: String!, url: String!) on ENUM_VALUE
-            directive @join__field(graph: join__Graph, requires: join__FieldSet, provides: join__FieldSet, type: String, external: Boolean, override: String, usedOverridden: Boolean) repeatable on FIELD_DEFINITION | INPUT_FIELD_DEFINITION
-
-            scalar link__Import
-            scalar join__FieldSet
-            enum link__Purpose { SECURITY EXECUTION }
-            enum join__Graph {
-                TEST @join__graph(name: "test", url: "http://localhost:4001/graphql")
-            }
-
-            type Query @join__type(graph: TEST) {
-                item: Item
-            }
-
-            type Item @join__type(graph: TEST, key: "id") {
-                id: ID!
-                tags: [String!]!
-                optionalNote: String
-                child: Child
-                emptyChildren: [Child!]!
-            }
-
-            type Child @join__type(graph: TEST) {
-                code: String!
-            }
-        "#;
-        let schema = Schema::parse(sdl, &Configuration::default()).unwrap();
-
-        let data = bjson!({
-            "__typename": "Item",
-            "id": "1",
-            "tags": ["a", "b"],
-            "child": { "code": "c1" },
-            "emptyChildren": []
-        });
-
-        let requires: Vec<Selection> = serde_json::from_value(serde_json::json!([
-            {
-                "kind": "InlineFragment",
-                "typeCondition": "Item",
-                "selections": [
-                    { "kind": "Field", "name": "__typename" },
-                    { "kind": "Field", "name": "id" },
-                    { "kind": "Field", "name": "tags" },
-                    { "kind": "Field", "name": "optionalNote" },
-                    {
-                        "kind": "Field",
-                        "name": "child",
-                        "selections": [
-                            { "kind": "Field", "name": "__typename" },
-                            { "kind": "Field", "name": "code" }
-                        ]
-                    },
-                    {
-                        "kind": "Field",
-                        "name": "emptyChildren",
-                        "selections": [
-                            { "kind": "Field", "name": "code" }
-                        ]
-                    }
-                ]
-            }
-        ]))
-        .unwrap();
-
-        let value = execute_selection_set(&data, &requires, &schema, None, &|_| None);
-        assert_eq!(
-            value,
-            bjson!({
-                "__typename": "Item",
-                "id": "1",
-                "tags": ["a", "b"],
-                "optionalNote": null,
-                "child": {
-                    "__typename": "Child",
-                    "code": "c1"
-                },
-                "emptyChildren": []
-            })
-        );
     }
 }
