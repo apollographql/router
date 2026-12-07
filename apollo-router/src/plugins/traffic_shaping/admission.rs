@@ -1,8 +1,25 @@
 //! Router admission and the shared per-target rate limiter.
 //!
-//! Router admission runs before waiting for pipeline readiness. Outbound stages retain their
-//! unconstrained buffer and load shedding for downstream readiness. Their rate limiter checks
-//! quota on each call, and the error response layer answers quota and readiness refusals.
+//! When the router has a concurrency or rate limit, admission runs before the request waits for
+//! the pipeline to become ready, so a request over either limit is answered at once instead of
+//! queueing:
+//!
+//! 1. Concurrency: the request takes a permit first, so a request refused here uses no quota.
+//! 2. Rate: the quota is checked when the request is called.
+//! 3. Readiness: only an admitted request waits for the pipeline, within the router timeout.
+//!
+//! The permit covers only the initial response. It is released when that response is ready or
+//! the call fails, times out or is dropped, so a streaming body never holds it. With neither
+//! limit, readiness is left to the pipeline.
+//!
+//! The rate limiter reports a quota refusal as `Overloaded`, the error load shedding returns, so
+//! the Router and the outbound error responses answer both with one check. The Router also turns
+//! a call that fails with `Elapsed` into a `504` and returns readiness errors unchanged.
+//!
+//! Outbound stages place, from the outside in, a buffer, the error responses, load shedding and
+//! the rate limit. The buffer polls downstream readiness unconstrained, so Tokio's cooperative
+//! scheduling is not mistaken for overload. The error responses sit above the two layers that
+//! refuse requests.
 
 use std::collections::HashMap;
 use std::sync::Arc;
