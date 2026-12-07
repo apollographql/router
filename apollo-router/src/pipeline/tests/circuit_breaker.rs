@@ -144,7 +144,6 @@ async fn a_reload_without_circuit_breaking_drops_every_circuit() {
     assert!(!is_circuit_open(&*error), "the circuit starts closed");
 }
 
-
 /// Installs a new meter provider when it is activated, as telemetry does on a reload that changes
 /// its metrics exporters.
 struct InstallsMeterProvider {
@@ -254,4 +253,26 @@ async fn a_kept_circuit_reports_through_the_reloaded_meter_provider() {
     }
     .with_metrics()
     .await;
+}
+
+#[tokio::test]
+async fn top_level_enabled_false_builds_no_plugin() {
+    let first = pipeline(CIRCUIT_BREAKING, None).await;
+
+    let turned_off = pipeline(
+        r#"
+circuit_breaker:
+  enabled: false
+  all:
+    consecutive_failures: 1
+"#,
+        Some(&first),
+    )
+    .await;
+
+    assert!(
+        !turned_off.plugins.contains_key("apollo.circuit_breaker"),
+        "no circuit breaker plugin"
+    );
+    assert!(circuits(&turned_off).subgraph("products").is_none());
 }

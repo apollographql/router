@@ -9,5 +9,7 @@ expression: "& metrics.non_zero()"
         attributes:
           opt.connector.all: false
           opt.connector.sources: false
+          opt.mode.measure: false
           opt.subgraph.all: false
           opt.subgraph.subgraphs: false
+          opt.target.disabled: false

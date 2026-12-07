@@ -903,9 +903,54 @@ expression: "&schema"
       },
       "type": "object"
     },
-    "CircuitBreakerConfig": {
+    "CircuitBreakerConnectorConfig": {
       "additionalProperties": false,
-      "description": "Configuration for circuit breaking.\n\nControls when the circuit trips open, how long it stays open, and how many consecutive\nfailures trigger an immediate trip regardless of the overall failure rate.\n\nAll fields have sensible defaults, so an empty config is valid. The `circuit_breaker`\nmodule docs explain when the circuit opens and how it recovers.\n\n# Example\n```yaml\nfailure_rate_threshold: 0.5\nwindow_size: 100\nmin_requests: 10\nopen_duration: 30s\nconsecutive_failures: 5\nrecovery:\n  trials: 10\n  failure_rate_threshold: 0.2\n  ramp:\n    steps: [0.05, 0.15, 0.25, 0.40, 0.55, 0.70, 0.85, 1.0]\n    step_duration: 30s\nmode: enforce\n```",
+      "description": "Configuration for circuit breaking on Apollo Connectors requests.",
+      "properties": {
+        "all": {
+          "$ref": "#/$defs/CircuitBreakerTargetConfig",
+          "description": "Applied to every connector source that has no entry of its own under `sources`."
+        },
+        "sources": {
+          "additionalProperties": {
+            "$ref": "#/$defs/CircuitBreakerTargetConfig"
+          },
+          "description": "Applied to specific connector sources, keyed by `<subgraph name>.<source name>`, in place\nof `all` rather than on top of it: a source listed here takes its options from its own\nblock alone, and the default for every option that block leaves out.\n\nA `@connect` with no `@source` has no source name to be keyed by, so it takes the name\nthe router synthesizes from the directive's position instead — `products.products_Query_products_0`\nfor a `@connect` on `Query.products` in the `products` subgraph. Those names are not\nmeant to be written here: configure sourceless connectors through `all`.",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "CircuitBreakerPluginConfig": {
+      "additionalProperties": false,
+      "description": "Configuration for the circuit breaker plugin.",
+      "properties": {
+        "all": {
+          "$ref": "#/$defs/CircuitBreakerTargetConfig",
+          "description": "Applied to every subgraph that has no entry of its own under `subgraphs`."
+        },
+        "connector": {
+          "$ref": "#/$defs/CircuitBreakerConnectorConfig",
+          "description": "Applied to Apollo Connectors requests."
+        },
+        "enabled": {
+          "default": true,
+          "description": "Set to `false` to turn circuit breaking off for every subgraph and connector source, as if\nthis section were left out. Defaults to `true`.",
+          "type": "boolean"
+        },
+        "subgraphs": {
+          "additionalProperties": {
+            "$ref": "#/$defs/CircuitBreakerTargetConfig"
+          },
+          "description": "Applied to specific subgraphs, in place of `all` rather than on top of it: a subgraph\nlisted here takes its options from its own block alone, and the default for every option\nthat block leaves out.",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "CircuitBreakerTargetConfig": {
+      "additionalProperties": false,
+      "description": "Circuit breaking for one target, or for every target without an entry of its own.",
       "properties": {
         "consecutive_failures": {
           "default": 5,
@@ -913,6 +958,11 @@ expression: "&schema"
           "format": "uint32",
           "minimum": 1,
           "type": "integer"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Set to `false` to leave the target without a circuit. A block's own `enabled` is never\ntaken from `all`. Defaults to `true`.",
+          "type": "boolean"
         },
         "failure_rate_threshold": {
           "default": 0.5,
@@ -958,46 +1008,6 @@ expression: "&schema"
           "format": "uint32",
           "minimum": 1,
           "type": "integer"
-        }
-      },
-      "type": "object"
-    },
-    "CircuitBreakerConnectorConfig": {
-      "additionalProperties": false,
-      "description": "Configuration for circuit breaking on Apollo Connectors requests.",
-      "properties": {
-        "all": {
-          "$ref": "#/$defs/CircuitBreakerConfig",
-          "description": "Applied to every connector source that has no entry of its own under `sources`."
-        },
-        "sources": {
-          "additionalProperties": {
-            "$ref": "#/$defs/CircuitBreakerConfig"
-          },
-          "description": "Applied to specific connector sources, keyed by `<subgraph name>.<source name>`, in place\nof `all` rather than on top of it: a source listed here takes its options from its own\nblock alone, and the default for every option that block leaves out.\n\nA `@connect` with no `@source` has no source name to be keyed by, so it takes the name\nthe router synthesizes from the directive's position instead — `products.products_Query_products_0`\nfor a `@connect` on `Query.products` in the `products` subgraph. Those names are not\nmeant to be written here: configure sourceless connectors through `all`.",
-          "type": "object"
-        }
-      },
-      "type": "object"
-    },
-    "CircuitBreakerPluginConfig": {
-      "additionalProperties": false,
-      "description": "Configuration for the circuit breaker plugin.",
-      "properties": {
-        "all": {
-          "$ref": "#/$defs/CircuitBreakerConfig",
-          "description": "Applied to every subgraph that has no entry of its own under `subgraphs`."
-        },
-        "connector": {
-          "$ref": "#/$defs/CircuitBreakerConnectorConfig",
-          "description": "Applied to Apollo Connectors requests."
-        },
-        "subgraphs": {
-          "additionalProperties": {
-            "$ref": "#/$defs/CircuitBreakerConfig"
-          },
-          "description": "Applied to specific subgraphs, in place of `all` rather than on top of it: a subgraph\nlisted here takes its options from its own block alone, and the default for every option\nthat block leaves out.",
-          "type": "object"
         }
       },
       "type": "object"
