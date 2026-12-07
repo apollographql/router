@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -1483,7 +1484,7 @@ impl connector::request_service::Request {
     }
 }
 
-async fn connector_source_headers(config: &'static str, source: &str) -> HashSet<String> {
+async fn connector_source_headers(config: &'static str, source: &str) -> HashMap<String, String> {
     let harness = PluginTestHarness::<Headers>::builder()
         .config(config)
         .build()
@@ -1509,16 +1510,23 @@ async fn connector_source_headers(config: &'static str, source: &str) -> HashSet
     let TransportRequest::Http(ref http_request) = request.transport_request else {
         panic!("expected Http transport request");
     };
-    let names = http_request
+    let headers = http_request
         .inner
         .headers()
-        .keys()
-        .map(|name| name.as_str().to_string())
-        .filter(|name| name.starts_with("x-"))
+        .iter()
+        .filter(|(name, _)| name.as_str().starts_with("x-"))
+        .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_string()))
         .collect();
     responder.send_response(example_connector_response(request).unwrap());
     call.await.unwrap().unwrap();
-    names
+    headers
+}
+
+fn header_map<const N: usize>(headers: [(&str, &str); N]) -> HashMap<String, String> {
+    headers
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
 }
 
 const CONNECTOR_SCOPE_CONFIG: &str = r#"
@@ -1548,7 +1556,7 @@ headers:
 #[tokio::test]
 async fn test_connector_source_without_config_uses_connector_all() {
     let headers = connector_source_headers(CONNECTOR_SCOPE_CONFIG, "subgraph_name.other").await;
-    assert_eq!(headers, HashSet::from(["x-connector-all".to_string()]));
+    assert_eq!(headers, header_map([("x-connector-all", "1")]));
 }
 
 #[tokio::test]
@@ -1557,8 +1565,89 @@ async fn test_connector_source_with_config_uses_connector_all() {
         connector_source_headers(CONNECTOR_SCOPE_CONFIG, "subgraph_name.configured").await;
     assert_eq!(
         headers,
-        HashSet::from(["x-connector-all".to_string(), "x-source".to_string()])
+        header_map([("x-connector-all", "1"), ("x-source", "1")])
     );
+}
+
+#[tokio::test]
+async fn test_connector_source_reads_body_for_connector_all_path_insert() {
+    let headers = connector_source_headers(
+        r#"
+headers:
+  connector:
+    all:
+      request:
+        operations:
+          - insert:
+              name: x-body
+              path: $.myCoolField
+    sources:
+      subgraph_name.configured:
+        request:
+          operations:
+            - propagate:
+                named: da
+                rename: x-da
+"#,
+        "subgraph_name.configured",
+    )
+    .await;
+    assert_eq!(
+        headers,
+        header_map([("x-body", "myCoolValue"), ("x-da", "vda")])
+    );
+}
+
+#[tokio::test]
+async fn test_subgraph_reads_body_for_all_path_insert() {
+    let harness = PluginTestHarness::<Headers>::builder()
+        .config(
+            r#"
+headers:
+  all:
+    request:
+      operations:
+        - insert:
+            name: x-operation-name
+            path: $.operationName
+  subgraphs:
+    test:
+      request:
+        operations:
+          - propagate:
+              named: da
+              rename: x-da
+"#,
+        )
+        .build()
+        .await
+        .expect("test harness");
+
+    let (mock, mut handle) = tower_test::mock::pair::<subgraph::Request, subgraph::Response>();
+    let mut service = ServiceBuilder::new()
+        .layer(harness.subgraph_headers_layer("test"))
+        .service(mock);
+
+    let request = subgraph::Request::fake_builder()
+        .supergraph_request(Arc::new(
+            http::Request::builder()
+                .header("da", "vda")
+                .body(
+                    Request::builder()
+                        .query("query")
+                        .operation_name("my_operation_name")
+                        .build(),
+                )
+                .expect("valid request"),
+        ))
+        .build();
+    let call = tokio::spawn(service.ready().await.unwrap().call(request));
+    let (received, responder) = handle.next_request().await.unwrap();
+    let headers = received.subgraph_request.headers();
+    assert_eq!(headers["x-operation-name"], "my_operation_name");
+    assert_eq!(headers["x-da"], "vda");
+    responder.send_response(subgraph::Response::fake_builder().build());
+    call.await.unwrap().unwrap();
 }
 
 #[tokio::test]
