@@ -9,7 +9,11 @@ expression: "& metrics.non_zero()"
         attributes:
           opt.connector.all: false
           opt.connector.sources: true
+          opt.max_sample_age: false
           opt.mode.measure: true
+          opt.recovery.failure_rate_threshold: false
+          opt.recovery.ramp: false
+          opt.recovery.trials: false
           opt.subgraph.all: true
           opt.subgraph.subgraphs: true
           opt.target.disabled: true

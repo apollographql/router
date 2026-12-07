@@ -4,7 +4,10 @@
 //! [`CircuitBreakerLayer`](apollo_qos::circuit_breaker::CircuitBreakerLayer), so that a
 //! dependency which is already failing stops receiving traffic instead of dragging the router
 //! down with it. While a circuit is open the router answers the affected fetch immediately with
-//! a `503`-flavoured GraphQL error rather than waiting on a call that is unlikely to succeed.
+//! a `503`-flavoured GraphQL error rather than waiting on a call that is unlikely to succeed, and
+//! a ramp, which starts once the circuit has been open for `open_duration`, answers the fetches it
+//! holds back the same way. A circuit in `measure` mode turns nothing away: it sends every fetch
+//! to the target and only counts the ones an enforcing circuit would have turned away.
 //!
 //! Circuits are per target — one per subgraph and one per connector source — and each is
 //! configured with an apollo-qos [`CircuitBreakerConfig`], selected by the `all`/`subgraphs` and
@@ -547,9 +550,9 @@ fn status_is_failure(status: StatusCode) -> bool {
 }
 
 const TURNED_AWAY_MESSAGE: &str =
-    "Your request was rejected because the circuit breaker for this service is open";
+    "Your request was rejected because the circuit breaker for this service is limiting requests";
 
-/// The error returned while a circuit is open. Its code comes from the connector error, so that
+/// The error for a fetch the circuit turned away. Its code comes from the connector error, so that
 /// rejected subgraph and connector requests cannot drift apart.
 fn turned_away_error() -> graphql::Error {
     graphql::Error::builder()

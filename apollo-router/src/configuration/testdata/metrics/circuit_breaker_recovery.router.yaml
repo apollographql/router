@@ -1,0 +1,19 @@
+# Each option is set in a different kind of block, so each attribute's path matches through a
+# different branch.
+circuit_breaker:
+  all:
+    max_sample_age: 10m
+  subgraphs:
+    products:
+      recovery:
+        trials: 5
+  connector:
+    all:
+      recovery:
+        failure_rate_threshold: 0.3
+    sources:
+      products.api:
+        recovery:
+          ramp:
+            steps: [0.25, 1.0]
+            step_duration: 10s

@@ -87,6 +87,15 @@ impl BatchQuery {
             .expect("index 0 exists in a batch of one")
     }
 
+    /// Like [`for_test`](Self::for_test), but still waiting for one fetch, so a fetch to a
+    /// subgraph with batching joins it.
+    #[cfg(test)]
+    pub(crate) fn waiting_for_test() -> Self {
+        let query = Self::for_test();
+        query.remaining.store(1, Ordering::Release);
+        query
+    }
+
     /// The batch query a fetch to `subgraph_name` in this request joins, if it joins one: batching
     /// must be enabled for that subgraph, and the request's batch query must still be waiting for
     /// its fetches.

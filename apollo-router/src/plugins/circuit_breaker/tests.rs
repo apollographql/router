@@ -734,6 +734,88 @@ circuit_breaker:
     );
 }
 
+/// A recovering circuit judged more leniently than a closed one would close at failure rates
+/// that trip it again, so the error points at the recovery threshold and names both values.
+#[test]
+fn a_recovery_threshold_above_the_trip_threshold_stops_startup_at_the_recovery_key() {
+    let yaml = r#"
+circuit_breaker:
+  all:
+    failure_rate_threshold: 0.5
+    recovery:
+      trials: 10
+      failure_rate_threshold: 0.6
+"#;
+    let error = config_error(yaml);
+
+    assert!(
+        error.contains(
+            "recovery.failure_rate_threshold (0.6) must not exceed failure_rate_threshold (0.5)"
+        ),
+        "error should name both values: {error}"
+    );
+    assert_eq!(error_lines(&error, yaml), ["failure_rate_threshold: 0.6"]);
+}
+
+/// The bound is inclusive: recovery may be judged exactly as strictly as the closed circuit.
+#[test]
+fn a_recovery_threshold_equal_to_the_trip_threshold_is_accepted() {
+    let yaml = r#"
+circuit_breaker:
+  all:
+    failure_rate_threshold: 0.5
+    recovery:
+      failure_rate_threshold: 0.5
+"#;
+    yaml.parse::<crate::Configuration>()
+        .expect("the recovery threshold may equal the trip threshold");
+}
+
+#[test]
+fn an_invalid_ramp_is_reported_at_its_steps() {
+    let yaml = r#"
+circuit_breaker:
+  all:
+    recovery:
+      ramp:
+        steps: [0.5, 0.9]
+        step_duration: 10s
+"#;
+    let error = config_error(yaml);
+
+    assert!(
+        error.contains("the last step must be 1.0"),
+        "error should carry apollo-qos's message: {error}"
+    );
+    assert_eq!(error_lines(&error, yaml), ["steps: [0.5, 0.9]"]);
+}
+
+/// `recovery` is one option like any other: a block that leaves it out gets the default recovery,
+/// not the one `all` sets.
+#[tokio::test]
+async fn a_block_without_recovery_gets_the_default_recovery_not_the_one_all_sets() {
+    let plugin = harness(
+        r#"
+        circuit_breaker:
+          all:
+            recovery:
+              trials: 5
+              ramp:
+                steps: [0.5, 1.0]
+                step_duration: 10s
+          subgraphs:
+            products:
+              consecutive_failures: 2
+        "#,
+    )
+    .await;
+
+    let products = plugin.subgraphs.named.get("products").expect("configured");
+    assert_eq!(products.circuit.recovery.trials.get(), 1);
+    assert!(products.circuit.recovery.ramp.is_none());
+    assert_eq!(plugin.subgraphs.all.circuit.recovery.trials.get(), 5);
+}
+
 // --- subgraphs -----------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
@@ -3534,6 +3616,334 @@ circuit_breaker:
     let error = config_error(yaml);
 
     assert_eq!(error_lines(&error, yaml), ["min_requests: 11"]);
+}
+
+// --- measure mode, trials and ramp ---------------------------------------------------------
+
+const TURNED_AWAY_MESSAGE: &str =
+    "Your request was rejected because the circuit breaker for this service is limiting requests";
+
+/// Whether `response` is the circuit's answer to a fetch it turned away.
+fn turned_away(response: &subgraph::Response) -> bool {
+    let error = response.response.body().errors.first();
+    response.response.status() == StatusCode::SERVICE_UNAVAILABLE
+        && error.and_then(|error| error.extension_code()).as_deref()
+            == Some(Error::CircuitBreakerOpen.code())
+        && error.is_some_and(|error| error.message == TURNED_AWAY_MESSAGE)
+}
+
+#[tokio::test]
+async fn a_measuring_circuit_forwards_what_it_would_reject() {
+    async {
+        let plugin = harness(
+            r#"
+            circuit_breaker:
+              all:
+                consecutive_failures: 1
+                mode: measure
+            "#,
+        )
+        .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let service = products_answering(&plugin, StatusCode::INTERNAL_SERVER_ERROR, &calls);
+
+        for _ in 0..2 {
+            let response = service
+                .call(subgraph::Request::fake_builder().build())
+                .await
+                .expect("the subgraph answered");
+            assert_eq!(
+                response.response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the client gets the subgraph's answer"
+            );
+            assert!(subgraph_error_code(&response).is_none());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        assert_counter!(
+            "apollo.qos.circuit_breaker.requests",
+            1,
+            "apollo.qos.circuit_breaker.name" = "products",
+            "apollo.qos.circuit_breaker.mode" = "measure",
+            "apollo.qos.circuit_breaker.status" = "rejected"
+        );
+    }
+    .with_metrics()
+    .await;
+}
+
+/// A measuring circuit sends the fetches it would reject, so it readies the target's service for
+/// them: a concurrency limit beneath it panics on a call it was not readied for.
+#[tokio::test]
+async fn a_measuring_circuit_readies_the_target_for_what_it_would_reject() {
+    let plugin = harness(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            mode: measure
+        "#,
+    )
+    .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let subgraph = tower::service_fn({
+        let calls = calls.clone();
+        move |req: subgraph::Request| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move { Ok(subgraph_response(StatusCode::INTERNAL_SERVER_ERROR, &req)) }
+        }
+    });
+    let mut service = behind_subgraph_circuit(
+        &plugin,
+        "products",
+        tower::limit::ConcurrencyLimit::new(subgraph, 1).boxed_clone(),
+    );
+
+    for _ in 0..3 {
+        service
+            .ready()
+            .await
+            .expect("ready")
+            .call(subgraph::Request::fake_builder().build())
+            .await
+            .expect("the subgraph answered");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+/// With several trials, a cache hit or a coprocessor break during recovery still says nothing
+/// about the subgraph: it frees its trial for a request that reaches the subgraph.
+#[tokio::test(start_paused = true)]
+async fn a_router_answer_during_recovery_takes_no_trial() {
+    let plugin = harness(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 2
+            open_duration: 10s
+            recovery:
+              trials: 2
+        "#,
+    )
+    .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service = protected_subgraph(&plugin, "products", {
+        let calls = calls.clone();
+        move |req: subgraph::Request| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let mut response = subgraph_response(StatusCode::INTERNAL_SERVER_ERROR, &req);
+                // The first two answers after the circuit opens come from the router.
+                if call == 2 || call == 3 {
+                    response.response.extensions_mut().insert(AnsweredByRouter);
+                }
+                Ok(response)
+            }
+        }
+    });
+
+    for _ in 0..2 {
+        status_of(&service).await;
+    }
+    tokio::time::advance(Duration::from_secs(11)).await;
+    for _ in 0..2 {
+        status_of(&service).await;
+    }
+    // Counted as successes, the two router answers would have closed the circuit, and one more
+    // failure would leave it closed. Ignored, they left both trials to this failure, which
+    // reopens it.
+    status_of(&service).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+    let response = service
+        .call(subgraph::Request::fake_builder().build())
+        .await
+        .expect("the circuit answered");
+    assert!(turned_away(&response), "reopened by the failed trial");
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+}
+
+/// A fetch that joins a subgraph batch goes around the circuit, so during recovery it neither
+/// takes the trial nor reports on it.
+#[tokio::test(start_paused = true)]
+async fn a_batched_fetch_during_recovery_takes_no_trial() {
+    use std::collections::HashMap;
+
+    use crate::configuration::subgraph::SubgraphConfiguration;
+    use crate::plugins::batching::config::BatchingConfig;
+    use crate::plugins::batching::config::CommonBatchingConfig;
+
+    let plugin = harness(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            open_duration: 10s
+        "#,
+    )
+    .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service = products_answering(&plugin, StatusCode::INTERNAL_SERVER_ERROR, &calls);
+    status_of(&service).await;
+    tokio::time::advance(Duration::from_secs(11)).await;
+
+    let batched = subgraph::Request::fake_builder()
+        .subgraph_name("products")
+        .build();
+    let batching = BatchingConfig {
+        enabled: true,
+        subgraph: Some(SubgraphConfiguration {
+            all: CommonBatchingConfig { enabled: true },
+            subgraphs: HashMap::new(),
+        }),
+        ..Default::default()
+    };
+    batched.context.extensions().with_lock(|lock| {
+        lock.insert(Arc::new(batching));
+        lock.insert(BatchQuery::waiting_for_test());
+    });
+    service.call(batched).await.expect("the subgraph answered");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Had the batched fetch taken the trial, its failure would have reopened the circuit.
+    let response = service
+        .call(subgraph::Request::fake_builder().build())
+        .await
+        .expect("the trial was let through");
+    assert!(!turned_away(&response));
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "the trial was still free");
+}
+
+/// After recovery a ramp admits only its step's share of fetches. The rest get the same answer
+/// as an open circuit, though the circuit has closed.
+#[tokio::test(start_paused = true)]
+async fn a_ramp_turns_away_the_share_it_holds_back() {
+    let plugin = harness(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 1
+            open_duration: 10s
+            recovery:
+              ramp:
+                steps: [0.5, 1.0]
+                step_duration: 10s
+        "#,
+    )
+    .await;
+    let target = Target::answering(StatusCode::INTERNAL_SERVER_ERROR);
+    let service = protected_subgraph(&plugin, "products", {
+        let answer = Arc::new(target.subgraph(Duration::ZERO));
+        move |req| answer(req)
+    });
+    service
+        .call(subgraph::Request::fake_builder().build())
+        .await
+        .expect("the subgraph answered");
+    target.set(StatusCode::OK);
+    tokio::time::advance(Duration::from_secs(11)).await;
+
+    let mut turned_away_count = 0;
+    for _ in 0..4 {
+        let response = service
+            .call(subgraph::Request::fake_builder().build())
+            .await
+            .expect("answered");
+        if turned_away(&response) {
+            turned_away_count += 1;
+        } else {
+            assert_eq!(response.response.status(), StatusCode::OK);
+        }
+    }
+    assert_eq!(turned_away_count, 2, "half of the fetches are held back");
+    assert_eq!(target.calls(), 3);
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    for _ in 0..2 {
+        let response = service
+            .call(subgraph::Request::fake_builder().build())
+            .await
+            .expect("answered");
+        assert!(!turned_away(&response), "the ramp has ended");
+    }
+}
+
+/// Deduplication sits above the circuit, so the ramp's share counts calls to the subgraph, not
+/// fetches: a fetch that joins an admitted call spends none of it. A fetch the ramp turns away
+/// finishes at once, so the next fetch for the same query starts a call of its own.
+#[tokio::test(start_paused = true)]
+async fn the_ramp_applies_to_calls_not_joined_fetches() {
+    let target = Target::answering(StatusCode::INTERNAL_SERVER_ERROR);
+    let service = placed_subgraph(
+        serde_json::json!({
+            "all": {
+                "consecutive_failures": 1,
+                "open_duration": "10s",
+                "recovery": { "ramp": { "steps": [0.5, 1.0], "step_duration": "1h" } },
+            }
+        }),
+        serde_json::json!({ "all": { "deduplicate_query": true } }),
+        target.subgraph(Duration::from_millis(100)),
+    )
+    .await;
+    let call = || {
+        service
+            .clone()
+            .oneshot(subgraph::Request::fake_builder().build())
+    };
+    call().await.expect("the subgraph answered");
+    target.set(StatusCode::OK);
+    tokio::time::advance(Duration::from_secs(11)).await;
+    let trial = call().await.expect("answered");
+    assert!(!turned_away(&trial), "the trial closes the circuit");
+    let calls_before_ramp = target.calls();
+
+    let (mut admitted, mut held_back) = (0, 0);
+    for _ in 0..8 {
+        let (first, second) = tokio::join!(call(), call());
+        for response in [first, second] {
+            if turned_away(&response.expect("answered")) {
+                held_back += 1;
+            } else {
+                admitted += 1;
+            }
+        }
+    }
+    let calls = target.calls() - calls_before_ramp;
+    assert!(admitted > calls, "some fetches joined an admitted call");
+    // Every call and every fetch turned away was one of the ramp's decisions. A decision handed
+    // back by a joined fetch can leave the ramp one request ahead or behind for a while.
+    assert!(
+        calls.abs_diff(held_back) <= 1,
+        "half of the decisions are admitted: {calls} calls, {held_back} turned away"
+    );
+}
+
+#[test]
+fn a_mode_other_than_enforce_or_measure_is_rejected_at_its_key() {
+    let yaml = r#"
+circuit_breaker:
+  subgraphs:
+    products:
+      mode: observe
+"#;
+    let error = config_error(yaml);
+
+    assert_eq!(error_lines(&error, yaml), ["mode: observe"]);
+}
+
+#[test]
+fn a_max_sample_age_over_a_day_is_rejected_at_its_key() {
+    let yaml = r#"
+circuit_breaker:
+  subgraphs:
+    products:
+      max_sample_age: 48h
+"#;
+    let error = config_error(yaml);
+
+    assert_eq!(error_lines(&error, yaml), ["max_sample_age: 48h"]);
 }
 
 // --- through the whole router --------------------------------------------------------------
