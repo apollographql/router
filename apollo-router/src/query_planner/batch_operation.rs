@@ -26,6 +26,7 @@ use indexmap::IndexMap;
 use indexmap::IndexSet;
 
 use super::fetch::FetchNode;
+use super::fetch::OperationKind;
 use super::plan::FlattenMember;
 use crate::json_ext::Object;
 
@@ -59,8 +60,17 @@ pub(crate) struct BatchMember {
 impl BatchOperation {
     /// Rewrites each member's operation so any of them can be merged. The planner only puts
     /// fetches to one subgraph with one operation type in a flatten together. None when a
-    /// member's operation was not parsed, or when a member reads context.
+    /// member's operation was not parsed, when a member reads context, or when a member is not a
+    /// query.
     pub(crate) fn new(members: &[FlattenMember]) -> Option<Self> {
+        // Members a nulled response did not blame are sent again, which is only safe when sending
+        // them twice changes nothing.
+        if members
+            .iter()
+            .any(|member| member.fetch.operation_kind != OperationKind::Query)
+        {
+            return None;
+        }
         // A contextual argument is named after the context, not the fetch, so two members reading
         // it would share one variable while needing different values.
         if members
@@ -610,6 +620,17 @@ mod tests {
             variables,
             ["_representations0", "_representations1", "representations0"]
         );
+    }
+
+    #[test]
+    fn mutations_are_not_prepared() {
+        let mutation = || {
+            let mut member = member(STOCK);
+            member.fetch.operation_kind = OperationKind::Mutation;
+            member
+        };
+
+        assert_eq!(BatchOperation::new(&[mutation(), mutation()]), None);
     }
 
     #[test]
