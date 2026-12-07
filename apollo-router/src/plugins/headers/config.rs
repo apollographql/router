@@ -31,7 +31,7 @@ pub(super) struct ResponseHeadersLocation {
     pub(super) masking: Option<crate::configuration::header_masking_config::HeaderMaskingConfig>,
 }
 
-/// Header rules for a connector source.
+/// Header rules for connector sources.
 #[apollo_configuration::configuration]
 pub(super) struct ConnectorHeadersLocation {
     /// Rules for the headers sent to the connector source.
@@ -78,7 +78,7 @@ pub(super) enum Remove {
 #[derive(Clone, Debug, JsonSchema, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 #[serde(untagged)]
-/// Add a header that the router sets, rather than one the client sent.
+/// Set a header to a value the router chooses, replacing any value already set under that name.
 pub(super) enum Insert {
     /// Set a header to a fixed value.
     Static(InsertStatic),
