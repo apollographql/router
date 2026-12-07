@@ -175,8 +175,9 @@ struct StubConnections {
 #[async_trait::async_trait]
 impl PluginPrivate for StubConnections {
     type Config = ();
+    type State = ();
 
-    async fn new(_: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    async fn new(_: PluginInit<Self::Config>, _: Arc<()>) -> Result<Self, BoxError> {
         unreachable!("inserted into the plugin registry directly")
     }
 
