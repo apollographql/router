@@ -12,6 +12,7 @@ use tower::ServiceExt;
 use tower_test::mock::Mock;
 
 use crate::Configuration;
+use crate::configuration::check_plugin_rules;
 use crate::pipeline::HttpClientTarget;
 use crate::pipeline::build_connector_request_services;
 use crate::pipeline::build_http_client_service;
@@ -34,17 +35,23 @@ use crate::services::subgraph;
 
 /// The plugins both stages require, in the order the router registers them, then each of
 /// `plugins`, built from its config and keyed by full name such as `apollo.traffic_shaping`.
-async fn stage_plugins(plugins: &[(&str, serde_json::Value)]) -> Plugins {
+pub(super) async fn stage_plugins(plugins: &[(&str, serde_json::Value)]) -> Plugins {
     let required = [
         ("apollo.include_subgraph_errors", serde_json::json!({})),
         ("apollo.headers", serde_json::json!({})),
     ];
     let mut registry = Plugins::default();
     for (name, config) in required.iter().chain(plugins) {
-        let plugin = crate::plugin::plugins()
+        let factory = crate::plugin::plugins()
             .find(|factory| factory.name == *name)
-            .expect("plugin is registered")
-            .create_instance_without_schema(config)
+            .expect("plugin is registered");
+        let config = factory
+            .parse_config_value(config.clone())
+            .expect("plugin config parses");
+        check_plugin_rules(&config).expect("plugin config is valid");
+        let init = PluginInit::fake_builder().config(()).build();
+        let (plugin, _) = factory
+            .create_from_config(init.with_config(config, None), None)
             .await
             .expect("plugin builds");
         registry.insert(name.to_string(), plugin);
@@ -147,16 +154,21 @@ pub(crate) async fn subgraph_services(
     name: &str,
     plugins: &[(&str, serde_json::Value)],
 ) -> (SubgraphServices, Handle) {
-    let (mock, handle) = tower_test::mock::pair();
-    let mut plugins = stage_plugins(plugins).await;
-    plugins.insert("stub".to_string(), Box::new(StubSubgraph { mock }));
-
+    let (plugins, handle) = subgraph_stage_plugins(plugins).await;
     let http_services = [(name.to_string(), test_http_client_service(name).await)]
         .into_iter()
         .collect();
-    let services =
-        build_subgraph_services(http_services, &Arc::new(plugins), &Configuration::default());
+    let services = build_subgraph_services(http_services, &plugins, &Configuration::default());
     (services, handle)
+}
+
+pub(super) async fn subgraph_stage_plugins(
+    plugins: &[(&str, serde_json::Value)],
+) -> (Arc<Plugins>, Handle) {
+    let (mock, handle) = tower_test::mock::pair();
+    let mut plugins = stage_plugins(plugins).await;
+    plugins.insert("stub".to_string(), Box::new(StubSubgraph { mock }));
+    (Arc::new(plugins), handle)
 }
 
 pub(crate) type SourceHandle = tower_test::mock::Handle<HttpRequest, HttpResponse>;

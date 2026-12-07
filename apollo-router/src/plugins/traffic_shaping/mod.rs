@@ -11,39 +11,28 @@ mod deduplication;
 mod timeout;
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::task::Context;
-use std::task::Poll;
 use std::time::Duration;
 
 use apollo_configuration::ErrorCollector;
 use apollo_federation::connectors::runtime::http_json_transport::TransportRequest;
-use apollo_qos::rate_limit::FixedWindowRateLimitConfig;
-use apollo_qos::rate_limit::RateLimitKey;
-use apollo_qos::rate_limit::RateLimitLayer as QosRateLimitLayer;
-use apollo_qos::rate_limit::is_rate_limited;
-use futures::future::BoxFuture;
+use apollo_qos::rate_limit::RateLimitConfig;
 use http::HeaderValue;
-use http::StatusCode;
 use http::header::CONTENT_ENCODING;
-use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use tower::BoxError;
-use tower::Layer;
-use tower::Service;
-use tower::ServiceBuilder;
-use tower::ServiceExt;
-use tower::limit::RateLimitLayer;
 use tower::load_shed::LoadShedLayer;
-use tower::timeout::TimeoutLayer;
-use tower::timeout::error::Elapsed;
-use tower::util::Either;
 use tower::util::MapRequestLayer;
 use tower::util::option_layer;
 
 use self::admission::ConnectorSourceErrorResponseLayer;
+use self::admission::GlobalRateLimitLayer;
 use self::admission::SubgraphErrorResponseLayer;
+use self::admission::TargetRateLimits;
+#[cfg(test)]
+pub(crate) use self::admission::assert_gradual_refill;
 use self::deduplication::QueryDeduplicationLayer;
 use self::timeout::ConnectorSourceTimeoutLayer;
 use self::timeout::SubgraphTimeoutLayer;
@@ -57,9 +46,9 @@ use crate::layers::unconstrained_buffer::UnconstrainedBufferLayer;
 use crate::pipeline::HttpClientTarget;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginPrivate;
-use crate::services::RouterResponse;
 use crate::services::SubgraphRequest;
 use crate::services::connector;
+use crate::services::connector::request_service;
 use crate::services::http::service::Compression;
 use crate::services::router;
 use crate::services::subgraph;
@@ -290,20 +279,12 @@ struct RouterShaping {
 }
 
 fn validate_router_shaping(config: &RouterShaping, mut errors: ErrorCollector<'_>) {
-    if let Some(limit) = &config.global_rate_limit
-        && limit.interval.is_zero()
-    {
-        errors
-            .nest("global_rate_limit")
-            .nest("interval")
-            .report_simple("traffic_shaping.router.global_rate_limit.interval must be positive");
-    }
     if config
         .concurrency_limit
         .is_some_and(|limit| limit > Semaphore::MAX_PERMITS)
     {
         errors.nest("concurrency_limit").report_simple(format!(
-            "traffic_shaping.router.concurrency_limit must be at most {}",
+            "concurrency_limit must be at most {}",
             Semaphore::MAX_PERMITS
         ));
     }
@@ -325,7 +306,7 @@ pub(crate) struct Config {
     connector: ConnectorsShapingConfig,
 }
 
-#[apollo_configuration::configuration]
+#[apollo_configuration::configuration(validate = validate_rate_limit)]
 #[derive(PartialEq)]
 struct RateLimitConf {
     /// Number of requests allowed
@@ -337,15 +318,49 @@ struct RateLimitConf {
     interval: apollo_configuration::types::Duration,
 }
 
-impl Merge for RateLimitConf {
-    fn merge(&self, fallback: Option<&Self>) -> Self {
-        match fallback {
-            None => self.clone(),
-            Some(fallback) => Self {
-                capacity: fallback.capacity,
-                interval: fallback.interval,
-            },
+#[derive(Debug, thiserror::Error)]
+enum RateLimitConfigError {
+    #[error("capacity must be at most {}", u32::MAX)]
+    Capacity,
+    #[error("interval must be positive")]
+    ZeroInterval,
+    #[error("interval must be at least {minimum}ns for this capacity")]
+    ShortInterval { minimum: u64 },
+    #[error("interval must be at most {maximum}ns for this capacity")]
+    LongInterval { maximum: u64 },
+}
+
+impl RateLimitConf {
+    fn qos_config(&self) -> Result<RateLimitConfig, RateLimitConfigError> {
+        let limit =
+            NonZeroU32::try_from(self.capacity).map_err(|_| RateLimitConfigError::Capacity)?;
+        let capacity = u64::from(limit.get());
+        // Governor adds the rounded burst horizon to its clock reading.
+        let maximum = (u64::MAX / 2 / capacity) * capacity;
+        let interval = u64::try_from(self.interval.as_nanos())
+            .ok()
+            .filter(|interval| *interval <= maximum)
+            .ok_or(RateLimitConfigError::LongInterval { maximum })?;
+        if interval == 0 {
+            return Err(RateLimitConfigError::ZeroInterval);
         }
+        if interval < capacity {
+            return Err(RateLimitConfigError::ShortInterval { minimum: capacity });
+        }
+        Ok(RateLimitConfig {
+            limit,
+            period: Duration::from_nanos(interval.div_ceil(capacity)).into(),
+        })
+    }
+}
+
+fn validate_rate_limit(config: &RateLimitConf, mut errors: ErrorCollector<'_>) {
+    if let Err(error) = config.qos_config() {
+        let field = match error {
+            RateLimitConfigError::Capacity => "capacity",
+            _ => "interval",
+        };
+        errors.nest(field).report_simple(error.to_string());
     }
 }
 
@@ -353,9 +368,9 @@ impl Merge for RateLimitConf {
 // Remove this once the configuration yml changes.
 pub(crate) struct TrafficShaping {
     config: Config,
-    router_rate_limit: Option<FixedWindowRateLimitConfig>,
-    rate_limit_subgraphs: Mutex<HashMap<String, RateLimitLayer>>,
-    rate_limit_sources: Mutex<HashMap<String, RateLimitLayer>>,
+    router_rate_limit: Option<RateLimitConfig>,
+    rate_limit_subgraphs: TargetRateLimits<subgraph::Request, subgraph::Response>,
+    rate_limit_sources: TargetRateLimits<request_service::Request, request_service::Response>,
 }
 
 #[async_trait::async_trait]
@@ -364,107 +379,49 @@ impl PluginPrivate for TrafficShaping {
     type State = ();
 
     async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
-        let config = apollo_configuration::validate(init.config)
-            .map_err(apollo_configuration::ConfigError::ValidationError)?;
+        let config = init.config;
         let router_rate_limit = config
             .router
             .as_ref()
             .and_then(|router| router.global_rate_limit.as_ref())
-            .map(|limit| FixedWindowRateLimitConfig::new(limit.capacity, *limit.interval))
+            .map(RateLimitConf::qos_config)
             .transpose()?;
+        let rate_limit_subgraphs = TargetRateLimits::new(
+            config
+                .all
+                .as_ref()
+                .and_then(|all| all.shaping.global_rate_limit.as_ref()),
+            config
+                .subgraphs
+                .iter()
+                .map(|(name, config)| (name, config.shaping.global_rate_limit.as_ref())),
+        )?;
+        let rate_limit_sources = TargetRateLimits::new(
+            config
+                .connector
+                .all
+                .as_ref()
+                .and_then(|all| all.global_rate_limit.as_ref()),
+            config
+                .connector
+                .sources
+                .iter()
+                .map(|(name, config)| (name, config.global_rate_limit.as_ref())),
+        )?;
         Ok(Self {
             config,
             router_rate_limit,
-            rate_limit_subgraphs: Mutex::new(HashMap::new()),
-            rate_limit_sources: Mutex::new(HashMap::new()),
+            rate_limit_subgraphs,
+            rate_limit_sources,
         })
     }
 
     fn router_service(&self, service: router::BoxCloneService) -> router::BoxCloneService {
-        let router = self.config.router.as_ref();
-        let timeout = router
-            .and_then(|config| config.timeout.as_deref().copied())
-            .unwrap_or(DEFAULT_TIMEOUT);
-        let permits = router
-            .and_then(|config| config.concurrency_limit)
-            .map(|limit| Arc::new(Semaphore::new(limit)));
-        let rate = self.router_rate_limit.map(|config| {
-            let key = RateLimitKey::from("router");
-            QosRateLimitLayer::with_fixed_window_key(
-                "router",
-                config,
-                move |_: &router::Request| key.clone(),
-            )
-        });
-        let service = if permits.is_some() || rate.is_some() {
-            // Apply admission before waiting for the pipeline to become ready.
-            Either::Left(
-                ServiceBuilder::new()
-                    .option_layer(rate)
-                    .service_fn(move |request| {
-                        let response = service.clone().oneshot(request);
-                        async move { Ok::<_, BoxError>(response.await) }
-                    }),
-            )
-        } else {
-            Either::Right(service.map_result(Ok::<_, BoxError>))
-        };
-        RouterAdmission {
-            inner: TimeoutLayer::new(timeout).layer(service),
-            permits,
-        }
-        .boxed_clone()
-    }
-}
-
-#[derive(Clone)]
-struct RouterAdmission<S> {
-    inner: S,
-    permits: Option<Arc<Semaphore>>,
-}
-
-impl<S> Service<router::Request> for RouterAdmission<S>
-where
-    S: Service<router::Request, Response = router::ServiceResult, Error = BoxError>,
-    S::Future: Send + 'static,
-{
-    type Response = RouterResponse;
-    type Error = BoxError;
-    type Future = BoxFuture<'static, router::ServiceResult>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, request: router::Request) -> Self::Future {
-        let context = request.context.clone();
-        let admitted = self
-            .permits
-            .as_ref()
-            .map(|permits| permits.clone().try_acquire_owned())
-            .transpose()
-            .map(|permit| (permit, self.inner.call(request)));
-        Box::pin(async move {
-            let (status, error) = match admitted {
-                Err(_) => (StatusCode::SERVICE_UNAVAILABLE, concurrency_limit_error()),
-                // The wrapped result preserves errors returned by the pipeline itself.
-                Ok((_permit, future)) => match future.await {
-                    Ok(response) => return response,
-                    Err(err) if is_rate_limited(err.as_ref()) => {
-                        (StatusCode::SERVICE_UNAVAILABLE, rate_limit_error())
-                    }
-                    Err(err) if err.is::<Elapsed>() => {
-                        (StatusCode::GATEWAY_TIMEOUT, gateway_timeout_error())
-                    }
-                    Err(err) => return Err(err),
-                },
-            };
-            RouterResponse::error_builder()
-                .status_code(status)
-                .error(error)
-                .context(context)
-                .build()
-        })
+        admission::router_service(
+            self.config.router.as_ref(),
+            self.router_rate_limit.as_ref(),
+            service,
+        )
     }
 }
 
@@ -530,7 +487,7 @@ impl TrafficShaping {
         )
     }
 
-    /// Returns a layer that rejects a request to `target` when the rate limit beneath it is not
+    /// Returns a layer that rejects a request to `target` when the service beneath it is not
     /// ready, instead of waiting.
     pub(crate) fn load_shed_layer(&self, target: &HttpClientTarget) -> OptionLayer<LoadShedLayer> {
         let shaped = match target {
@@ -542,39 +499,22 @@ impl TrafficShaping {
         option_layer(shaped.then(LoadShedLayer::new))
     }
 
-    /// Returns the rate limit for `target`, when `global_rate_limit` is configured for it.
-    ///
-    /// The rate configuration is cached per target for the plugin's lifetime. Each service built
-    /// from the layer has an independent counter.
-    pub(crate) fn rate_limit_layer(
+    pub(crate) fn subgraph_rate_limit_layer(
         &self,
-        target: &HttpClientTarget,
-    ) -> OptionLayer<RateLimitLayer> {
-        let (rate_limits, key, conf) = match target {
-            HttpClientTarget::Subgraph(name) => (
-                &self.rate_limit_subgraphs,
-                name,
-                self.subgraph_shaping(name)
-                    .and_then(|shaping| shaping.global_rate_limit),
-            ),
-            HttpClientTarget::ConnectorSource(source) => (
-                &self.rate_limit_sources,
-                source,
-                self.connector_source_shaping(source)
-                    .and_then(|shaping| shaping.global_rate_limit),
-            ),
-        };
-        option_layer(conf.map(|conf| {
-            rate_limits
-                .lock()
-                .entry(key.to_string())
-                .or_insert_with(|| RateLimitLayer::new(conf.capacity.into(), *conf.interval))
-                .clone()
-        }))
+        name: &str,
+    ) -> OptionLayer<GlobalRateLimitLayer<subgraph::Request, subgraph::Response>> {
+        self.rate_limit_subgraphs.layer("subgraph", name)
     }
 
-    /// Returns a layer that answers a request to this subgraph that load shedding rejected with a
-    /// `503`.
+    pub(crate) fn connector_source_rate_limit_layer(
+        &self,
+        source: &str,
+    ) -> OptionLayer<GlobalRateLimitLayer<request_service::Request, request_service::Response>>
+    {
+        self.rate_limit_sources.layer("connector", source)
+    }
+
+    /// Returns a layer that answers quota and load-shed refusals for this subgraph with a `503`.
     pub(crate) fn subgraph_error_response_layer(
         &self,
         name: &str,
@@ -647,8 +587,7 @@ impl TrafficShaping {
         )
     }
 
-    /// Returns a layer that answers a request to this connector source, keyed by
-    /// `<subgraph name>.<source name>`, that load shedding rejected with a rate-limited error.
+    /// Returns a layer that answers quota and load-shed refusals for this connector source.
     pub(crate) fn connector_source_error_response_layer(
         &self,
         source: &str,
@@ -790,8 +729,12 @@ mod test {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+    use std::task::Context;
+    use std::task::Poll;
 
     use bytes::Bytes;
+    use futures::future::BoxFuture;
+    use http::StatusCode;
     use maplit::hashmap;
     use once_cell::sync::Lazy;
     use serde_json_bytes::ByteString;
@@ -800,9 +743,15 @@ mod test {
     use tokio::task::JoinSet;
     use tokio::time::sleep;
     use tower::Service;
+    use tower::ServiceBuilder;
+    use tower::ServiceExt;
+    use tower::load_shed::error::Overloaded;
+    use tower::timeout::error::Elapsed;
 
     use super::*;
     use crate::Configuration;
+    use crate::configuration::ConfigurationError;
+    use crate::configuration::check_plugin_rules;
     use crate::json_ext::Object;
     use crate::pipeline::build_apq_expander;
     use crate::pipeline::build_query_plan_cache;
@@ -988,13 +937,19 @@ mod test {
     }
 
     async fn get_traffic_shaping_plugin(config: &serde_json::Value) -> Box<dyn DynPlugin> {
-        // Build a traffic shaping plugin
-        crate::plugin::plugins()
+        let factory = crate::plugin::plugins()
             .find(|factory| factory.name == APOLLO_TRAFFIC_SHAPING)
-            .expect("Plugin not found")
-            .create_instance_without_schema(config)
+            .expect("Plugin not found");
+        let config = factory
+            .parse_config_value(config.clone())
+            .expect("shaping config parses");
+        check_plugin_rules(&config).expect("shaping config is valid");
+        let init = PluginInit::fake_builder().config(()).build();
+        let (plugin, _) = factory
+            .create_from_config(init.with_config(config, None), None)
             .await
-            .expect("Plugin not created")
+            .expect("Plugin not created");
+        plugin
     }
 
     #[tokio::test]
@@ -1217,83 +1172,45 @@ mod test {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn it_rate_limit_router_requests() {
-        let config = yaml_serde::from_str::<serde_json::Value>(
-            r#"
-        router:
-            global_rate_limit:
-                capacity: 1
-                interval: 100ms
-            timeout: 500ms
-        "#,
-        )
-        .unwrap();
-
-        let plugin = get_traffic_shaping_plugin(&config).await;
-        let (mock, mut handle) = tower_test::mock::pair::<RouterRequest, RouterResponse>();
-
-        // First and third requests pass through; the second is rate-limited by the plugin and
-        // never reaches the inner service.
-        let driver = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (_req, responder) = handle.next_request().await.unwrap();
-                responder.send_response(
-                    RouterResponse::fake_builder()
-                        .data(json!({ "test": 1234_u32 }))
-                        .build()
-                        .unwrap(),
-                );
-            }
+    #[tokio::test]
+    async fn it_rate_limit_router_requests() -> Result<(), BoxError> {
+        let config = serde_json::json!({
+            "router": { "global_rate_limit": { "capacity": 2, "interval": "4s" } }
         });
-
-        let mut svc = plugin.router_service(mock.boxed_clone());
-
-        let response: RouterResponse = svc
-            .ready()
-            .await
-            .expect("it is ready")
-            .call(RouterRequest::fake_builder().build().unwrap())
-            .await
-            .unwrap();
-        assert_eq!(StatusCode::OK, response.response.status());
-
-        let response: RouterResponse = svc
-            .ready()
-            .await
-            .expect("it is ready")
-            .call(RouterRequest::fake_builder().build().unwrap())
-            .await
-            .unwrap();
-        assert_eq!(StatusCode::SERVICE_UNAVAILABLE, response.response.status());
-        let j: serde_json::Value = serde_json::from_slice(
-            &router::body::into_bytes(response.response)
-                .await
-                .expect("we have a body"),
-        )
-        .expect("our body is valid json");
-        assert_eq!(
-            "Your request has been rate limited",
-            j["errors"][0]["message"]
-        );
-
-        tokio::time::sleep(Duration::from_millis(300)).await;
-
-        let response: RouterResponse = svc
-            .ready()
-            .await
-            .expect("it is ready")
-            .call(RouterRequest::fake_builder().build().unwrap())
-            .await
-            .unwrap();
-        assert_eq!(StatusCode::OK, response.response.status());
-        crate::plugin::test::await_mock_driver(driver).await;
+        let plugin = get_traffic_shaping_plugin(&config).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let downstream_calls = calls.clone();
+        let inner = tower::service_fn(move |_: RouterRequest| {
+            downstream_calls.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(RouterResponse::fake_builder().build())
+        });
+        let service = plugin.router_service(inner.boxed_clone());
+        assert_gradual_refill(async || {
+            let response = service
+                .clone()
+                .oneshot(RouterRequest::fake_builder().build()?)
+                .await?;
+            if response.response.status() == StatusCode::OK {
+                return Ok(true);
+            }
+            assert_router_rejection(
+                response,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "REQUEST_RATE_LIMITED",
+            )
+            .await?;
+            Ok(false)
+        })
+        .await?;
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        Ok(())
     }
 
     async fn router_shaping_service(
         config: Config,
         inner: router::BoxCloneService,
     ) -> Result<router::BoxCloneService, BoxError> {
+        check_plugin_rules(&config)?;
         let plugin = TrafficShaping::new(
             PluginInit::fake_builder().config(config).build(),
             Default::default(),
@@ -1487,7 +1404,7 @@ mod test {
     async fn it_router_admission_checks_concurrency_before_rate() -> Result<(), BoxError> {
         let (mock, mut handle) = tower_test::mock::pair::<RouterRequest, RouterResponse>();
         let config = yaml_serde::from_str(
-            "router: {concurrency_limit: 1, global_rate_limit: {capacity: 1, interval: 1min}}",
+            "router: {concurrency_limit: 1, global_rate_limit: {capacity: 2, interval: 1min}}",
         )?;
         let service = router_shaping_service(config, mock.boxed_clone()).await?;
         let (first, reply) = admit_mock_request(&service, &mut handle).await?;
@@ -1509,6 +1426,9 @@ mod test {
         .await?;
         reply.send_response(RouterResponse::fake_builder().build()?);
         assert_eq!(first.await?.response.status(), StatusCode::OK);
+        let (second, reply) = admit_mock_request(&service, &mut handle).await?;
+        reply.send_response(RouterResponse::fake_builder().build()?);
+        assert_eq!(second.await?.response.status(), StatusCode::OK);
         handle.allow(0);
         for _ in 0..2 {
             let request = RouterRequest::fake_builder()
@@ -1531,34 +1451,86 @@ mod test {
 
     #[tokio::test(start_paused = true)]
     async fn it_router_admission_preserves_pipeline_results() -> Result<(), BoxError> {
-        let (mock, mut handle) = tower_test::mock::pair::<RouterRequest, RouterResponse>();
-        let config = yaml_serde::from_str(
-            "router: {concurrency_limit: 1, global_rate_limit: {capacity: 2, interval: 1min}}",
-        )?;
-        let service = router_shaping_service(config, mock.boxed_clone()).await?;
-        let (failure, reply) = admit_mock_request(&service, &mut handle).await?;
-        reply.send_error(Elapsed::new());
-        let error = failure.await.expect_err("pipeline error must propagate");
-        assert!(error.is::<Elapsed>());
-
-        let (response, reply) = admit_mock_request(&service, &mut handle).await?;
-        reply.send_response(
-            RouterResponse::fake_builder()
-                .status_code(StatusCode::TOO_MANY_REQUESTS)
-                .build()?,
-        );
-        assert_eq!(
-            response.await?.response.status(),
-            StatusCode::TOO_MANY_REQUESTS
-        );
-        assert_router_rejection(
-            service
+        for config in [
+            "{}",
+            "router: {concurrency_limit: 1, global_rate_limit: {capacity: 5, interval: 1min}}",
+        ] {
+            let (mock, mut handle) = tower_test::mock::pair::<RouterRequest, RouterResponse>();
+            let service =
+                router_shaping_service(yaml_serde::from_str(config)?, mock.boxed_clone()).await?;
+            handle.send_error(Overloaded::new());
+            let error = service
+                .clone()
                 .oneshot(RouterRequest::fake_builder().build()?)
-                .await?,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "REQUEST_RATE_LIMITED",
+                .await
+                .expect_err("readiness error must propagate");
+            assert!(error.is::<Overloaded>(), "{error}");
+            assert!(handle.poll_request().is_pending());
+
+            let (failure, reply) = admit_mock_request(&service, &mut handle).await?;
+            reply.send_error(Elapsed::new());
+            assert_router_rejection(
+                failure.await?,
+                StatusCode::GATEWAY_TIMEOUT,
+                "GATEWAY_TIMEOUT",
+            )
+            .await?;
+
+            let (failure, reply) = admit_mock_request(&service, &mut handle).await?;
+            reply.send_error(Overloaded::new());
+            assert_router_rejection(
+                failure.await?,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "REQUEST_RATE_LIMITED",
+            )
+            .await?;
+
+            let (failure, reply) = admit_mock_request(&service, &mut handle).await?;
+            reply.send_error(std::io::Error::other("pipeline failure"));
+            let error = failure
+                .await
+                .expect_err("ordinary call error must propagate");
+            assert!(error.is::<std::io::Error>(), "{error}");
+
+            let (response, reply) = admit_mock_request(&service, &mut handle).await?;
+            let mut too_many = RouterResponse::fake_builder()
+                .status_code(StatusCode::TOO_MANY_REQUESTS)
+                .build()?;
+            too_many
+                .response
+                .headers_mut()
+                .insert(http::header::RETRY_AFTER, HeaderValue::from_static("42"));
+            reply.send_response(too_many);
+            let response = response.await?;
+            assert_eq!(response.response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                response.response.headers().get(http::header::RETRY_AFTER),
+                Some(&HeaderValue::from_static("42"))
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn it_router_admission_times_out_waiting_for_readiness() -> Result<(), BoxError> {
+        let (mock, mut handle) = tower_test::mock::pair::<RouterRequest, RouterResponse>();
+        handle.allow(0);
+        let service = router_shaping_service(
+            yaml_serde::from_str("router: {concurrency_limit: 1, timeout: 1s}")?,
+            mock.boxed_clone(),
         )
         .await?;
+        let response = service
+            .clone()
+            .oneshot(RouterRequest::fake_builder().build()?)
+            .await?;
+        assert_router_rejection(response, StatusCode::GATEWAY_TIMEOUT, "GATEWAY_TIMEOUT").await?;
+        assert!(handle.poll_request().is_pending());
+
+        handle.allow(1);
+        let (response, reply) = admit_mock_request(&service, &mut handle).await?;
+        reply.send_response(RouterResponse::fake_builder().build()?);
+        assert_eq!(response.await?.response.status(), StatusCode::OK);
         Ok(())
     }
 
@@ -1577,11 +1549,13 @@ mod test {
         let inner =
             tower::service_fn(|_: RouterRequest| async { RouterResponse::fake_builder().build() })
                 .boxed_clone();
-        for (capacity, interval, duration) in [
-            (10, "5s", Duration::from_secs(5)),
-            (4_294_967_297, "1ns", Duration::from_nanos(1)),
-            (u64::MAX, "1s", Duration::from_secs(1)),
-            (1, "18446744074s", Duration::from_secs(18_446_744_074)),
+        for (capacity, interval, period_ns) in [
+            (10, "5s", 500_000_000),
+            (3, "1s", 333_333_334),
+            (2, "3ns", 2),
+            (u64::from(u32::MAX), "4294967295ns", 1),
+            (1, "9223372036854775807ns", 9_223_372_036_854_775_807),
+            (2, "9223372036854775806ns", 4_611_686_018_427_387_903),
         ] {
             let yaml = format!(
                 "traffic_shaping:\n  router:\n    global_rate_limit: {{capacity: {capacity}, interval: {interval}}}"
@@ -1592,26 +1566,100 @@ mod test {
                 .as_ref()
                 .and_then(|router| router.global_rate_limit.as_ref())
                 .ok_or("missing rate config")?;
-            assert_eq!(rate.capacity.get(), capacity);
-            assert_eq!(*rate.interval, duration);
+            let rate = rate.qos_config()?;
+            assert_eq!(u64::from(rate.limit.get()), capacity);
+            assert_eq!(*rate.period, Duration::from_nanos(period_ns));
             let service = router_shaping_service(config, inner.clone()).await?;
             assert_eq!(
                 service
+                    .clone()
                     .oneshot(RouterRequest::fake_builder().build()?)
                     .await?
                     .response
                     .status(),
                 StatusCode::OK
             );
+            if period_ns > 1_000_000_000 {
+                for _ in 1..capacity {
+                    assert_eq!(
+                        service
+                            .clone()
+                            .oneshot(RouterRequest::fake_builder().build()?)
+                            .await?
+                            .response
+                            .status(),
+                        StatusCode::OK,
+                    );
+                }
+                assert_router_rejection(
+                    service
+                        .oneshot(RouterRequest::fake_builder().build()?)
+                        .await?,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "REQUEST_RATE_LIMITED",
+                )
+                .await?;
+            }
         }
-        let error = "traffic_shaping: {router: {global_rate_limit: {capacity: 1, interval: 0s}}}"
-            .parse::<Configuration>()
-            .expect_err("zero interval should fail validation");
-        assert!(matches!(
-            error,
-            crate::configuration::ConfigurationError::ApolloConfiguration(message)
-                if message.contains("traffic_shaping.router.global_rate_limit.interval")
-        ));
+        for (capacity, interval, field, diagnostic) in [
+            (
+                4_294_967_296_u64,
+                "5s",
+                "capacity",
+                "capacity must be at most 4294967295",
+            ),
+            (1, "0s", "interval", "interval must be positive"),
+            (2, "1ns", "interval", "interval must be at least 2ns"),
+            (
+                1,
+                "9223372036854775808ns",
+                "interval",
+                "interval must be at most 9223372036854775807ns",
+            ),
+            (
+                2,
+                "9223372036854775807ns",
+                "interval",
+                "interval must be at most 9223372036854775806ns",
+            ),
+            (
+                1,
+                "18446744074s",
+                "interval",
+                "interval must be at most 9223372036854775807ns",
+            ),
+            (
+                2,
+                "18446744074s",
+                "interval",
+                "interval must be at most 9223372036854775806ns",
+            ),
+        ] {
+            let limit =
+                format!("global_rate_limit: {{capacity: {capacity}, interval: {interval}}}");
+            for block in [
+                format!("router: {{{limit}}}"),
+                format!("all: {{{limit}}}"),
+                format!("subgraphs: {{unused: {{{limit}}}}}"),
+                format!("connector: {{all: {{{limit}}}}}"),
+                format!("connector: {{sources: {{unused.source: {{{limit}}}}}}}"),
+            ] {
+                let error = format!("traffic_shaping:\n  {block}\n")
+                    .parse::<Configuration>()
+                    .expect_err("rate config outside the supported range");
+                let ConfigurationError::ApolloConfiguration(message) = error else {
+                    return Err(error.into());
+                };
+                let key = format!("{field}: ");
+                let column = block.find(&key).ok_or("missing fixture key")? + key.len() + 3;
+                assert!(
+                    message.contains("apollo::configuration::validation"),
+                    "{message}"
+                );
+                assert!(message.contains(diagnostic), "{message}");
+                assert!(message.contains(&format!("[2:{column}]")), "{message}");
+            }
+        }
         for rate in [
             "{capacity: 0, interval: 1s}",
             "{capacity: 18446744073709551616, interval: 1s}",
@@ -1637,15 +1685,33 @@ mod test {
             }
         }
         let excess = max + 1;
-        let yaml = format!("traffic_shaping: {{router: {{concurrency_limit: {excess}}}}}");
+        let yaml = format!("traffic_shaping:\n  router:\n    concurrency_limit: {excess}\n");
         let error = yaml
             .parse::<Configuration>()
             .expect_err("limit above semaphore capacity");
         assert!(matches!(
             error,
-            crate::configuration::ConfigurationError::ApolloConfiguration(message)
-                if message.contains("traffic_shaping.router.concurrency_limit")
+            ConfigurationError::ApolloConfiguration(message)
+                if message.contains(&format!("concurrency_limit must be at most {max}"))
+                    && message.contains("[3:24]")
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn rate_period_rounds_up() -> Result<(), BoxError> {
+        for capacity in 1..=16 {
+            for interval in capacity..=128 {
+                let config = RateLimitConf {
+                    capacity: NonZeroU64::try_from(capacity)?,
+                    interval: Duration::from_nanos(interval).into(),
+                };
+                let period = config.qos_config()?.period.as_nanos();
+                let capacity = u128::from(capacity);
+                assert!((period - 1) * capacity < u128::from(interval));
+                assert!(period * capacity >= u128::from(interval));
+            }
+        }
         Ok(())
     }
 
