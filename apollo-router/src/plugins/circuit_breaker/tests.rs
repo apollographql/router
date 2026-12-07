@@ -1021,17 +1021,17 @@ async fn a_429_from_the_subgraph_is_a_failure() {
     assert_eq!(response.response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
-/// Traffic shaping's rate limit is admission: it sits above the circuit, so a request it sheds
+/// Traffic shaping's rate limit is admission: it sits above the circuit, so a request it rejects
 /// never reaches the circuit and is recorded as neither a failure nor a success. Between two
-/// failures, a shed request must not reset the count of consecutive failures, as a success would,
-/// or open the circuit on its own, as a failure would.
+/// failures, a rejected request must not reset the count of consecutive failures, as a success
+/// would, or open the circuit on its own, as a failure would.
 #[tokio::test(start_paused = true)]
-async fn a_request_the_rate_limit_sheds_is_not_recorded() {
+async fn a_request_the_rate_limit_rejects_is_not_recorded() {
     let target = Target::answering(StatusCode::INTERNAL_SERVER_ERROR);
     let service = placed_subgraph(
         serde_json::json!({ "all": { "consecutive_failures": 2, "open_duration": "1h" } }),
         serde_json::json!({
-            "all": { "global_rate_limit": { "capacity": 1, "interval": "10s" } }
+            "all": { "global_rate_limit": { "capacity": 1, "interval": "500ms" } }
         }),
         target.subgraph(Duration::ZERO),
     )
@@ -1052,10 +1052,11 @@ async fn a_request_the_rate_limit_sheds_is_not_recorded() {
     assert_eq!(
         subgraph_error_code(&response).as_deref(),
         Some("REQUEST_RATE_LIMITED"),
-        "a failure counted for the shed request would have opened the circuit"
+        "a failure counted for the rejected request would have opened the circuit"
     );
 
-    tokio::time::advance(Duration::from_secs(10)).await;
+    // The rate limit refills on the real clock, not Tokio's.
+    std::thread::sleep(Duration::from_millis(500));
     let response = call().await.expect("the subgraph answered");
     assert_eq!(
         response.response.status(),
@@ -1063,9 +1064,10 @@ async fn a_request_the_rate_limit_sheds_is_not_recorded() {
     );
     assert_eq!(target.calls(), 2);
 
-    // The two failures were consecutive, so the circuit is open: a success recorded for the shed
-    // request in between would have kept it closed.
-    tokio::time::advance(Duration::from_secs(10)).await;
+    // The two failures were consecutive, so the circuit is open: a success recorded for the
+    // rejected request in between would have kept it closed.
+    // The rate limit refills on the real clock, not Tokio's.
+    std::thread::sleep(Duration::from_millis(500));
     let response = call().await.expect("the circuit answered");
     assert_eq!(
         subgraph_error_code(&response).as_deref(),
@@ -1074,15 +1076,15 @@ async fn a_request_the_rate_limit_sheds_is_not_recorded() {
     assert_eq!(target.calls(), 2);
 }
 
-/// A request shed while the circuit waits for its recovery probe is not the probe: it neither
+/// A request rejected while the circuit waits for its recovery probe is not the probe: it neither
 /// reopens the circuit nor closes it, so the next admitted request still probes the subgraph.
 #[tokio::test(start_paused = true)]
-async fn a_request_the_rate_limit_sheds_does_not_take_the_recovery_probe() {
+async fn a_request_the_rate_limit_rejects_does_not_take_the_recovery_probe() {
     let target = Target::answering(StatusCode::INTERNAL_SERVER_ERROR);
     let service = placed_subgraph(
         serde_json::json!({ "all": { "consecutive_failures": 1, "open_duration": "10s" } }),
         serde_json::json!({
-            "all": { "global_rate_limit": { "capacity": 1, "interval": "15s" } }
+            "all": { "global_rate_limit": { "capacity": 1, "interval": "500ms" } }
         }),
         target.subgraph(Duration::ZERO),
     )
@@ -1096,7 +1098,7 @@ async fn a_request_the_rate_limit_sheds_does_not_take_the_recovery_probe() {
     // Fails, and opens the circuit for ten seconds.
     call().await.expect("the subgraph answered");
 
-    // The circuit is ready for a probe, but the rate limit is still spent until fifteen seconds.
+    // The circuit is ready for a probe, but the rate limit is still spent.
     tokio::time::advance(Duration::from_secs(11)).await;
     let response = call().await.expect("the rate limit answered");
     assert_eq!(
@@ -1104,10 +1106,12 @@ async fn a_request_the_rate_limit_sheds_does_not_take_the_recovery_probe() {
         Some("REQUEST_RATE_LIMITED")
     );
 
-    // Had the shed request counted as a failed probe, the circuit would be open again until
+    // Had the rejected request counted as a failed probe, the circuit would be open again until
     // twenty-one seconds.
     target.set(StatusCode::OK);
     tokio::time::advance(Duration::from_secs(5)).await;
+    // The rate limit refills on the real clock, not Tokio's.
+    std::thread::sleep(Duration::from_millis(500));
     let response = call().await.expect("the probe was answered");
     assert_eq!(response.response.status(), StatusCode::OK);
     assert_eq!(target.calls(), 2, "the probe reached the subgraph");
@@ -2555,16 +2559,16 @@ async fn a_connector_request_over_max_requests_does_not_take_the_recovery_probe(
     );
 }
 
-/// The connector counterpart of [`a_request_the_rate_limit_sheds_is_not_recorded`].
+/// The connector counterpart of [`a_request_the_rate_limit_rejects_is_not_recorded`].
 #[tokio::test(start_paused = true)]
-async fn a_connector_request_the_rate_limit_sheds_is_not_recorded() {
+async fn a_connector_request_the_rate_limit_rejects_is_not_recorded() {
     let target = Target::answering(StatusCode::BAD_GATEWAY);
     let service = placed_source(
         serde_json::json!({
             "connector": { "all": { "consecutive_failures": 2, "open_duration": "1h" } }
         }),
         serde_json::json!({
-            "connector": { "all": { "global_rate_limit": { "capacity": 1, "interval": "10s" } } }
+            "connector": { "all": { "global_rate_limit": { "capacity": 1, "interval": "500ms" } } }
         }),
         target.source(),
     )
@@ -2578,11 +2582,13 @@ async fn a_connector_request_the_rate_limit_sheds_is_not_recorded() {
         TransportOutcome::Error(Error::RateLimited)
     ));
 
-    tokio::time::advance(Duration::from_secs(10)).await;
+    // The rate limit refills on the real clock, not Tokio's.
+    std::thread::sleep(Duration::from_millis(500));
     call().await.expect("the source answered");
     assert_eq!(target.calls(), 2);
 
-    tokio::time::advance(Duration::from_secs(10)).await;
+    // The rate limit refills on the real clock, not Tokio's.
+    std::thread::sleep(Duration::from_millis(500));
     let response = call().await.expect("the circuit answered");
     assert_eq!(
         connector_error_code(&response),

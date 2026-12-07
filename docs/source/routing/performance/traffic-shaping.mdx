@@ -217,6 +217,10 @@ traffic_shaping:
       interval: 5s # Must not be greater than 18_446_744_073_709_551_615 milliseconds and not less than 0 milliseconds
 ```
 
+A subgraph or connector source rate limit is a token bucket. It holds `capacity` requests, and refills one request every `interval` divided by `capacity`, so the example above accepts a burst of 10 requests and then one more every 500 milliseconds. A request over the limit isn't sent. The router answers it with a `REQUEST_RATE_LIMITED` error for a subgraph, or a rate limited error for a connector.
+
+Every request through a subgraph or connector source rate limit opens an `apollo.qos.rate_limit` span. Its `apollo.qos.rate_limit.name` attribute names the limit, as `subgraph:<subgraph name>` or `connector_source:<subgraph name>.<source name>`, and `apollo.qos.rate_limit.exceeded` is set to `true` when the request was rejected.
+
 ### Variable deduplication
 
 When subgraphs are sent entity requests by the router using the `_entities` field, it is often the case that the same entity (identified by a unique `@key` constraint) is requested multiple times within the execution of a single federated query.  For example, an author's name might need to be fetched multiple times when accessing a list of a reviews for a product for which the author has written multiple reviews.

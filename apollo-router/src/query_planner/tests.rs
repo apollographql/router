@@ -6,10 +6,13 @@ use std::sync::atomic::Ordering;
 use apollo_compiler::name;
 use apollo_federation::query_plan::requires_selection;
 use apollo_federation::query_plan::serializable_document::SerializableDocument;
+use apollo_service_pool::PooledLayer;
+use apollo_service_pool::ServicePoolConfig;
 use futures::StreamExt;
 use http::Method;
 use serde_json_bytes::json;
 use tokio_stream::wrappers::ReceiverStream;
+use tower::Layer as _;
 use tower::ServiceExt;
 
 use super::DeferredNode;
@@ -29,7 +32,6 @@ use crate::configuration::subgraph::SubgraphConfiguration;
 use crate::graphql;
 use crate::json_ext::Path;
 use crate::json_ext::PathElement;
-use crate::layers::unconstrained_buffer::UnconstrainedBuffer;
 use crate::plugin::test::MockSubgraph;
 use crate::query_planner;
 use crate::query_planner::fetch::EntitySelection;
@@ -165,8 +167,8 @@ fn assert_response_diagnostics(
     );
 }
 
-/// Bare mock services keyed by subgraph name, buffered like the production stack but
-/// without its layers.
+/// Bare mock services keyed by subgraph name, pooled like the production stack but without
+/// its layers.
 fn subgraph_services(graphs: Vec<(String, subgraph::BoxCloneService)>) -> SubgraphServices {
     SubgraphServices {
         services: Arc::new(
@@ -175,7 +177,7 @@ fn subgraph_services(graphs: Vec<(String, subgraph::BoxCloneService)>) -> Subgra
                 .map(|(name, service)| {
                     (
                         name,
-                        UnconstrainedBuffer::new(service, crate::layers::DEFAULT_BUFFER_SIZE),
+                        PooledLayer::new("test", &ServicePoolConfig::default()).layer(service),
                     )
                 })
                 .collect(),

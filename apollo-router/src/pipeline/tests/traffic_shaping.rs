@@ -129,7 +129,8 @@ async fn rate_limited_request_never_reaches_the_subgraph() {
         Some("REQUEST_RATE_LIMITED")
     );
 
-    tokio::time::advance(Duration::from_millis(100)).await;
+    // The rate limit refills on the real clock, not Tokio's.
+    std::thread::sleep(Duration::from_millis(100));
 
     let (after_interval, _) = tokio::join!(send(&mut service), answer_next(&mut handle));
     assert_eq!(after_interval.response.status(), StatusCode::OK);
@@ -150,6 +151,32 @@ async fn clones_of_the_service_share_one_rate_limit() {
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_no_mock_calls(handle).await;
+}
+
+#[tokio::test]
+async fn clones_admit_the_configured_capacity_between_them() {
+    let (services, mut handle) = subgraph_services(serde_json::json!({ "all": {
+        "global_rate_limit": { "capacity": 100, "interval": "1h" }
+    } }))
+    .await;
+    tokio::spawn(async move {
+        while let Some((request, response)) = handle.next_request().await {
+            response.send_response(
+                SubgraphResponse::fake_builder()
+                    .context(request.context)
+                    .build(),
+            );
+        }
+    });
+
+    let mut clones: Vec<_> = (0..10).map(|_| services.get(SUBGRAPH).unwrap()).collect();
+    let mut admitted = 0;
+    for attempt in 0..1_000 {
+        if send(&mut clones[attempt % 10]).await.response.status() == StatusCode::OK {
+            admitted += 1;
+        }
+    }
+    assert_eq!(admitted, 100);
 }
 
 /// Sends two identical requests concurrently, and checks that `expected` of them reach the
@@ -361,7 +388,8 @@ async fn rate_limited_request_never_reaches_the_source() {
         Err(Error::RateLimited)
     ));
 
-    tokio::time::advance(Duration::from_millis(100)).await;
+    // The rate limit refills on the real clock, not Tokio's.
+    std::thread::sleep(Duration::from_millis(100));
 
     let (after_interval, _) = tokio::join!(
         send_to_source(&mut service),

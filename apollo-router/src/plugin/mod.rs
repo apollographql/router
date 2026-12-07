@@ -39,6 +39,9 @@ use apollo_configuration::Configuration;
 use apollo_configuration::ErrorCollector;
 use apollo_configuration::Validate;
 use apollo_federation::Supergraph;
+use apollo_service_pool::Pooled;
+use apollo_service_pool::PooledLayer;
+use apollo_service_pool::ServicePoolConfig;
 use async_trait::async_trait;
 pub use enabled::Enabled;
 use futures::future::BoxFuture;
@@ -47,15 +50,12 @@ use once_cell::sync::Lazy;
 use schemars::SchemaGenerator;
 use serde_json::Value;
 use tower::BoxError;
+use tower::Layer as _;
 use tower::Service;
-use tower::ServiceBuilder;
-use tower::buffer::future::ResponseFuture;
 
 use crate::ListenAddr;
 use crate::axum_factory::Endpoint;
 use crate::graphql;
-use crate::layers::ServiceBuilderExt;
-use crate::layers::unconstrained_buffer::UnconstrainedBuffer;
 use crate::plugins::subscription::notification::Notify;
 use crate::services::connector::request_service as connector_request;
 use crate::services::execution;
@@ -1218,18 +1218,16 @@ macro_rules! register_private_plugin {
 /// Handler represents a [`Plugin`] endpoint.
 #[derive(Clone)]
 pub(crate) struct Handler {
-    // BoxCloneService is Send but not Sync. The buffer's handle (Arc + Sender) is Sync,
-    // which is required for axum's route_service handler to be usable across threads.
-    service: UnconstrainedBuffer<
-        router::Request,
-        <router::BoxCloneService as Service<router::Request>>::Future,
-    >,
+    // BoxCloneService is Send but not Sync. The pool's handle is Sync, which is required for
+    // axum's route_service handler to be usable across threads.
+    service: Pooled<router::BoxCloneService>,
 }
 
 impl Handler {
     pub(crate) fn new(service: router::BoxCloneService) -> Self {
         Self {
-            service: ServiceBuilder::new().buffered().service(service),
+            service: PooledLayer::new("plugin_endpoint", &ServicePoolConfig::default())
+                .layer(service),
         }
     }
 }
@@ -1237,7 +1235,7 @@ impl Handler {
 impl Service<router::Request> for Handler {
     type Response = router::Response;
     type Error = BoxError;
-    type Future = ResponseFuture<BoxFuture<'static, Result<Self::Response, Self::Error>>>;
+    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.service.poll_ready(cx)
