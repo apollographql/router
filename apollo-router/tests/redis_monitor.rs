@@ -1,18 +1,15 @@
-/// Functionality to run the `MONITOR` command against Redis, to ensure specific commands are or are
-/// not sent.
-use std::process::Stdio;
+//! Runs the `MONITOR` command against Redis, to check that specific commands are or are not sent.
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use regex::Regex;
-use tokio::io::AsyncBufReadExt;
-use tokio::io::BufReader;
+use fred::monitor::MonitorCommand;
+use fred::prelude::*;
+use fred::types::InfoKind;
+use futures::StreamExt;
+use futures::future::join_all;
+use futures::stream::BoxStream;
 use tokio::sync::RwLock;
-use tokio::sync::mpsc;
-use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::oneshot;
-use tokio::sync::oneshot::Sender;
 use tokio::task::JoinSet;
 
 /// Represents a Redis command, which includes the actual command (ie GET) and any arguments (ie key1).
@@ -22,83 +19,75 @@ struct Command {
     args: Vec<String>,
 }
 
-/// A `Monitor` manages two collections of tasks.
+impl From<MonitorCommand> for Command {
+    fn from(monitor_command: MonitorCommand) -> Self {
+        Self {
+            command: monitor_command.command,
+            args: monitor_command
+                .args
+                .iter()
+                .map(|arg| arg.as_str_lossy().unwrap_or_default().into_owned())
+                .collect(),
+        }
+    }
+}
+
+/// Records the commands each Redis node receives, from when [`Monitor::new`] returns until
+/// [`Monitor::collect`] is called.
 ///
-///  1) Each `monitor_task` runs the `MONITOR` command against a redis node and sends the commands
-///     on a channel.
-///  2) Each `collection_task` reads from a channel to collect the commands.
-///
-/// Running `monitor.collect()` will abort the first set of tasks and collect all remaining commands
-/// in the channel, returning a `MonitorOutput`.
+/// Every method that reads the commands panics if a node's `MONITOR` connection closed before
+/// then, so a dropped connection fails the test instead of looking like no commands were sent.
 pub struct Monitor {
-    monitor_tasks: JoinSet<()>,
-    collection_tasks: JoinSet<()>,
-    /// Live, shared view of the commands each collection task has observed so far. Lets callers
-    /// poll for a command (see [`Monitor::wait_for`]) instead of sleeping a fixed duration before
-    /// [`Monitor::collect`].
+    tasks: JoinSet<()>,
     outputs: Vec<Arc<RwLock<SingleMonitorOutput>>>,
 }
 
 impl Monitor {
-    /// Spawn the tasks to monitor each node in `ports`.
+    /// Starts monitoring the Redis node on each of `ports`.
+    ///
+    /// Returns once every node has accepted `MONITOR`. Panics if any node fails to, or takes longer
+    /// than five seconds.
     pub async fn new(ports: &[&str]) -> Self {
-        let mut monitor_tasks = JoinSet::new();
-        let mut collection_tasks = JoinSet::new();
-        let mut outputs = Vec::new();
-
-        let mut initialized_channels = Vec::new();
-
-        for port in ports {
-            // unbounded channel - not good for prod, but ok in tests. otherwise, you can end up
-            // dropping output and getting test failures.
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            let (init_tx, init_rx) = oneshot::channel();
-            initialized_channels.push(init_rx);
-
-            let port = port.to_string();
-
-            monitor_tasks.spawn(async move {
-                let is_replica = is_replica(&port).await;
-                monitor(&port, is_replica, tx, init_tx).await;
-            });
-
-            let output = Arc::new(RwLock::new(SingleMonitorOutput {
-                is_replica: false,
-                commands: Vec::new(),
-            }));
-            outputs.push(output.clone());
-
-            collection_tasks.spawn(async move {
-                while let Some((is_rep, command)) = rx.recv().await {
-                    let mut output = output.write().await;
-                    output.is_replica = is_rep;
-                    output.commands.push(command);
-                }
-            });
-        }
-
-        // wait for all the MONITOR commands to initialize
-        tokio::time::timeout(Duration::from_secs(5), async {
-            for rx in initialized_channels {
-                rx.await.expect("No `initialized` message received");
-            }
-        })
+        let connections = tokio::time::timeout(
+            Duration::from_secs(5),
+            join_all(ports.iter().map(|port| connect(port))),
+        )
         .await
         .expect("Failed to execute MONITOR within 5sec");
 
-        Self {
-            monitor_tasks,
-            collection_tasks,
-            outputs,
+        let mut tasks = JoinSet::new();
+        let mut outputs = Vec::new();
+        for (port, (is_replica, mut stream)) in ports.iter().zip(connections) {
+            let output = Arc::new(RwLock::new(SingleMonitorOutput {
+                port: port.to_string(),
+                is_replica,
+                commands: Vec::new(),
+                closed: false,
+            }));
+            outputs.push(output.clone());
+
+            tasks.spawn(async move {
+                while let Some(command) = stream.next().await {
+                    output.write().await.commands.push(command.into());
+                }
+                output.write().await.closed = true;
+            });
         }
+
+        Self { tasks, outputs }
     }
 
-    /// A snapshot of the commands observed so far, without consuming the monitor. Cloned out of the
-    /// shared per-node buffers, so it's safe to call repeatedly while monitoring continues.
+    /// Returns the commands observed so far. Monitoring continues.
     pub async fn snapshot(&self) -> MonitorOutput {
         let mut outputs = Vec::with_capacity(self.outputs.len());
         for output in &self.outputs {
-            outputs.push(output.read().await.clone());
+            let output = output.read().await;
+            assert!(
+                !output.closed,
+                "MONITOR connection to Redis on port {} closed unexpectedly",
+                output.port
+            );
+            outputs.push(output.clone());
         }
         MonitorOutput(outputs)
     }
@@ -117,16 +106,14 @@ impl Monitor {
         panic!("Monitor::wait_for timed out after {timeout:?}");
     }
 
-    /// End all `monitor_tasks` and collect the results into a `MonitorOutput`.
+    /// Stops monitoring and returns every command observed.
     pub async fn collect(mut self) -> MonitorOutput {
-        // sleep a bit to allow the monitor_tasks to get through any backlog of output
+        // Redis streams MONITOR output after it runs each command, so give the last commands a
+        // moment to arrive.
         tokio::time::sleep(Duration::from_secs(1)).await;
 
-        // abort monitor tasks, then drain the collection tasks so every observed command lands in
-        // the shared buffers before we snapshot them
-        self.monitor_tasks.abort_all();
-        while self.monitor_tasks.join_next().await.is_some() {}
-        while self.collection_tasks.join_next().await.is_some() {}
+        self.tasks.abort_all();
+        while self.tasks.join_next().await.is_some() {}
 
         self.snapshot().await
     }
@@ -198,8 +185,11 @@ impl MonitorOutput {
 
 #[derive(Clone, Debug)]
 struct SingleMonitorOutput {
+    port: String,
     is_replica: bool,
     commands: Vec<Command>,
+    /// Whether the `MONITOR` connection ended before the monitor was collected.
+    closed: bool,
 }
 
 impl SingleMonitorOutput {
@@ -214,87 +204,33 @@ impl SingleMonitorOutput {
     }
 }
 
-/// Determine whether the redis instance exposed at $port is a replica.
-/// Returns `false` if this is a standalone instance, or if it's a primary node in a cluster.
-// NB: this might be able to done with fred
-async fn is_replica(port: &str) -> bool {
-    let mut cmd = tokio::process::Command::new("redis-cli")
-        .args(["-p", port, "INFO", "replication"])
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("failed to create redis-cli command for monitoring redis commands");
-
-    let mut reader = BufReader::new(cmd.stdout.take().unwrap()).lines();
-    let mut is_replica = None;
-    while let Ok(Some(line)) = reader.next_line().await {
-        if line.starts_with("role") {
-            is_replica = Some(line.contains("role:slave"));
-            break;
-        }
-    }
-
-    is_replica.expect("no role information found")
-}
-
-/// Run the `MONITOR` command against a specific port and send the commands observed to a channel.
-// NB: fred can't run MONITOR on a cluster, so we have to do it externally
-async fn monitor(
-    port: &str,
-    is_replica: bool,
-    tx: UnboundedSender<(bool, Command)>,
-    initialized_tx: Sender<()>,
-) {
-    let mut cmd = tokio::process::Command::new("redis-cli")
-        .args(["-p", port, "MONITOR"])
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("failed to create redis-cli command for monitoring redis commands");
-
-    let mut reader = BufReader::new(cmd.stdout.take().unwrap()).lines();
-
-    // the first line should be an "OK" to reflect that the monitor command has been executed
-    let first_line = reader.next_line().await.unwrap().unwrap();
-    assert_eq!(first_line, "OK");
-    initialized_tx.send(()).unwrap();
-
-    while let Ok(Some(line)) = reader.next_line().await {
-        if let Some(redis_command) = parse_monitor_output(&line) {
-            tx.send((is_replica, redis_command))
-                .expect("unable to send");
-        } else {
-            eprintln!("unable to parse line: {line}");
-        }
-    }
-}
-
-/// Attempts to turn a `MONITOR` output line into a `Command`.
+/// Connects to the Redis node on `port`, returning whether it is a replica and its `MONITOR`
+/// stream. A standalone instance or a cluster primary is not a replica.
 ///
-/// Examples:
-///   1762887162.148899 [0 172.21.0.1:56836] "keys" "*"
-///   1762887173.366436 [0 172.21.0.1:56836] "get" "key1" "key2" "key3"
-///   1762887180.129221 [0 172.21.0.1:56836] "ttl" "key3"
-fn parse_monitor_output(line: &str) -> Option<Command> {
-    // use two regexes - one to strip out the prefix of each line, and the other to get the command
-    // and keys without quotation marks
-    let re1 = Regex::new(r"^[0-9.]+ \[0 [0-9.:]+] (.*)$").ok()?;
-    let re2 = Regex::new(r#""([^"]+)""#).ok()?;
+/// Each node is monitored over its own single-node connection, because fred runs `MONITOR` only
+/// on a centralized configuration.
+async fn connect(port: &str) -> (bool, BoxStream<'static, MonitorCommand>) {
+    let config = Config::from_url_centralized(&format!("redis://127.0.0.1:{port}"))
+        .expect("invalid Redis URL");
 
-    let cmd_and_args = re1.captures(line)?.get(1)?.as_str();
+    let client = Client::new(config.clone(), None, None, None);
+    client
+        .init()
+        .await
+        .unwrap_or_else(|err| panic!("failed to connect to Redis on port {port}: {err}"));
+    let replication: String = client
+        .info(Some(InfoKind::Replication))
+        .await
+        .unwrap_or_else(|err| panic!("failed to read replication info on port {port}: {err}"));
+    let _ = client.quit().await;
+    let role = replication
+        .lines()
+        .find_map(|line| line.strip_prefix("role:"))
+        .unwrap_or_else(|| panic!("no role in replication info on port {port}"));
 
-    let mut cmd = None;
-    let mut args = Vec::default();
-    for (_, [value]) in re2.captures_iter(cmd_and_args).map(|c| c.extract()) {
-        if cmd.is_none() {
-            cmd = Some(value.to_string());
-        } else {
-            args.push(value.to_string());
-        }
-    }
+    let stream = fred::monitor::run(config)
+        .await
+        .unwrap_or_else(|err| panic!("failed to run MONITOR on port {port}: {err}"));
 
-    Some(Command {
-        command: cmd?,
-        args,
-    })
+    (role == "slave", stream.boxed())
 }
