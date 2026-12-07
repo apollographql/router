@@ -152,6 +152,9 @@ pub(crate) struct CancellationOptions {
 
 /// Translates incoming HTTP requests to router requests, and the inverse for responses.
 ///
+/// Its service is always ready: each request clones the pipeline and waits for its readiness
+/// inside the call, and a pipeline error becomes a 500 GraphQL response.
+///
 /// Currently, this also handles:
 /// - Cancellation of the request (i.e. client goes away)
 /// - Compression of the response
