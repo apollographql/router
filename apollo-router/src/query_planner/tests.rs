@@ -30,6 +30,7 @@ use crate::graphql;
 use crate::json_ext::Path;
 use crate::json_ext::PathElement;
 use crate::layers::unconstrained_buffer::UnconstrainedBuffer;
+use crate::metrics::FutureMetricsExt;
 use crate::plugin::test::MockSubgraph;
 use crate::query_planner;
 use crate::query_planner::batch_test_support::answer_inventory;
@@ -3446,6 +3447,74 @@ async fn a_failed_member_keeps_its_batch_mates_data() {
 
 /// An error on a nullable field does not null the response, so when several members have errors
 /// each goes out again alone to learn whether it was the one that did.
+/// A deferred block takes only the first result of each fetch it waits on, so a fetch that is
+/// not batched and merges at several paths reports once, after every path has merged.
+#[tokio::test]
+async fn a_fetch_at_several_paths_reports_to_its_deferred_block_once() {
+    async {
+        let mut pages = item_member(
+            serde_json::json!([["books", "@", "item"], ["films", "@", "item"]]),
+            "pages",
+        );
+        pages["fetch"]["id"] = serde_json::json!("pages");
+        let plan = serde_json::json!({
+            "kind": "Defer",
+            "primary": {
+                "subselection": "{ nested { stockCount } books { item { pages } } films { item { pages } } }",
+                "node": {
+                    "kind": "Sequence",
+                    "nodes": [
+                        catalog_fetch("{ books { item { __typename id } } films { item { __typename id } } nested { __typename } }"),
+                        {
+                            "kind": "Flatten",
+                            "members": [
+                                pages,
+                                inventory_member(
+                                    serde_json::json!([["nested"]]),
+                                    "query { stockCount }",
+                                    &[],
+                                ),
+                            ],
+                        },
+                    ],
+                },
+            },
+            "deferred": [{
+                "depends": [{ "id": "pages" }],
+                "label": null,
+                "queryPath": [],
+                "subselection": "{ books { item { pages } } }",
+                "node": null,
+            }],
+        });
+        let (harness, _subgraphs) = batch_harness(
+            Some(plan),
+            serde_json::json!({}),
+            per_request(answer_inventory),
+        )
+        .await;
+        let service = harness.build_supergraph().await.expect("a router");
+        let context = Context::new();
+        context.extensions().with_lock(|lock| {
+            lock.insert(crate::services::router::ClientRequestAccepts {
+                multipart_defer: true,
+                ..Default::default()
+            })
+        });
+        let request = supergraph::Request::fake_builder()
+            .context(context)
+            .query("{ nested { stockCount } ... @defer { books { item { pages } } } films { item { pages } } }")
+            .build()
+            .expect("a request");
+        let mut stream = service.oneshot(request).await.expect("a response");
+        while stream.next_response().await.is_some() {}
+
+        assert_counter!("apollo.router.operations.defer.fetch", 1);
+    }
+    .with_metrics()
+    .await;
+}
+
 /// A subgraph can reject the shared operation before running it, for example over an alias
 /// limit, so each member goes out again on its own.
 #[tokio::test]

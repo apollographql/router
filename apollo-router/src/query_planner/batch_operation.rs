@@ -60,8 +60,8 @@ pub(crate) struct BatchMember {
 impl BatchOperation {
     /// Rewrites each member's operation so any of them can be merged. The planner only puts
     /// fetches to one subgraph with one operation type in a flatten together. None when a
-    /// member's operation was not parsed, when a member reads context, or when a member is not a
-    /// query.
+    /// member's operation was not parsed, when a member reads context, when a member is not a
+    /// query, or when a deferred block waits on one of several members.
     pub(crate) fn new(members: &[FlattenMember]) -> Option<Self> {
         // Members a nulled response did not blame are sent again, which is only safe when sending
         // them twice changes nothing.
@@ -79,12 +79,11 @@ impl BatchOperation {
         {
             return None;
         }
-        // A deferred block reads every error of the fetch it waits on, so the planner sends that
-        // fetch without batch-mates.
-        debug_assert!(
-            members.len() == 1 || members.iter().all(|member| member.fetch.id.is_none()),
-            "a fetch a deferred block waits on is batched"
-        );
+        // A deferred block reads every error of the fetch it waits on, so that fetch goes out
+        // without batch-mates whose errors it would see.
+        if members.len() > 1 && members.iter().any(|member| member.fetch.id.is_some()) {
+            return None;
+        }
         let prefix = renamed_variable_prefix(members)?;
         let members = members
             .iter()
@@ -631,6 +630,18 @@ mod tests {
         };
 
         assert_eq!(BatchOperation::new(&[mutation(), mutation()]), None);
+    }
+
+    #[test]
+    fn a_fetch_a_deferred_block_waits_on_is_prepared_only_alone() {
+        let waited_on = || {
+            let mut member = member(STOCK);
+            member.fetch.id = Some("0".into());
+            member
+        };
+
+        assert_eq!(BatchOperation::new(&[waited_on(), member(STOCK)]), None);
+        assert!(BatchOperation::new(&[waited_on()]).is_some());
     }
 
     #[test]
