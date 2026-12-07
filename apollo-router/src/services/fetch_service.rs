@@ -139,7 +139,8 @@ impl FetchService {
         }
     }
 
-    fn fetch_with_connector_service(
+    /// Connectors take one fetch per request, so fetches a plan put together go out one at a time.
+    fn fetch_each_with_connector_service(
         schema: Arc<Schema>,
         connector_services: Arc<ConnectorServices>,
         subgraph_name: String,
@@ -150,11 +151,62 @@ impl FetchService {
             fetches,
             supergraph_request,
             context,
+            is_deferred,
+        } = request;
+        let responses: Vec<_> = fetches
+            .into_iter()
+            .map(|fetch| {
+                Self::fetch_with_connector_service(
+                    schema.clone(),
+                    connector_services.clone(),
+                    subgraph_name.clone(),
+                    FetchRequest {
+                        fetches: vec![fetch],
+                        supergraph_request: supergraph_request.clone(),
+                        context: context.clone(),
+                        is_deferred,
+                    },
+                    hoist_orphan_errors,
+                )
+            })
+            .collect();
+        Box::pin(async move {
+            let mut value = Value::default();
+            let mut errors = Vec::new();
+            for response in futures::future::join_all(responses).await {
+                let (fetched, fetch_errors) = response?;
+                value.type_aware_deep_merge(fetched, &schema);
+                errors.extend(fetch_errors);
+            }
+            Ok((value, errors))
+        })
+    }
+
+    fn fetch_with_connector_service(
+        schema: Arc<Schema>,
+        connector_services: Arc<ConnectorServices>,
+        subgraph_name: String,
+        request: FetchRequest,
+        hoist_orphan_errors: bool,
+    ) -> BoxFuture<'static, Result<FetchResponse, BoxError>> {
+        if request.fetches.len() > 1 {
+            return Self::fetch_each_with_connector_service(
+                schema,
+                connector_services,
+                subgraph_name,
+                request,
+                hoist_orphan_errors,
+            );
+        }
+        let FetchRequest {
+            fetches,
+            supergraph_request,
+            context,
             ..
         } = request;
         let Ok([fetch]) = <[FetchWithVariables; 1]>::try_from(fetches) else {
             return Box::pin(std::future::ready(Err(
-                "a connector's fetches are never sent together".into(),
+                "a connector request has no fetch to send".into(),
             )));
         };
         let FetchWithVariables {
