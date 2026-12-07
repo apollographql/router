@@ -786,7 +786,7 @@ impl FetchWithVariables {
             paths.push(path);
             parts.push(path_variables);
         }
-        let variables = Variables::sent_together(parts);
+        let variables = Variables::sent_together(parts, fetch.kind.is_entities());
         Some(FetchWithVariables {
             fetch_node: fetch.clone(),
             variables: variables?,

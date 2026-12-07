@@ -326,9 +326,15 @@ impl Variables {
     /// The variables of one fetch that sends what each of `parts` collects. An entity several
     /// parts reach is sent once and keeps every place it was found, so the subgraph resolves it
     /// once and its data and errors land at each of them.
-    pub(crate) fn sent_together(parts: Vec<Variables>) -> Option<Variables> {
+    ///
+    /// Only an entity fetch sends representations. A root fetch sends the same variables at
+    /// every path, and a variable of its own named `representations` is the client's.
+    pub(crate) fn sent_together(parts: Vec<Variables>, entities: bool) -> Option<Variables> {
         let mut parts = parts.into_iter();
         let mut together = parts.next()?;
+        if !entities {
+            return Some(together);
+        }
         let Some(Value::Array(first)) = together.variables.remove("representations") else {
             return Some(together);
         };
@@ -1926,7 +1932,7 @@ mod tests {
         };
 
         let variables =
-            Variables::sent_together(vec![at("books"), at("films")]).expect("two paths");
+            Variables::sent_together(vec![at("books"), at("films")], true).expect("two paths");
 
         assert_eq!(
             variables.variables.get("representations"),
@@ -1942,5 +1948,39 @@ mod tests {
                 vec![Path(vec![key("films"), index(1)])],
             ],
         );
+    }
+
+    /// A root fetch sends no representations, so a client variable that happens to be named
+    /// `representations` is its own and is sent as it is.
+    #[test]
+    fn a_root_fetch_keeps_a_client_variable_named_representations() {
+        let schema = test_schema();
+        let request = Arc::new(
+            http::Request::builder()
+                .body(
+                    graphql::Request::builder()
+                        .variable("representations", 7)
+                        .build(),
+                )
+                .unwrap(),
+        );
+        let data = json!({ "a": {}, "b": {} });
+        let at = |field: &str| {
+            Variables::new(
+                &[],
+                &[Arc::from("representations")],
+                &data,
+                &Path(vec![key(field)]),
+                &request,
+                &Query::empty_for_tests(),
+                &schema,
+                &None,
+            )
+            .expect("a root fetch has variables")
+        };
+
+        let variables = Variables::sent_together(vec![at("a"), at("b")], false).expect("two paths");
+
+        assert_eq!(variables.variables.get("representations"), Some(&json!(7)));
     }
 }
