@@ -20,10 +20,21 @@
 //! context formats (W3C Trace Context, Datadog, AWS X-Ray). This allows the router
 //! to interoperate with services using different tracing systems.
 
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use opentelemetry::Context;
 use opentelemetry::propagation::TextMapCompositePropagator;
 use opentelemetry::propagation::TextMapPropagator;
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::error::OTelSdkError;
+use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::trace::SdkTracerProvider;
+use opentelemetry_sdk::trace::Span;
+use opentelemetry_sdk::trace::SpanData;
 use opentelemetry_sdk::trace::SpanProcessor;
+use tokio::task::block_in_place;
 use tower::BoxError;
 
 use crate::plugins::telemetry::CustomTraceIdPropagator;
@@ -62,11 +73,79 @@ impl<'a> TracingBuilder<'a> {
 
     pub(crate) fn with_span_processor<T: SpanProcessor + 'static>(&mut self, span_processor: T) {
         let builder = std::mem::take(&mut self.builder);
-        self.builder = builder.with_span_processor(span_processor);
+        self.builder =
+            builder.with_span_processor(BlockingLifecycleSpanProcessor(Arc::new(span_processor)));
     }
 
     pub(crate) fn build(self) -> SdkTracerProvider {
         self.builder.build()
+    }
+}
+
+/// Lets the async export loop run while the SDK waits for flush or shutdown.
+///
+/// Both wait in `block_in_place`, which panics on a current-thread runtime, where the waiting
+/// thread may be the one that has to run the export loop: a panic is easier to find than a hang.
+/// That includes the shutdown when the last provider clone is dropped, which aborts the process
+/// if the thread is already unwinding. The Router binary always builds a multi-thread runtime.
+///
+/// The SDK's async batch processor ignores the shutdown timeout and waits for its export loop
+/// with no limit, and a runtime that is shutting down can stop polling that loop before the last
+/// provider clone is dropped. So shutdown runs on a thread of its own, which shares the processor
+/// so that it can outlive the wait.
+#[derive(Debug)]
+struct BlockingLifecycleSpanProcessor<T>(Arc<T>);
+
+impl<T: SpanProcessor + 'static> SpanProcessor for BlockingLifecycleSpanProcessor<T> {
+    fn on_start(&self, span: &mut Span, cx: &Context) {
+        self.0.on_start(span, cx);
+    }
+
+    fn on_end(&self, span: SpanData) {
+        self.0.on_end(span);
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        // Flush takes no timeout, so it waits for as long as nothing polls the export loop.
+        block_in_place(|| self.0.force_flush())
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        let processor = Arc::clone(&self.0);
+        block_in_place(move || {
+            let (sender, outcome) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("span-processor-shutdown".to_string())
+                .spawn(move || {
+                    let _ = sender.send(processor.shutdown_with_timeout(timeout));
+                })
+                .map_err(|error| {
+                    OTelSdkError::InternalFailure(format!(
+                        "failed to start span processor shutdown: {error}"
+                    ))
+                })?;
+            match outcome.recv_timeout(timeout) {
+                Ok(result) => result,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    ::tracing::error!(
+                        ?timeout,
+                        "OTel span processor shutdown timed out; buffered spans may not be exported"
+                    );
+                    Err(OTelSdkError::Timeout(timeout))
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(OTelSdkError::InternalFailure(
+                    "span processor shutdown thread exited without a result".to_string(),
+                )),
+            }
+        })
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        // The SDK sets the resource while it builds the provider, before shutdown can share
+        // the processor, so this always has the only reference.
+        if let Some(processor) = Arc::get_mut(&mut self.0) {
+            processor.set_resource(resource);
+        }
     }
 }
 
@@ -125,4 +204,101 @@ pub(crate) trait TracingConfigurator {
     fn config(conf: &Conf) -> &Self;
     fn is_enabled(&self) -> bool;
     fn configure(&self, builder: &mut TracingBuilder) -> Result<(), BoxError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use opentelemetry::trace::Span as _;
+    use opentelemetry::trace::SpanId;
+    use opentelemetry::trace::Tracer as _;
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::trace::Sampler;
+
+    use super::*;
+
+    #[derive(Debug, PartialEq)]
+    enum ProcessorCall {
+        Resource(Resource),
+        Start(SpanId, Option<&'static str>),
+        End(SpanId, Cow<'static, str>),
+        Flush,
+        Shutdown(Duration),
+    }
+
+    #[derive(Debug)]
+    struct RecordingProcessor(mpsc::Sender<ProcessorCall>);
+
+    impl SpanProcessor for RecordingProcessor {
+        fn on_start(&self, span: &mut Span, cx: &Context) {
+            let _ = self.0.send(ProcessorCall::Start(
+                span.span_context().span_id(),
+                cx.get::<&'static str>().copied(),
+            ));
+        }
+
+        fn on_end(&self, span: SpanData) {
+            let _ = self
+                .0
+                .send(ProcessorCall::End(span.span_context.span_id(), span.name));
+        }
+
+        fn force_flush(&self) -> OTelSdkResult {
+            let _ = self.0.send(ProcessorCall::Flush);
+            Err(OTelSdkError::Timeout(Duration::from_secs(1)))
+        }
+
+        fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+            let _ = self.0.send(ProcessorCall::Shutdown(timeout));
+            // Not `Timeout`, so a forwarded result can't be mistaken for the guard giving up.
+            Err(OTelSdkError::AlreadyShutdown)
+        }
+
+        fn set_resource(&mut self, resource: &Resource) {
+            let _ = self.0.send(ProcessorCall::Resource(resource.clone()));
+        }
+    }
+
+    #[test]
+    fn span_processor_guard_preserves_hooks_and_results() -> Result<(), BoxError> {
+        let (observed, calls) = mpsc::channel();
+        let mut guarded = BlockingLifecycleSpanProcessor(Arc::new(RecordingProcessor(observed)));
+        let resource = Resource::builder_empty()
+            .with_service_name("guard test")
+            .build();
+        let cx = Context::new().with_value("parent marker");
+        let provider = SdkTracerProvider::builder()
+            .with_sampler(Sampler::AlwaysOn)
+            .build();
+        let mut span = provider.tracer("test").start_with_context("test span", &cx);
+        let id = span.span_context().span_id();
+        guarded.set_resource(&resource);
+        guarded.on_start(&mut span, &cx);
+        guarded.on_end(
+            span.exported_data()
+                .ok_or("SDK did not record the test span")?,
+        );
+
+        assert!(matches!(
+            guarded.force_flush(),
+            Err(OTelSdkError::Timeout(duration)) if duration == Duration::from_secs(1)
+        ));
+        let nondefault_timeout = Duration::from_secs(3);
+        assert!(matches!(
+            guarded.shutdown_with_timeout(nondefault_timeout),
+            Err(OTelSdkError::AlreadyShutdown)
+        ));
+        assert_eq!(
+            calls.try_iter().collect::<Vec<_>>(),
+            [
+                ProcessorCall::Resource(resource),
+                ProcessorCall::Start(id, Some("parent marker")),
+                ProcessorCall::End(id, "test span".into()),
+                ProcessorCall::Flush,
+                ProcessorCall::Shutdown(nondefault_timeout),
+            ]
+        );
+        Ok(())
+    }
 }
