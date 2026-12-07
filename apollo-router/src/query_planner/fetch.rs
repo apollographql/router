@@ -323,16 +323,39 @@ impl Variables {
 }
 
 impl Variables {
-    /// Adds the representations `other` collects after these, so one fetch sends them together.
-    pub(crate) fn append_representations(&mut self, other: Variables) {
-        let Some(Value::Array(theirs)) = other.variables.get("representations") else {
-            return;
+    /// The variables of one fetch that sends what each of `parts` collects. An entity several
+    /// parts reach is sent once and keeps every place it was found, so the subgraph resolves it
+    /// once and its data and errors land at each of them.
+    pub(crate) fn sent_together(parts: Vec<Variables>) -> Option<Variables> {
+        let mut parts = parts.into_iter();
+        let mut together = parts.next()?;
+        let Some(Value::Array(first)) = together.variables.remove("representations") else {
+            return Some(together);
         };
-        let Some(Value::Array(mine)) = self.variables.get_mut("representations") else {
-            return;
-        };
-        mine.extend(theirs.iter().cloned());
-        self.inverted_paths.extend(other.inverted_paths);
+        let mut entities: IndexMap<Value, Vec<Path>> = IndexMap::default();
+        let collected = first.into_iter().zip(together.inverted_paths.drain(..));
+        let others = parts.flat_map(|mut other| {
+            let representations = match other.variables.remove("representations") {
+                Some(Value::Array(representations)) => representations,
+                _ => Vec::new(),
+            };
+            representations.into_iter().zip(other.inverted_paths)
+        });
+        for (representation, paths) in collected.chain(others) {
+            let known = entities.entry(representation).or_default();
+            for path in paths {
+                if !known.contains(&path) {
+                    known.push(path);
+                }
+            }
+        }
+        let (representations, inverted_paths): (Vec<Value>, Vec<Vec<Path>>) =
+            entities.into_iter().unzip();
+        together
+            .variables
+            .insert("representations", Value::Array(representations));
+        together.inverted_paths = inverted_paths;
+        Some(together)
     }
 }
 
@@ -569,10 +592,10 @@ impl FetchWithVariables {
 
     /// The entity paths the fetch reached from `paths[index]`.
     fn entity_paths_at(&self, index: usize) -> &[Vec<Path>] {
-        self.entity_ranges
-            .get(index)
-            .and_then(|range| self.variables.inverted_paths.get(range.clone()))
-            .unwrap_or(&[])
+        match self.entity_paths.get(index) {
+            Some(reached) => std::slice::from_ref(reached),
+            None => &self.variables.inverted_paths,
+        }
     }
 
     pub(crate) fn shared_variable(&self, own: &str) -> Option<&Arc<str>> {
@@ -1872,5 +1895,52 @@ mod tests {
             .map(|path| path.to_string())
             .collect();
         assert_eq!(paths, ["/t/0", "/t/1", "/t/2"]);
+    }
+
+    /// An entity two paths both reach is sent once, and its data lands at every place either
+    /// path found it.
+    #[test]
+    fn an_entity_reached_at_two_paths_is_sent_once() {
+        let schema = test_schema();
+        let request = Arc::new(
+            http::Request::builder()
+                .body(graphql::Request::builder().build())
+                .unwrap(),
+        );
+        let data = json!({
+            "books": [{ "__typename": "T", "id": "1" }],
+            "films": [{ "__typename": "T", "id": "1" }, { "__typename": "T", "id": "2" }],
+        });
+        let at = |field: &str| {
+            Variables::new(
+                &make_requires(),
+                &[],
+                &data,
+                &Path(vec![key(field), flatten()]),
+                &request,
+                &Query::empty_for_tests(),
+                &schema,
+                &None,
+            )
+            .expect("at least one representation")
+        };
+
+        let variables =
+            Variables::sent_together(vec![at("books"), at("films")]).expect("two paths");
+
+        assert_eq!(
+            variables.variables.get("representations"),
+            Some(&json!([{ "id": "1" }, { "id": "2" }])),
+        );
+        assert_eq!(
+            variables.inverted_paths,
+            vec![
+                vec![
+                    Path(vec![key("books"), index(0)]),
+                    Path(vec![key("films"), index(0)]),
+                ],
+                vec![Path(vec![key("films"), index(1)])],
+            ],
+        );
     }
 }
