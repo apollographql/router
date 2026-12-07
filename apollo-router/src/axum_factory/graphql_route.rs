@@ -142,10 +142,11 @@ pub(crate) struct CancellationOptions {
     /// Whether to drop the inner response future as soon as the request goes away.
     ///
     /// If set to `false`, the response future will be driven to completion even if the client went
-    /// away. A `CanceledRequest` value will be added to request extensions so downstream services
-    /// can avoid doing additional expensive work in this case and return early.
+    /// away. A `CanceledRequest` value will be added to the request context's extensions so
+    /// downstream services can avoid doing additional expensive work in this case and return early.
     pub(crate) early_cancel: bool,
-    /// Log an error if the client went away before we could write a response.
+    /// Log an error if the client went away before the first response. Only applies when
+    /// `early_cancel` is `false`.
     pub(crate) log_on_broken_pipe: bool,
 }
 
