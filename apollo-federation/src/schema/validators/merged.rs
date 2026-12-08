@@ -637,7 +637,9 @@ fn collect_argument_value_errors(
         let other_fields = subgraphs
             .iter()
             .filter(|other_subgraph| other_subgraph.name != subgraph.name)
-            .map(|other_subgraph| OtherField::new(other_subgraph, type_name, &field.name))
+            .map(|other_subgraph| {
+                OtherField::new(other_subgraph, subgraphs, type_name, &field.name)
+            })
             .collect::<Vec<_>>();
         let omitted_required_arguments = other_fields
             .iter()
@@ -753,7 +755,12 @@ struct OtherField<'a> {
 }
 
 impl<'a> OtherField<'a> {
-    fn new(subgraph: &'a Subgraph<Validated>, type_name: &Name, field_name: &Name) -> Self {
+    fn new(
+        subgraph: &'a Subgraph<Validated>,
+        subgraphs: &[Subgraph<Validated>],
+        type_name: &Name,
+        field_name: &Name,
+    ) -> Self {
         let field_pos = subgraph
             .schema()
             .get_type(type_name)
@@ -763,12 +770,27 @@ impl<'a> OtherField<'a> {
         let definition = field_pos
             .as_ref()
             .and_then(|field_pos| field_pos.try_get(subgraph.schema().schema()));
-        let is_external = field_pos.is_some_and(|field_pos| {
-            subgraph
-                .metadata()
-                .external_metadata()
-                .is_external(&field_pos.into())
+        // An unlabelled `@override(from:)` stops the supergraph serving the field from this subgraph.
+        let is_overridden = subgraphs.iter().any(|other| {
+            let override_name = other.override_directive_name();
+            let field = other.schema().schema().type_field(type_name, field_name);
+            override_name.zip(field.ok()).is_some_and(|(name, field)| {
+                field.directives.get_all(&name).any(|directive| {
+                    directive
+                        .specified_argument_by_name("from")
+                        .and_then(|v| v.as_str())
+                        == Some(subgraph.name.as_str())
+                        && directive.specified_argument_by_name("label").is_none()
+                })
+            })
         });
+        let is_external = is_overridden
+            || field_pos.is_some_and(|field_pos| {
+                subgraph
+                    .metadata()
+                    .external_metadata()
+                    .is_external(&field_pos.into())
+            });
         Self {
             subgraph,
             definition,
