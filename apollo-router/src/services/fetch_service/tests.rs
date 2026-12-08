@@ -274,6 +274,29 @@ async fn a_fetch_a_plugin_redirects_goes_out_apart() {
     assert_eq!(serde_json::to_value(&response.data).expect("JSON"), data);
 }
 
+/// Trace sampling asks for a trace on some requests only, and that must not split the batch.
+#[tokio::test]
+async fn a_trace_request_header_keeps_the_batch_together() {
+    let (_, requests) = run(true, per_request(answer_inventory), |service| {
+        service
+            .map_request(|mut request: subgraph::Request| {
+                let query = request.subgraph_request.body().query.clone();
+                if query.unwrap_or_default() == "{ stockCount }" {
+                    let header = http::HeaderValue::from_static("ftv1");
+                    request
+                        .subgraph_request
+                        .headers_mut()
+                        .insert("apollo-federation-include-trace", header);
+                }
+                request
+            })
+            .boxed_clone()
+    })
+    .await;
+
+    assert_eq!(requests.len(), 1, "one batch: {requests:#?}");
+}
+
 /// A malformed answer to one fetch of a batch fails only that fetch.
 #[tokio::test]
 async fn a_malformed_answer_fails_only_its_fetch() {

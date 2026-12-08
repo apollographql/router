@@ -301,6 +301,23 @@ pub(super) struct Batch {
     size: usize,
 }
 
+/// Trace sampling sets this header on some requests only, so it must not split a batch.
+const FTV1_HEADER_NAME: http::HeaderName =
+    http::HeaderName::from_static("apollo-federation-include-trace");
+
+fn same_headers(a: &http::HeaderMap, b: &http::HeaderMap) -> bool {
+    let without_trace = |headers: &http::HeaderMap| {
+        headers
+            .iter()
+            .filter(|(name, _)| **name != FTV1_HEADER_NAME)
+            .count()
+    };
+    without_trace(a) == without_trace(b)
+        && a.iter()
+            .filter(|(name, _)| **name != FTV1_HEADER_NAME)
+            .all(|(name, _)| a.get_all(name).iter().eq(b.get_all(name).iter()))
+}
+
 impl Batch {
     /// Creates a new batch, spawning an async task for handling updates to the
     /// batch lifecycle.
@@ -452,7 +469,7 @@ impl Batch {
                     *service == *info.subgraph_name
                         && first.method() == request.method()
                         && first.uri() == request.uri()
-                        && first.headers() == request.headers()
+                        && same_headers(first.headers(), request.headers())
                 };
                 match svc_map.iter_mut().find(same_destination) {
                     Some((_, batch)) => batch.push(info),
