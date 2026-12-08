@@ -10,3 +10,10 @@ connectors:
       override_url: 'http://localhost'
       mcp:
         sessions: auto
+        identity_headers:
+          - x-tenant-id
+        max_sessions: 100
+        idle_timeout: 10m
+    subgraph_name.stateless_mcp:
+      mcp:
+        sessions: 'off'
