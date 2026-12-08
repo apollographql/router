@@ -33,6 +33,6 @@ A source with `@source(mcp:)` holds MCP sessions without any router configuratio
 
 `mcp` is only defined from connect/v0.5, which is still in preview. Schemas linking earlier versions are unchanged. Validation reports `INVALID_MCP` when `mcp:` is used before v0.5, combined with `http:` on the same connector, used without a source that declares `mcp:`, or given an empty tool name. The router reports adoption with the `apollo.router.schema.connectors.mcp` gauge, which counts the connectors that call MCP tools, and counts calls with `apollo.router.connectors.mcp.calls`, by `connector.source`, `mcp.tool.name` and `mcp.outcome` (`ok`, `tool_error`, `protocol_error`, `invalid_response`, `unsupported_content`, `auth_error` or `error`), since tool and protocol errors arrive with HTTP 200 and HTTP metrics count them as successes.
 
-This release speaks the MCP revisions that begin with an `initialize` handshake, up to 2025-11-25. A server that only accepts the 2026-07-28 request form, which drops `initialize` and requires per-request `Mcp-Method` and `Mcp-Name` headers and metadata, isn't supported yet.
+This release speaks the MCP revisions that begin with an `initialize` handshake. The router asks for 2025-06-18, the most widely served revision, and uses whichever earlier or later revision the server negotiates, up to 2025-11-25. A server that only accepts the 2026-07-28 request form, which drops `initialize` and requires per-request `Mcp-Method` and `Mcp-Name` headers and metadata, isn't supported yet.
 
 By [@benjamn](https://github.com/benjamn)
