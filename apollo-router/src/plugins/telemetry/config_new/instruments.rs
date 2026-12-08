@@ -2741,7 +2741,6 @@ mod tests {
 
     use apollo_compiler::Name;
     use apollo_compiler::ast::NamedType;
-    use apollo_compiler::executable::SelectionSet;
     use apollo_compiler::name;
     use apollo_federation::connectors::ConnectId;
     use apollo_federation::connectors::ConnectSpec;
@@ -3057,9 +3056,7 @@ mod tests {
                 name: NamedType::new(&field_name).expect("valid field name"),
                 arguments: vec![],
                 directives: Default::default(),
-                selection_set: SelectionSet::new(
-                    NamedType::new(&field_name).expect("valid field name"),
-                ),
+                selection_set: None,
             }
         }
 

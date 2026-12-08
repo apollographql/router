@@ -1271,7 +1271,11 @@ fn trim_requires(selection_set: &executable::SelectionSet) -> Vec<requires_selec
                 requires_selection::Field {
                     alias: field.alias.clone(),
                     name: field.name.clone(),
-                    selections: trim_requires(&field.selection_set),
+                    selections: field
+                        .selection_set
+                        .as_ref()
+                        .map(trim_requires)
+                        .unwrap_or_default(),
                 },
             )),
             executable::Selection::InlineFragment(inline) => Some(

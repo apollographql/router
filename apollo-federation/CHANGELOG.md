@@ -51,6 +51,24 @@ Code that builds `CompositionOptions` with a struct literal must set
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10962>
 
+## 🚀 Features
+
+### Support the GraphQL September 2026 specification ([PR #10981](https://github.com/apollographql/router/pull/10981))
+
+Composition now uses `apollo-compiler` 2.0.0-beta.2, which implements the
+GraphQL September 2026 specification.
+
+- Directive definitions accept directives. Composition keeps `@deprecated` on
+  composed directive definitions. Other directives applied to a directive
+  definition are not composed, and composition emits a
+  `DIRECTIVE_COMPOSITION_WARN` hint for each one.
+- Operations may now contain empty selection sets, such as `product {}`. Field
+  sets in `@key`, `@requires` and `@provides` still reject them, with
+  `KEY_INVALID_FIELDS`, `REQUIRES_INVALID_FIELDS` and `PROVIDES_INVALID_FIELDS`
+  respectively.
+
+By [@tninesling](https://github.com/tninesling) in <https://github.com/apollographql/router/pull/10981>
+
 # [2.x](unreleased) - Unreleased
 
 ## ❗ BREAKING CHANGES ❗
@@ -102,6 +120,17 @@ defines it.
 By [@tninesling](https://github.com/tninesling) in <https://github.com/apollographql/router/pull/10124>
 
 ## 🐛 Fixes
+
+### Skip partial-definition hints for `@inaccessible` output elements ([PR #10888](https://github.com/apollographql/router/pull/10888))
+
+Composition no longer emits `INCONSISTENT_OBJECT_VALUE_TYPE_FIELD`,
+`INCONSISTENT_INTERFACE_VALUE_TYPE_FIELD`,
+`INCONSISTENT_ENUM_VALUE_FOR_OUTPUT_ENUM`, or `INCONSISTENT_UNION_MEMBER` when
+the element that only some subgraphs define is marked `@inaccessible`, either
+directly or through its parent type. This lets you stage a new field, enum
+value, or union member with `@inaccessible` without these hints.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10888>
 
 ### Error on fields provided by multiple `@interfaceObject`s ([PR #10323](https://github.com/apollographql/router/pull/10323))
 

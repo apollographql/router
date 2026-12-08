@@ -12,6 +12,8 @@ use apollo_federation::connectors::runtime::http_json_transport::TransportReques
 use apollo_federation::connectors::runtime::http_json_transport::make_request;
 use apollo_federation::connectors::runtime::inputs::RequestInputs;
 use apollo_federation::connectors::runtime::key::ResponseKey;
+use apollo_federation::utils::field_selections;
+use apollo_federation::utils::selection_set_or_empty;
 use parking_lot::Mutex;
 
 use crate::Context;
@@ -178,7 +180,7 @@ fn root_fields(
                     selection: Arc::new(connector.selection.apply_selection_set(
                         &connector.abstract_types(),
                         operation.as_ref(),
-                        &field.selection_set,
+                        &selection_set_or_empty(field),
                         None,
                     )),
                     inputs: request_inputs,
@@ -238,7 +240,7 @@ fn entities_from_request(
     let selection = Arc::new(connector.selection.apply_selection_set(
         &connector.abstract_types(),
         operation.as_ref(),
-        &entities_field.selection_set,
+        &selection_set_or_empty(entities_field),
         None,
     ));
 
@@ -315,9 +317,7 @@ fn entities_with_fields_from_request(
 
     let (entities_field, typename_requested) = graphql_utils::get_entity_fields(operation, op)?;
 
-    let types_and_fields = entities_field
-        .selection_set
-        .selections
+    let types_and_fields = field_selections(entities_field)
         .iter()
         .map(|selection| match selection {
             Selection::Field(_) => Ok::<_, MakeRequestError>(vec![]),
@@ -406,7 +406,7 @@ fn entities_with_fields_from_request(
             let selection = Arc::new(connector.selection.apply_selection_set(
                 &connector.abstract_types(),
                 operation.as_ref(),
-                &field.selection_set,
+                &selection_set_or_empty(field),
                 None,
             ));
 
@@ -487,7 +487,7 @@ fn batch_entities_from_request(
     let selection = Arc::new(connector.selection.apply_selection_set(
         &connector.abstract_types(),
         operation.as_ref(),
-        &entities_field.selection_set,
+        &selection_set_or_empty(entities_field),
         Some(keys),
     ));
 

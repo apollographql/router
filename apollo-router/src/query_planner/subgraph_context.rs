@@ -316,7 +316,9 @@ fn transform_operation(
             }
         }
         transform_field_arguments(&mut cfs.arguments, arguments, i);
-        transform_selection_set(&mut cfs.selection_set, arguments, i);
+        if let Some(selection_set) = &mut cfs.selection_set {
+            transform_selection_set(selection_set, arguments, i);
+        }
         selections.push(Selection::Field(cloned));
     }
     let operation = operation.make_mut();
@@ -343,7 +345,9 @@ fn transform_selection_set(
             executable::Selection::Field(node) => {
                 let node = node.make_mut();
                 transform_field_arguments(&mut node.arguments, arguments, index);
-                transform_selection_set(&mut node.selection_set, arguments, index);
+                if let Some(selection_set) = &mut node.selection_set {
+                    transform_selection_set(selection_set, arguments, index);
+                }
             }
             executable::Selection::InlineFragment(node) => {
                 let node = node.make_mut();
