@@ -8,6 +8,7 @@ use apollo_compiler::ast;
 use apollo_compiler::executable;
 use apollo_compiler::schema;
 use apollo_compiler::schema::Implementers;
+use apollo_federation::utils::field_selections;
 use tower::BoxError;
 
 use crate::json_ext::Path;
@@ -67,7 +68,7 @@ impl<'a> AuthenticatedCheckVisitor<'a> {
                     return Err("expected _entities field".into());
                 }
 
-                for selection in &field.selection_set.selections {
+                for selection in field_selections(field) {
                     match selection {
                         executable::Selection::InlineFragment(f) => {
                             match f.type_condition.as_ref() {
@@ -231,10 +232,16 @@ impl<'a> AuthenticatedVisitor<'a> {
         }
         // if all selections under the interface field are __typename or fragments with type conditions
         // then we don't need to check that they have the same authorization requirements
-        if node.selection_set.iter().all(|sel| match sel {
-            ast::Selection::Field(f) => f.name == TYPENAME,
-            ast::Selection::FragmentSpread(_) | ast::Selection::InlineFragment(_) => true,
-        }) {
+        if node
+            .selection_set
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .all(|sel| match sel {
+                ast::Selection::Field(f) => f.name == TYPENAME,
+                ast::Selection::FragmentSpread(_) | ast::Selection::InlineFragment(_) => true,
+            })
+        {
             return false;
         }
 

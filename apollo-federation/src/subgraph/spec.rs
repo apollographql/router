@@ -361,6 +361,7 @@ impl FederationSpecDefinitions {
             ],
             repeatable: true,
             locations: IndexSet::from_iter([DirectiveLocation::Schema]),
+            directives: Default::default(),
         }
     }
 
@@ -385,6 +386,7 @@ impl FederationSpecDefinitions {
                 DirectiveLocation::Object,
                 DirectiveLocation::Union,
             ]),
+            directives: Default::default(),
         }
     }
 
@@ -412,6 +414,7 @@ impl FederationSpecDefinitions {
                 DirectiveLocation::Object,
                 DirectiveLocation::Interface,
             ]),
+            directives: Default::default(),
         })
     }
 
@@ -426,6 +429,7 @@ impl FederationSpecDefinitions {
                 DirectiveLocation::Object,
                 DirectiveLocation::Interface,
             ]),
+            directives: Default::default(),
         }
     }
 
@@ -440,6 +444,7 @@ impl FederationSpecDefinitions {
                 DirectiveLocation::Object,
                 DirectiveLocation::FieldDefinition,
             ]),
+            directives: Default::default(),
         }
     }
 
@@ -468,6 +473,7 @@ impl FederationSpecDefinitions {
             ],
             repeatable: false,
             locations: IndexSet::from_iter([DirectiveLocation::ArgumentDefinition]),
+            directives: Default::default(),
         }
     }
 
@@ -500,6 +506,7 @@ impl FederationSpecDefinitions {
                 DirectiveLocation::Scalar,
                 DirectiveLocation::Union,
             ]),
+            directives: Default::default(),
         }
     }
 
@@ -511,6 +518,7 @@ impl FederationSpecDefinitions {
             arguments: Vec::new(),
             repeatable: false,
             locations: IndexSet::from_iter([DirectiveLocation::Object]),
+            directives: Default::default(),
         }
     }
 
@@ -531,6 +539,7 @@ impl FederationSpecDefinitions {
             ],
             repeatable: false,
             locations: IndexSet::from_iter([DirectiveLocation::FieldDefinition]),
+            directives: Default::default(),
         }
     }
 
@@ -545,6 +554,7 @@ impl FederationSpecDefinitions {
             arguments: vec![self.fields_argument_definition()?.into()],
             repeatable: false,
             locations: IndexSet::from_iter([DirectiveLocation::FieldDefinition]),
+            directives: Default::default(),
         })
     }
 
@@ -559,6 +569,7 @@ impl FederationSpecDefinitions {
             arguments: vec![self.fields_argument_definition()?.into()],
             repeatable: false,
             locations: IndexSet::from_iter([DirectiveLocation::FieldDefinition]),
+            directives: Default::default(),
         })
     }
 
@@ -573,6 +584,7 @@ impl FederationSpecDefinitions {
                 DirectiveLocation::FieldDefinition,
                 DirectiveLocation::Object,
             ]),
+            directives: Default::default(),
         }
     }
 
@@ -614,6 +626,7 @@ impl FederationSpecDefinitions {
                 DirectiveLocation::Scalar,
                 DirectiveLocation::Union,
             ]),
+            directives: Default::default(),
         }
     }
 
@@ -780,6 +793,7 @@ impl LinkSpecDefinitions {
             ],
             repeatable: true,
             locations: IndexSet::from_iter([DirectiveLocation::Schema]),
+            directives: Default::default(),
         })
     }
 }

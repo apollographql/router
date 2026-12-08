@@ -59,13 +59,15 @@ fn count_recursive_selections<'a>(
             .take_if(|v| *v <= max_recursive_selections)?;
         match selection {
             Selection::Field(field) => {
-                count = count_recursive_selections(
-                    document,
-                    fragment_cache,
-                    &field.selection_set,
-                    count,
-                    max_recursive_selections,
-                )?;
+                if let Some(selection_set) = &field.selection_set {
+                    count = count_recursive_selections(
+                        document,
+                        fragment_cache,
+                        selection_set,
+                        count,
+                        max_recursive_selections,
+                    )?;
+                }
             }
             Selection::InlineFragment(fragment) => {
                 count = count_recursive_selections(

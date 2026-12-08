@@ -20,6 +20,7 @@ pub mod serde;
 pub mod test;
 
 use std::any::TypeId;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::task::Context;
@@ -69,11 +70,21 @@ type ConfigFactory = for<'de> fn(
 ) -> Result<PluginConfig, erased_serde::Error>;
 
 type InstanceFactory =
-    fn(PluginInit<PluginConfig>) -> BoxFuture<'static, Result<Box<dyn DynPlugin>, BoxError>>;
+    fn(
+        PluginInit<PluginConfig>,
+        Option<&PluginState>,
+    ) -> BoxFuture<'static, Result<(Box<dyn DynPlugin>, PluginState), BoxError>>;
 
 type SchemaFactory = fn(&mut SchemaGenerator) -> schemars::Schema;
 
 type LicensedFeaturesFactory = fn(&PluginConfig, &Supergraph) -> Vec<LicensedSetting>;
+
+/// A plugin's [`PluginPrivate::State`], with its type erased so plugins of different types
+/// can be kept together.
+pub(crate) type PluginState = Arc<dyn std::any::Any + Send + Sync>;
+
+/// Each built plugin's state, by plugin name.
+pub(crate) type PluginStates = HashMap<String, PluginState>;
 
 /// A plugin's config, deserialized when the router configuration is parsed. It validates
 /// itself, so the configuration can run every plugin's rules without knowing their types.
@@ -415,11 +426,21 @@ impl PluginFactory {
                 let config: P::Config = erased_serde::deserialize(deserializer)?;
                 Ok(PluginConfig::new(config))
             },
-            instance_factory: |init| {
+            instance_factory: |init, previous| {
+                let state: Arc<P::State> = Arc::new(
+                    previous
+                        .map(|previous| {
+                            previous
+                                .downcast_ref::<P::State>()
+                                .expect("a plugin's state is always built as its own State type")
+                                .clone()
+                        })
+                        .unwrap_or_default(),
+                );
                 Box::pin(async move {
                     let init = init.try_map_config(|config| config.typed())?;
-                    let plugin = P::new(init).await?;
-                    Ok(Box::new(plugin) as Box<dyn DynPlugin>)
+                    let plugin = P::new(init, state.clone()).await?;
+                    Ok((Box::new(plugin) as Box<dyn DynPlugin>, state as PluginState))
                 })
             },
             schema_factory: |generator| generator.subschema_for::<<P as PluginPrivate>::Config>(),
@@ -466,12 +487,18 @@ impl PluginFactory {
         self.parse_config_value(Value::Object(serde_json::Map::new()))
     }
 
-    /// Constructs the plugin from config deserialized by [`Self::parse_config`].
+    /// Constructs the plugin from config deserialized by [`Self::parse_config`], and returns
+    /// it with its state: a copy of `previous`, the state of its instance in the running
+    /// pipeline, or the default state when there is none.
+    ///
+    /// # Panics
+    /// Panics when `previous` was built by another plugin.
     pub(crate) async fn create_from_config(
         &self,
         init: PluginInit<PluginConfig>,
-    ) -> Result<Box<dyn DynPlugin>, BoxError> {
-        (self.instance_factory)(init).await
+        previous: Option<&PluginState>,
+    ) -> Result<(Box<dyn DynPlugin>, PluginState), BoxError> {
+        (self.instance_factory)(init, previous).await
     }
 
     /// Deserializes `init`'s config and constructs the plugin from it.
@@ -481,7 +508,8 @@ impl PluginFactory {
         init: PluginInit<serde_json::Value>,
     ) -> Result<Box<dyn DynPlugin>, BoxError> {
         let init = init.try_map_config(|config| self.parse_config_value(config))?;
-        self.create_from_config(init).await
+        let (plugin, _) = self.create_from_config(init, None).await?;
+        Ok(plugin)
     }
 
     #[cfg(test)]
@@ -805,6 +833,24 @@ pub(crate) trait PluginPrivate: Send + Sync + 'static {
     /// this section. The config is then passed to [`Plugin::new`] as part of [`PluginInit`].
     type Config: Configuration + Clone + Send + Sync + 'static;
 
+    /// What this plugin keeps across reloads; `()` for a plugin that keeps nothing.
+    ///
+    /// The router keeps the state of every running plugin. On a reload, each new instance
+    /// gets a clone of the state its running instance holds, or `Default` when the running
+    /// pipeline didn't build this plugin, as the `state` argument of [`new`](Self::new). A
+    /// plugin updates its state in place while it serves. A reload that fails drops its
+    /// clones, so the running pipeline's state is untouched, and the next attempt clones it
+    /// again.
+    ///
+    /// `clone()` must return an independent copy, so that the running pipeline and the one
+    /// being built never share state. A derived `Clone` on a state holding `Arc<Mutex<_>>`
+    /// clones the handle, not what it guards: implement `Clone` to copy what is inside.
+    ///
+    /// Telemetry instruments don't belong in the state: [`activate`](Self::activate) can
+    /// install new meter providers, and instruments from the previous ones stop reporting.
+    /// Create them when the service stacks are built.
+    type State: Clone + Default + Send + Sync + 'static;
+
     const HIDDEN_FROM_CONFIG_JSON_SCHEMA: bool = false;
 
     /// The settings in `config` that need a license feature, when the router serves
@@ -819,9 +865,9 @@ pub(crate) trait PluginPrivate: Send + Sync + 'static {
         Vec::new()
     }
 
-    /// This is invoked once after the router starts and compiled-in
-    /// plugins are registered.
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError>
+    /// Builds the plugin, at startup and again on every reload. `state` is this instance's
+    /// [`State`](Self::State), which the router keeps for the next reload.
+    async fn new(init: PluginInit<Self::Config>, state: Arc<Self::State>) -> Result<Self, BoxError>
     where
         Self: Sized;
 
@@ -913,8 +959,9 @@ where
     P: PluginUnstable,
 {
     type Config = <P as PluginUnstable>::Config;
+    type State = ();
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError>
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError>
     where
         Self: Sized,
     {

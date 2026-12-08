@@ -88,16 +88,19 @@ pub(crate) async fn query_parsing_plugins() -> Plugins {
 /// The mandatory plugins the query parsing service applies, built for the supergraph `sdl` from
 /// `configuration`. An empty `sdl` builds them without a schema.
 pub(crate) async fn query_parsing_plugins_for(sdl: &str, configuration: &Configuration) -> Plugins {
-    let authorization = <AuthorizationPlugin as PluginPrivate>::new(PluginInit::fake_new(
-        AuthorizationPlugin::configuration(configuration),
-        Arc::new(sdl.to_string()),
-    ))
+    let authorization = <AuthorizationPlugin as PluginPrivate>::new(
+        PluginInit::fake_new(
+            AuthorizationPlugin::configuration(configuration),
+            Arc::new(sdl.to_string()),
+        ),
+        Default::default(),
+    )
     .await
     .expect("plugin builds");
-    let limits = <LimitsPlugin as PluginPrivate>::new(PluginInit::fake_new(
-        configuration.limits.clone(),
-        Arc::new(sdl.to_string()),
-    ))
+    let limits = <LimitsPlugin as PluginPrivate>::new(
+        PluginInit::fake_new(configuration.limits.clone(), Arc::new(sdl.to_string())),
+        Default::default(),
+    )
     .await
     .expect("plugin builds");
     Plugins::from([

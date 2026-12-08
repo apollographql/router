@@ -12,6 +12,7 @@ mod timeout;
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_federation::connectors::runtime::http_json_transport::TransportRequest;
@@ -330,8 +331,9 @@ pub(crate) struct TrafficShaping {
 #[async_trait::async_trait]
 impl PluginPrivate for TrafficShaping {
     type Config = Config;
+    type State = ();
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
         Ok(Self {
             config: init.config,
             rate_limit_subgraphs: Mutex::new(HashMap::new()),
@@ -887,9 +889,11 @@ mod test {
                     ),
                 ]),
                 None,
+                None,
             )
             .await
-            .expect("create plugins should work"),
+            .expect("create plugins should work")
+            .0,
         );
 
         for (_, plugin) in plugins.iter() {
@@ -1051,9 +1055,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config.subgraph_client_config("products"),
@@ -1103,9 +1110,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config.subgraph_client_config("products").http2,
@@ -1138,9 +1148,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         for subgraph in ["products", "unconfigured"] {
             assert_eq!(
@@ -1290,9 +1303,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1346,9 +1362,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1403,9 +1422,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1452,9 +1474,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1484,9 +1509,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1546,9 +1574,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1600,9 +1631,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1641,9 +1675,12 @@ mod test {
     async fn test_keep_alive_is_none_when_not_configured() {
         let config = yaml_serde::from_str::<Config>("{}").unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
