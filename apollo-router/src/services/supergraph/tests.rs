@@ -4426,28 +4426,15 @@ async fn query_plan_complexity_exceeded_returns_bad_request() {
 
 #[tokio::test]
 async fn empty_deferred_fragment_keeps_the_field() {
-    let subgraphs = MockedSubgraphs(
-        [
-            (
-                "user",
-                MockSubgraph::builder()
-                    .with_json(
-                        serde_json::json! {{"query":"{currentUser{__typename@include(if:false)}}"}},
-                        serde_json::json! {{"data": {"currentUser": {}}}},
-                    )
-                    .build(),
-            ),
-            ("orga", MockSubgraph::default()),
-        ]
-        .into_iter()
-        .collect(),
-    );
-
     let service = TestHarness::builder()
-        .configuration_json(serde_json::json!({"include_subgraph_errors": { "all": true } }))
+        .configuration_json(serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "experimental_mock_subgraphs": {
+                "user": { "query": { "currentUser": { "__typename": "User", "id": "0" } } },
+            },
+        }))
         .unwrap()
         .schema(SCHEMA)
-        .extra_plugin(subgraphs)
         .build_supergraph()
         .await
         .unwrap();
@@ -4471,35 +4458,24 @@ async fn empty_deferred_fragment_keeps_the_field() {
 
 #[tokio::test]
 async fn skipped_selection_beside_defer_stays_in_primary() {
-    let subgraphs = MockedSubgraphs(
-        [
-            (
-                "user",
-                MockSubgraph::builder()
-                    .with_json(
-                        serde_json::json! {{"query":"{currentUser{__typename activeOrganization{id@skip(if:true)}id}}"}},
-                        serde_json::json! {{"data": {"currentUser": {"__typename": "User", "activeOrganization": {}, "id": "0"}}}},
-                    )
-                    .with_json(
-                        serde_json::json! {{
-                            "query":"query($representations:[_Any!]!){_entities(representations:$representations){...on User{name}}}",
-                            "variables": {"representations": [{"__typename": "User", "id": "0"}]}
-                        }},
-                        serde_json::json! {{"data": {"_entities": [{"name": "Ada"}]}}},
-                    )
-                    .build(),
-            ),
-            ("orga", MockSubgraph::default()),
-        ]
-        .into_iter()
-        .collect(),
-    );
-
     let service = TestHarness::builder()
-        .configuration_json(serde_json::json!({"include_subgraph_errors": { "all": true } }))
+        .configuration_json(serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "experimental_mock_subgraphs": {
+                "user": {
+                    "query": {
+                        "currentUser": {
+                            "__typename": "User",
+                            "id": "0",
+                            "activeOrganization": { "__typename": "Organization", "id": "1" },
+                        },
+                    },
+                    "entities": [{ "__typename": "User", "id": "0", "name": "Ada" }],
+                },
+            },
+        }))
         .unwrap()
         .schema(SCHEMA)
-        .extra_plugin(subgraphs)
         .build_supergraph()
         .await
         .unwrap();
