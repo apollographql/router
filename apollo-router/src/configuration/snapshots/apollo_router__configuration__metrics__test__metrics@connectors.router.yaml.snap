@@ -12,5 +12,10 @@ expression: "& metrics.non_zero()"
           opt.max_requests_per_operation_per_source: true
           opt.source.config: true
           opt.source.max_requests_per_operation: true
+          opt.source.mcp: true
+          opt.source.mcp_identity_headers: true
+          opt.source.mcp_idle_timeout: true
+          opt.source.mcp_max_sessions: true
           opt.source.mcp_sessions: true
+          opt.source.mcp_sessions_off: true
           opt.source.override_url: true
