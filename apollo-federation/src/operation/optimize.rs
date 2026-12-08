@@ -415,13 +415,17 @@ impl<'a> FragmentGenerator<'a> {
                     self.get_or_create_fragment_name(dup_id, field_selection_set)?;
                 // create new field selection set with just a fragment spread
                 let fragment_spread = executable::FragmentSpread::new(fragment_name);
-                minified_field.selection_set.selections.push(
+                let mut selection_set = executable::SelectionSet::new(
+                    field_selection_set.type_position.type_name().clone(),
+                );
+                selection_set.selections.push(
                     executable::Selection::FragmentSpread(Node::new(fragment_spread)),
                 );
+                minified_field.selection_set = Some(selection_set);
             } else {
                 // minify current sub selection as it cannot be updated with a fragment reference
                 let minified_selection_set = self.minify(field_selection_set)?;
-                minified_field.selection_set.selections = minified_selection_set.selections;
+                minified_field.selection_set = Some(minified_selection_set);
             }
         }
         Ok(executable::Selection::from(minified_field))

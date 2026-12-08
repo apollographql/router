@@ -54,8 +54,8 @@ use crate::schema::position::CompositeTypeDefinitionPosition;
 use crate::schema::position::FieldDefinitionPosition;
 use crate::schema::position::InterfaceTypeDefinitionPosition;
 use crate::schema::position::SchemaRootDefinitionKind;
-use crate::supergraph::GRAPHQL_STRING_TYPE_NAME;
 use crate::utils::MultiIndexMap;
+use crate::utils::selection_set_or_empty;
 
 mod contains;
 mod directive_list;
@@ -2429,9 +2429,10 @@ impl FieldSelection {
         // Operation creation and the creation of the ValidFederationSchema, it's safer to just
         // confirm it exists in this schema.
         field_position.get(schema.schema())?;
-        let is_composite =
-            CompositeTypeDefinitionPosition::try_from(schema.get_type(&field.selection_set.ty)?)
-                .is_ok();
+        let is_composite = CompositeTypeDefinitionPosition::try_from(
+            schema.get_type(field.ty().inner_named_type())?,
+        )
+        .is_ok();
 
         Ok(Some(FieldSelection {
             field: Field {
@@ -2444,7 +2445,7 @@ impl FieldSelection {
             },
             selection_set: if is_composite {
                 Some(SelectionSet::from_selection_set(
-                    &field.selection_set,
+                    &selection_set_or_empty(field),
                     fragments_cache,
                     schema,
                     check_cancellation,
@@ -3075,7 +3076,7 @@ fn ellipsis_field() -> Result<executable::Selection, FederationError> {
         name: field_name,
         arguments: vec![],
         directives: Default::default(),
-        selection_set: executable::SelectionSet::new(GRAPHQL_STRING_TYPE_NAME),
+        selection_set: None,
     })))
 }
 
@@ -3104,17 +3105,13 @@ impl TryFrom<&Field> for executable::Field {
             .field_position
             .get(normalized_field.schema.schema())?
             .clone();
-        let selection_set = executable::SelectionSet {
-            ty: definition.ty.inner_named_type().clone(),
-            selections: vec![],
-        };
         Ok(Self {
             definition,
             alias: normalized_field.alias.to_owned(),
             name: normalized_field.name().to_owned(),
             arguments: normalized_field.arguments.deref().to_owned(),
             directives: normalized_field.directives.iter().cloned().collect(),
-            selection_set,
+            selection_set: None,
         })
     }
 }
@@ -3125,7 +3122,7 @@ impl TryFrom<&FieldSelection> for executable::Field {
     fn try_from(val: &FieldSelection) -> Result<Self, Self::Error> {
         let mut field = Self::try_from(&val.field)?;
         if let Some(selection_set) = &val.selection_set {
-            field.selection_set = selection_set.try_into()?;
+            field.selection_set = Some(selection_set.try_into()?);
         }
         Ok(field)
     }
@@ -3420,7 +3417,9 @@ impl FragmentSpreadCache {
     ) {
         selection_set.selections.iter().for_each(|s| match s {
             executable::Selection::Field(f) => {
-                FragmentSpreadCache::collect_fragment_usages(&f.selection_set, aggregator);
+                if let Some(selection_set) = &f.selection_set {
+                    FragmentSpreadCache::collect_fragment_usages(selection_set, aggregator);
+                }
             }
             executable::Selection::InlineFragment(i) => {
                 FragmentSpreadCache::collect_fragment_usages(&i.selection_set, aggregator);

@@ -13,6 +13,7 @@ use apollo_compiler::executable::SelectionSet;
 use apollo_compiler::schema::ExtendedType;
 use apollo_federation::query_plan::serializable_document::SerializableDocument;
 use apollo_federation::subgraph::spec::ENTITIES_QUERY;
+use apollo_federation::utils::selection_set_or_empty;
 use serde_json_bytes::Value;
 
 use super::CostBySubgraph;
@@ -572,7 +573,7 @@ impl StaticCostCalculator {
 
         let child_cost = self.score_selection_set(
             ctx,
-            &field.selection_set,
+            &selection_set_or_empty(field),
             field.ty().inner_named_type(),
             &sizing.own_list_size_directives,
             &sizing.descended_list_sizes,
@@ -1140,7 +1141,9 @@ impl<'schema> ResponseCostCalculator<'schema> {
                 response_field_cost += definition
                     .and_then(|d| d.type_cost_directive())
                     .map_or(1.0, |cost| cost.weight());
-                self.visit_selections(request, variables, &field.selection_set, children);
+                if let Some(selection_set) = &field.selection_set {
+                    self.visit_selections(request, variables, selection_set, children);
+                }
             }
         }
 

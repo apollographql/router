@@ -301,7 +301,9 @@ fn build_batch<'a>(
             let mut field = source_field.clone();
             let field_mut = field.make_mut();
             field_mut.alias = Some(alias.clone());
-            rename_spreads(&mut field_mut.selection_set, &renames);
+            if let Some(selection_set) = &mut field_mut.selection_set {
+                rename_spreads(selection_set, &renames);
+            }
             for argument in &mut field_mut.arguments {
                 if matches!(argument.value.as_ref(), executable::Value::Variable(v) if v == REPRESENTATIONS)
                 {
@@ -406,7 +408,9 @@ fn rename_spreads(selection_set: &mut executable::SelectionSet, renames: &HashMa
     for selection in &mut selection_set.selections {
         match selection {
             executable::Selection::Field(field) => {
-                rename_spreads(&mut field.make_mut().selection_set, renames)
+                if let Some(selection_set) = &mut field.make_mut().selection_set {
+                    rename_spreads(selection_set, renames);
+                }
             }
             executable::Selection::InlineFragment(inline) => {
                 rename_spreads(&mut inline.make_mut().selection_set, renames)

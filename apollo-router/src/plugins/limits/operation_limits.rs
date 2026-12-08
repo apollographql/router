@@ -127,7 +127,10 @@ fn count<'a>(
     for selection in &selection_set.selections {
         match selection {
             executable::Selection::Field(field) => {
-                let nested = count(document, fragment_cache, &field.selection_set);
+                let nested = match &field.selection_set {
+                    Some(selection_set) => count(document, fragment_cache, selection_set),
+                    None => OperationLimits::default(),
+                };
                 counts.depth = counts.depth.max(nested.depth.saturating_add(1));
                 counts.height = counts.height.saturating_add(nested.height);
                 counts.aliases = counts.aliases.saturating_add(nested.aliases);

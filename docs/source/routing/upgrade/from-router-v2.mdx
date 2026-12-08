@@ -563,15 +563,20 @@ The following lists new capabilities in router v3.x that we recommend you adopt.
 
 GraphOS Router 3.0 preview enables the new [incremental query planner] by default.
 
-### GraphQL September 2025 specification
+### GraphQL September 2026 specification
 
-GraphOS Router v3.0 follows the September 2025 version of the GraphQL specification by default. The new specification closes several gaps in validation in particular.
+GraphOS Router v3.0 follows the September 2026 version of the GraphQL specification by default. The September 2025 specification closes several gaps in validation in particular.
 
 - Default values for arguments in GraphQL schemas are now validated against their type.
 - `@deprecated(reason: null)` is no longer allowed in GraphQL schemas.
 - `@deprecated` must not appear on required arguments or input object fields (non-null with no default value).
 - If an object or interface field is marked `@deprecated`, the interface field it implements must also be deprecated.
 - In introspection queries, the `includeDeprecated` option no longer allows `null`.
+
+The September 2026 specification adds the following:
+
+- Operations may contain empty selection sets, such as `product {}`. The field resolves to `{}` when present and `null` otherwise.
+- Directive definitions accept directives, including `@deprecated`. Introspection adds `__Schema.directives(includeDeprecated:)`, `__Directive.isDeprecated`, `__Directive.deprecationReason`, and the `DIRECTIVE_DEFINITION` location.
 
 **Upgrade step**:
 - Run the new router version.

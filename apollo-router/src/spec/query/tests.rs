@@ -5706,33 +5706,6 @@ fn it_statically_skips() {
 }
 
 #[test]
-fn it_should_fail_with_empty_selection_set() {
-    let schema = with_supergraph_boilerplate(
-        "type Query {
-        product: Product
-    }
-
-    type Product {
-        id: String!
-        name: String
-    }",
-        "Query",
-    );
-    let schema = Schema::parse(&schema, &Default::default()).expect("could not parse schema");
-
-    let _query_error = Query::parse(
-        "query  {
-            product {
-            }
-        }",
-        None,
-        &schema,
-        &Default::default(),
-    )
-    .expect_err("should not parse query");
-}
-
-#[test]
 fn skip() {
     let schema = "type Query {
         get: Product

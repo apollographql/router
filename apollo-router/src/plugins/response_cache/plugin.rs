@@ -16,6 +16,7 @@ use apollo_compiler::schema::ObjectType;
 use apollo_compiler::validation::Valid;
 use apollo_federation::connectors::StringTemplate;
 use apollo_federation::schema::ValidFederationSchema;
+use apollo_federation::utils::selection_set_or_empty;
 use http::HeaderValue;
 use http::header::CACHE_CONTROL;
 use itertools::Itertools;
@@ -3227,21 +3228,21 @@ pub(in crate::plugins) fn matches_selection_set(
         };
 
         // This field selection is not expecting any subdata.
-        if field.selection_set.is_empty() {
+        let Some(selection_set) = field.selection_set.as_ref().filter(|s| !s.is_empty()) else {
             // Scalar (or array of scalars) fields are always a match.
             if !is_scalar_or_array_of_scalar(value) {
                 // Mismatch: Scalar value was expected.
                 return false;
             }
             continue;
-        }
+        };
 
         // The field selection is expecting a subdata. See if given `value` matches the shape of
         // its sub-selection set.
         let result = match value {
             Value::Object(obj) => {
                 // Recurse into object value
-                matches_selection_set(obj, &field.selection_set)
+                matches_selection_set(obj, selection_set)
             }
 
             Value::Array(arr) => {
@@ -3252,7 +3253,7 @@ pub(in crate::plugins) fn matches_selection_set(
                 let list_item_is_nullable = !field.definition.ty.item_type().is_non_null();
                 let exclude_value = |value: &&Value| list_item_is_nullable && value.is_null();
                 let arr = arr.iter().filter(|value| !exclude_value(value));
-                matches_array_of_objects(arr, &field.selection_set)
+                matches_array_of_objects(arr, selection_set)
             }
 
             // See NB(nullability-note)
@@ -3326,12 +3327,12 @@ fn get_entity_key_from_selection_set(
             match val {
                 serde_json_bytes::Value::Object(obj) => {
                     let mut obj_state = serde_json_bytes::Map::new();
-                    traverse_object(&mut obj_state, obj, &field.selection_set);
+                    traverse_object(&mut obj_state, obj, &selection_set_or_empty(field));
                     state.insert(ByteString::from(key), Value::Object(obj_state));
                 }
                 Value::Array(arr) => {
                     let mut arr_state = Vec::new();
-                    traverse_array(&mut arr_state, arr, &field.selection_set);
+                    traverse_array(&mut arr_state, arr, &selection_set_or_empty(field));
                     state.insert(ByteString::from(key), Value::Array(arr_state));
                 }
                 // scalar value

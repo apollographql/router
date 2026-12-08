@@ -5,6 +5,7 @@ use apollo_compiler::executable;
 use super::*;
 use crate::display_helpers::State;
 use crate::display_helpers::write_indented_lines;
+use crate::utils::field_selections;
 
 impl QueryPlan {
     fn write_indented(&self, state: &mut State<'_, '_>) -> fmt::Result {
@@ -434,7 +435,7 @@ fn write_selections(
     if let Some(executable::Selection::Field(field)) = selections.first()
         && field.name == "_entities"
     {
-        selections = &field.selection_set.selections
+        selections = field_selections(field)
     }
     state.write("{")?;
 

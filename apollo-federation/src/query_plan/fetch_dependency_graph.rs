@@ -2993,13 +2993,17 @@ impl FetchDependencyGraphNode {
                 .iter()
                 .filter_map(|s| match s {
                     executable::Selection::Field(field) => Some(
-                        trim_requires_selection_set(&field.selection_set).map(|selections| {
-                            requires_selection::Selection::Field(requires_selection::Field {
-                                alias: None,
-                                name: field.name.clone(),
-                                selections,
-                            })
-                        }),
+                        field
+                            .selection_set
+                            .as_ref()
+                            .map_or(Ok(Vec::new()), trim_requires_selection_set)
+                            .map(|selections| {
+                                requires_selection::Selection::Field(requires_selection::Field {
+                                    alias: None,
+                                    name: field.name.clone(),
+                                    selections,
+                                })
+                            }),
                     ),
                     executable::Selection::InlineFragment(inline_fragment) => {
                         let conditions = inline_fragment
