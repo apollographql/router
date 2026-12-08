@@ -16,6 +16,7 @@ use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::schema::FieldDefinition;
 use apollo_compiler::schema::InputObjectType;
 use apollo_compiler::validation::Valid;
+use indexmap::IndexMap;
 use indexmap::IndexSet;
 use itertools::Itertools;
 use regex::Regex;
@@ -33,6 +34,7 @@ use crate::schema::position::FieldDefinitionPosition;
 use crate::schema::position::InterfaceTypeDefinitionPosition;
 use crate::schema::position::ObjectFieldDefinitionPosition;
 use crate::schema::position::ObjectOrInterfaceTypeDefinitionPosition;
+use crate::schema::validators::from_context::parse_context;
 use crate::subgraph::typestate::Subgraph;
 use crate::subgraph::typestate::Validated;
 use crate::utils::human_readable::human_readable_subgraph_names;
@@ -320,6 +322,7 @@ pub(crate) fn validate_merged_schema(
                 );
             }
         }
+        validate_from_context_argument_values(supergraph_schema, subgraph, subgraphs, errors)?;
     }
     Ok(())
 }
@@ -475,9 +478,8 @@ fn is_non_null_at_depth(ty: &Type, list_depth: usize) -> bool {
     ty.is_non_null()
 }
 
-/// Reports parts of the `@requires` argument literals that a subgraph cannot accept. Each literal
-/// is sent as is to a subgraph resolving the field, so it has to be valid there and not just in
-/// the supergraph. Returns whether any error was reported.
+/// Reports parts of the `@requires` argument literals that a subgraph cannot accept. Returns
+/// whether any error was reported.
 #[allow(clippy::too_many_arguments)]
 fn validate_requires_argument_values(
     supergraph_schema: &FederationSchema,
@@ -500,10 +502,129 @@ fn validate_requires_argument_values(
     ) else {
         return Ok(false);
     };
-    let mut fields_with_arguments = Vec::new();
-    collect_fields_with_arguments(&field_set.selection_set, &mut fields_with_arguments);
+    let mut value_errors = IndexMap::default();
+    collect_argument_value_errors(
+        supergraph_schema,
+        subgraph,
+        &field_set.selection_set,
+        subgraphs,
+        &mut value_errors,
+    );
+    let reported = !value_errors.is_empty();
+    for (message, other_locations) in value_errors {
+        let mut locations = requires_directive_locations.clone();
+        locations.extend(other_locations);
+        errors.push(CompositionError::SubgraphError {
+            subgraph: subgraph.name.to_string(),
+            error: SingleFederationError::RequiresInvalidFields {
+                coordinate: parent_field_pos.to_string(),
+                application: requires_directive.to_string(),
+                message,
+            },
+            locations,
+        });
+    }
+    Ok(reported)
+}
 
-    let mut reported = false;
+/// Reports parts of the `@fromContext` selection argument literals that a subgraph cannot accept.
+/// The selection is fetched like a `@requires` field set, so the same subgraphs receive the
+/// literals.
+fn validate_from_context_argument_values(
+    supergraph_schema: &FederationSchema,
+    subgraph: &Subgraph<Validated>,
+    subgraphs: &[Subgraph<Validated>],
+    errors: &mut Vec<CompositionError>,
+) -> Result<(), FederationError> {
+    // Both fail before federation 2.8, which has no contexts to check.
+    let (Ok(context_directives), Ok(from_context_directives)) = (
+        subgraph.schema().context_directive_applications(),
+        subgraph.schema().from_context_directive_applications(),
+    ) else {
+        return Ok(());
+    };
+    let mut types_by_context: IndexMap<&str, Vec<Name>> = IndexMap::default();
+    for context_directive in context_directives.iter().flatten() {
+        types_by_context
+            .entry(context_directive.arguments().name)
+            .or_default()
+            .push(context_directive.target().type_name().clone());
+    }
+    let from_context_name = &subgraph
+        .metadata()
+        .federation_spec_definition()
+        .from_context_directive_definition(subgraph.schema())?
+        .name;
+    for from_context in from_context_directives.iter().flatten() {
+        // Subgraph validation already reported a malformed field or an unknown context.
+        let (Some(context), Some(selection)) = parse_context(from_context.arguments.field) else {
+            continue;
+        };
+        let Some(context_types) = types_by_context.get(context.as_str()) else {
+            continue;
+        };
+        let mut value_errors = IndexMap::default();
+        for context_type in context_types {
+            // Not validated for the same reason as `@requires` field sets.
+            let Ok(field_set) = FieldSet::parse(
+                Valid::assume_valid_ref(subgraph.schema().schema()),
+                context_type.clone(),
+                selection.as_str(),
+                "from_context.graphql",
+            ) else {
+                continue;
+            };
+            collect_argument_value_errors(
+                supergraph_schema,
+                subgraph,
+                &field_set.selection_set,
+                subgraphs,
+                &mut value_errors,
+            );
+        }
+        if value_errors.is_empty() {
+            continue;
+        }
+        let target = &from_context.target;
+        let mut from_context_locations = Locations::new();
+        if let Some(directive) = target
+            .get(subgraph.schema().schema())?
+            .directives
+            .get(from_context_name)
+        {
+            from_context_locations.extend(directive.locations(subgraph));
+        }
+        for (message, other_locations) in value_errors {
+            let mut locations = from_context_locations.clone();
+            locations.extend(other_locations);
+            errors.push(CompositionError::SubgraphError {
+                subgraph: subgraph.name.to_string(),
+                error: SingleFederationError::ContextSelectionInvalid {
+                    message: format!(
+                        "Context \"{context}\" is used in \"{target}\" but the selection is invalid: {message}"
+                    ),
+                },
+                locations,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Collects the argument literals in `selection_set` that some subgraph resolving their field
+/// cannot accept, keyed by message, with the locations of the definitions causing each one. Each
+/// literal is sent as is to a subgraph resolving the field, so it has to be valid there and not
+/// just in the supergraph.
+fn collect_argument_value_errors(
+    supergraph_schema: &FederationSchema,
+    subgraph: &Subgraph<Validated>,
+    selection_set: &SelectionSet,
+    subgraphs: &[Subgraph<Validated>],
+    out: &mut IndexMap<String, Locations>,
+) {
+    let mut fields_with_arguments = Vec::new();
+    collect_fields_with_arguments(selection_set, &mut fields_with_arguments);
+
     for (type_name, field) in fields_with_arguments {
         for argument in &field.arguments {
             let other_subgraphs = subgraphs
@@ -523,7 +644,7 @@ fn validate_requires_argument_values(
                 &other_subgraphs,
             );
             for issue in issues {
-                let mut locations = requires_directive_locations.clone();
+                let mut locations = Locations::new();
                 let mut incompatible_subgraph_names = Vec::new();
                 for (other_subgraph, field_argument) in &other_subgraphs {
                     let argument_definition =
@@ -539,25 +660,16 @@ fn validate_requires_argument_values(
                 if incompatible_subgraph_names.is_empty() {
                     continue;
                 }
-                errors.push(CompositionError::SubgraphError {
-                    subgraph: subgraph.name.to_string(),
-                    error: SingleFederationError::RequiresInvalidFields {
-                        coordinate: parent_field_pos.to_string(),
-                        application: requires_directive.to_string(),
-                        message: issue.message(
-                            type_name,
-                            &field.name,
-                            &argument.name,
-                            &human_readable_subgraph_names(incompatible_subgraph_names.iter()),
-                        ),
-                    },
-                    locations,
-                });
-                reported = true;
+                let message = issue.message(
+                    type_name,
+                    &field.name,
+                    &argument.name,
+                    &human_readable_subgraph_names(incompatible_subgraph_names.iter()),
+                );
+                out.entry(message).or_insert(locations);
             }
         }
     }
-    Ok(reported)
 }
 
 /// The issues with `argument`'s value in the subgraphs resolving the field and in the supergraph.

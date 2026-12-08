@@ -114,7 +114,7 @@ value, or union member with `@inaccessible` without these hints.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10888>
 
-### Validate `@requires` argument values against the subgraphs resolving the field ([PR #10986](https://github.com/apollographql/router/pull/10986))
+### Validate `@requires` and `@fromContext` argument values against the subgraphs resolving the field ([PR #10986](https://github.com/apollographql/router/pull/10986))
 
 A `@requires` field set can pass literal arguments, such as
 `items(filter: { secret: 1 })`. The query planner sends those literals to the
@@ -130,6 +130,11 @@ field the literal omits, or does not accept a `null` the literal passes.
 Composition now reports `REQUIRES_INVALID_FIELDS` and names the subgraphs that
 cannot accept the value. Subgraphs where the field is `@external` are not
 checked, since the planner never sends the value there.
+
+Literal arguments in a `@fromContext` selection, such as
+`$context { prop(filter: { secret: 1 }) }`, are fetched the same way and had
+the same problem. They are now checked against each type setting the context
+and reported as `CONTEXT_SELECTION_INVALID`.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10986>
 
