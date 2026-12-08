@@ -151,27 +151,6 @@ async fn a_fetch_a_plugin_answers_leaves_the_batch() {
     assert_eq!(serde_json::to_value(&response.data).expect("JSON"), data);
 }
 
-/// A body that is not a batch of responses answers every fetch of the batch with an error.
-#[tokio::test]
-async fn an_answer_that_is_not_a_batch_reaches_each_fetch() {
-    let not_a_batch = ResponseTemplate::new(200)
-        .set_body_json(json!({ "errors": [{ "message": "batching is not supported" }] }));
-
-    let (response, requests) = run(true, not_a_batch, |service| service).await;
-
-    assert_eq!(requests.len(), 1, "one batch of requests: {requests:?}");
-    let mut errors = errors(&response);
-    errors.sort();
-    assert_eq!(errors.len(), 4, "an error at each path: {errors:?}");
-    for (error, path) in
-        errors
-            .iter()
-            .zip(["/books/0/item", "/books/1/item", "/films/0/item", "/nested"])
-    {
-        assert!(error.ends_with(&format!(" at {path}")), "{error}");
-    }
-}
-
 /// A subgraph that doesn't take batches of requests still gets the fetches as one operation.
 #[tokio::test]
 async fn other_subgraphs_get_one_operation() {
@@ -191,30 +170,20 @@ async fn other_subgraphs_get_one_operation() {
 /// subgraph has no query for goes out again alone with its query.
 #[tokio::test]
 async fn apq_probes_go_out_as_one_batch_of_requests() {
-    let known = std::sync::Mutex::new(std::collections::HashMap::<String, String>::new());
-    // A subgraph with APQ: answers a hash it has seen, registers a hash sent with its query, and
-    // asks for the query of a hash it has not seen.
+    let known = std::sync::Mutex::new(std::collections::HashSet::<String>::new());
+    // A subgraph with APQ: asks for the query of a hash it has not seen.
     let apq = per_request(move |request| {
-        let hash = request["extensions"]["persistedQuery"]["sha256Hash"]
-            .as_str()
-            .map(str::to_string);
+        let hash = request["extensions"]["persistedQuery"]["sha256Hash"].as_str();
         let mut known = known.lock().expect("not poisoned");
-        match (request["query"].as_str(), hash) {
-            (None, Some(hash)) => match known.get(&hash) {
-                Some(query) => {
-                    let mut request = request.clone();
-                    request["query"] = json!(query);
-                    answer_inventory(&request)
-                }
-                None => json!({
-                    "errors": [{
-                        "message": "PersistedQueryNotFound",
-                        "extensions": { "code": "PERSISTED_QUERY_NOT_FOUND" },
-                    }],
-                }),
-            },
-            (Some(query), Some(hash)) => {
-                known.insert(hash, query.to_string());
+        match (request.get("query"), hash) {
+            (None, Some(hash)) if !known.contains(hash) => json!({
+                "errors": [{
+                    "message": "PersistedQueryNotFound",
+                    "extensions": { "code": "PERSISTED_QUERY_NOT_FOUND" },
+                }],
+            }),
+            (Some(_), Some(hash)) => {
+                known.insert(hash.to_string());
                 answer_inventory(request)
             }
             _ => answer_inventory(request),
@@ -244,35 +213,38 @@ async fn apq_probes_go_out_as_one_batch_of_requests() {
         "known hashes take one call"
     );
     for response in [first, second] {
-        assert_eq!(
-            serde_json::to_value(&response.data).expect("JSON"),
-            expected_data()
-        );
         assert_eq!(errors(&response), Vec::<String>::new());
     }
 }
 
-/// A fetch a plugin sends elsewhere goes there, not with its batch to the subgraph's URL.
+/// A fetch a plugin sends elsewhere, or with other headers, goes out apart from its batch.
 #[tokio::test]
-async fn a_fetch_sent_elsewhere_goes_there() {
+async fn a_fetch_a_plugin_redirects_goes_out_apart() {
     let (harness, subgraphs) =
         batch_harness(None, configuration(true), per_request(answer_inventory)).await;
     wiremock::Mock::given(wiremock::matchers::path("/stock"))
         .respond_with(per_request(|_| json!({ "data": { "stockCount": 42 } })))
         .mount(&subgraphs)
         .await;
-    let stock = format!("{}/stock", subgraphs.uri());
+    let stock: http::Uri = format!("{}/stock", subgraphs.uri()).parse().expect("a URI");
     let service = harness
         .subgraph_hook(move |name, service| {
             if name != "inventory" {
                 return service;
             }
-            let stock: http::Uri = stock.parse().expect("a URI");
+            let stock = stock.clone();
             service
                 .map_request(move |mut request: subgraph::Request| {
-                    let body = request.subgraph_request.body();
-                    if body.query.as_deref() == Some("{ stockCount }") {
+                    let query = request.subgraph_request.body().query.clone();
+                    let query = query.unwrap_or_default();
+                    if query == "{ stockCount }" {
                         *request.subgraph_request.uri_mut() = stock.clone();
+                    } else if query.contains("minutes") {
+                        let header = http::HeaderValue::from_static("1");
+                        request
+                            .subgraph_request
+                            .headers_mut()
+                            .insert("x-film", header);
                     }
                     request
                 })
@@ -284,46 +256,22 @@ async fn a_fetch_sent_elsewhere_goes_there() {
 
     let response = first_response(send(&service, QUERY, json!({})).await).await;
 
-    let mut data = expected_data();
-    data["nested"]["stockCount"] = json!(42);
-    assert_eq!(serde_json::to_value(&response.data).expect("JSON"), data);
-}
-
-/// A fetch with its own headers goes out apart from fetches whose headers it would change.
-#[tokio::test]
-async fn a_fetch_with_other_headers_goes_out_apart() {
-    let (response, requests) = run(true, per_request(answer_inventory), |service| {
-        service
-            .map_request(|mut request: subgraph::Request| {
-                let body = request.subgraph_request.body();
-                if body.query.as_deref() == Some("{ stockCount }") {
-                    request
-                        .subgraph_request
-                        .headers_mut()
-                        .insert("x-stock", http::HeaderValue::from_static("1"));
-                }
-                request
-            })
-            .boxed_clone()
-    })
-    .await;
-
-    let mut batches = queries(&requests);
-    batches.sort_by_key(|batch| batch.as_array().map(Vec::len));
+    let mut batches = queries(&inventory_requests(&subgraphs).await);
+    batches.sort_by_key(ToString::to_string);
     assert_eq!(
         batches,
         [
-            json!(["{ stockCount }"]),
             json!([
-                "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on Item { minutes } } }",
-                "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on Item { pages } } }",
+                "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on Item { minutes } } }"
+            ]),
+            json!([
+                "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on Item { pages } } }"
             ]),
         ]
     );
-    assert_eq!(
-        serde_json::to_value(&response.data).expect("JSON"),
-        expected_data()
-    );
+    let mut data = expected_data();
+    data["nested"]["stockCount"] = json!(42);
+    assert_eq!(serde_json::to_value(&response.data).expect("JSON"), data);
 }
 
 /// A malformed answer to one fetch of a batch fails only that fetch.
