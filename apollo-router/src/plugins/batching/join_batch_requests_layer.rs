@@ -272,51 +272,9 @@ async fn process_batch(
         parts.status,
         parts.version,
     );
-    let value =
-        serde_json::from_slice(&body).map_err(|error| FetchError::SubrequestMalformedResponse {
-            service: service_name.clone(),
-            reason: error.to_string(),
-        })?;
-
-    tracing::debug!("json value from body is: {value:?}");
-
-    let array = ensure_array!(value).map_err(|error| FetchError::SubrequestMalformedResponse {
-        service: service_name.clone(),
-        reason: error.to_string(),
-    })?;
-    let mut exploded_bodies = Vec::with_capacity(array.len());
-    for value in array {
-        let object =
-            ensure_object!(value).map_err(|error| FetchError::SubrequestMalformedResponse {
-                service: service_name.clone(),
-                reason: error.to_string(),
-            })?;
-
-        // Map our Vec<u8> into Bytes
-        // Map our serde conversion error to a FetchError
-        let body = serde_json::to_vec(&object).map_err(|error| {
-            FetchError::SubrequestMalformedResponse {
-                service: service_name.clone(),
-                reason: error.to_string(),
-            }
-        })?;
-
-        exploded_bodies.push(router::body::from_bytes(body));
-    }
-
-    tracing::debug!("we have a vec of graphql_responses: {exploded_bodies:?}");
-    // Before we process our graphql responses, ensure that we have a context for each
-    // response
-    if exploded_bodies.len() != contexts.len() {
-        return Err(FetchError::SubrequestBatchingError {
-            service: service_name.clone(),
-            reason: format!(
-                "number of contexts ({}) is not equal to number of graphql responses ({})",
-                contexts.len(),
-                exploded_bodies.len()
-            ),
-        });
-    }
+    let exploded_bodies = split_answers(&body, contexts.len())
+        .into_iter()
+        .map(router::body::from_bytes);
 
     // Build an http Response for each graphql response
     let exploded_responses = exploded_bodies
@@ -356,6 +314,18 @@ async fn process_batch(
         Err(error) => tracing::debug!("failed to build subgraph responses: {error}"),
     }
     exploded_responses
+}
+
+/// Each request's answer from a batch's `body`. A body that is not an answer for each request
+/// goes to every request whole, so each reports it as it would have on its own.
+fn split_answers(body: &Bytes, requests: usize) -> Vec<Bytes> {
+    match serde_json::from_slice::<Vec<serde_json::Value>>(body) {
+        Ok(answers) if answers.len() == requests => answers
+            .iter()
+            .map(|answer| Bytes::from(serde_json::to_vec(answer).expect("JSON serializes")))
+            .collect(),
+        _ => vec![body.clone(); requests],
+    }
 }
 
 /// Notify all listeners of a batch query of the results
@@ -751,7 +721,7 @@ mod tests {
     #[case::wrong_length(r#"[{"data":{"slot0":0}},{"data":{"slot1":1}}]"#)]
     #[case::invalid_shape(r#"{"not":"an array"}"#)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn it_propagates_subgraph_error(#[case] bad_body: &'static str) {
+    async fn a_bad_answer_reaches_each_request_whole(#[case] bad_body: &'static str) {
         let (mock, mut handle) = tower_test::mock::pair::<HttpRequest, HttpResponse>();
 
         let batch = Arc::new(Batch::spawn_handler(3));
@@ -782,7 +752,11 @@ mod tests {
         let results = join_all(futures).await;
 
         for result in results {
-            assert!(result.is_err(), "expected error response for {bad_body:?}");
+            let response = result.expect("a response");
+            let body = body::into_bytes(response.http_response.into_body())
+                .await
+                .expect("a body");
+            assert_eq!(body, bad_body.as_bytes());
         }
 
         crate::plugin::test::await_mock_driver(driver).await;

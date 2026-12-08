@@ -325,3 +325,57 @@ async fn a_fetch_with_other_headers_goes_out_apart() {
         expected_data()
     );
 }
+
+/// A malformed answer to one fetch of a batch fails only that fetch.
+#[tokio::test]
+async fn a_malformed_answer_fails_only_its_fetch() {
+    let null_minutes = |request: &wiremock::Request| {
+        let requests: Vec<serde_json::Value> =
+            serde_json::from_slice(&request.body).expect("a batch of requests");
+        let answer = |request: &serde_json::Value| {
+            if request["query"].to_string().contains("minutes") {
+                serde_json::Value::Null
+            } else {
+                answer_inventory(request)
+            }
+        };
+        ResponseTemplate::new(200).set_body_json(requests.iter().map(answer).collect::<Vec<_>>())
+    };
+
+    let (response, _) = run(true, null_minutes, |service| service).await;
+
+    let data = serde_json::to_value(&response.data).expect("JSON");
+    assert_eq!(data["nested"], json!({ "stockCount": 7 }));
+    assert_eq!(data["books"], expected_data()["books"]);
+    assert_eq!(data["films"], json!([{ "item": { "minutes": null } }]));
+    let errors = errors(&response);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].ends_with(" at /films/0/item"), "{errors:?}");
+}
+
+/// An answer that is not JSON reaches each fetch with its HTTP status.
+#[tokio::test]
+async fn an_answer_that_is_not_json_keeps_its_status() {
+    let unavailable = ResponseTemplate::new(503).set_body_string("unavailable");
+
+    let (response, _) = run(true, unavailable, |service| service).await;
+
+    let with_status: std::collections::BTreeSet<_> = response
+        .errors
+        .iter()
+        .filter(|error| {
+            error
+                .extensions
+                .get("http")
+                .and_then(|http| http.get("status"))
+                == Some(&serde_json_bytes::json!(503))
+        })
+        .filter_map(|error| error.path.as_ref().map(ToString::to_string))
+        .collect();
+    assert_eq!(
+        with_status.len(),
+        4,
+        "a status error at each path: {:?}",
+        response.errors
+    );
+}
