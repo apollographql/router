@@ -3221,6 +3221,7 @@ dependencies = [
  "graphql_client_codegen",
  "proc-macro2",
  "syn 2.0.117",
+<<<<<<< HEAD
 ]
 
 [[package]]
@@ -3232,6 +3233,8 @@ dependencies = [
  "ff 0.13.1",
  "rand_core 0.6.4",
  "subtle",
+=======
+>>>>>>> 9b5f936 (fix(deps): update serde_json (RUSTSEC-2026-0650) (#11007))
 ]
 
 [[package]]
@@ -6713,9 +6716,15 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
+<<<<<<< HEAD
 version = "1.0.152"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1741ab7a6cc54a03a89b5d563ed60075c277d9e3cfa73ad0c1f23f23974703c6"
+=======
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+>>>>>>> 9b5f936 (fix(deps): update serde_json (RUSTSEC-2026-0650) (#11007))
 dependencies = [
  "indexmap 2.14.2",
  "itoa",
