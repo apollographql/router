@@ -518,6 +518,84 @@ async fn a_refused_initialize_is_the_connectors_response_and_is_retried_next_tim
     assert_eq!(fake.initializes(), 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_idle_session_is_replaced_when_its_caller_returns() {
+    let fake = Fake::default();
+    let service = layer(json!({ "sessions": "auto", "idle_timeout": "1m" })).layer(fake.service());
+
+    service
+        .clone()
+        .oneshot(tool_call(Some("Bearer a"), Context::new()))
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    service
+        .clone()
+        .oneshot(tool_call(Some("Bearer a"), Context::new()))
+        .await
+        .unwrap();
+
+    let deleted = fake.deleted.notified();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    // A clone, so the layer, and session-2 with it, outlives the request
+    service
+        .clone()
+        .oneshot(tool_call(Some("Bearer a"), Context::new()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), deleted)
+        .await
+        .expect("the idle session is closed");
+
+    assert_eq!(fake.server.lock().deleted, ["session-1"]);
+    let sessions: Vec<_> = fake
+        .seen_rpc("tools/call")
+        .into_iter()
+        .map(|call| call.session.unwrap())
+        .collect();
+    assert_eq!(
+        sessions,
+        ["session-1", "session-1", "session-2"],
+        "used within the timeout, the session is kept; idle past it, it is replaced"
+    );
+    drop(service);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_session_is_closed_when_another_caller_uses_the_source() {
+    let fake = Fake::default();
+    let service = layer(json!({ "sessions": "auto", "idle_timeout": "1m" })).layer(fake.service());
+
+    service
+        .clone()
+        .oneshot(tool_call(Some("Bearer a"), Context::new()))
+        .await
+        .unwrap();
+
+    let deleted = fake.deleted.notified();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    // A clone, so the layer, and b's session with it, outlives the request
+    service
+        .clone()
+        .oneshot(tool_call(Some("Bearer b"), Context::new()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), deleted)
+        .await
+        .expect("a's idle session is closed without a coming back");
+
+    let server = fake.server.lock();
+    assert_eq!(server.deleted, ["session-1"]);
+    let delete = server
+        .seen
+        .iter()
+        .find(|seen| seen.method == Method::DELETE)
+        .unwrap();
+    assert_eq!(delete.authorization.as_deref(), Some("Bearer a"));
+    drop(server);
+    drop(service);
+}
+
 #[tokio::test]
 async fn a_session_evicted_to_make_room_is_closed() {
     let fake = Fake::default();
@@ -565,6 +643,30 @@ async fn requests_that_are_not_json_rpc_pass_through() {
     service.oneshot(request).await.unwrap();
 
     assert_eq!(fake.initializes(), 0);
+}
+
+#[tokio::test]
+async fn a_json_body_with_a_method_key_but_no_jsonrpc_version_passes_through() {
+    // An `@connect(http:)` connector on an MCP source, posting to a REST endpoint whose body
+    // happens to have a `method` field
+    let fake = Fake::default();
+    let service = layer(json!({ "sessions": "auto" })).layer(fake.service());
+    let request = HttpRequest {
+        http_request: http::Request::builder()
+            .method(Method::POST)
+            .uri("https://mcp.example.com/payments")
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(body::from_bytes(r#"{"method":"card","amount":5}"#))
+            .unwrap(),
+        context: Context::new(),
+    };
+
+    service.oneshot(request).await.unwrap();
+
+    assert_eq!(fake.initializes(), 0, "no handshake for a REST request");
+    let server = fake.server.lock();
+    assert_eq!(server.seen.len(), 1, "the request itself went out, once");
+    assert_eq!(server.seen[0].method, Method::POST);
 }
 
 #[tokio::test]
@@ -809,14 +911,19 @@ async fn session_adoption_is_counted_by_what_switched_it_on() {
             "connectors": {
                 "sources": {
                     "a.by_config": { "mcp": { "sessions": "auto" } },
-                    "b.off": { "mcp": { "sessions": "off" } }
+                    "b.off": { "mcp": { "sessions": "off" } },
+                    // Configured, but not a source in the schema: neither built nor counted
+                    "z.gone": { "mcp": { "sessions": "auto" } }
                 }
             }
         }))
         .unwrap();
+        let schema_sources: Vec<String> = ["a.by_config", "b.off", "c.by_schema", "d.plain"]
+            .map(String::from)
+            .into();
         let mcp_sources: HashSet<String> = ["c.by_schema".to_string(), "b.off".to_string()].into();
 
-        let layers = super::layers(&configuration, &mcp_sources);
+        let layers = super::layers(&configuration, &schema_sources, &mcp_sources);
 
         let mut sources: Vec<_> = layers.keys().cloned().collect();
         sources.sort();

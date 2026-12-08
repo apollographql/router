@@ -222,7 +222,8 @@ pub(crate) fn build_http_services(
             (name, service)
         })
         .collect();
-    let mut mcp_sessions = mcp_session::layers(configuration, &mcp_sources);
+    let mut mcp_sessions =
+        mcp_session::layers(configuration, connector_inputs.keys(), &mcp_sources);
     let connector_services = connector_inputs
         .into_iter()
         .map(|(source, inputs)| {
