@@ -344,7 +344,7 @@ impl<T> PluginInit<T> {
         }
     }
 
-    fn try_map_config<C>(
+    pub(crate) fn try_map_config<C>(
         self,
         convert: impl Fn(T) -> Result<C, BoxError>,
     ) -> Result<PluginInit<C>, BoxError> {

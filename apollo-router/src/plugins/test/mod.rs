@@ -26,6 +26,7 @@ use crate::plugin;
 use crate::plugin::DynPlugin;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginPrivate;
+use crate::plugin::PluginState;
 use crate::plugins::subscription::notification::Notify;
 use crate::query_planner::QueryPlannerService;
 use crate::services::execution;
@@ -76,6 +77,7 @@ use crate::spec::Schema;
 ///
 pub(crate) struct PluginTestHarness<T: Into<Box<dyn DynPlugin>>> {
     plugin: Box<dyn DynPlugin>,
+    state: PluginState,
     phantom: std::marker::PhantomData<T>,
 }
 
@@ -92,6 +94,7 @@ impl<T: Into<Box<dyn DynPlugin + 'static>> + 'static> PluginTestHarness<T> {
     pub(crate) async fn new<'a, 'b>(
         config: Option<&'b str>,
         schema: Option<&'a str>,
+        previous_state: Option<PluginState>,
     ) -> Result<Self, BoxError> {
         let factory = crate::plugin::plugins()
             .find(|factory| factory.type_id == TypeId::of::<T>())
@@ -135,13 +138,28 @@ impl<T: Into<Box<dyn DynPlugin + 'static>> + 'static> PluginTestHarness<T> {
                 .and_full_config(full_config)
                 .build()
         };
-
-        let plugin = factory.create_instance(plugin_init).await?;
+        let plugin_init =
+            plugin_init.try_map_config(|config| factory.parse_config_value(config))?;
+        let (plugin, state) = factory
+            .create_from_config(plugin_init, previous_state.as_ref())
+            .await?;
 
         Ok(Self {
             plugin,
+            state,
             phantom: Default::default(),
         })
+    }
+
+    /// The plugin's state, which a reload built with this as `previous_state` copies.
+    ///
+    /// # Panics
+    /// Panics when `S` isn't the plugin's own state type.
+    pub(crate) fn state<S: Send + Sync + 'static>(&self) -> Arc<S> {
+        self.state
+            .clone()
+            .downcast()
+            .expect("a plugin's state is always built as its own State type")
     }
 
     pub(crate) fn router_service<F>(

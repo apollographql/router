@@ -329,6 +329,15 @@ pub(crate) mod test_utils {
     }
 
     impl Metrics {
+        /// What `reader` holds now, for a test that installs a meter provider of its own.
+        pub(crate) fn collect_from(reader: &impl MetricReader) -> Self {
+            let mut metrics = Self::default();
+            reader
+                .collect(&mut metrics.resource_metrics)
+                .expect("the reader collects");
+            metrics
+        }
+
         pub(crate) fn find(&self, name: &str) -> Option<&opentelemetry_sdk::metrics::data::Metric> {
             self.resource_metrics
                 .scope_metrics()

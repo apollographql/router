@@ -1,0 +1,11 @@
+# One block turned off and one measuring: `opt.target.disabled` and `opt.mode.measure` are set.
+circuit_breaker:
+  all:
+    enabled: false
+  subgraphs:
+    products:
+      mode: measure
+  connector:
+    sources:
+      products.api:
+        enabled: false
