@@ -1,6 +1,7 @@
 use test_log::test;
 
 use super::ServiceDefinition;
+use super::assert_composition_errors;
 use super::compose;
 use super::compose_as_fed2_subgraphs;
 
@@ -1501,4 +1502,215 @@ fn from_context_field_in_all_subgraphs_preserves_join_field() {
       f: Int! @join__field(graph: S1, contextArguments: [{context: "s1__ctx", name: "a", type: "String", selection: "{ prop }"}]) @join__field(graph: S2)
     }
     "#);
+}
+
+#[test]
+fn errors_if_context_selection_uses_inaccessible_input_field_not_in_resolving_subgraph() {
+    let subgraph1 = ServiceDefinition {
+        name: "Subgraph1",
+        type_defs: r#"
+        type Query {
+          t: T!
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        type T @key(fields: "id") @context(name: "context") {
+          id: ID!
+          u: U!
+          prop(filter: Filter): String! @external
+        }
+
+        type U @key(fields: "id") {
+          id: ID!
+          field(a: String @fromContext(field: "$context { prop(filter: { secret: 1 }) }")): Int!
+        }
+        "#,
+    };
+
+    let subgraph2 = ServiceDefinition {
+        name: "Subgraph2",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          prop(filter: Filter): String!
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph1, subgraph2]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "CONTEXT_SELECTION_INVALID",
+            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.prop" as "Filter.secret" is not defined in subgraph "Subgraph2""#,
+        )],
+    );
+}
+
+#[test]
+fn errors_if_context_selection_uses_input_field_not_in_resolving_subgraph() {
+    let subgraph1 = ServiceDefinition {
+        name: "Subgraph1",
+        type_defs: r#"
+        type Query {
+          t: T!
+        }
+
+        input Filter {
+          x: Int
+          secret: Int
+        }
+
+        type T @key(fields: "id") @context(name: "context") {
+          id: ID!
+          u: U!
+          prop(filter: Filter): String! @external
+        }
+
+        type U @key(fields: "id") {
+          id: ID!
+          field(a: String @fromContext(field: "$context { prop(filter: { secret: 1 }) }")): Int!
+        }
+        "#,
+    };
+
+    let subgraph2 = ServiceDefinition {
+        name: "Subgraph2",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          prop(filter: Filter): String!
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph1, subgraph2]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "CONTEXT_SELECTION_INVALID",
+            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.prop" as "Filter.secret" is not defined in subgraph "Subgraph2""#,
+        )],
+    );
+}
+
+#[test]
+fn errors_if_context_selection_on_union_uses_inaccessible_enum_value_not_in_resolving_subgraph() {
+    let subgraph1 = ServiceDefinition {
+        name: "Subgraph1",
+        type_defs: r#"
+        type Query {
+          t: T!
+          v: V!
+        }
+
+        enum Mode {
+          A
+          SECRET @inaccessible
+        }
+
+        union Contextual @context(name: "context") = T | V
+
+        type T @key(fields: "id") @context(name: "context") {
+          id: ID!
+          u: U!
+          prop(mode: Mode): String! @external
+        }
+
+        type V @key(fields: "id") @context(name: "context") {
+          id: ID!
+          u: U!
+          prop(mode: Mode): String!
+        }
+
+        type U @key(fields: "id") {
+          id: ID!
+          field(
+            a: String
+              @fromContext(field: "$context ... on T { prop(mode: SECRET) } ... on V { prop(mode: A) }")
+          ): Int!
+        }
+        "#,
+    };
+
+    let subgraph2 = ServiceDefinition {
+        name: "Subgraph2",
+        type_defs: r#"
+        enum Mode {
+          A
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          prop(mode: Mode): String!
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph1, subgraph2]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "CONTEXT_SELECTION_INVALID",
+            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: cannot provide enum value "Mode.SECRET" in argument "mode" of field "T.prop" as "Mode.SECRET" is not defined in subgraph "Subgraph2""#,
+        )],
+    );
+}
+
+#[test]
+fn accepts_context_selection_with_inaccessible_input_field_defined_in_resolving_subgraph() {
+    let subgraph1 = ServiceDefinition {
+        name: "Subgraph1",
+        type_defs: r#"
+        type Query {
+          t: T!
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        type T @key(fields: "id") @context(name: "context") {
+          id: ID!
+          u: U!
+          prop(filter: Filter): String! @external
+        }
+
+        type U @key(fields: "id") {
+          id: ID!
+          field(a: String @fromContext(field: "$context { prop(filter: { secret: 1 }) }")): Int!
+        }
+        "#,
+    };
+
+    let subgraph2 = ServiceDefinition {
+        name: "Subgraph2",
+        type_defs: r#"
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          prop(filter: Filter): String!
+        }
+        "#,
+    };
+
+    compose_as_fed2_subgraphs(&[subgraph1, subgraph2])
+        .expect("subgraph resolving T.prop defines Filter.secret");
 }
