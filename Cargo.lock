@@ -193,12 +193,11 @@ dependencies = [
 [[package]]
 name = "apollo-compiler"
 version = "2.0.0-beta.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29c770fa043a08a4db8b676929e6715c618d1d35bcba7caf36cee2274526cc08"
+source = "git+https://github.com/apollographql/apollo-rs.git?rev=ddb14de8#ddb14de82091239d8d3c78fad494c2ffaf11efea"
 dependencies = [
- "ahash",
  "apollo-parser",
  "ariadne",
+ "foldhash 0.2.0",
  "futures",
  "indexmap 2.14.2",
  "rowan",
@@ -416,8 +415,7 @@ dependencies = [
 [[package]]
 name = "apollo-parser"
 version = "0.9.0-beta.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7dc28af62cc545b679f3e02c44edd48d4f256053f7df66e5c69c172daab2d88"
+source = "git+https://github.com/apollographql/apollo-rs.git?rev=ddb14de8#ddb14de82091239d8d3c78fad494c2ffaf11efea"
 dependencies = [
  "memchr",
  "rowan",
