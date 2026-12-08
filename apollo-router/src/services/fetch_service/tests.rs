@@ -1,0 +1,253 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
+use serde_json::json;
+use tower::ServiceExt;
+use wiremock::ResponseTemplate;
+
+use crate::graphql;
+use crate::layers::ServiceBuilderExt;
+use crate::query_planner::batch_test_support::answer_inventory;
+use crate::query_planner::batch_test_support::batch_harness;
+use crate::query_planner::batch_test_support::first_response;
+use crate::query_planner::batch_test_support::inventory_requests;
+use crate::query_planner::batch_test_support::per_request;
+use crate::query_planner::batch_test_support::send;
+use crate::services::subgraph;
+
+const QUERY: &str = "{ nested { stockCount } books { item { pages } } films { item { minutes } } }";
+
+fn configuration(request_batches: bool) -> serde_json::Value {
+    let mut configuration = json!({
+        "supergraph": { "query_planning": { "incremental_planner": { "enabled": true } } },
+    });
+    if request_batches {
+        configuration["batching"] = json!({
+            "enabled": true,
+            "mode": "batch_http_link",
+            "subgraph": { "subgraphs": { "inventory": { "enabled": true } } },
+        });
+    }
+    configuration
+}
+
+/// The query each request inventory received asks for, a list of them for a batch of requests.
+fn queries(requests: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let query = |request: &serde_json::Value| request["query"].clone();
+    requests
+        .iter()
+        .map(|request| match request.as_array() {
+            Some(batch) => batch.iter().map(query).collect(),
+            None => query(request),
+        })
+        .collect()
+}
+
+/// Each error the client sees, as its message at its path.
+fn errors(response: &graphql::Response) -> Vec<String> {
+    let at = |error: &graphql::Error| {
+        let path = error.path.as_ref().map(ToString::to_string);
+        format!("{} at {}", error.message, path.unwrap_or_default())
+    };
+    response.errors.iter().map(at).collect()
+}
+
+fn expected_data() -> serde_json::Value {
+    json!({
+        "nested": { "stockCount": 7 },
+        "books": [{ "item": { "pages": 10 } }, { "item": { "pages": 10 } }],
+        "films": [{ "item": { "minutes": 90 } }],
+    })
+}
+
+/// Runs `QUERY` once, with `hook` around inventory's subgraph service, and returns the client's
+/// response and the body of each request inventory received.
+async fn run(
+    request_batches: bool,
+    inventory: impl wiremock::Respond + 'static,
+    hook: impl Fn(subgraph::BoxCloneService) -> subgraph::BoxCloneService + Send + Sync + 'static,
+) -> (graphql::Response, Vec<serde_json::Value>) {
+    let (harness, subgraphs) = batch_harness(None, configuration(request_batches), inventory).await;
+    let service = harness
+        .subgraph_hook(move |name, service| {
+            if name == "inventory" {
+                hook(service)
+            } else {
+                service
+            }
+        })
+        .build_supergraph()
+        .await
+        .expect("a router");
+    let response = first_response(send(&service, QUERY, json!({})).await).await;
+    (response, inventory_requests(&subgraphs).await)
+}
+
+/// A subgraph that takes batches of requests gets the fetches sent together as one batch, each
+/// fetch the request it would be on its own, and plugins see each of those requests.
+#[tokio::test]
+async fn fetches_sent_together_go_out_as_one_batch_of_requests() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counted = seen.clone();
+    let (response, requests) = run(true, per_request(answer_inventory), move |service| {
+        let counted = counted.clone();
+        service
+            .map_request(move |request: subgraph::Request| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                request
+            })
+            .boxed_clone()
+    })
+    .await;
+
+    assert_eq!(
+        queries(&requests),
+        [json!([
+            "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on Item { minutes } } }",
+            "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on Item { pages } } }",
+            "{ stockCount }",
+        ])]
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 3, "plugins see each fetch");
+    assert_eq!(
+        serde_json::to_value(&response.data).expect("JSON"),
+        expected_data()
+    );
+    assert_eq!(errors(&response), Vec::<String>::new());
+}
+
+/// A fetch a plugin answers never reaches the subgraph, and the batch goes out without it.
+#[tokio::test]
+async fn a_fetch_a_plugin_answers_leaves_the_batch() {
+    let (response, requests) = run(true, per_request(answer_inventory), |service| {
+        tower::ServiceBuilder::new()
+            .checkpoint(|request: subgraph::Request| {
+                let query = request.subgraph_request.body().query.clone();
+                if !query.is_some_and(|query| query.contains("minutes")) {
+                    return Ok(std::ops::ControlFlow::Continue(request));
+                }
+                let response = subgraph::Response::fake_builder()
+                    .data(json!({ "_entities": [{ "minutes": 1 }] }))
+                    .context(request.context)
+                    .subgraph_name(request.subgraph_name)
+                    .build();
+                Ok(std::ops::ControlFlow::Break(response))
+            })
+            .service(service)
+            .boxed_clone()
+    })
+    .await;
+
+    assert_eq!(
+        queries(&requests),
+        [json!([
+            "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on Item { pages } } }",
+            "{ stockCount }",
+        ])]
+    );
+    let mut data = expected_data();
+    data["films"][0]["item"]["minutes"] = json!(1);
+    assert_eq!(serde_json::to_value(&response.data).expect("JSON"), data);
+}
+
+/// A body that is not a batch of responses answers every fetch of the batch with an error.
+#[tokio::test]
+async fn an_answer_that_is_not_a_batch_reaches_each_fetch() {
+    let not_a_batch = ResponseTemplate::new(200)
+        .set_body_json(json!({ "errors": [{ "message": "batching is not supported" }] }));
+
+    let (response, requests) = run(true, not_a_batch, |service| service).await;
+
+    assert_eq!(requests.len(), 1, "one batch of requests: {requests:?}");
+    let mut errors = errors(&response);
+    errors.sort();
+    assert_eq!(errors.len(), 4, "an error at each path: {errors:?}");
+    for (error, path) in
+        errors
+            .iter()
+            .zip(["/books/0/item", "/books/1/item", "/films/0/item", "/nested"])
+    {
+        assert!(error.ends_with(&format!(" at {path}")), "{error}");
+    }
+}
+
+/// A subgraph that doesn't take batches of requests still gets the fetches as one operation.
+#[tokio::test]
+async fn other_subgraphs_get_one_operation() {
+    let (response, requests) = run(false, per_request(answer_inventory), |service| service).await;
+
+    let [request] = requests.as_slice() else {
+        panic!("one request to inventory: {requests:?}");
+    };
+    assert!(request.is_object(), "one operation: {request}");
+    assert_eq!(
+        serde_json::to_value(&response.data).expect("JSON"),
+        expected_data()
+    );
+}
+
+/// With APQ on, a probe takes its fetch's place in the batch of requests, and a fetch the
+/// subgraph has no query for goes out again alone with its query.
+#[tokio::test]
+async fn apq_probes_go_out_as_one_batch_of_requests() {
+    let known = std::sync::Mutex::new(std::collections::HashMap::<String, String>::new());
+    // A subgraph with APQ: answers a hash it has seen, registers a hash sent with its query, and
+    // asks for the query of a hash it has not seen.
+    let apq = per_request(move |request| {
+        let hash = request["extensions"]["persistedQuery"]["sha256Hash"]
+            .as_str()
+            .map(str::to_string);
+        let mut known = known.lock().expect("not poisoned");
+        match (request["query"].as_str(), hash) {
+            (None, Some(hash)) => match known.get(&hash) {
+                Some(query) => {
+                    let mut request = request.clone();
+                    request["query"] = json!(query);
+                    answer_inventory(&request)
+                }
+                None => json!({
+                    "errors": [{
+                        "message": "PersistedQueryNotFound",
+                        "extensions": { "code": "PERSISTED_QUERY_NOT_FOUND" },
+                    }],
+                }),
+            },
+            (Some(query), Some(hash)) => {
+                known.insert(hash, query.to_string());
+                answer_inventory(request)
+            }
+            _ => answer_inventory(request),
+        }
+    });
+    let mut configuration = configuration(true);
+    configuration["apq"] = json!({ "subgraph": { "all": { "enabled": true } } });
+    let (harness, subgraphs) = batch_harness(None, configuration, apq).await;
+    let service = harness.build_supergraph().await.expect("a router");
+
+    let first = first_response(send(&service, QUERY, json!({})).await).await;
+    let after_first = inventory_requests(&subgraphs).await.len();
+    let second = first_response(send(&service, QUERY, json!({})).await).await;
+    let requests = inventory_requests(&subgraphs).await;
+
+    let probes_then_queries: Vec<_> = requests[..after_first]
+        .iter()
+        .map(|request| request.as_array().map(Vec::len))
+        .collect();
+    assert_eq!(probes_then_queries, [Some(3), None, None, None]);
+    assert_eq!(
+        requests[after_first..]
+            .iter()
+            .map(|request| request.as_array().map(Vec::len))
+            .collect::<Vec<_>>(),
+        [Some(3)],
+        "known hashes take one call"
+    );
+    for response in [first, second] {
+        assert_eq!(
+            serde_json::to_value(&response.data).expect("JSON"),
+            expected_data()
+        );
+        assert_eq!(errors(&response), Vec::<String>::new());
+    }
+}

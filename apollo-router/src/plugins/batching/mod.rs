@@ -12,6 +12,7 @@ use crate::uplink::license_enforcement::LicensedSetting;
 
 pub(crate) mod config;
 pub(crate) use state::BatchQuery;
+pub(crate) use state::RequestBatchMember;
 mod join_batch_requests_layer;
 mod metrics;
 mod query_plan_analysis_layer;
@@ -61,9 +62,15 @@ impl BatchingPlugin {
     ) -> tower::util::Either<JoinBatchRequestsLayer, tower::layer::util::Identity> {
         let subgraph_name = subgraph_name.into();
         tower::util::option_layer(
-            (self.config.enabled && self.config.batch_include(&subgraph_name))
+            self.takes_request_batches(&subgraph_name)
                 .then(|| JoinBatchRequestsLayer::new(subgraph_name)),
         )
+    }
+
+    /// Whether `subgraph_name` takes batches of requests, which a query plan's fetches sent
+    /// together to it go out as.
+    pub(crate) fn takes_request_batches(&self, subgraph_name: &str) -> bool {
+        self.config.enabled && self.config.batch_include(subgraph_name)
     }
 
     /// Analyze the query plan for a batch query.

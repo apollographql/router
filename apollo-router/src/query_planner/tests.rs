@@ -3659,3 +3659,53 @@ async fn a_lone_fetch_reports_its_path_on_the_flatten_span() {
     );
     assert_eq!(*paths.lock().expect("paths"), ["/nested"]);
 }
+
+/// Two fetches of a batch of requests with the same request don't wait on each other when
+/// deduplication holds back the second until the first has its response.
+#[tokio::test]
+async fn deduplicated_fetches_of_a_batch_of_requests_still_go_out() {
+    let stock = || {
+        inventory_member(
+            serde_json::json!([["nested"]]),
+            "query Stock__inventory__1 { stockCount }",
+            &[],
+        )
+    };
+    let plan = serde_json::json!({
+        "kind": "Sequence",
+        "nodes": [
+            catalog_fetch("{ nested { __typename } }"),
+            { "kind": "Flatten", "members": [stock(), stock()] },
+        ],
+    });
+    let configuration = serde_json::json!({
+        "batching": {
+            "enabled": true,
+            "mode": "batch_http_link",
+            "subgraph": { "subgraphs": { "inventory": { "enabled": true } } },
+        },
+        "traffic_shaping": { "all": { "deduplicate_query": true } },
+    });
+    let (harness, subgraphs) =
+        batch_harness(Some(plan), configuration, per_request(answer_inventory)).await;
+    let service = harness.build_supergraph().await.expect("a router");
+
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        first_response(send(&service, "{ nested { stockCount } }", serde_json::json!({})).await),
+    )
+    .await
+    .expect("the batch goes out");
+
+    let requests = inventory_requests(&subgraphs).await;
+    assert_eq!(requests.len(), 1, "one batch of requests: {requests:?}");
+    assert_eq!(
+        requests[0].as_array().map(Vec::len),
+        Some(1),
+        "the held back fetch is not in it: {requests:?}"
+    );
+    assert_eq!(
+        response.data.expect("data")["nested"]["stockCount"],
+        json!(7)
+    );
+}

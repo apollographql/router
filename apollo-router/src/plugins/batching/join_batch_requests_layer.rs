@@ -20,6 +20,7 @@ use crate::plugins::batching::config::BatchingMode;
 use crate::plugins::batching::metrics::BatchMetrics;
 use crate::plugins::batching::state::BatchQuery;
 use crate::plugins::batching::state::BatchQueryInfo;
+use crate::plugins::batching::state::RequestBatchMember;
 use crate::services::http::HttpRequest;
 use crate::services::http::HttpResponse;
 use crate::services::router;
@@ -89,8 +90,16 @@ where
         self.inner.poll_ready(cx).map_err(Into::into)
     }
 
-    fn call(&mut self, req: HttpRequest) -> Self::Future {
-        let Some(query) = BatchQuery::joined_by(&req.context, &self.subgraph_name) else {
+    fn call(&mut self, mut req: HttpRequest) -> Self::Future {
+        let member = req
+            .http_request
+            .extensions_mut()
+            .remove::<RequestBatchMember>();
+        let query = match &member {
+            Some(member) => member.query().cloned(),
+            None => BatchQuery::joined_by(&req.context, &self.subgraph_name),
+        };
+        let Some(query) = query else {
             return Box::pin(self.inner.call(req));
         };
 

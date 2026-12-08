@@ -53,11 +53,12 @@ pub(crate) fn answer_inventory(request: &serde_json::Value) -> serde_json::Value
         data.insert(format!("_entities{suffix}"), entities);
     }
     let query = request["query"].as_str().unwrap_or_default();
-    if let Some(key) = ["_r0_stockCount", "_r1_stockCount", "stockCount"]
-        .into_iter()
-        .find(|key| query.contains(key))
+    if let Some(key) = (0..8)
+        .map(|member| format!("_r{member}_stockCount"))
+        .chain(["stockCount".to_string()])
+        .find(|key| query.contains(key.as_str()))
     {
-        data.insert(key.to_string(), json!(7));
+        data.insert(key, json!(7));
     }
     json!({ "data": data })
 }

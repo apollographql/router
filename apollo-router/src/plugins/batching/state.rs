@@ -206,6 +206,33 @@ impl BatchQuery {
     }
 }
 
+/// A fetch's place in a batch of requests that a query plan sends together to a subgraph that
+/// takes them. It rides on the fetch's HTTP request, since the fetches share their context.
+#[derive(Clone, Debug)]
+pub(crate) struct RequestBatchMember(BatchQuery);
+
+impl RequestBatchMember {
+    /// A place for each of `size` fetches in a new batch of requests.
+    pub(crate) fn batch(size: usize) -> Vec<Self> {
+        let batch = Arc::new(Batch::spawn_handler(size));
+        (0..size)
+            .map(|index| {
+                let query = Batch::query_for_index(batch.clone(), index)
+                    .expect("each index of a new batch is free");
+                // One request goes out for each fetch, so its place is filled once it does.
+                query.remaining.store(1, Ordering::Release);
+                Self(query)
+            })
+            .collect()
+    }
+
+    /// The batch query this member's request joins, unless the member already sent one: a
+    /// request sent again, as APQ does after a miss, goes out alone.
+    pub(super) fn query(&self) -> Option<&BatchQuery> {
+        (!self.0.finished()).then_some(&self.0)
+    }
+}
+
 // #[derive(Debug)]
 enum BatchHandlerMessage {
     /// Cancel one of the batch items
