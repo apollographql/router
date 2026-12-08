@@ -251,3 +251,77 @@ async fn apq_probes_go_out_as_one_batch_of_requests() {
         assert_eq!(errors(&response), Vec::<String>::new());
     }
 }
+
+/// A fetch a plugin sends elsewhere goes there, not with its batch to the subgraph's URL.
+#[tokio::test]
+async fn a_fetch_sent_elsewhere_goes_there() {
+    let (harness, subgraphs) =
+        batch_harness(None, configuration(true), per_request(answer_inventory)).await;
+    wiremock::Mock::given(wiremock::matchers::path("/stock"))
+        .respond_with(per_request(|_| json!({ "data": { "stockCount": 42 } })))
+        .mount(&subgraphs)
+        .await;
+    let stock = format!("{}/stock", subgraphs.uri());
+    let service = harness
+        .subgraph_hook(move |name, service| {
+            if name != "inventory" {
+                return service;
+            }
+            let stock: http::Uri = stock.parse().expect("a URI");
+            service
+                .map_request(move |mut request: subgraph::Request| {
+                    let body = request.subgraph_request.body();
+                    if body.query.as_deref() == Some("{ stockCount }") {
+                        *request.subgraph_request.uri_mut() = stock.clone();
+                    }
+                    request
+                })
+                .boxed_clone()
+        })
+        .build_supergraph()
+        .await
+        .expect("a router");
+
+    let response = first_response(send(&service, QUERY, json!({})).await).await;
+
+    let mut data = expected_data();
+    data["nested"]["stockCount"] = json!(42);
+    assert_eq!(serde_json::to_value(&response.data).expect("JSON"), data);
+}
+
+/// A fetch with its own headers goes out apart from fetches whose headers it would change.
+#[tokio::test]
+async fn a_fetch_with_other_headers_goes_out_apart() {
+    let (response, requests) = run(true, per_request(answer_inventory), |service| {
+        service
+            .map_request(|mut request: subgraph::Request| {
+                let body = request.subgraph_request.body();
+                if body.query.as_deref() == Some("{ stockCount }") {
+                    request
+                        .subgraph_request
+                        .headers_mut()
+                        .insert("x-stock", http::HeaderValue::from_static("1"));
+                }
+                request
+            })
+            .boxed_clone()
+    })
+    .await;
+
+    let mut batches = queries(&requests);
+    batches.sort_by_key(|batch| batch.as_array().map(Vec::len));
+    assert_eq!(
+        batches,
+        [
+            json!(["{ stockCount }"]),
+            json!([
+                "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on Item { minutes } } }",
+                "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on Item { pages } } }",
+            ]),
+        ]
+    );
+    assert_eq!(
+        serde_json::to_value(&response.data).expect("JSON"),
+        expected_data()
+    );
+}

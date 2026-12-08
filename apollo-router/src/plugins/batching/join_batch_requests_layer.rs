@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -454,7 +453,7 @@ type BatchResult = (
 /// The HTTP client services inside the svc_map must already be readied: otherwise, it may panic.
 #[instrument(skip_all)]
 pub(super) async fn process_batches(
-    svc_map: HashMap<String, Vec<BatchQueryInfo>>,
+    svc_map: Vec<(String, Vec<BatchQueryInfo>)>,
 ) -> Result<(), BoxError> {
     // We need to strip out the senders so that we can work with them separately.
     let mut errors = vec![];

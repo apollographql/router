@@ -441,24 +441,23 @@ impl Batch {
 
             let all_in_one: Vec<_> = requests.into_iter().flatten().collect();
 
-            // Now build up a Service oriented view to use in constructing our batches
-            let mut svc_map: HashMap<String, Vec<BatchQueryInfo>> = HashMap::new();
-            for BatchQueryInfo {
-                http_client,
-                request: sg_request,
-                sender: tx,
-                subgraph_name,
-                metrics,
-            } in all_in_one
-            {
-                let value = svc_map.entry(subgraph_name.to_string()).or_default();
-                value.push(BatchQueryInfo {
-                    http_client,
-                    request: sg_request,
-                    sender: tx,
-                    subgraph_name,
-                    metrics,
-                });
+            // Now build up a Service oriented view to use in constructing our batches. A batch
+            // goes out as one HTTP request, so only requests to the same URL with the same
+            // headers share one.
+            let mut svc_map: Vec<(String, Vec<BatchQueryInfo>)> = Vec::new();
+            for info in all_in_one {
+                let same_destination = |(service, batch): &&mut (String, Vec<BatchQueryInfo>)| {
+                    let first = &batch[0].request.http_request;
+                    let request = &info.request.http_request;
+                    *service == *info.subgraph_name
+                        && first.method() == request.method()
+                        && first.uri() == request.uri()
+                        && first.headers() == request.headers()
+                };
+                match svc_map.iter_mut().find(same_destination) {
+                    Some((_, batch)) => batch.push(info),
+                    None => svc_map.push((info.subgraph_name.to_string(), vec![info])),
+                }
             }
 
             super::join_batch_requests_layer::process_batches(svc_map).await?;
