@@ -36,6 +36,21 @@ with `@link(url: "https://specs.apollo.dev/federation/v2.12", import: ["@require
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10938>
 
+### Add a minimum hint level to `CompositionOptions` ([PR #10962](https://github.com/apollographql/router/pull/10962))
+
+`CompositionOptions` has a new `hint_level` field. `compose` drops hints below
+this level from both successful and failed results. For example,
+`HintLevel::Warn` filters out all `DEBUG` and `INFO` hints. The default is
+`HintLevel::Debug`, which keeps every hint.
+
+`HintLevel` now derives `Ord`, `Copy`, `Eq`, `Hash` and `Default`, and is
+re-exported from `apollo_federation::composition`.
+
+Code that builds `CompositionOptions` with a struct literal must set
+`hint_level` or use `..Default::default()`.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10962>
+
 # [2.x](unreleased) - Unreleased
 
 ## ❗ BREAKING CHANGES ❗
@@ -87,6 +102,17 @@ defines it.
 By [@tninesling](https://github.com/tninesling) in <https://github.com/apollographql/router/pull/10124>
 
 ## 🐛 Fixes
+
+### Skip partial-definition hints for `@inaccessible` output elements ([PR #10888](https://github.com/apollographql/router/pull/10888))
+
+Composition no longer emits `INCONSISTENT_OBJECT_VALUE_TYPE_FIELD`,
+`INCONSISTENT_INTERFACE_VALUE_TYPE_FIELD`,
+`INCONSISTENT_ENUM_VALUE_FOR_OUTPUT_ENUM`, or `INCONSISTENT_UNION_MEMBER` when
+the element that only some subgraphs define is marked `@inaccessible`, either
+directly or through its parent type. This lets you stage a new field, enum
+value, or union member with `@inaccessible` without these hints.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10888>
 
 ### Error on fields provided by multiple `@interfaceObject`s ([PR #10323](https://github.com/apollographql/router/pull/10323))
 

@@ -145,6 +145,7 @@ impl From<&'_ next::FlattenNode> for plan::PlanNode {
     fn from(value: &'_ next::FlattenNode) -> Self {
         let next::FlattenNode { members, node_id } = value;
         Self::Flatten(plan::FlattenNode {
+            batch_operation: None,
             members: members
                 .iter()
                 .map(|member| plan::FlattenMember {

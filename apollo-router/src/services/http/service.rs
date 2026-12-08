@@ -244,7 +244,7 @@ pub(crate) struct HttpClientInputs {
     service_target: ServiceTarget,
     tls_config: ClientConfig,
     /// Router config options for the client, such as HTTP/2 support and pool timeouts.
-    client_config: crate::configuration::shared::Client,
+    client_config: crate::configuration::shared::HttpClientConfig,
     /// DNS resolver that applies the client's configured resolution strategy.
     dns_resolver: AsyncHyperResolver,
 }
@@ -256,7 +256,7 @@ impl HttpClientInputs {
         service: impl Into<String>,
         configuration: &Configuration,
         tls_root_store: &RootCertStore,
-        client_config: crate::configuration::shared::Client,
+        client_config: crate::configuration::shared::HttpClientConfig,
         dns_resolvers: &mut DnsResolverCache,
     ) -> Result<Self, BoxError> {
         let name: String = service.into();
@@ -300,7 +300,7 @@ impl HttpClientInputs {
         source_name: impl Into<String>,
         configuration: &Configuration,
         tls_root_store: &RootCertStore,
-        client_config: crate::configuration::shared::Client,
+        client_config: crate::configuration::shared::HttpClientConfig,
         dns_resolvers: &mut DnsResolverCache,
     ) -> Result<Self, BoxError> {
         let name: String = source_name.into();
@@ -341,7 +341,7 @@ impl HttpClientInputs {
     /// Parses the client inputs for the coprocessor client.
     pub(crate) fn for_coprocessor(
         tls_root_store: &RootCertStore,
-        client_config: crate::configuration::shared::Client,
+        client_config: crate::configuration::shared::HttpClientConfig,
     ) -> Result<Self, BoxError> {
         // Coprocessors don't use client certificates, so use no client auth
         let tls_config = generate_tls_client_config(tls_root_store.clone(), None)?;
@@ -359,7 +359,7 @@ impl HttpClientInputs {
     fn new(
         service_target: ServiceTarget,
         tls_config: ClientConfig,
-        client_config: crate::configuration::shared::Client,
+        client_config: crate::configuration::shared::HttpClientConfig,
         dns_resolvers: &mut DnsResolverCache,
     ) -> Result<Self, BoxError> {
         let dns_resolver =
@@ -393,7 +393,7 @@ impl HttpClientService {
     pub(crate) fn test_new(
         service: impl Into<String>,
         tls_config: ClientConfig,
-        client_config: crate::configuration::shared::Client,
+        client_config: crate::configuration::shared::HttpClientConfig,
     ) -> Result<Self, BoxError> {
         let service_target = ServiceTarget::Subgraph {
             name: Arc::from(service.into().as_str()),
@@ -506,7 +506,7 @@ impl HttpClientService {
         service: impl Into<String>,
         configuration: &Configuration,
         tls_root_store: &RootCertStore,
-        client_config: crate::configuration::shared::Client,
+        client_config: crate::configuration::shared::HttpClientConfig,
     ) -> Result<Self, BoxError> {
         Ok(Self::new(HttpClientInputs::for_subgraph(
             service,
@@ -523,7 +523,7 @@ impl HttpClientService {
         source_name: impl Into<String>,
         configuration: &Configuration,
         tls_root_store: &RootCertStore,
-        client_config: crate::configuration::shared::Client,
+        client_config: crate::configuration::shared::HttpClientConfig,
     ) -> Result<Self, BoxError> {
         Ok(Self::new(HttpClientInputs::for_connector(
             source_name,
@@ -539,7 +539,7 @@ impl HttpClientService {
     /// NOTE: the service name is hardcoded to "coprocessor"
     pub(crate) fn from_config_for_coprocessor(
         tls_root_store: &RootCertStore,
-        client_config: crate::configuration::shared::Client,
+        client_config: crate::configuration::shared::HttpClientConfig,
     ) -> Result<Self, BoxError> {
         Ok(Self::new(HttpClientInputs::for_coprocessor(
             tls_root_store,
@@ -601,7 +601,7 @@ pub(crate) fn generate_tls_client_config(
 #[cfg(test)]
 impl HttpClientService {
     pub(crate) fn from_client_config(
-        client_config: crate::configuration::shared::Client,
+        client_config: crate::configuration::shared::HttpClientConfig,
     ) -> Result<Self, BoxError> {
         // No TLS config - provide empty root store
         let tls_root_store = RootCertStore::empty();
@@ -909,7 +909,7 @@ mod tests {
                     .with_native_roots()
                     .expect("Able to load native roots")
                     .with_no_client_auth(),
-                crate::configuration::shared::Client::builder().build(),
+                crate::configuration::shared::HttpClientConfig::builder().build(),
                 &mut DnsResolverCache::default(),
             )
             .expect("can create http client inputs"),
@@ -1049,7 +1049,7 @@ telemetry:
                     .with_native_roots()
                     .expect("Able to load native roots")
                     .with_no_client_auth(),
-                crate::configuration::shared::Client::builder().build(),
+                crate::configuration::shared::HttpClientConfig::builder().build(),
                 &mut DnsResolverCache::default(),
             )
             .expect("can create http client inputs"),
@@ -1149,7 +1149,7 @@ telemetry:
                     .with_native_roots()
                     .expect("read native TLS root certificates")
                     .with_no_client_auth(),
-                crate::configuration::shared::Client::builder().build(),
+                crate::configuration::shared::HttpClientConfig::builder().build(),
                 &mut DnsResolverCache::default(),
             )
             .expect("can create http client inputs"),

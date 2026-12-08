@@ -84,7 +84,7 @@ pub(crate) trait ResponseVisitor {
         for selection in &selection_set.selections {
             match selection {
                 apollo_compiler::executable::Selection::Field(inner_field) => {
-                    if let Some(value) = fields.get(inner_field.name.as_str()) {
+                    if let Some(value) = fields.get(inner_field.response_name().as_str()) {
                         self.visit_field(
                             request,
                             variables,

@@ -982,58 +982,6 @@ expression: "&schema"
       },
       "type": "object"
     },
-    "Client": {
-      "additionalProperties": false,
-      "description": "HTTP client configuration",
-      "properties": {
-        "connection_max_age": {
-          "description": "Stop reusing a pooled connection once it is this old. Requests already in flight on it\nfinish; the next request opens a new connection, which resolves DNS again. Each\nconnection's limit is jittered down by up to 20%. Defaults to 5 minutes; must be greater\nthan zero; `null` turns it off.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "dns_resolution_strategy": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/DnsResolutionStrategy"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Specify a DNS resolution strategy to use when resolving the coprocessor URL."
-        },
-        "experimental_http2_keep_alive_interval": {
-          "default": null,
-          "description": "Configure the interval for HTTP/2 keep-alive pings. Requires HTTP/2 to be enabled. If\nunset (the default), keep-alive pings are disabled.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "experimental_http2_keep_alive_timeout": {
-          "default": null,
-          "description": "Configure the timeout for HTTP/2 keep-alive pings. Requires HTTP/2 to be enabled and\n`experimental_http2_keep_alive_interval` to be set. Defaults to 20 seconds.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "http2": {
-          "$ref": "#/$defs/Http2Config",
-          "description": "Whether to use HTTP/2 for coprocessor requests: `enable`, `disable` (default) or `http2only`."
-        },
-        "pool_idle_timeout": {
-          "description": "Specify a timeout for idle sockets being kept-alive in the client's connection pool.\nDefaults to 15 seconds; `null` disables idle eviction.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
     "CommonBatchingConfig": {
       "additionalProperties": false,
       "description": "Common options for configuring subgraph batching",
@@ -3089,7 +3037,7 @@ expression: "&schema"
         "client": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Client"
+              "$ref": "#/$defs/HttpClientConfig"
             },
             {
               "type": "null"
@@ -3243,6 +3191,11 @@ expression: "&schema"
           "type": "string"
         }
       ]
+    },
+    "CountsBuildsConfig": {
+      "additionalProperties": false,
+      "description": "`test.counts_builds` takes no settings.",
+      "type": "object"
     },
     "DatadogConfig": {
       "additionalProperties": false,
@@ -5870,6 +5823,58 @@ expression: "&schema"
         }
       ]
     },
+    "HttpClientConfig": {
+      "additionalProperties": false,
+      "description": "HTTP client configuration",
+      "properties": {
+        "connection_max_age": {
+          "description": "Stop reusing a pooled connection once it is this old. Requests already in flight on it\nfinish; the next request opens a new connection, which resolves DNS again. Each\nconnection's limit is jittered down by up to 20%. Defaults to 5 minutes; must be greater\nthan zero; `null` turns it off.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dns_resolution_strategy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DnsResolutionStrategy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Specify a DNS resolution strategy to use when resolving the coprocessor URL."
+        },
+        "experimental_http2_keep_alive_interval": {
+          "default": null,
+          "description": "Configure the interval for HTTP/2 keep-alive pings. Requires HTTP/2 to be enabled. If\nunset (the default), keep-alive pings are disabled.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "experimental_http2_keep_alive_timeout": {
+          "default": null,
+          "description": "Configure the timeout for HTTP/2 keep-alive pings. Requires HTTP/2 to be enabled and\n`experimental_http2_keep_alive_interval` to be set. Defaults to 20 seconds.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "http2": {
+          "$ref": "#/$defs/Http2Config",
+          "description": "Whether to use HTTP/2 for coprocessor requests: `enable`, `disable` (default) or `http2only`."
+        },
+        "pool_idle_timeout": {
+          "description": "Specify a timeout for idle sockets being kept-alive in the client's connection pool.\nDefaults to 15 seconds; `null` disables idle eviction.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "HttpClientSelector": {
       "anyOf": [
         {
@@ -7274,6 +7279,9 @@ expression: "&schema"
         },
         "test.always_starts_and_stops": {
           "$ref": "#/$defs/Conf"
+        },
+        "test.counts_builds": {
+          "$ref": "#/$defs/CountsBuildsConfig"
         },
         "test.records_previous_config": {
           "$ref": "#/$defs/Conf"

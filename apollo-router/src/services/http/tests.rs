@@ -77,7 +77,7 @@ fn insert_tls_config(config: &mut Configuration, kind: ServiceKind, tls: TlsClie
 fn make_service(
     kind: ServiceKind,
     config: &Configuration,
-    client: crate::configuration::shared::Client,
+    client: crate::configuration::shared::HttpClientConfig,
 ) -> HttpClientService {
     let root_store = &rustls::RootCertStore::empty();
     match kind {
@@ -841,7 +841,7 @@ mod tls {
 
 mod h2c_cleartext {
     use super::*;
-    use crate::configuration::shared::Client;
+    use crate::configuration::shared::HttpClientConfig;
 
     // Starts a local server that responds with a default GraphQL response over plain HTTP.
     async fn emulate_h2c_server(listener: TcpListener) {
@@ -877,7 +877,9 @@ mod h2c_cleartext {
         let socket_addr = listener.local_addr().unwrap();
         tokio::task::spawn(emulate_h2c_server(listener));
 
-        let client_config = Client::builder().http2(Http2Config::Http2Only).build();
+        let client_config = HttpClientConfig::builder()
+            .http2(Http2Config::Http2Only)
+            .build();
         let subgraph_service =
             HttpClientService::from_client_config(client_config).expect("can create a HttpService");
 
@@ -898,7 +900,9 @@ mod h2c_cleartext {
         let socket_addr = listener.local_addr().unwrap();
         tokio::task::spawn(emulate_h2c_server(listener));
 
-        let client_config = Client::builder().http2(Http2Config::Enable).build();
+        let client_config = HttpClientConfig::builder()
+            .http2(Http2Config::Enable)
+            .build();
         let subgraph_service =
             HttpClientService::from_client_config(client_config).expect("can create a HttpService");
 
@@ -934,7 +938,7 @@ mod h2c_keep_alive {
     use tokio::task::JoinHandle;
 
     use super::*;
-    use crate::configuration::shared::Client;
+    use crate::configuration::shared::HttpClientConfig;
 
     /// Wraps a TcpStream and emits a `()` on the `ping_tx` channel each time the server reads an H2
     /// PING frame sent by the client.
@@ -1057,7 +1061,7 @@ mod h2c_keep_alive {
     /// Start a spy server, make one request with the given client config, wait for keep-alive
     /// intervals to fire, then return the number of H2 PING frames the server observed.
     async fn run_server_and_count_keep_alive_pings(
-        client_config: Client,
+        client_config: HttpClientConfig,
     ) -> Result<usize, BoxError> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let socket_addr = listener.local_addr()?;
@@ -1086,7 +1090,7 @@ mod h2c_keep_alive {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_keep_alive_pings_are_sent() {
-        let client_config = Client::builder()
+        let client_config = HttpClientConfig::builder()
             .http2(Http2Config::Http2Only)
             .experimental_http2_keep_alive_interval(Duration::from_millis(50))
             .build();
@@ -1102,7 +1106,7 @@ mod h2c_keep_alive {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_no_pings_without_keep_alive() {
-        let client_config = Client::builder()
+        let client_config = HttpClientConfig::builder()
             .http2(Http2Config::Http2Only)
             // no keep-alive interval configured
             .build();
@@ -1170,7 +1174,7 @@ mod compressed_req_res {
                 .with_native_roots()
                 .expect("read native TLS root certificates")
                 .with_no_client_auth(),
-            crate::configuration::shared::Client::builder()
+            crate::configuration::shared::HttpClientConfig::builder()
                 .http2(Http2Config::Http2Only)
                 .build(),
         )
@@ -1208,6 +1212,7 @@ mod plugin_loading {
     #[async_trait::async_trait]
     impl PluginPrivate for TestPlugin {
         type Config = ();
+        type State = ();
 
         fn http_client_service(
             &self,
@@ -1219,7 +1224,7 @@ mod plugin_loading {
         }
 
         // `new` is never called – the plugin is injected directly via `extra_private_plugin`.
-        async fn new(_init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+        async fn new(_init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
             Err("error".to_string().into())
         }
     }
@@ -1432,7 +1437,7 @@ mod alpn_negotiation {
         let service = make_service(
             kind,
             &config,
-            crate::configuration::shared::Client::builder()
+            crate::configuration::shared::HttpClientConfig::builder()
                 .and_http2(http2_config)
                 .build(),
         );
@@ -1480,7 +1485,7 @@ mod http_version_negotiation {
             "test",
             &Configuration::default(),
             &rustls::RootCertStore::empty(),
-            crate::configuration::shared::Client::builder()
+            crate::configuration::shared::HttpClientConfig::builder()
                 .and_http2(http2_config)
                 .build(),
         )
@@ -1531,12 +1536,14 @@ mod pool_idle_timeout {
         }
     }
 
-    fn make_client_config(timeout: Option<Duration>) -> crate::configuration::shared::Client {
+    fn make_client_config(
+        timeout: Option<Duration>,
+    ) -> crate::configuration::shared::HttpClientConfig {
         match timeout {
-            Some(d) => crate::configuration::shared::Client::builder()
+            Some(d) => crate::configuration::shared::HttpClientConfig::builder()
                 .pool_idle_timeout(d)
                 .build(),
-            None => crate::configuration::shared::Client {
+            None => crate::configuration::shared::HttpClientConfig {
                 pool_idle_timeout: None,
                 ..Default::default()
             },
@@ -1622,7 +1629,7 @@ mod pool_idle_timeout {
             live_connection_count.clone(),
         ));
 
-        let client_config = crate::configuration::shared::Client {
+        let client_config = crate::configuration::shared::HttpClientConfig {
             pool_idle_timeout: Some(Duration::from_millis(50)),
             ..Default::default()
         };
@@ -1697,7 +1704,7 @@ mod connection_timing_metrics {
                     .with_native_roots()
                     .expect("native TLS roots")
                     .with_no_client_auth(),
-                crate::configuration::shared::Client::builder().build(),
+                crate::configuration::shared::HttpClientConfig::builder().build(),
             )
             .expect("can create HttpClientService");
 
@@ -1766,7 +1773,7 @@ mod connection_timing_metrics {
                     .with_native_roots()
                     .expect("native TLS roots")
                     .with_no_client_auth(),
-                crate::configuration::shared::Client::builder().build(),
+                crate::configuration::shared::HttpClientConfig::builder().build(),
             )
             .expect("can create HttpClientService");
 
@@ -1924,10 +1931,10 @@ mod connection_max_age {
                 .with_native_roots()
                 .expect("read native TLS root certificates")
                 .with_no_client_auth(),
-            crate::configuration::shared::Client {
+            crate::configuration::shared::HttpClientConfig {
                 // Set directly: the builder turns `None` into the default.
                 connection_max_age: max_age,
-                ..crate::configuration::shared::Client::builder()
+                ..crate::configuration::shared::HttpClientConfig::builder()
                     .http2(http2)
                     .build()
             },
@@ -2038,7 +2045,10 @@ mod connection_max_age {
         assert_eq!(connections.load(Ordering::SeqCst), 1);
 
         release_slow.notify_one();
-        let slow = slow.await.unwrap().expect("the in-flight request completes");
+        let slow = slow
+            .await
+            .unwrap()
+            .expect("the in-flight request completes");
         assert_eq!(slow.http_response.status(), StatusCode::OK);
 
         send_and_drain(&mut service, &url).await;

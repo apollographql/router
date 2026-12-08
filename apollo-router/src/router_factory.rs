@@ -66,12 +66,14 @@ impl RouterServiceFactory for PipelineFactory {
         let previous_config: Option<Arc<Configuration>> =
             previous_router.as_ref().map(|r| r.configuration.clone());
         let previous_cache = previous_router.as_ref().map(|r| r.previous_cache());
+        let previous_states = previous_router.as_ref().map(|r| r.plugin_states.clone());
 
         crate::pipeline::build_pipeline(
             configuration,
             schema,
             previous_config,
             previous_cache,
+            previous_states,
             extra_plugins,
         )
         .await

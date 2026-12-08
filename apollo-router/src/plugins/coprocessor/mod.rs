@@ -28,7 +28,7 @@ use tower::timeout::TimeoutLayer;
 use tower::util::MapFutureLayer;
 
 use crate::Context;
-use crate::configuration::shared::Client;
+use crate::configuration::shared::HttpClientConfig;
 use crate::error::Error;
 use crate::graphql;
 use crate::json_ext::Value;
@@ -189,6 +189,7 @@ type HTTPClientService = tower::timeout::Timeout<crate::services::http::HttpClie
 #[async_trait::async_trait]
 impl PluginPrivate for CoprocessorPlugin<HTTPClientService> {
     type Config = Conf;
+    type State = ();
 
     fn licensed_features(
         _config: &Self::Config,
@@ -200,7 +201,7 @@ impl PluginPrivate for CoprocessorPlugin<HTTPClientService> {
         }]
     }
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
         let client_config = init.config.client.clone().unwrap_or_default();
 
         // Validate all coprocessor URLs
@@ -505,7 +506,7 @@ struct Conf {
     /// The url you'd like to offload processing to (can be overridden per-stage). Supports HTTP/HTTPS (http://127.0.0.1:8081/urlpath) and Unix Domain Socket (unix:///path/to/socket) URLs
     #[config(required)]
     url: String,
-    client: Option<Client>,
+    client: Option<HttpClientConfig>,
     /// The timeout for external requests
     #[schemars(with = "String", default = "default_timeout")]
     #[config(default = default_timeout().into())]
