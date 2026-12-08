@@ -36,8 +36,6 @@ use crate::query_planner;
 use crate::query_planner::batch_test_support::answer_inventory;
 use crate::query_planner::batch_test_support::batch_harness;
 use crate::query_planner::batch_test_support::first_response;
-use crate::query_planner::batch_test_support::inventory_requests;
-use crate::query_planner::batch_test_support::per_request;
 use crate::query_planner::batch_test_support::send;
 use crate::query_planner::fetch::EntitySelection;
 use crate::query_planner::fetch::FetchKind;
@@ -3111,13 +3109,14 @@ const STOCK_BOOKS_AND_FILMS: &str = "query Shelf($first: Int) { nested { stockCo
 async fn run_batch_plan(
     plan: serde_json::Value,
     query: &str,
-    inventory: impl wiremock::Respond + 'static,
+    inventory: impl Fn(&serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
 ) -> (graphql::Response, Vec<serde_json::Value>) {
-    let (harness, subgraphs) = batch_harness(Some(plan), serde_json::json!({}), inventory).await;
+    let (harness, received) = batch_harness(Some(plan), serde_json::json!({}), inventory);
     let service = harness.build_supergraph().await.expect("a router");
     let response = send(&service, query, serde_json::json!({ "first": 2 })).await;
     let response = first_response(response).await;
-    (response, inventory_requests(&subgraphs).await)
+    let requests = received.lock().expect("the received requests").clone();
+    (response, requests)
 }
 
 /// Members' operations go out as one valid operation, each member's names tagged with its
@@ -3127,7 +3126,7 @@ async fn a_batch_goes_out_as_one_request() {
     let (response, requests) = run_batch_plan(
         stock_books_and_films_plan(),
         STOCK_BOOKS_AND_FILMS,
-        per_request(answer_inventory),
+        answer_inventory,
     )
     .await;
 
@@ -3242,7 +3241,7 @@ async fn batch_errors_reach_the_client_where_each_fetch_would_put_them() {
         let (response, _) = run_batch_plan(
             plan,
             query,
-            per_request(move |_| serde_json::json!({ "data": {}, "errors": [error.clone()] })),
+            move |_: &serde_json::Value| serde_json::json!({ "data": {}, "errors": [error.clone()] }),
         )
         .await;
         let client_paths: Vec<_> = response
@@ -3333,7 +3332,7 @@ async fn a_failed_member_reports_each_type_conditioned_entity_once() {
     let (response, _) = run_batch_plan(
         plan,
         "{ media { ... on Book { item { pages } } ... on Film { item { pages minutes } } } }",
-        per_request(|_| serde_json::json!({ "errors": [{ "message": "inventory is down" }] })),
+        |_: &serde_json::Value| serde_json::json!({ "errors": [{ "message": "inventory is down" }] }),
     )
     .await;
 
@@ -3429,7 +3428,7 @@ async fn a_failed_member_keeps_its_batch_mates_data() {
     let (response, requests) = run_batch_plan(
         plan,
         "query Shelf($first: Int) { nested { stockCount } books { item { pages(first: $first) } } }",
-        per_request(inventory),
+        inventory,
     )
     .await;
 
@@ -3487,12 +3486,7 @@ async fn a_fetch_at_several_paths_reports_to_its_deferred_block_once() {
                 "node": null,
             }],
         });
-        let (harness, _subgraphs) = batch_harness(
-            Some(plan),
-            serde_json::json!({}),
-            per_request(answer_inventory),
-        )
-        .await;
+        let (harness, _) = batch_harness(Some(plan), serde_json::json!({}), answer_inventory);
         let service = harness.build_supergraph().await.expect("a router");
         let context = Context::new();
         context.extensions().with_lock(|lock| {
@@ -3539,7 +3533,7 @@ async fn a_rejected_batch_sends_each_member_alone() {
     let (response, requests) = run_batch_plan(
         stock_books_and_films_plan(),
         STOCK_BOOKS_AND_FILMS,
-        per_request(inventory),
+        inventory,
     )
     .await;
 
@@ -3570,7 +3564,7 @@ async fn a_member_with_a_field_error_keeps_its_data_when_another_nulls_the_respo
     let (response, requests) = run_batch_plan(
         stock_books_and_films_plan(),
         STOCK_BOOKS_AND_FILMS,
-        per_request(inventory),
+        inventory,
     )
     .await;
 
