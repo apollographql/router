@@ -90,8 +90,14 @@ pub(super) fn argument_value_to_json(
                 .map(|v| argument_value_to_json(v, variables))
                 .collect::<Result<Vec<_>, _>>()?,
         )),
+        // As for arguments, an input object field whose variable was omitted (with no default)
+        // is left out rather than set to `null`. In a list, an omitted variable stays `null`.
         Value::Object(o) => Ok(JSONValue::Object(
             o.iter()
+                .filter(|(_, v)| match v.as_ref() {
+                    Value::Variable(name) => variables.contains_key(name.as_str()),
+                    _ => true,
+                })
                 .map(|(k, v)| argument_value_to_json(v, variables).map(|v| (k.as_str().into(), v)))
                 .collect::<Result<Map<_, _>, _>>()?,
         )),

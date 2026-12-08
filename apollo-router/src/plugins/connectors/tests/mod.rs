@@ -1412,6 +1412,65 @@ async fn test_variables_are_coerced() {
     }
 }
 
+/// After coercion, a variable is absent only when the client omitted it and the operation declares
+/// no default. In an input object literal, an absent variable leaves the field out rather than
+/// sending `null`. In a list literal it still becomes `null`.
+#[tokio::test]
+async fn test_absent_variables_in_literals() {
+    for (argument_type, query, expected_username) in [
+        (
+            "UserInput",
+            "mutation($name: String) { createUser(name: { first: $name, last: \"Last\" }) { success } }",
+            serde_json::json!({ "last": "Last" }),
+        ),
+        (
+            "[String]",
+            "mutation($name: String) { createUser(name: [$name, \"Last\"]) { success } }",
+            serde_json::json!([null, "Last"]),
+        ),
+    ] {
+        let schema = MUTATION_SCHEMA
+            .replace(
+                "createUser(name: String!)",
+                &format!("createUser(name: {argument_type})"),
+            )
+            .replace(
+                "type CreateUserPayload",
+                "input UserInput\n  @join__type(graph: CONNECTORS)\n{\n  first: String\n  last: String\n}\n\ntype CreateUserPayload",
+            );
+        let mock_server = MockServer::start().await;
+        mock_api::create_user().mount(&mock_server).await;
+
+        let response = execute(
+            &schema,
+            &mock_server.uri(),
+            query,
+            Default::default(),
+            None,
+            |_| {},
+        )
+        .await;
+
+        assert_eq!(
+            response,
+            serde_json::json!({ "data": { "createUser": { "success": true } } }),
+            "{query}"
+        );
+        req_asserts::matches(
+            &mock_server
+                .received_requests()
+                .await
+                .expect("mock server should record requests"),
+            vec![
+                Matcher::new()
+                    .method("POST")
+                    .body(serde_json::json!({ "username": expected_username }))
+                    .path("/user"),
+            ],
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_mutation_empty_body() {
     let mock_server = MockServer::start().await;
