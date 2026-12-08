@@ -73,6 +73,26 @@ pub(crate) fn any_linked(names: &AccessControlDirectiveNames) -> bool {
     names.authenticated.is_some() || names.requires_scopes.is_some() || names.policy.is_some()
 }
 
+impl CacheKeyMetadata {
+    /// The metadata for a request that sends several fetches. Subgraph requests are deduplicated
+    /// and cached under this metadata as well as their body, so the request carries every
+    /// requirement any of its fetches has: two requests are shared only when they are authorized
+    /// the same way for all of them. Sorted, so the same requirements compare equal.
+    pub(crate) fn combined<'a>(each: impl IntoIterator<Item = &'a CacheKeyMetadata>) -> Self {
+        let mut combined = CacheKeyMetadata::default();
+        for metadata in each {
+            combined.is_authenticated |= metadata.is_authenticated;
+            combined.scopes.extend(metadata.scopes.iter().cloned());
+            combined.policies.extend(metadata.policies.iter().cloned());
+        }
+        combined.scopes.sort();
+        combined.scopes.dedup();
+        combined.policies.sort();
+        combined.policies.dedup();
+        combined
+    }
+}
+
 /// Authorization plugin
 #[apollo_configuration::configuration]
 #[schemars(rename = "AuthorizationConfig")]

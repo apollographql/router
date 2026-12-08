@@ -16,6 +16,7 @@ use tower::ServiceExt;
 use tracing::Instrument;
 use tracing::instrument;
 
+use super::batch_operation::BatchMember;
 use super::log::SubfetchTrace;
 use super::plan::NodeId;
 use super::rewrites;
@@ -30,6 +31,7 @@ use crate::graphql::Request;
 use crate::json_ext;
 use crate::json_ext::Object;
 use crate::json_ext::Path;
+use crate::json_ext::PathElement;
 use crate::json_ext::Value;
 use crate::json_ext::ValueExt;
 use crate::plugins::authorization::AuthorizationPlugin;
@@ -38,6 +40,7 @@ use crate::query_planner::HashedSubgraphSchemas;
 use crate::query_planner::SubgraphSchemas;
 use crate::services::SubgraphRequest;
 use crate::services::fetch::ErrorMapping;
+use crate::services::fetch::FetchWithVariables;
 use crate::services::subgraph::BoxCloneService;
 use crate::spec::Query;
 use crate::spec::QueryHash;
@@ -337,6 +340,283 @@ impl Variables {
     }
 }
 
+impl Variables {
+    /// Adds the representations `other` collects after these, so one fetch sends them together.
+    pub(crate) fn append_representations(&mut self, other: Variables) {
+        debug_assert!(self.contextual_arguments.is_none() && other.contextual_arguments.is_none());
+        let Some(Value::Array(theirs)) = other.variables.get("representations") else {
+            return;
+        };
+        let Some(Value::Array(mine)) = self.variables.get_mut("representations") else {
+            return;
+        };
+        mine.extend(theirs.iter().cloned());
+        self.inverted_paths.extend(other.inverted_paths);
+    }
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) async fn send_to_subgraph(
+    service: BoxCloneService,
+    subgraph_request: SubgraphRequest,
+    service_name: &str,
+    current_dir: &Path,
+    subfetch_trace: Option<&SubfetchTrace>,
+) -> Result<graphql::Response, Error> {
+    let (_parts, response) = service
+        .oneshot(subgraph_request)
+        .instrument(tracing::trace_span!("subfetch_stream"))
+        .await
+        .map_to_graphql_error(service_name.to_string(), current_dir)?
+        .response
+        .into_parts();
+
+    if let Some(subfetch_trace) = subfetch_trace {
+        super::log::trace_subfetch(service_name, subfetch_trace, &response);
+    }
+
+    if !response.is_primary() {
+        return Err(FetchError::SubrequestUnexpectedPatchResponse {
+            service: service_name.to_string(),
+        }
+        .to_graphql_error(Some(current_dir.to_owned())));
+    }
+    Ok(response)
+}
+
+fn errors_by_member<'a>(
+    members: impl Iterator<Item = Option<&'a BatchMember>> + Clone,
+    errors: Vec<Error>,
+) -> Vec<Vec<Error>> {
+    let mut by_member: Vec<Vec<Error>> = vec![Vec::new(); members.clone().count()];
+    for mut error in errors {
+        let head = match error.path.as_mut().and_then(|path| path.0.first_mut()) {
+            Some(PathElement::Key(head, _)) => Some(head),
+            _ => None,
+        };
+        let owner = head.and_then(|head| {
+            members.clone().enumerate().find_map(|(position, member)| {
+                let own = member?.own_key(head)?;
+                *head = own.to_string();
+                Some(position)
+            })
+        });
+        match owner {
+            Some(position) => by_member[position].push(error),
+            None => {
+                // A shared operation roots an error without a path at the empty path, where a
+                // fetch on its own would leave it without one.
+                if error.path.as_ref().is_some_and(|path| path.is_empty()) {
+                    error.path = None;
+                }
+                for errors in &mut by_member {
+                    errors.push(error.clone());
+                }
+            }
+        }
+    }
+    by_member
+}
+
+/// Each fetch's own response, from the response to `fetches` sent together.
+pub(crate) fn split_response(
+    fetches: &[FetchWithVariables],
+    response: graphql::Response,
+) -> Vec<graphql::Response> {
+    if let [fetch] = fetches
+        && fetch.batch_member.is_none()
+    {
+        return vec![response];
+    }
+    let members = fetches.iter().map(|fetch| fetch.batch_member.as_deref());
+    split_by_member(members, response)
+}
+
+/// For a response to `fetches` sent together whose data an execution error nulled, whether each
+/// fetch owns one of its errors. None when no fetch does, since the router cannot tell which
+/// one failed. A response without data was rejected before execution, for example over an alias
+/// limit the shared operation exceeds, so every fetch is blamed and goes out again on its own.
+pub(crate) fn blamed_fetches(
+    fetches: &[FetchWithVariables],
+    response: &graphql::Response,
+) -> Option<Vec<bool>> {
+    if fetches.len() < 2 {
+        return None;
+    }
+    match &response.data {
+        None => return Some(vec![true; fetches.len()]),
+        Some(Value::Null) => {}
+        Some(_) => return None,
+    }
+    let mut blamed = vec![false; fetches.len()];
+    for error in &response.errors {
+        let Some(PathElement::Key(head, _)) = error.path.as_ref().and_then(|path| path.0.first())
+        else {
+            continue;
+        };
+        let owner = fetches.iter().position(|fetch| {
+            fetch
+                .batch_member
+                .as_ref()
+                .is_some_and(|member| member.own_key(head).is_some())
+        });
+        if let Some(owner) = owner {
+            blamed[owner] = true;
+        }
+    }
+    blamed.contains(&true).then_some(blamed)
+}
+
+/// Each member's own response, from the response to `members` sent together.
+pub(crate) fn split_by_member<'a>(
+    members: impl Iterator<Item = Option<&'a BatchMember>> + Clone,
+    response: graphql::Response,
+) -> Vec<graphql::Response> {
+    let mut data = match response.data {
+        Some(Value::Object(data)) => Some(data),
+        _ => None,
+    };
+    errors_by_member(members.clone(), response.errors)
+        .into_iter()
+        .zip(members)
+        .map(|(errors, member)| {
+            let data = data.as_mut().map(|data| {
+                let own = member.map(|member| member.take_own_data(data));
+                Value::Object(own.unwrap_or_default())
+            });
+            graphql::Response::builder()
+                .and_data(data)
+                .errors(errors)
+                .build()
+        })
+        .collect()
+}
+
+impl FetchWithVariables {
+    /// The fetch's data at its paths, and its errors where it would report each on its own.
+    pub(crate) fn merge_response(
+        &self,
+        schema: &Schema,
+        response: graphql::Response,
+        hoist_orphan_errors: bool,
+    ) -> (Value, Vec<Error>) {
+        let inverted_paths = &self.variables.inverted_paths;
+        let contexts = self
+            .variables
+            .contextual_arguments
+            .as_ref()
+            .map(|arguments| arguments.inverted_contexts.clone());
+        let mut value = Value::default();
+        let mut errors = Vec::new();
+        for (index, response) in self.responses_at_paths(response) {
+            let (path_value, path_errors) = self.fetch_node.response_at_path(
+                schema,
+                &self.paths[index],
+                inverted_paths,
+                contexts.clone(),
+                response,
+                hoist_orphan_errors,
+            );
+            if !path_value.is_null() {
+                value.type_aware_deep_merge(path_value, schema);
+            }
+            errors.extend(expand_flattened_errors(
+                path_errors,
+                self.entity_paths_at(index),
+            ));
+        }
+        (value, errors)
+    }
+
+    /// `error`, for a request that failed, at each of the fetch's paths.
+    pub(crate) fn failure(&self, error: &Error) -> Vec<Error> {
+        self.paths
+            .iter()
+            .enumerate()
+            .flat_map(|(index, path)| {
+                let mut error = error.clone();
+                error.path = Some(path.clone());
+                expand_flattened_errors(vec![error], self.entity_paths_at(index))
+            })
+            .collect()
+    }
+
+    /// The entity paths the fetch reached from `paths[index]`.
+    fn entity_paths_at(&self, index: usize) -> &[Vec<Path>] {
+        self.entity_ranges
+            .get(index)
+            .and_then(|range| self.variables.inverted_paths.get(range.clone()))
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn shared_variable(&self, own: &str) -> Option<&Arc<str>> {
+        self.batch_member.as_ref()?.shared_variable(own)
+    }
+
+    /// Each path the fetch's response is read at, with what is read there. An entity fetch reads
+    /// all of it at its first path, and at each other path the errors that name no entity, which
+    /// a fetch at that path alone would report there. A root fetch reads all of it at each path.
+    fn responses_at_paths(&self, response: graphql::Response) -> Vec<(usize, graphql::Response)> {
+        if !self.fetch_node.kind.is_entities() {
+            return (0..self.paths.len())
+                .map(|index| (index, response.clone()))
+                .collect();
+        }
+        let orphans: Vec<Error> = response
+            .errors
+            .iter()
+            .filter(|error| !names_an_entity(error))
+            .cloned()
+            .collect();
+        let mut responses = Vec::new();
+        if !self.paths.is_empty() {
+            responses.push((0, response));
+        }
+        if !orphans.is_empty() {
+            responses.extend((1..self.paths.len()).map(|index| {
+                let orphans = graphql::Response::builder().errors(orphans.clone()).build();
+                (index, orphans)
+            }));
+        }
+        responses
+    }
+}
+
+fn names_an_entity(error: &Error) -> bool {
+    error.path.as_ref().is_some_and(|path| {
+        matches!(
+            path.0.as_slice(),
+            [PathElement::Key(key, _), PathElement::Index(_), ..] if key == "_entities"
+        )
+    })
+}
+
+/// When a subgraph returns an unexpected response (ie not a body with
+/// at least one of errors or data), the errors surfaced by the router
+/// include an @ in the path. This indicates the error should be applied
+/// to all elements in the array.
+pub(crate) fn expand_flattened_errors(errors: Vec<Error>, paths: &[Vec<Path>]) -> Vec<Error> {
+    let mut expanded = Vec::new();
+    for error in errors {
+        if let Some(error_path) = error.path.as_ref()
+            && error_path
+                .iter()
+                .any(|element| matches!(element, PathElement::Flatten(_)))
+        {
+            for path in paths.iter().flatten() {
+                if error_path.equal_if_flattened(path) {
+                    let mut error = error.clone();
+                    error.path = Some(path.clone());
+                    expanded.push(error);
+                }
+            }
+            continue;
+        }
+        expanded.push(error);
+    }
+    expanded
+}
+
 fn insert_entity_at_paths(value: &mut Value, paths: &[Path], entity: Value) {
     if paths.len() > 1 {
         for path in &paths[1..] {
@@ -408,70 +688,15 @@ fn aliased_error_handling(
         _ => AliasedErrorHandling::Fallback,
     }
 }
-
 impl FetchNode {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn subgraph_fetch(
-        &self,
-        service: BoxCloneService,
-        subgraph_request: SubgraphRequest,
-        current_dir: &Path,
-        schema: &Schema,
-        paths: Vec<Vec<Path>>,
-        contexts: Option<Vec<Vec<usize>>>,
-        subfetch_trace: Option<SubfetchTrace>,
-        hoist_orphan_errors: bool,
-    ) -> (Value, Vec<Error>) {
-        let (_parts, response) = match service
-            .oneshot(subgraph_request)
-            .instrument(tracing::trace_span!("subfetch_stream"))
-            .await
-            .map_to_graphql_error(self.service_name.to_string(), current_dir)
-        {
-            Err(e) => {
-                return (Value::default(), vec![e]);
-            }
-            Ok(res) => res.response.into_parts(),
-        };
-
-        if let Some(subfetch_trace) = &subfetch_trace {
-            super::log::trace_subfetch(&self.service_name, subfetch_trace, &response);
-        }
-
-        if !response.is_primary() {
-            return (
-                Value::default(),
-                vec![
-                    FetchError::SubrequestUnexpectedPatchResponse {
-                        service: self.service_name.to_string(),
-                    }
-                    .to_graphql_error(Some(current_dir.to_owned())),
-                ],
-            );
-        }
-
-        let (value, errors) = self.response_at_path(
-            schema,
-            current_dir,
-            &paths,
-            contexts,
-            response,
-            hoist_orphan_errors,
-        );
-
-        (value, errors)
-    }
-
     pub(crate) fn deferred_fetches(
         current_dir: &Path,
-        id: &Option<String>,
+        id: &str,
         deferred_fetches: &std::collections::HashMap<String, Sender<(Value, Vec<Error>)>>,
         value: &Value,
         errors: &[Error],
     ) {
-        if let Some(id) = id
-            && let Some(sender) = deferred_fetches.get(id.as_str())
-        {
+        if let Some(sender) = deferred_fetches.get(id) {
             u64_counter!(
                 "apollo.router.operations.defer.fetch",
                 "Number of deferred responses fetched from subgraphs",

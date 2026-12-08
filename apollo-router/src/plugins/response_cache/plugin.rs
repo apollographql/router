@@ -1491,8 +1491,8 @@ impl CacheService {
         // the planned operation's `$representations` has no value while computing invalidation
         // keys, and otherwise caching the whole batch under a key that entity invalidation can
         // never match. Bypass the cache for such requests until it can key each alias as its own
-        // single-entity fetch.
-        if request.is_aliased_entities_fetch {
+        // single-entity fetch. A request for several fetches is aliased the same way.
+        if request.is_aliased_entities_fetch || request.fetch_batch.is_some() {
             return self.service.call(request).await;
         }
 

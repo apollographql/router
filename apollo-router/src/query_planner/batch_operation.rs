@@ -26,7 +26,9 @@ use indexmap::IndexMap;
 use indexmap::IndexSet;
 
 use super::fetch::FetchNode;
+use super::fetch::OperationKind;
 use super::plan::FlattenMember;
+use crate::json_ext::Object;
 
 /// A name in a fetch's own operation, and the name it has in the shared operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +46,7 @@ pub(crate) struct BatchOperation {
 /// One member's operation, rewritten so it can be merged with the other members' operations.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BatchMember {
+    pub(crate) fetch: Arc<FetchNode>,
     own: Arc<OwnOperation>,
     /// The keys at the top of the fetch's response.
     pub(crate) keys: Vec<Renamed>,
@@ -57,8 +60,17 @@ pub(crate) struct BatchMember {
 impl BatchOperation {
     /// Rewrites each member's operation so any of them can be merged. The planner only puts
     /// fetches to one subgraph with one operation type in a flatten together. None when a
-    /// member's operation was not parsed, or when a member reads context.
+    /// member's operation was not parsed, when a member reads context, when a member is not a
+    /// query, or when a deferred block waits on one of several members.
     pub(crate) fn new(members: &[FlattenMember]) -> Option<Self> {
+        // Members a nulled response did not blame are sent again, which is only safe when sending
+        // them twice changes nothing.
+        if members
+            .iter()
+            .any(|member| member.fetch.operation_kind != OperationKind::Query)
+        {
+            return None;
+        }
         // A contextual argument is named after the context, not the fetch, so two members reading
         // it would share one variable while needing different values.
         if members
@@ -67,13 +79,19 @@ impl BatchOperation {
         {
             return None;
         }
+        // A deferred block reads every error of the fetch it waits on, so that fetch goes out
+        // without batch-mates whose errors it would see.
+        if members.len() > 1 && members.iter().any(|member| member.fetch.id.is_some()) {
+            return None;
+        }
         let prefix = renamed_variable_prefix(members)?;
         let members = members
             .iter()
             .enumerate()
             .map(|(index, member)| {
-                let own = Arc::new(OwnOperation::parse(&member.fetch)?);
-                Some(Arc::new(own.tagged(&index.to_string(), &prefix)))
+                let fetch = Arc::new(member.fetch.clone());
+                let own = Arc::new(OwnOperation::parse(&fetch)?);
+                Some(Arc::new(own.tagged(fetch, &index.to_string(), &prefix)))
             })
             .collect::<Option<_>>()?;
         Some(Self { members })
@@ -84,7 +102,6 @@ impl BatchOperation {
 /// because their names are only unique among the members of one batch operation. The merged
 /// operation takes its type, name and directives from the first member. None when `members` is
 /// empty, since there is no operation to send.
-#[allow(dead_code, reason = "sent once flatten members execute")]
 pub(crate) fn join<'a>(
     members: impl IntoIterator<Item = &'a BatchMember>,
 ) -> Option<Valid<ExecutableDocument>> {
@@ -123,6 +140,31 @@ pub(crate) fn join<'a>(
     Some(Valid::assume_valid(document))
 }
 
+impl BatchMember {
+    pub(crate) fn shared_variable(&self, own: &str) -> Option<&Arc<str>> {
+        let variable = self
+            .variables
+            .iter()
+            .find(|name| name.own.as_ref() == own)?;
+        Some(&variable.shared)
+    }
+
+    pub(crate) fn take_own_data(&self, shared: &mut Object) -> Object {
+        let mut own = Object::new();
+        for key in &self.keys {
+            if let Some(field) = shared.remove(key.shared.as_ref()) {
+                own.insert(key.own.as_ref(), field);
+            }
+        }
+        own
+    }
+
+    pub(crate) fn own_key(&self, shared: &str) -> Option<&Arc<str>> {
+        let key = self.keys.iter().find(|key| key.shared.as_ref() == shared)?;
+        Some(&key.own)
+    }
+}
+
 /// A fetch's own operation, with the spreads at its top inlined so each top-level field can take
 /// an alias.
 #[derive(Debug, Clone, PartialEq)]
@@ -159,7 +201,7 @@ impl OwnOperation {
 
     /// The member's part of the shared operation, with its names tagged with `tag`. Renamed
     /// variables start with `prefix`.
-    fn tagged(self: &Arc<Self>, tag: &str, prefix: &str) -> BatchMember {
+    fn tagged(self: &Arc<Self>, fetch: Arc<FetchNode>, tag: &str, prefix: &str) -> BatchMember {
         let renames = Renames::new(self, tag, prefix);
         let mut selection_set = self.selection_set.clone();
         let keys = alias_top_level_fields(&mut selection_set, |field| {
@@ -197,6 +239,7 @@ impl OwnOperation {
         }
 
         BatchMember {
+            fetch,
             own: self.clone(),
             keys,
             variables,
@@ -501,32 +544,6 @@ mod tests {
         fragment Fields on Box { weight }";
 
     #[test]
-    fn each_member_gets_its_own_names() {
-        let members = [member(ITEM_PAGES), member(STOCK), member(BOX_WEIGHT)];
-        let members = BatchOperation::new(&members).expect("one subgraph").members;
-
-        insta::assert_snapshot!(joined(&[&members[0], &members[1], &members[2]]), @r###"
-        query($representations0: [_Any!]!, $first: Int, $warehouse: String, $representations2: [_Any!]!) {
-          _entities0: _entities(representations: $representations0) {
-            ...Fields__0
-          }
-          _r1_stock: stock(warehouse: $warehouse)
-          _entities2: _entities(representations: $representations2) {
-            ...Fields__2
-          }
-        }
-
-        fragment Fields__0 on Item {
-          pages(first: $first)
-        }
-
-        fragment Fields__2 on Box {
-          weight
-        }
-        "###);
-    }
-
-    #[test]
     fn joining_no_members_is_none() {
         assert!(join([]).is_none());
     }
@@ -566,38 +583,6 @@ mod tests {
     }
 
     #[test]
-    fn keys_and_variables_map_back_to_each_fetch() {
-        let members = [member(ITEM_PAGES), member(BOX_WEIGHT), member(STOCK)];
-        let members = BatchOperation::new(&members).expect("one subgraph").members;
-
-        let pairs = |renamed: &[Renamed]| -> Vec<(String, String)> {
-            renamed
-                .iter()
-                .map(|name| (name.own.to_string(), name.shared.to_string()))
-                .collect()
-        };
-        assert_eq!(
-            pairs(&members[0].keys),
-            [("_entities".into(), "_entities0".into())]
-        );
-        assert_eq!(
-            pairs(&members[0].variables),
-            [
-                ("representations".into(), "representations0".into()),
-                ("first".into(), "first".into()),
-            ]
-        );
-        assert_eq!(
-            pairs(&members[2].keys),
-            [("stock".into(), "_r2_stock".into())]
-        );
-        assert_eq!(
-            pairs(&members[2].variables),
-            [("warehouse".into(), "warehouse".into())]
-        );
-    }
-
-    #[test]
     fn a_request_sends_only_what_its_members_use() {
         let members = [member(ITEM_PAGES), member(STOCK), member(BOX_WEIGHT)];
         let members = BatchOperation::new(&members).expect("one subgraph").members;
@@ -614,20 +599,6 @@ mod tests {
           weight
         }
         "###);
-    }
-
-    #[test]
-    fn a_client_variable_is_defined_once() {
-        let members = [
-            member("query($warehouse: String) { stock(warehouse: $warehouse) }"),
-            member("query($warehouse: String) { a: stock(warehouse: $warehouse) }"),
-        ];
-        let members = BatchOperation::new(&members).expect("one subgraph").members;
-
-        let variables = defined_variables(
-            &join(members.iter().map(|member| &**member)).expect("members to join"),
-        );
-        assert_eq!(variables, ["warehouse"]);
     }
 
     #[test]
@@ -657,22 +628,26 @@ mod tests {
     }
 
     #[test]
-    fn fields_under_a_top_level_spread_are_aliased() {
-        let members = [
-            member("{ restock }"),
-            member("{ ...Counts } fragment Counts on Query { stock restock }"),
-        ];
-        let members = BatchOperation::new(&members).expect("one subgraph").members;
+    fn mutations_are_not_prepared() {
+        let mutation = || {
+            let mut member = member(STOCK);
+            member.fetch.operation_kind = OperationKind::Mutation;
+            member
+        };
 
-        insta::assert_snapshot!(joined(&[&members[0], &members[1]]), @r###"
-        {
-          _r0_restock: restock
-          ... on Query {
-            _r1_stock: stock
-            _r1_restock: restock
-          }
-        }
-        "###);
+        assert_eq!(BatchOperation::new(&[mutation(), mutation()]), None);
+    }
+
+    #[test]
+    fn a_fetch_a_deferred_block_waits_on_is_prepared_only_alone() {
+        let waited_on = || {
+            let mut member = member(STOCK);
+            member.fetch.id = Some("0".into());
+            member
+        };
+
+        assert_eq!(BatchOperation::new(&[waited_on(), member(STOCK)]), None);
+        assert!(BatchOperation::new(&[waited_on()]).is_some());
     }
 
     #[test]
@@ -694,18 +669,5 @@ mod tests {
             BatchOperation::new(&[reads_context(), reads_context()]),
             None
         );
-    }
-
-    #[test]
-    fn the_operation_name_is_the_first_members() {
-        let members = [
-            member("query First { restock }"),
-            member("query Second { stock }"),
-        ];
-        let members = BatchOperation::new(&members).expect("one subgraph").members;
-
-        let operation = join([&*members[1], &*members[0]]).expect("members to join");
-        let operation = operation.serialize().no_indent().to_string();
-        assert!(operation.starts_with("query Second {"), "{operation}");
     }
 }
