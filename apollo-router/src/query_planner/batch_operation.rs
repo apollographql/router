@@ -274,7 +274,9 @@ impl<'a> Renames<'a> {
                         self.value(&mut argument.make_mut().value);
                     }
                     self.directives(&mut field.directives);
-                    self.selection_set(&mut field.selection_set);
+                    if let Some(selection_set) = &mut field.selection_set {
+                        self.selection_set(selection_set);
+                    }
                 }
                 Selection::InlineFragment(inline) => {
                     let inline = inline.make_mut();
@@ -385,7 +387,11 @@ fn spread_fragments(selection_set: &SelectionSet, document: &ExecutableDocument)
     ) {
         for selection in &selection_set.selections {
             match selection {
-                Selection::Field(field) => visit(&field.selection_set, document, spread),
+                Selection::Field(field) => {
+                    if let Some(selection_set) = &field.selection_set {
+                        visit(selection_set, document, spread);
+                    }
+                }
                 Selection::InlineFragment(inline) => visit(&inline.selection_set, document, spread),
                 Selection::FragmentSpread(fragment) => {
                     if spread.insert(fragment.fragment_name.clone())
