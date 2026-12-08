@@ -177,7 +177,7 @@ impl PluginPrivate for StubConnections {
     type Config = ();
     type State = ();
 
-    async fn new(_: PluginInit<Self::Config>, _: Arc<()>) -> Result<Self, BoxError> {
+    async fn new(_: PluginInit<Self::Config>, _: Arc<Self::State>) -> Result<Self, BoxError> {
         unreachable!("inserted into the plugin registry directly")
     }
 
