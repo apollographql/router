@@ -3690,10 +3690,10 @@ async fn deduplicated_fetches_of_a_batch_of_requests_still_go_out() {
         batch_harness(Some(plan), configuration, per_request(answer_inventory)).await;
     let service = harness.build_supergraph().await.expect("a router");
 
-    let response = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        first_response(send(&service, "{ nested { stockCount } }", serde_json::json!({})).await),
-    )
+    let response = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let response = send(&service, "{ nested { stockCount } }", serde_json::json!({})).await;
+        first_response(response).await
+    })
     .await
     .expect("the batch goes out");
 
