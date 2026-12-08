@@ -133,8 +133,9 @@ checked, since the planner never sends the value there.
 
 Literal arguments in a `@fromContext` selection, such as
 `$context { prop(filter: { secret: 1 }) }`, are fetched the same way and had
-the same problem. They are now checked against each type setting the context
-and reported as `CONTEXT_SELECTION_INVALID`.
+the same problem, and an undefined, omitted required, or `null` non-nullable
+argument failed with an error naming no subgraph. They are now checked against
+each type setting the context and reported as `CONTEXT_SELECTION_INVALID`.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10986>
 
