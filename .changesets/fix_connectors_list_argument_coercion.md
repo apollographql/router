@@ -4,4 +4,6 @@ Connectors read variable values as the client sent them, without GraphQL input c
 
 Connectors now coerce variables against the operation's variable definitions before building `$args`. Single values are wrapped in a list for each list level of the variable type, including inside input objects, and variable defaults are applied. An omitted variable with no default leaves the argument unset, so the field's default applies instead of `null`. Inline values were already coerced.
 
+With `strict_variable_validation: measure`, unknown input object fields are dropped from variables before they reach connectors, instead of being forwarded in `$args`.
+
 By [@dariuszkuc](https://github.com/dariuszkuc) in https://github.com/apollographql/router/pull/10984
