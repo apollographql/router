@@ -21,7 +21,6 @@ use std::sync::atomic::Ordering;
 use std::task::Context as TaskContext;
 use std::task::Poll;
 use std::time::Duration;
-use tokio::time::Instant;
 
 use apollo_federation::connectors::runtime::stream_framing::StreamFraming;
 use bytes::Bytes;
@@ -53,6 +52,7 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use serde_json::json;
 use tokio::sync::OnceCell;
+use tokio::time::Instant;
 use tower::BoxError;
 use tower::Layer;
 use tower::Service;
@@ -80,6 +80,8 @@ const PROTOCOL_VERSION: HeaderName = HeaderName::from_static("mcp-protocol-versi
 const REQUESTED_VERSION: &str = "2025-06-18";
 /// The first revision without sessions. A server that negotiates it, or a later one, is stateless.
 const STATELESS_SINCE: &str = "2026-07-28";
+/// How often, at most, every held session is checked for idling.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 /// How much of an `initialize` response is read while looking for the JSON-RPC result.
 const MAX_HANDSHAKE_BODY: usize = 1 << 20;
 
@@ -194,6 +196,7 @@ impl McpSessionLayer {
                 idle_timeout: *config.idle_timeout,
                 hmac_key: rand::random(),
                 slots: Mutex::new(LruCache::new(capacity)),
+                last_sweep: Mutex::new(Instant::now()),
                 closer: Arc::new(OnceLock::new()),
                 instrument: OnceLock::new(),
             }),
@@ -259,6 +262,9 @@ struct Sessions {
     /// Random per process, so the keys say nothing about the credentials they were derived from.
     hmac_key: [u8; 32],
     slots: Mutex<LruCache<Key, Arc<Slot>>>,
+    /// When every slot was last checked for an idle session. The full check runs at most once
+    /// per [`SWEEP_INTERVAL`], so a large `max_sessions` doesn't cost a scan on every request.
+    last_sweep: Mutex<Instant>,
     /// Closes one session, through the client the layer wraps. Set when the layer is applied, and
     /// shared with every slot, which closes its own session when the last holder lets it go.
     closer: Arc<OnceLock<Closer>>,
@@ -504,25 +510,39 @@ impl Sessions {
         )
     }
 
-    /// The slot for `key`. Every session that has been idle too long, this caller's or
-    /// another's, is dropped first, so an idle session is closed the next time anyone uses the
-    /// source rather than only when its own caller comes back. A slot dropped here, for idling
-    /// or to make room, closes its session once no request is using it.
+    /// The slot for `key`, replacing one whose session has been idle too long. Every other
+    /// caller's idle session is dropped too, at most once per [`SWEEP_INTERVAL`], so an idle
+    /// session is closed soon after anyone next uses the source rather than only when its own
+    /// caller comes back. A slot dropped here, for idling or to make room, closes its session
+    /// once no request is using it.
     fn slot(&self, key: Key) -> Arc<Slot> {
         // Dropped after the lock is released, since dropping a slot may close its session
         let mut released = Vec::new();
         let slot = {
             let mut slots = self.slots.lock();
-            let idle: Vec<Key> = slots
-                .iter()
-                .filter(|(_, slot)| self.is_idle(slot))
-                .map(|(key, _)| *key)
-                .collect();
-            for idle_key in idle {
-                released.extend(slots.pop(&idle_key));
+            let sweep = {
+                let mut last_sweep = self.last_sweep.lock();
+                let due = last_sweep.elapsed() >= SWEEP_INTERVAL;
+                if due {
+                    *last_sweep = Instant::now();
+                }
+                due
+            };
+            if sweep {
+                let idle: Vec<Key> = slots
+                    .iter()
+                    .filter(|(_, slot)| self.is_idle(slot))
+                    .map(|(key, _)| *key)
+                    .collect();
+                for idle_key in idle {
+                    released.extend(slots.pop(&idle_key));
+                }
             }
             if let Some(slot) = slots.get(&key) {
-                return slot.clone();
+                if !self.is_idle(slot) {
+                    return slot.clone();
+                }
+                released.extend(slots.pop(&key));
             }
             let slot = Arc::new(Slot::new(self.closer.clone()));
             if let Some((_, evicted)) = slots.push(key, slot.clone()) {
