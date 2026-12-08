@@ -323,7 +323,7 @@ fred = { version = "10.1.0", features = [
 ] }
 futures-test = "0.3.30"
 insta.workspace = true
-jsonschema = { version = "0.64.0", default-features = false }
+jsonschema = { version = "0.65.0", default-features = false }
 maplit = "1.0.2"
 brotli = "9.0.0"
 memchr = { version = "2.7.4", default-features = false }
@@ -367,7 +367,7 @@ tracing-subscriber = { version = "0.3.20", default-features = false, features = 
 tracing-opentelemetry = "0.34"
 tracing-test = "=0.2.6"
 tracing-mock = "0.1.0-beta.1"
-walkdir = "2.5.0"
+walkdir = "3.0.0"
 wiremock = "0.6"
 libtest-mimic = "0.8.0"
 rstest = "0.29.0"

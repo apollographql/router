@@ -462,6 +462,7 @@ pub(crate) struct CacheHitMiss {
 impl PluginPrivate for ResponseCache {
     const HIDDEN_FROM_CONFIG_JSON_SCHEMA: bool = true;
     type Config = Config;
+    type State = ();
 
     fn licensed_features(
         config: &Self::Config,
@@ -477,7 +478,7 @@ impl PluginPrivate for ResponseCache {
         }
     }
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError>
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError>
     where
         Self: Sized,
     {
@@ -4174,10 +4175,10 @@ mod tests {
             }
         }))
         .unwrap();
-        let response_cache = ResponseCache::new(PluginInit::fake_new(
-            config,
-            Arc::new(valid_schema.schema().to_string()),
-        ))
+        let response_cache = ResponseCache::new(
+            PluginInit::fake_new(config, Arc::new(valid_schema.schema().to_string())),
+            Default::default(),
+        )
         .await
         .unwrap();
 
@@ -4212,10 +4213,10 @@ mod tests {
             }
         }))
         .unwrap();
-        let response_cache = ResponseCache::new(PluginInit::fake_new(
-            config,
-            Arc::new(valid_schema.schema().to_string()),
-        ))
+        let response_cache = ResponseCache::new(
+            PluginInit::fake_new(config, Arc::new(valid_schema.schema().to_string())),
+            Default::default(),
+        )
         .await
         .unwrap();
 
@@ -4254,10 +4255,10 @@ mod tests {
         }))
         .unwrap();
         assert!(
-            ResponseCache::new(PluginInit::fake_new(
-                config,
-                Arc::new(valid_schema.schema().to_string()),
-            ))
+            ResponseCache::new(
+                PluginInit::fake_new(config, Arc::new(valid_schema.schema().to_string())),
+                Default::default(),
+            )
             .await
             .is_err(),
             "The plugin should not start properly if caching is enabled but no redis provided"
@@ -4283,10 +4284,10 @@ mod tests {
             }
         }))
         .unwrap();
-        let result = ResponseCache::new(PluginInit::fake_new(
-            config,
-            Arc::new(valid_schema.schema().to_string()),
-        ))
+        let result = ResponseCache::new(
+            PluginInit::fake_new(config, Arc::new(valid_schema.schema().to_string())),
+            Default::default(),
+        )
         .await;
         let err = match result {
             Ok(_) => panic!("connector caching without cache_key_headers must fail to start"),
@@ -4330,10 +4331,10 @@ mod tests {
             }
         }))
         .unwrap();
-        let response_cache = ResponseCache::new(PluginInit::fake_new(
-            config,
-            Arc::new(valid_schema.schema().to_string()),
-        ))
+        let response_cache = ResponseCache::new(
+            PluginInit::fake_new(config, Arc::new(valid_schema.schema().to_string())),
+            Default::default(),
+        )
         .await
         .unwrap();
         if !global_enabled {
@@ -4379,10 +4380,10 @@ mod tests {
             }
         }))
         .unwrap();
-        let response_cache = ResponseCache::new(PluginInit::fake_new(
-            config,
-            Arc::new(valid_schema.schema().to_string()),
-        ))
+        let response_cache = ResponseCache::new(
+            PluginInit::fake_new(config, Arc::new(valid_schema.schema().to_string())),
+            Default::default(),
+        )
         .await
         .unwrap();
 
@@ -4434,10 +4435,10 @@ mod tests {
             }
         }))
         .unwrap();
-        let response_cache = ResponseCache::new(PluginInit::fake_new(
-            config,
-            Arc::new(valid_schema.schema().to_string()),
-        ))
+        let response_cache = ResponseCache::new(
+            PluginInit::fake_new(config, Arc::new(valid_schema.schema().to_string())),
+            Default::default(),
+        )
         .await
         .unwrap();
 

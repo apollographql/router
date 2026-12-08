@@ -797,14 +797,17 @@ mod test {
             .with_deserialized_config()
             .expect("unable to deserialize telemetry config");
 
-        Telemetry::new(init).await
+        Telemetry::new(init, Default::default()).await
     }
 
     async fn create_subscription_plugin() -> Result<subscription::Subscription, BoxError> {
-        <subscription::Subscription as PluginPrivate>::new(PluginInit::fake_new(
-            subscription::SubscriptionConfig::default(),
+        <subscription::Subscription as PluginPrivate>::new(
+            PluginInit::fake_new(
+                subscription::SubscriptionConfig::default(),
+                Default::default(),
+            ),
             Default::default(),
-        ))
+        )
         .await
     }
 }
