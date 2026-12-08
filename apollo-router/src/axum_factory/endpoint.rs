@@ -81,6 +81,18 @@ impl Endpoint {
         }
     }
 
+    /// The path patterns this endpoint answers on its listener. An axum router endpoint answers
+    /// its path and every path below it.
+    pub(super) fn paths(&self) -> Vec<String> {
+        match self.handler {
+            EndpointHandler::Router(_) => vec![
+                self.path.clone(),
+                format!("{}/{{*rest}}", self.path.trim_end_matches('/')),
+            ],
+            EndpointHandler::Service(_) => vec![self.path.clone()],
+        }
+    }
+
     pub(crate) fn into_router(self) -> axum::Router {
         match self.handler {
             // If we already have a router, just nest it at the path
