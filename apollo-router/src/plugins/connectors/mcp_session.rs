@@ -21,7 +21,7 @@ use std::sync::atomic::Ordering;
 use std::task::Context as TaskContext;
 use std::task::Poll;
 use std::time::Duration;
-use std::time::Instant;
+use tokio::time::Instant;
 
 use apollo_federation::connectors::runtime::stream_framing::StreamFraming;
 use bytes::Bytes;
@@ -89,19 +89,24 @@ const DEFAULT_IDENTITY_HEADERS: [HeaderName; 3] = [AUTHORIZATION, COOKIE, PROXY_
 /// A session layer for each connector source that holds MCP sessions, keyed like the connector
 /// HTTP clients (`{subgraph_name}.{source_name}`).
 ///
-/// `mcp_sources` are the sources whose schema says they are MCP servers, with `@source(mcp:)`.
-/// They hold sessions unless their router config sets `mcp.sessions: off`. Any other source
-/// holds sessions only if its router config sets `mcp.sessions: auto`, for connectors that write
-/// the MCP request themselves with `http:`.
-pub(crate) fn layers(
+/// `schema_sources` are every connector source in the schema; configuration for any other source
+/// is ignored, so it neither builds a layer nor counts in the sessions gauge. `mcp_sources` are
+/// the sources whose schema says they are MCP servers, with `@source(mcp:)`. They hold sessions
+/// unless their router config sets `mcp.sessions: off`. Any other source holds sessions only if
+/// its router config sets `mcp.sessions: auto`, for connectors that write the MCP request
+/// themselves with `http:`.
+pub(crate) fn layers<'a>(
     configuration: &Configuration,
+    schema_sources: impl IntoIterator<Item = &'a String>,
     mcp_sources: &HashSet<String>,
 ) -> HashMap<String, McpSessionLayer> {
+    let schema_sources: HashSet<&String> = schema_sources.into_iter().collect();
     let config =
         configuration.typed_plugin_config::<ConnectorsConfig>(&format!("apollo.{PLUGIN_NAME}"));
     let configured = config
         .iter()
         .flat_map(|config| config.sources.iter())
+        .filter(|(source, _)| schema_sources.contains(source))
         .filter_map(|(source, source_config)| Some((source, source_config.mcp.as_ref()?)));
     let defaults = McpSourceConfiguration::default();
     let unconfigured = mcp_sources
@@ -174,6 +179,7 @@ pub(crate) struct McpSessionLayer {
 
 impl McpSessionLayer {
     pub(crate) fn new(source: &str, config: &McpSourceConfiguration) -> Self {
+        // The connectors plugin refuses `max_sessions: 0`, so the fallback is never used
         let capacity = NonZeroUsize::new(config.max_sessions).unwrap_or(NonZeroUsize::MIN);
         Self {
             sessions: Arc::new(Sessions {
@@ -489,22 +495,34 @@ impl Sessions {
         mac.finalize().into_bytes().into()
     }
 
-    /// The slot for `key`, replacing one whose session has been idle too long. A slot dropped
-    /// here, for idling or to make room, closes its session once no request is using it.
+    /// Whether `slot` holds a session that has been idle for longer than the idle timeout.
+    fn is_idle(&self, slot: &Slot) -> bool {
+        matches!(
+            slot.state.get(),
+            Some(State::Session(session))
+                if session.last_used.lock().elapsed() > self.idle_timeout
+        )
+    }
+
+    /// The slot for `key`. Every session that has been idle too long, this caller's or
+    /// another's, is dropped first, so an idle session is closed the next time anyone uses the
+    /// source rather than only when its own caller comes back. A slot dropped here, for idling
+    /// or to make room, closes its session once no request is using it.
     fn slot(&self, key: Key) -> Arc<Slot> {
         // Dropped after the lock is released, since dropping a slot may close its session
         let mut released = Vec::new();
         let slot = {
             let mut slots = self.slots.lock();
+            let idle: Vec<Key> = slots
+                .iter()
+                .filter(|(_, slot)| self.is_idle(slot))
+                .map(|(key, _)| *key)
+                .collect();
+            for idle_key in idle {
+                released.extend(slots.pop(&idle_key));
+            }
             if let Some(slot) = slots.get(&key) {
-                match slot.state.get() {
-                    Some(State::Session(session))
-                        if session.last_used.lock().elapsed() > self.idle_timeout =>
-                    {
-                        released.extend(slots.pop(&key));
-                    }
-                    _ => return slot.clone(),
-                }
+                return slot.clone();
             }
             let slot = Arc::new(Slot::new(self.closer.clone()));
             if let Some((_, evicted)) = slots.push(key, slot.clone()) {
@@ -680,8 +698,15 @@ impl Session {
 
 /// The JSON-RPC request or notification in `bytes`, unless it is not one, or is an
 /// `initialize`, which must not be sent within a session.
+///
+/// A source that holds sessions can also serve `@connect(http:)` connectors, whose bodies are
+/// whatever their APIs take, so a body is only a JSON-RPC message if it says so with
+/// `"jsonrpc": "2.0"`; a REST body that happens to have a `method` key passes through untouched.
 fn session_message(bytes: &Bytes) -> Option<Value> {
     let message: Value = serde_json::from_slice(bytes).ok()?;
+    if message.get("jsonrpc")?.as_str()? != "2.0" {
+        return None;
+    }
     let method = message.get("method")?.as_str()?;
     (method != "initialize").then_some(message)
 }
@@ -785,9 +810,12 @@ async fn first_reply(
     Ok((read.freeze(), reply))
 }
 
-/// Whether `message` is a JSON-RPC response rather than a request or notification.
+/// Whether `message` is a JSON-RPC response rather than a request or notification: it has an
+/// `id`, no `method`, and a `result` or an `error`. The same test as the connector runtime's, on
+/// `serde_json` values rather than `serde_json_bytes` ones.
 fn is_reply(message: &Value) -> bool {
-    message.get("method").is_none()
+    message.get("id").is_some()
+        && message.get("method").is_none()
         && (message.get("result").is_some() || message.get("error").is_some())
 }
 
