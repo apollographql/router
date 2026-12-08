@@ -440,6 +440,7 @@ impl<'a> TestHarness<'a> {
 
         let routers = make_axum_router(
             &config,
+            connection_router_service(pipeline_router_service),
             web_endpoints,
             &plugins,
             Arc::new(LicenseState::Licensed {
@@ -447,15 +448,6 @@ impl<'a> TestHarness<'a> {
             }),
         )?;
         let ListenAddrAndRouter(_listener, router) = routers.main;
-
-        // The router reads its pipeline from a request extension, which the server factory
-        // populates. Add the same extension here so the returned service is callable.
-        let router_service = connection_router_service(pipeline_router_service);
-        let router = ServiceBuilder::new()
-            .layer(tower_http::add_extension::AddExtensionLayer::new(
-                router_service,
-            ))
-            .service(router);
         Ok(router.boxed())
     }
 }
