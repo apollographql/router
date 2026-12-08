@@ -71,3 +71,22 @@ impl<T: std::fmt::Debug> FallibleOnceCell<T> {
         Ok(value)
     }
 }
+
+/// Returns the field's subselection, or an empty one when the field is a leaf.
+pub fn selection_set_or_empty(
+    field: &apollo_compiler::executable::Field,
+) -> std::borrow::Cow<'_, apollo_compiler::executable::SelectionSet> {
+    match &field.selection_set {
+        Some(selection_set) => std::borrow::Cow::Borrowed(selection_set),
+        None => std::borrow::Cow::Owned(apollo_compiler::executable::SelectionSet::new(
+            field.ty().inner_named_type().clone(),
+        )),
+    }
+}
+
+/// Returns the field's subselections, which are empty when the field is a leaf.
+pub fn field_selections(
+    field: &apollo_compiler::executable::Field,
+) -> &[apollo_compiler::executable::Selection] {
+    field.selection_set.as_ref().map_or(&[], |s| &s.selections)
+}

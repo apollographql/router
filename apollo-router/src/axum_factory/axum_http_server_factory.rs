@@ -1,39 +1,28 @@
 //! Axum http server factory. Axum provides routing capability on top of Hyper HTTP.
-use std::fmt::Display;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::Extension;
-use axum::http::StatusCode;
-use axum::middleware;
-use axum::middleware::Next;
 use axum::response::*;
-use axum::routing::get;
 use futures::channel::oneshot;
 use futures::future::join_all;
 use futures::prelude::*;
-use http::HeaderValue;
-use http::Request;
-use http::header::ACCEPT_ENCODING;
-use http::header::CONTENT_ENCODING;
-use http_body::Body;
 use itertools::Itertools;
 use multimap::MultiMap;
 use once_cell::sync::Lazy;
 use regex::Regex;
-use serde_json::json;
 #[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceBuilder;
-use tower::ServiceExt;
 use tower_http::trace::TraceLayer;
-use tracing::Instrument;
-use tracing::instrument::WithSubscriber;
 
 use super::ListenAddrAndRouter;
+use super::graphql_route::HttpToRouterRequestLayer;
+use super::graphql_route::MethodCheckLayer;
+use super::graphql_route::StripHeadBodyLayer;
+use super::graphql_route::set_content_length;
 use super::listeners::ListenersAndRouters;
 use super::listeners::endpoint_router;
 use super::listeners::ensure_endpoints_consistency;
@@ -42,25 +31,20 @@ use super::listeners::extra_endpoints;
 use super::utils::ConnectionRouterService;
 use super::utils::PropagatingMakeSpan;
 use super::utils::connection_router_service;
-use crate::Context;
 use crate::axum_factory::Endpoint;
-use crate::axum_factory::compression::Compressor;
+use crate::axum_factory::graphql_route::CancellationOptions;
 use crate::axum_factory::listeners::get_extra_listeners;
 use crate::axum_factory::listeners::serve_router_on_listen_addr;
 use crate::configuration::Configuration;
 use crate::configuration::ListenAddr;
-use crate::graphql;
 use crate::http_server_factory::HttpServerFactory;
 use crate::http_server_factory::HttpServerHandle;
 use crate::http_server_factory::Listener;
 use crate::metrics::FutureMetricsExt;
 use crate::plugins::license_enforcement::layer::LicenseLayer;
-use crate::plugins::telemetry::config_new::router::instruments::ResponseBodySizeRecording;
-use crate::plugins::telemetry::config_new::router::instruments::ResponseBodySizeRecordingStream;
 use crate::router::ApolloRouterError;
 use crate::router_factory::RouterFactory;
 use crate::services::Plugins;
-use crate::services::router;
 use crate::uplink::license_enforcement::LicenseState;
 
 static BARE_WILDCARD_PATH_REGEX: Lazy<Regex> = Lazy::new(|| {
@@ -80,6 +64,7 @@ impl AxumHttpServerFactory {
 
 pub(crate) fn make_axum_router(
     configuration: &Configuration,
+    pipeline: ConnectionRouterService,
     mut endpoints: MultiMap<ListenAddr, Endpoint>,
     plugins: &Plugins,
     license: Arc<LicenseState>,
@@ -90,6 +75,7 @@ pub(crate) fn make_axum_router(
 
     let mut main_endpoint = main_endpoint(
         configuration,
+        pipeline,
         endpoints
             .remove(&configuration.supergraph.listen)
             .unwrap_or_default(),
@@ -129,10 +115,9 @@ impl HttpServerFactory for AxumHttpServerFactory {
     {
         Box::pin(async move {
             let pipeline_handle = service_factory.pipeline_handle();
-            // Built once per reload; connections clone it cheaply.
-            let router_service = connection_router_service(service_factory.create());
             let all_routers = make_axum_router(
                 &configuration,
+                connection_router_service(service_factory.create()),
                 extra_endpoints,
                 &service_factory.plugins(),
                 license,
@@ -195,7 +180,6 @@ impl HttpServerFactory for AxumHttpServerFactory {
             let (main_server, main_shutdown_sender) = serve_router_on_listen_addr(
                 all_routers.main.1,
                 pipeline_handle.clone(),
-                Some(router_service),
                 actual_main_listen_address.clone(),
                 main_listener,
                 configuration.clone(),
@@ -236,9 +220,6 @@ impl HttpServerFactory for AxumHttpServerFactory {
                         let (server, shutdown_sender) = serve_router_on_listen_addr(
                             router,
                             pipeline_handle.clone(),
-                            // Extra listeners (health check, metrics, ...) never serve
-                            // GraphQL requests, so they have no need for a router service.
-                            None,
                             listen_addr.clone(),
                             listener,
                             configuration.clone(),
@@ -306,6 +287,7 @@ impl HttpServerFactory for AxumHttpServerFactory {
 
 fn main_endpoint(
     configuration: &Configuration,
+    pipeline: ConnectionRouterService,
     endpoints_on_main_listener: Vec<Endpoint>,
     plugins: &Plugins,
     license: Arc<LicenseState>,
@@ -323,11 +305,11 @@ fn main_endpoint(
         .gzip(true)
         .deflate(true);
 
-    let main_route = main_router(configuration).layer(
+    let main_route = main_router(configuration, pipeline).layer(
         ServiceBuilder::new()
             // Telemetry layers MUST be first. This means that they will be hit first during execution of the pipeline
             // Adding layers before telemetry will cause us to lose metrics and spans.
-            .layer(middleware::from_fn(metrics_handler))
+            .map_response(metrics_handler)
             .layer(
                 TraceLayer::new_for_http().make_span_with(PropagatingMakeSpan {
                     license: license.clone(),
@@ -348,37 +330,38 @@ fn main_endpoint(
     Ok(ListenAddrAndRouter(listener, route))
 }
 
-async fn metrics_handler(request: Request<axum::body::Body>, next: Next) -> Response {
-    let resp = next.run(request).await;
+fn metrics_handler<B>(response: http::Response<B>) -> http::Response<B> {
     u64_counter!(
         "apollo.router.operations",
         "The number of graphql operations performed by the Router",
         1,
-        "http.response.status_code" = resp.status().as_u16() as i64
+        "http.response.status_code" = response.status().as_u16() as i64
     );
-    resp
+    response
 }
 
-#[derive(Clone)]
-struct HandlerOptions {
-    early_cancel: bool,
-    log_on_broken_pipe: bool,
-}
-
-pub(super) fn main_router(configuration: &Configuration) -> axum::Router<()> {
-    let mut router = Router::new().route(
+fn main_router(
+    configuration: &Configuration,
+    pipeline: ConnectionRouterService,
+) -> axum::Router<()> {
+    let graphql_route = ServiceBuilder::new()
+        .layer(MethodCheckLayer)
+        .layer(StripHeadBodyLayer)
+        .layer(set_content_length())
+        .layer(HttpToRouterRequestLayer::new(CancellationOptions {
+            early_cancel: configuration.supergraph.early_cancel,
+            log_on_broken_pipe: configuration.supergraph.log_on_broken_pipe,
+        }))
+        .service(pipeline);
+    let mut router = Router::new().route_service(
         &configuration.supergraph.sanitized_path(),
-        get(handle_graphql).post(handle_graphql),
+        graphql_route.clone(),
     );
 
     if BARE_WILDCARD_PATH_REGEX.is_match(configuration.supergraph.path.as_str()) {
-        router = router.route("/", get(handle_graphql).post(handle_graphql));
+        router = router.route_service("/", graphql_route);
     }
 
-    router = router.route_layer(Extension(HandlerOptions {
-        early_cancel: configuration.supergraph.early_cancel,
-        log_on_broken_pipe: configuration.supergraph.log_on_broken_pipe,
-    }));
     #[cfg(all(feature = "global-allocator", not(feature = "dhat-heap"), unix))]
     {
         router =
@@ -388,246 +371,43 @@ pub(super) fn main_router(configuration: &Configuration) -> axum::Router<()> {
     router
 }
 
-async fn handle_graphql(
-    Extension(options): Extension<HandlerOptions>,
-    Extension(service): Extension<ConnectionRouterService>,
-    http_request: Request<axum::body::Body>,
-) -> impl IntoResponse {
-    let HandlerOptions {
-        early_cancel,
-        log_on_broken_pipe,
-    } = options;
-    let request: router::Request = http_request.into();
-    let context = request.context.clone();
-    let accept_encoding = request
-        .router_request
-        .headers()
-        .get(ACCEPT_ENCODING)
-        .cloned();
-
-    let res = if early_cancel {
-        service.oneshot(request).await
-    } else {
-        // to make sure we can record request handling when the client closes the connection prematurely,
-        // we execute the request in a separate task that will run until we get the first response, which
-        // means it went through the entire pipeline at least once (not looking at deferred responses or
-        // subscription events). This is a bit wasteful, so to avoid unneeded subgraph calls, we insert in
-        // the context a flag to indicate that the request is canceled and subgraph calls should not be made
-        let mut cancel_handler = CancelHandler::new(&context, log_on_broken_pipe);
-        let task = service
-            .oneshot(request)
-            .with_current_subscriber()
-            .in_current_span();
-        let res = match tokio::task::spawn(task).await {
-            Ok(res) => res,
-            Err(err) => return internal_server_error(err),
-        };
-        cancel_handler.on_response();
-        res
-    };
-
-    match res {
-        Err(err) => internal_server_error(err),
-        Ok(response) => {
-            let (mut parts, body) = response.response.into_parts();
-
-            let opt_compressor = accept_encoding
-                .as_ref()
-                .and_then(|value| value.to_str().ok())
-                .and_then(|v| Compressor::new(v.split(',').map(|s| s.trim())));
-
-            let response_body_size_recording = context
-                .extensions()
-                .with_lock(|lock| lock.remove::<ResponseBodySizeRecording>());
-
-            let body = match opt_compressor {
-                None => {
-                    if let Some(recording) = response_body_size_recording
-                        && let Some(size) = body.size_hint().exact()
-                    {
-                        recording.record_byte_count(size);
-                    }
-
-                    body
-                }
-                Some(compressor) => {
-                    parts.headers.insert(
-                        CONTENT_ENCODING,
-                        HeaderValue::from_static(compressor.content_encoding()),
-                    );
-
-                    let stream = compressor.process(body);
-                    match response_body_size_recording {
-                        Some(recording) => router::body::from_result_stream(
-                            ResponseBodySizeRecordingStream::new(stream, recording),
-                        ),
-                        None => router::body::from_result_stream(stream),
-                    }
-                }
-            };
-
-            http::Response::from_parts(parts, body).into_response()
-        }
-    }
-}
-
-fn internal_server_error<T>(err: T) -> Response
-where
-    T: Display,
-{
-    tracing::error!(
-        code = "INTERNAL_SERVER_ERROR",
-        %err,
-    );
-
-    // This intentionally doesn't include an error message as this could represent leakage of internal information.
-    // The error message is logged above.
-    let error = graphql::Error::builder()
-        .message("internal server error")
-        .extension_code("INTERNAL_SERVER_ERROR")
-        .build();
-
-    let response = graphql::Response::builder().error(error).build();
-
-    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!(response))).into_response()
-}
-
-struct CancelHandler<'a> {
-    context: &'a Context,
-    got_first_response: bool,
-    log_on_broken_pipe: bool,
-    span: tracing::Span,
-}
-
-impl<'a> CancelHandler<'a> {
-    fn new(context: &'a Context, log_on_broken_pipe: bool) -> Self {
-        CancelHandler {
-            context,
-            got_first_response: false,
-            log_on_broken_pipe,
-            span: tracing::Span::current(),
-        }
-    }
-
-    fn on_response(&mut self) {
-        self.got_first_response = true;
-    }
-}
-
-impl Drop for CancelHandler<'_> {
-    fn drop(&mut self) {
-        if !self.got_first_response {
-            if self.log_on_broken_pipe {
-                self.span
-                    .in_scope(|| tracing::error!("broken pipe: the client closed the connection"));
-            }
-            self.context
-                .extensions()
-                .with_lock(|lock| lock.insert(CanceledRequest));
-        }
-    }
-}
-
-pub(crate) struct CanceledRequest;
-
 #[cfg(test)]
 mod tests {
-    use http::header::ACCEPT;
-    use http::header::CONTENT_TYPE;
-    use tower::Service;
+    use axum::body::Body;
+    use http::Request;
+    use http::StatusCode;
+    use tower::ServiceExt;
 
     use super::*;
-    use crate::assert_snapshot_subscriber;
 
-    // Drive the http router call into its cancellation-handling path (where `CancelHandler`
-    // is constructed) and then deterministically cancel it before completion. With
-    // `log_on_broken_pipe = true`, dropping `CancelHandler` without an
-    // intervening `on_response` is what emits the "broken pipe" error log asserted on below.
-    //
-    // Historical note: this used to race a `Duration::from_nanos(100)` timeout against the
-    // call. Whether the future was polled even once before the timeout fired was a function
-    // of scheduler timing, not test logic, so the assertion was inherently flaky. See
-    // `flaky-test-fixes.md` (nanosecond-timeout-race anti-pattern).
-    #[tokio::test(flavor = "multi_thread")]
-    async fn request_cancel_log() {
-        let mut http_router = crate::TestHarness::builder()
-            .configuration_yaml(include_str!("testdata/log_on_broken_pipe.router.yaml"))
-            .expect("invalid configuration")
-            .schema(include_str!("../testdata/supergraph.graphql"))
-            .build_http_service()
-            .await
-            .unwrap();
-
+    #[tokio::test]
+    async fn metrics_handler_records_the_response_status() {
         async {
-            cancel_after_first_poll(&mut http_router).await;
+            let (inner, mut handle) = tower_test::mock::pair::<Request<Body>, Response>();
+            let driver = tokio::spawn(async move {
+                let (_, respond) = handle.next_request().await.unwrap();
+                respond.send_response(
+                    http::Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(Body::empty())
+                        .unwrap(),
+                );
+            });
+
+            let service = ServiceBuilder::new()
+                .map_response(metrics_handler)
+                .service(inner);
+            let response = service.oneshot(Request::new(Body::empty())).await.unwrap();
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            crate::plugin::test::await_mock_driver(driver).await;
+            assert_counter!(
+                "apollo.router.operations",
+                1,
+                "http.response.status_code" = 400
+            );
         }
-        .with_subscriber(assert_snapshot_subscriber!(
-            tracing_core::LevelFilter::ERROR
-        ))
-        .await
-    }
-
-    // Same shape as `request_cancel_log`, but with `log_on_broken_pipe = false`,
-    // so the snapshot asserts that no error log is emitted on cancellation.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn request_cancel_no_log() {
-        let mut http_router = crate::TestHarness::builder()
-            .configuration_yaml(include_str!("testdata/no_log_on_broken_pipe.router.yaml"))
-            .expect("invalid configuration")
-            .schema(include_str!("../testdata/supergraph.graphql"))
-            .build_http_service()
-            .await
-            .unwrap();
-
-        async {
-            cancel_after_first_poll(&mut http_router).await;
-        }
-        .with_subscriber(assert_snapshot_subscriber!(
-            tracing_core::LevelFilter::ERROR
-        ))
-        .await
-    }
-
-    // Drive `http_router.call(...)` to its first `Pending` (which is what constructs the
-    // request's `CancelHandler` inside the production code path) and then drop the future to
-    // cancel it. Using `futures::poll!` instead of a `tokio::time::timeout` race makes
-    // "polled then cancelled" deterministic regardless of scheduler timing.
-    //
-    // The phase doc sketched a `tokio::sync::oneshot` + `tokio::select!` cancellation, which
-    // is the same shape any caller would use to cancel a real request; this helper is the
-    // synchronous-equivalent collapsed into a test-only single-task form because we don't
-    // need to `tokio::spawn` to observe cancellation here.
-    async fn cancel_after_first_poll(http_router: &mut crate::test_harness::HttpService) {
-        use std::task::Poll;
-
-        let request = http::Request::builder()
-            .method("POST")
-            .uri("/")
-            .header(ACCEPT, "application/json")
-            .header(CONTENT_TYPE, "application/json")
-            .body(router::body::from_bytes(
-                r#"{"query":"query { me { name }}"}"#,
-            ))
-            .unwrap();
-
-        // `HttpService::call` already returns a `Pin<Box<dyn Future + Send>>`, so we can
-        // poll it via `.as_mut()` and explicitly drop it without `tokio::pin!` (which would
-        // shadow the binding with a `Pin<&mut _>` and make the subsequent `drop` a no-op
-        // on the underlying boxed future).
-        let mut call_fut = http_router.call(request);
-
-        // First poll drives the router synchronously through `CancelHandler::new` into the
-        // inner `tokio::task::spawn(task).await`, which returns `Pending`. After this point
-        // dropping the future will run `CancelHandler::Drop` with
-        // `got_first_response == false`.
-        let first = futures::poll!(call_fut.as_mut());
-        assert!(
-            matches!(first, Poll::Pending),
-            "expected first poll of the router call to be Pending so the request enters \
-             the cancellation-handling path; got {:?}",
-            first
-        );
-
-        drop(call_fut);
+        .with_metrics()
+        .await;
     }
 }

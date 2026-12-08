@@ -195,10 +195,22 @@ impl InlineFragmentSelection {
         )?;
         // It could be that nothing was satisfiable.
         if selection_set.is_empty() {
-            if self.inline_fragment.directives.is_empty() {
+            // An empty deferred fragment has nothing to deliver, so a deferred payload for it
+            // would never arrive. Keep the fragment's other directives and drop `@defer`.
+            let directives: DirectiveList = self
+                .inline_fragment
+                .directives
+                .iter()
+                .filter(|directive| directive.name != "defer")
+                .cloned()
+                .collect();
+            if directives.is_empty() {
                 return Ok(None);
             } else {
-                let rebased_fragment = self.inline_fragment.rebase_on(parent_type, schema)?;
+                let rebased_fragment = self
+                    .inline_fragment
+                    .with_updated_directives(directives)
+                    .rebase_on(parent_type, schema)?;
                 // We should be able to rebase, or there is a bug, so error if that is the case.
                 // If we rebased successfully then we add "non-included" __typename field selection
                 // just to keep the query valid.

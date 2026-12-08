@@ -85,6 +85,7 @@ use crate::schema::type_and_directive_specification::TypeAndDirectiveSpecificati
 use crate::schema::type_and_directive_specification::UnionTypeSpecification;
 use crate::subgraph::typestate::new_empty_federation_2_subgraph_schema;
 use crate::utils::FallibleIterator;
+use crate::utils::field_selections;
 
 #[derive(Debug)]
 pub struct Supergraph<S> {
@@ -564,6 +565,7 @@ fn extract_subgraphs_from_fed_2_supergraph(
                     .collect::<Vec<_>>(),
                 repeatable: directive_definition.repeatable,
                 locations: executable_locations,
+                directives: Default::default(),
             }))
         })
         .collect::<Vec<_>>();
@@ -2212,13 +2214,13 @@ fn remove_non_external_leaf_fields_internal(
                         return false;
                     }
                 };
-                if field.selection_set.selections.is_empty() {
+                if field_selections(field).is_empty() {
                     // An empty selection set means this is a leaf field. We would have returned
                     // earlier if this were external, so this is a non-external leaf field.
                     is_modified = true;
                     return false;
                 }
-                &mut field.make_mut().selection_set
+                field.make_mut().selection_set_mut()
             }
             executable::Selection::InlineFragment(inline_fragment) => {
                 &mut inline_fragment.make_mut().selection_set

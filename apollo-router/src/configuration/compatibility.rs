@@ -436,6 +436,7 @@ async fn typed_plugin_configs_are_retained_and_construct_plugins() {
                     .config(())
                     .build()
                     .with_config(retained, None),
+                None,
             )
             .await
             .unwrap_or_else(|error| panic!("{name} initialization failed: {error}"));

@@ -944,6 +944,96 @@ async fn bad_response() -> Result<(), ApolloRouterError> {
 }
 
 #[tokio::test]
+async fn graphql_path_answers_other_methods_with_405() -> Result<(), ApolloRouterError> {
+    let (pipeline, handle) = tower_test::mock::pair::<router::Request, router::Response>();
+    let (server, client) = init(pipeline.boxed()).await;
+    let url = format!("{}/", server.graphql_listen_address().as_ref().unwrap());
+
+    let response = client
+        .put(url.as_str())
+        .body(json!({ "query": "query { __typename }" }).to_string())
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_header!(response, header::ALLOW, vec!["GET,HEAD,POST".to_string()]);
+    assert_header!(response, header::CONTENT_LENGTH, vec!["0".to_string()]);
+    assert!(response.bytes().await.unwrap().is_empty());
+    crate::plugin::test::assert_no_mock_calls(handle).await;
+
+    server.shutdown().await
+}
+
+#[tokio::test]
+async fn graphql_path_answers_head_without_a_body() -> Result<(), ApolloRouterError> {
+    let (pipeline, mut handle) = tower_test::mock::pair::<router::Request, router::Response>();
+    let driver = tokio::spawn(async move {
+        for method in [Method::GET, Method::HEAD] {
+            let (request, responder) = handle.next_request().await.unwrap();
+            assert_eq!(request.router_request.method(), method);
+            responder.send_response(
+                router::Response::fake_builder()
+                    .data(serde_json_bytes::json!({ "__typename": "Query" }))
+                    .context(request.context)
+                    .build()
+                    .unwrap(),
+            );
+        }
+    });
+    let (server, client) = init(pipeline.boxed()).await;
+    let url = format!("{}/", server.graphql_listen_address().as_ref().unwrap());
+
+    let get = client.get(url.as_str()).send().await.unwrap();
+    let expected = get.headers().get(header::CONTENT_LENGTH).cloned();
+    assert!(expected.is_some());
+    let head = client.head(url.as_str()).send().await.unwrap();
+
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(
+        head.headers().get(header::CONTENT_LENGTH).cloned(),
+        expected
+    );
+    assert!(head.bytes().await.unwrap().is_empty());
+    crate::plugin::test::await_mock_driver(driver).await;
+
+    server.shutdown().await
+}
+
+#[tokio::test]
+async fn graphql_path_sets_content_length_on_get() -> Result<(), ApolloRouterError> {
+    let (pipeline, mut handle) = tower_test::mock::pair::<router::Request, router::Response>();
+    let driver = tokio::spawn(async move {
+        let (request, responder) = handle.next_request().await.unwrap();
+        assert_eq!(request.router_request.method(), Method::GET);
+        responder.send_response(
+            router::Response::fake_builder()
+                .data(serde_json_bytes::json!({ "__typename": "Query" }))
+                .context(request.context)
+                .build()
+                .unwrap(),
+        );
+    });
+    let (server, client) = init(pipeline.boxed()).await;
+    let url = format!("{}/", server.graphql_listen_address().as_ref().unwrap());
+
+    let response = client
+        .get(url.as_str())
+        .query(&json!({ "query": "query { __typename }" }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_length = response.headers().get(header::CONTENT_LENGTH).cloned();
+    let body = response.bytes().await.unwrap();
+    assert_eq!(content_length, Some(HeaderValue::from(body.len())));
+    crate::plugin::test::await_mock_driver(driver).await;
+
+    server.shutdown().await
+}
+
+#[tokio::test]
 async fn response_with_root_wildcard() -> Result<(), ApolloRouterError> {
     let expected_response = graphql::Response::builder()
         .data(json!({"response": "yay"}))

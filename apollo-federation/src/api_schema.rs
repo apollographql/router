@@ -98,6 +98,7 @@ fn defer_definition() -> Node<DirectiveDefinition> {
             DirectiveLocation::FragmentSpread,
             DirectiveLocation::InlineFragment,
         ]),
+        directives: Default::default(),
     })
 }
 
@@ -130,6 +131,7 @@ fn stream_definition() -> Node<DirectiveDefinition> {
         ],
         repeatable: false,
         locations: IndexSet::from_iter([DirectiveLocation::Field]),
+        directives: Default::default(),
     })
 }
 

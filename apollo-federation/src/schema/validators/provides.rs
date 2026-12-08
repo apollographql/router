@@ -17,8 +17,10 @@ use crate::schema::subgraph_metadata::SubgraphMetadata;
 use crate::schema::validators::DeniesAliases;
 use crate::schema::validators::DeniesArguments;
 use crate::schema::validators::DeniesDirectiveApplications;
+use crate::schema::validators::DeniesEmptySelectionSets;
 use crate::schema::validators::DeniesNonExternalLeafFields;
 use crate::schema::validators::DenyAliases;
+use crate::schema::validators::DenyEmptySelectionSets;
 use crate::schema::validators::DenyFieldsWithArguments;
 use crate::schema::validators::DenyFieldsWithDirectiveApplications;
 use crate::schema::validators::DenyNonExternalLeafFields;
@@ -38,6 +40,7 @@ pub(crate) fn validate_provides_directives(
 
     let fieldset_rules: Vec<Box<dyn SchemaFieldSetValidator<ProvidesDirective>>> = vec![
         Box::new(DenyAliases::new()),
+        Box::new(DenyEmptySelectionSets::new()),
         Box::new(DenyFieldsWithDirectiveApplications::new()),
         Box::new(DenyFieldsWithArguments::new()),
         Box::new(DenyNonExternalLeafFields::new(schema, metadata)),
@@ -130,6 +133,16 @@ fn invalid_fields_error_from_diagnostics(
             })
     }
     errors.into()
+}
+
+impl DeniesEmptySelectionSets for ProvidesDirective<'_> {
+    fn error(&self, message: String) -> SingleFederationError {
+        SingleFederationError::ProvidesInvalidFields {
+            coordinate: self.target.coordinate(),
+            application: self.schema_directive.to_string(),
+            message,
+        }
+    }
 }
 
 impl DeniesAliases for ProvidesDirective<'_> {
