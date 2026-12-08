@@ -1260,6 +1260,85 @@ async fn test_id_argument_above_int32() {
 }
 
 #[tokio::test]
+#[ignore = "apollo-compiler coerces only i64 `ID` values"]
+async fn test_id_variable_above_i64() {
+    let schema = MUTATION_SCHEMA.replace("createUser(name: String!)", "createUser(name: ID!)");
+    let mock_server = MockServer::start().await;
+    mock_api::create_user().mount(&mock_server).await;
+
+    let response = execute(
+        &schema,
+        &mock_server.uri(),
+        "mutation($name: ID!) { createUser(name: $name) { success } }",
+        serde_json_bytes::json!({ "name": 9223372036854775808u64 })
+            .as_object()
+            .expect("variables should be an object")
+            .clone(),
+        None,
+        |_| {},
+    )
+    .await;
+
+    assert_eq!(
+        response,
+        serde_json::json!({ "data": { "createUser": { "success": true } } })
+    );
+    req_asserts::matches(
+        &mock_server
+            .received_requests()
+            .await
+            .expect("mock server should record requests"),
+        vec![
+            Matcher::new()
+                .method("POST")
+                .body(serde_json::json!({ "username": 9223372036854775808u64 }))
+                .path("/user"),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn test_unknown_input_field_in_measure_mode() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/posts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": 1 })))
+        .mount(&mock_server)
+        .await;
+
+    let response = execute(
+        include_str!("../testdata/form-encoding.graphql"),
+        &mock_server.uri(),
+        "mutation($input: PostInput!) { post(input: $input) { id } }",
+        serde_json_bytes::json!({ "input": {
+            "int": 1,
+            "unknown": 2,
+            "obj": { "a": 3, "unknown": 4 },
+            "objArr": { "a": 5, "unknown": 6 },
+        } })
+        .as_object()
+        .expect("variables should be an object")
+        .clone(),
+        Some(json!({ "supergraph": { "strict_variable_validation": "measure" } })),
+        |_| {},
+    )
+    .await;
+
+    assert_eq!(
+        response,
+        serde_json::json!({ "data": { "post": { "id": 1 } } })
+    );
+    let requests = mock_server
+        .received_requests()
+        .await
+        .expect("mock server should record requests");
+    assert_eq!(
+        String::from_utf8_lossy(&requests[0].body),
+        "int=1&obj%5Ba%5D=3&objArr%5B0%5D%5Ba%5D=5"
+    );
+}
+
+#[tokio::test]
 async fn test_variables_are_coerced() {
     for (argument_type, query, variables, expected_username) in [
         (
