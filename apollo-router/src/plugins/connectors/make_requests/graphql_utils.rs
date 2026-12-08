@@ -21,6 +21,13 @@ pub(super) fn field_arguments_map(
     let mut arguments = Map::new();
 
     for argument in field.arguments.iter() {
+        // Variables are coerced before this runs, so a missing variable was omitted and has no
+        // default. The argument stays unset and the field's default applies below.
+        if let Value::Variable(name) = argument.value.as_ref()
+            && !variables.contains_key(name.as_str())
+        {
+            continue;
+        }
         arguments.insert(
             argument.name.as_str(),
             argument_value_to_json(&argument.value, variables)?,

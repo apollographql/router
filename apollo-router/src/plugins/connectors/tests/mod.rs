@@ -1280,6 +1280,18 @@ async fn test_variables_are_coerced() {
             serde_json_bytes::json!({}),
             serde_json::json!(4),
         ),
+        (
+            "ID = 4",
+            "mutation($name: ID) { createUser(name: $name) { success } }",
+            serde_json_bytes::json!({}),
+            serde_json::json!(4),
+        ),
+        (
+            "ID = 4",
+            "mutation($name: ID) { createUser(name: $name) { success } }",
+            serde_json_bytes::json!({ "name": null }),
+            serde_json::json!(null),
+        ),
     ] {
         let schema = MUTATION_SCHEMA.replace(
             "createUser(name: String!)",
