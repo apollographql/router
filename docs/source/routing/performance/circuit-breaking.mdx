@@ -37,7 +37,14 @@ circuit_breaker:
         window_size: 500
 ```
 
-`circuit_breaker: {}` protects every target with the defaults in [Options](#options). To turn circuit breaking off, remove the section or set `enabled: false` at its top level. To turn it off for some targets, see [Turn circuit breaking off for some targets](#turn-circuit-breaking-off-for-some-targets).
+`circuit_breaker: {}` protects every target with the defaults in [Options](#options). To turn circuit breaking off:
+
+```yaml title="router.yaml"
+circuit_breaker:
+  enabled: false
+```
+
+To turn it off for some targets, see [Turn circuit breaking off for some targets](#turn-circuit-breaking-off-for-some-targets).
 
 The router validates these options at startup, on reload, and with `router config validate`. An invalid value, such as a `min_requests` larger than `window_size`, stops startup with an error naming its key. A reload with an invalid value is rejected, and the router keeps its last valid configuration.
 
@@ -60,7 +67,7 @@ The router validates these options at startup, on reload, and with `router confi
       </td>
       <td>
 
-`false` leaves the block's targets without a circuit. At the top level of `circuit_breaker`, `false` turns circuit breaking off entirely.
+`false` leaves the block's targets without a circuit. See [Turn circuit breaking off for some targets](#turn-circuit-breaking-off-for-some-targets) for examples.
 
       </td>
       <td>`true`</td>
@@ -440,15 +447,3 @@ The router looks up a connector's entities in the [response cache](/graphos/rout
 A fully cached entity fetch never reaches the circuit, open or closed: it records no outcome, isn't counted in `apollo.qos.circuit_breaker.requests`, opens no `apollo.qos.circuit_breaker` span, and can't take a trial. In a partly cached fetch, only the request for the uncached entities reaches the circuit.
 
 An entity counts as cached only if the cache would serve it with the circuit closed. If the cache is skipped, for example because caching is off for the source or the client sent `Cache-Control: no-cache`, the request reaches the circuit and is rejected.
-
-## Alternatives
-
-The router's circuit breaking covers the calls the router makes. For circuit breaking elsewhere, or at a different granularity, use one of these alongside it.
-
-### Service meshes and proxies
-
-Service meshes such as [Istio](https://istio.io/) and proxies such as [Envoy](https://www.envoyproxy.io/) and [NGINX](https://www.nginx.com/) break circuits at the network level, including for traffic that doesn't pass through the router. The router adds a circuit per subgraph and per connector source, even when several share a host.
-
-### Application-level circuit breakers
-
-Libraries such as [`opossum`](https://github.com/nodeshift/opossum) (Node.js) and [`resilience4j`](https://github.com/resilience4j/resilience4j) (Java) put circuit breakers around data sources or resolvers inside a subgraph, for circuits per resolver or per backend API.
