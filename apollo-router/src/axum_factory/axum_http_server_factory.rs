@@ -3,7 +3,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::response::*;
 use futures::channel::oneshot;
 use futures::future::join_all;
 use futures::prelude::*;
@@ -374,6 +373,7 @@ fn main_router(
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
+    use axum::response::Response;
     use http::Request;
     use http::StatusCode;
     use tower::ServiceExt;
