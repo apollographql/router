@@ -142,6 +142,50 @@ pub(crate) enum PlanNode {
         #[serde(default)]
         node_id: NodeId,
     },
+
+    /// Several entity fetches to one subgraph sent as a single request.
+    EntityBatch(EntityBatchNode),
+}
+
+/// Several entity fetches to one subgraph sent as a single request: one
+/// aliased `_entities` field per part, each with its representations in a
+/// variable of its own. Executing it has the same effect as executing the
+/// parts' fetches, each flattened at its path, in parallel.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EntityBatchNode {
+    /// The request. It has no `requires` of its own: its operation is every
+    /// part's `_entities` field under the part's alias.
+    pub(crate) fetch: fetch::FetchNode,
+    pub(crate) parts: Vec<EntityBatchPart>,
+    #[serde(default)]
+    pub(crate) node_id: NodeId,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EntityBatchPart {
+    /// Response key of the part's `_entities` field.
+    pub(crate) alias: String,
+    /// The variable the part's representations are sent in.
+    pub(crate) representations_variable: String,
+    /// Where in the response the part's entities are.
+    pub(crate) path: Path,
+    /// The fetch the part stands for. Its `requires`, rewrites and `id`
+    /// apply to the part; its operation is not sent.
+    pub(crate) fetch: fetch::FetchNode,
+    /// The `@skip`/`@include` conditions the fetch runs under. A part whose
+    /// conditions do not all hold sends no representations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) conditions: Vec<EntityBatchCondition>,
+}
+
+/// A part runs only when the client variable `variable` is `value`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EntityBatchCondition {
+    pub(crate) variable: String,
+    pub(crate) value: bool,
 }
 
 impl PlanNode {
@@ -159,6 +203,11 @@ impl PlanNode {
                 .iter()
                 .map(|member| member.fetch.node_id)
                 .fold(flatten.node_id, Ord::max),
+            Self::EntityBatch(batch) => batch
+                .parts
+                .iter()
+                .map(|part| part.fetch.node_id)
+                .fold(batch.node_id.max(batch.fetch.node_id), Ord::max),
         };
         let primary = match self {
             Self::Subscription { primary, .. } => primary.node_id,
@@ -188,7 +237,7 @@ impl PlanNode {
                 .flatten()
                 .map(|node| &**node)
                 .collect(),
-            Self::Fetch(_) | Self::Flatten(_) => Vec::new(),
+            Self::Fetch(_) | Self::Flatten(_) | Self::EntityBatch(_) => Vec::new(),
         };
         children
             .into_iter()
@@ -208,6 +257,7 @@ impl PlanNode {
                 .unwrap_or(false),
             Self::Subscription { .. } => false,
             Self::Flatten(_) => false,
+            Self::EntityBatch(_) => false,
             Self::Condition {
                 if_clause,
                 else_clause,
@@ -232,8 +282,7 @@ impl PlanNode {
         match self {
             Self::Sequence { nodes, .. } => nodes.iter().any(|n| n.is_deferred(variables, query)),
             Self::Parallel { nodes, .. } => nodes.iter().any(|n| n.is_deferred(variables, query)),
-            Self::Flatten(_) => false,
-            Self::Fetch(..) => false,
+            Self::Flatten(_) | Self::Fetch(..) | Self::EntityBatch(_) => false,
             Self::Defer { .. } => true,
             Self::Subscription { .. } => false,
             Self::Condition {
@@ -269,7 +318,7 @@ impl PlanNode {
         match self {
             PlanNode::Sequence { nodes, .. } => nodes.iter().map(|n| n.subgraph_fetches()).sum(),
             PlanNode::Parallel { nodes, .. } => nodes.iter().map(|n| n.subgraph_fetches()).sum(),
-            PlanNode::Fetch(_) => 1,
+            PlanNode::Fetch(_) | PlanNode::EntityBatch(_) => 1,
             PlanNode::Flatten(_) => 1,
             PlanNode::Defer {
                 primary, deferred, ..
@@ -309,6 +358,12 @@ impl PlanNode {
         match self {
             PlanNode::Fetch(fetch_node) => {
                 fetch_node.init_parsed_operation(subgraph_schemas)?;
+            }
+            PlanNode::EntityBatch(batch) => {
+                batch.fetch.init_parsed_operation(subgraph_schemas)?;
+                for part in &mut batch.parts {
+                    part.fetch.init_parsed_operation(subgraph_schemas)?;
+                }
             }
 
             PlanNode::Sequence { nodes, .. } => {
@@ -369,6 +424,15 @@ impl PlanNode {
         match self {
             PlanNode::Fetch(fetch_node) => {
                 fetch_node.init_parsed_operation_and_hash_subquery(subgraph_schemas)?;
+            }
+            PlanNode::EntityBatch(batch) => {
+                batch
+                    .fetch
+                    .init_parsed_operation_and_hash_subquery(subgraph_schemas)?;
+                for part in &mut batch.parts {
+                    part.fetch
+                        .init_parsed_operation_and_hash_subquery(subgraph_schemas)?;
+                }
             }
 
             PlanNode::Sequence { nodes, .. } => {
@@ -436,6 +500,7 @@ impl PlanNode {
                 Box::new(nodes.iter().flat_map(|x| x.service_usage()))
             }
             Self::Fetch(fetch) => Box::new(Some(fetch.service_name()).into_iter()),
+            Self::EntityBatch(batch) => Box::new(Some(batch.fetch.service_name()).into_iter()),
             Self::Subscription { primary, rest, .. } => match rest {
                 Some(rest) => Box::new(
                     rest.service_usage()
@@ -495,6 +560,9 @@ impl PlanNode {
                 Self::Fetch(fetch) => {
                     services.insert(fetch.service_name.as_ref());
                 }
+                Self::EntityBatch(batch) => {
+                    services.insert(batch.fetch.service_name.as_ref());
+                }
                 Self::Subscription { primary, rest, .. } => {
                     services.insert(primary.service_name.as_ref());
                     if let Some(rest) = rest {
@@ -540,6 +608,11 @@ impl PlanNode {
         match self {
             PlanNode::Fetch(fetch_node) => {
                 fetch_node.extract_authorization_metadata(schema, directives, key);
+            }
+            PlanNode::EntityBatch(batch) => {
+                batch
+                    .fetch
+                    .extract_authorization_metadata(schema, directives, key);
             }
 
             PlanNode::Sequence { nodes, .. } => {

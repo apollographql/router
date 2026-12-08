@@ -4,14 +4,17 @@
 
 pub(crate) mod plan_builder;
 pub(crate) mod selection_builder;
+mod steps;
 
 use std::collections::BTreeSet;
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::hash::Hash;
+use std::hash::Hasher;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use apollo_compiler::Name;
 use apollo_compiler::Node;
+use hashbrown::Equivalent;
 use indexmap::IndexMap;
 use petgraph::Direction;
 use petgraph::stable_graph::EdgeIndex;
@@ -19,12 +22,16 @@ use petgraph::stable_graph::NodeIndex;
 use petgraph::stable_graph::StableDiGraph;
 use petgraph::visit::EdgeRef;
 use petgraph::visit::NodeIndexable;
+use petgraph::visit::VisitMap;
+use petgraph::visit::Visitable;
+use selection_builder::FieldSignatures;
 use selection_builder::SelectionBuilder;
 use selection_builder::SelectionCheckpoint;
 use selection_builder::SelectionEntry;
 use shape::Shape;
 
 use super::shared_path::SharedPath;
+use crate::connectors::ConnectorPosition;
 use crate::connectors::EntityResolver;
 use crate::connectors::index::ConnectorIndex;
 use crate::connectors::index::object_fields;
@@ -263,7 +270,7 @@ enum FetchGraphOp {
     /// A node claimed the reuse slot for its group key. Logged directly
     /// after the claiming node's AddNode, so LIFO undo releases the slot
     /// before removing the node. Undo: remove the entry.
-    RegisterGroup { key: GroupKey },
+    RegisterGroup { node_index: NodeIndex },
     /// An edge was added. Undo: remove_edge.
     AddEdge(EdgeIndex),
     /// An input was appended to an edge. Undo: pop last input.
@@ -289,22 +296,81 @@ enum FetchGraphOp {
 }
 
 /// Reuse-slot key for a fetch group, derived from the node itself by
-/// `group_key`. Root groups are shared per (subgraph, defer_ref): a
+/// `group_key_ref`. Root groups are shared per (subgraph, defer_ref): a
 /// deferred root fetch is a separate group from the primary root in the
 /// same subgraph, and one search plans one root kind, so the kind is not
 /// part of the key. Entity and root-hop groups are shared per (subgraph,
 /// merge_at, defer_ref). One key type and one map keep registration,
 /// undo, and lookup on a single mechanism for all three kinds.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum GroupKey {
     Root(Arc<str>, Option<String>),
-    Entity(Arc<str>, Vec<FetchDataPathElement>, Option<String>),
+    Entity(Arc<str>, Arc<[FetchDataPathElement]>, Option<String>),
     RootHop(
         Arc<str>,
         SchemaRootDefinitionKind,
-        Vec<FetchDataPathElement>,
+        Arc<[FetchDataPathElement]>,
         Option<String>,
     ),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum GroupKeyRef<'a> {
+    Root(&'a Arc<str>, Option<&'a str>),
+    Entity(&'a Arc<str>, &'a [FetchDataPathElement], Option<&'a str>),
+    RootHop(
+        &'a Arc<str>,
+        SchemaRootDefinitionKind,
+        &'a [FetchDataPathElement],
+        Option<&'a str>,
+    ),
+}
+
+impl GroupKey {
+    fn as_ref(&self) -> GroupKeyRef<'_> {
+        match self {
+            Self::Root(subgraph, defer_ref) => GroupKeyRef::Root(subgraph, defer_ref.as_deref()),
+            Self::Entity(subgraph, merge_at, defer_ref) => {
+                GroupKeyRef::Entity(subgraph, merge_at, defer_ref.as_deref())
+            }
+            Self::RootHop(subgraph, root_kind, merge_at, defer_ref) => {
+                GroupKeyRef::RootHop(subgraph, *root_kind, merge_at, defer_ref.as_deref())
+            }
+        }
+    }
+}
+
+impl Hash for GroupKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_ref().hash(state);
+    }
+}
+
+impl Equivalent<GroupKey> for GroupKeyRef<'_> {
+    fn equivalent(&self, key: &GroupKey) -> bool {
+        *self == key.as_ref()
+    }
+}
+
+impl From<&GroupKeyRef<'_>> for GroupKey {
+    fn from(key: &GroupKeyRef<'_>) -> Self {
+        match *key {
+            GroupKeyRef::Root(subgraph, defer_ref) => {
+                Self::Root(Arc::clone(subgraph), defer_ref.map(str::to_owned))
+            }
+            GroupKeyRef::Entity(subgraph, merge_at, defer_ref) => Self::Entity(
+                Arc::clone(subgraph),
+                Arc::from(merge_at),
+                defer_ref.map(str::to_owned),
+            ),
+            GroupKeyRef::RootHop(subgraph, root_kind, merge_at, defer_ref) => Self::RootHop(
+                Arc::clone(subgraph),
+                root_kind,
+                Arc::from(merge_at),
+                defer_ref.map(str::to_owned),
+            ),
+        }
+    }
 }
 
 /// Whether an entity-level connector `shape` returns everything a fetch
@@ -341,28 +407,24 @@ fn shape_covers_entry(shape: &Shape, entry: &SelectionEntry) -> bool {
 /// The reuse-slot key for a node. Connector-backed nodes have no key:
 /// each connector resolution is its own fetch and must never claim or be
 /// found in a reuse slot.
-fn group_key(node: &FetchNode) -> Option<GroupKey> {
+fn group_key_ref(node: &FetchNode) -> Option<GroupKeyRef<'_>> {
     if node.connector.is_some() {
         return None;
     }
     Some(match &node.kind {
-        FetchGroupKind::Root { .. } => {
-            GroupKey::Root(node.subgraph.clone(), node.defer_ref.clone())
+        FetchGroupKind::Root { .. } => GroupKeyRef::Root(&node.subgraph, node.defer_ref.as_deref()),
+        FetchGroupKind::Entity { merge_at } => {
+            GroupKeyRef::Entity(&node.subgraph, merge_at, node.defer_ref.as_deref())
         }
-        FetchGroupKind::Entity { merge_at } => GroupKey::Entity(
-            node.subgraph.clone(),
-            merge_at.clone(),
-            node.defer_ref.clone(),
-        ),
         FetchGroupKind::RootHop {
             root_kind,
             merge_at,
             ..
-        } => GroupKey::RootHop(
-            node.subgraph.clone(),
+        } => GroupKeyRef::RootHop(
+            &node.subgraph,
             *root_kind,
-            merge_at.clone(),
-            node.defer_ref.clone(),
+            merge_at,
+            node.defer_ref.as_deref(),
         ),
     })
 }
@@ -380,20 +442,22 @@ pub(crate) struct FetchGraph {
     /// First-created group per reuse-slot key, so group reuse is a lookup
     /// instead of a node scan. The first node with a key owns the slot;
     /// LIFO undo releases it with that node.
-    groups: HashMap<GroupKey, NodeIndex>,
+    groups: hashbrown::HashMap<GroupKey, NodeIndex>,
     undo_log: Vec<FetchGraphOp>,
     /// Sum of FETCH_COST * pipelining_factor(depth) over all nodes,
     /// maintained incrementally as nodes and edges are added or rolled back.
     running_cost: QueryPlanCost,
+    depths_valid: bool,
 }
 
 impl FetchGraph {
     pub(crate) fn new() -> Self {
         Self {
             graph: StableDiGraph::new(),
-            groups: HashMap::new(),
+            groups: hashbrown::HashMap::new(),
             undo_log: Vec::new(),
             running_cost: 0.0,
+            depths_valid: true,
         }
     }
 
@@ -416,8 +480,15 @@ impl FetchGraph {
                     self.running_cost -= FETCH_COST * pipelining_factor(depth);
                     self.graph.remove_node(node_index);
                 }
-                FetchGraphOp::RegisterGroup { key } => {
-                    self.groups.remove(&key);
+                FetchGraphOp::RegisterGroup { node_index } => {
+                    if let Some(key) = group_key_ref(&self.graph[node_index]) {
+                        let removed = self.groups.remove(&key);
+                        debug_assert_eq!(
+                            removed,
+                            Some(node_index),
+                            "RegisterGroup undo removed wrong or missing slot",
+                        );
+                    }
                 }
                 FetchGraphOp::AddEdge(idx) => {
                     self.graph.remove_edge(idx);
@@ -462,22 +533,22 @@ impl FetchGraph {
     fn insert_node(&mut self, mut node: FetchNode) -> NodeIndex {
         node.pipeline_depth = 0;
         self.running_cost += FETCH_COST * pipelining_factor(0);
-        let key = group_key(&node);
         let id = self.graph.add_node(node);
         self.undo_log.push(FetchGraphOp::AddNode { node_index: id });
-        if let Some(key) = key
-            && let std::collections::hash_map::Entry::Vacant(slot) = self.groups.entry(key.clone())
+        if let Some(key_ref) = group_key_ref(&self.graph[id])
+            && let hashbrown::hash_map::EntryRef::Vacant(slot) = self.groups.entry_ref(&key_ref)
         {
-            slot.insert(id);
-            self.undo_log.push(FetchGraphOp::RegisterGroup { key });
+            slot.insert_with_key(GroupKey::from(&key_ref), id);
+            self.undo_log
+                .push(FetchGraphOp::RegisterGroup { node_index: id });
         }
         id
     }
 
     /// The registered group for a key, if any. Registrations are released
     /// in lock-step with node removal, so a live entry is a live node.
-    fn registered_group(&self, key: &GroupKey) -> Option<NodeIndex> {
-        let id = *self.groups.get(key)?;
+    fn registered_group(&self, key: GroupKeyRef<'_>) -> Option<NodeIndex> {
+        let id = *self.groups.get(&key)?;
         debug_assert!(
             self.graph.contains_node(id),
             "groups slot points at a removed node; rollback cleanup is broken",
@@ -501,9 +572,7 @@ impl FetchGraph {
         root_type: CompositeTypeDefinitionPosition,
         defer_ref: Option<String>,
     ) -> NodeIndex {
-        if let Some(id) =
-            self.registered_group(&GroupKey::Root(subgraph.clone(), defer_ref.clone()))
-        {
+        if let Some(id) = self.registered_group(GroupKeyRef::Root(subgraph, defer_ref.as_deref())) {
             return id;
         }
         self.insert_node(
@@ -558,8 +627,21 @@ impl FetchGraph {
         )
     }
 
+    pub(crate) fn find_root_hop_group(
+        &self,
+        subgraph: &Arc<str>,
+        root_kind: SchemaRootDefinitionKind,
+        merge_at: &[FetchDataPathElement],
+        defer_ref: Option<&str>,
+    ) -> Option<NodeIndex> {
+        self.registered_group(GroupKeyRef::RootHop(
+            subgraph, root_kind, merge_at, defer_ref,
+        ))
+    }
+
     /// Get or create the root hop group for
     /// (subgraph, root_kind, merge_at, defer_ref).
+    #[cfg(test)]
     pub(crate) fn get_or_create_root_hop_group(
         &mut self,
         subgraph: &Arc<str>,
@@ -568,13 +650,9 @@ impl FetchGraph {
         merge_at: Vec<FetchDataPathElement>,
         defer_ref: Option<String>,
     ) -> NodeIndex {
-        let key = GroupKey::RootHop(
-            subgraph.clone(),
-            root_kind,
-            merge_at.clone(),
-            defer_ref.clone(),
-        );
-        if let Some(id) = self.registered_group(&key) {
+        if let Some(id) =
+            self.find_root_hop_group(subgraph, root_kind, &merge_at, defer_ref.as_deref())
+        {
             return id;
         }
         self.add_root_hop_group(subgraph, root_type, root_kind, merge_at, defer_ref)
@@ -611,18 +689,39 @@ impl FetchGraph {
         )
     }
 
+    pub(crate) fn find_entity_group(
+        &self,
+        subgraph: &Arc<str>,
+        merge_at: &[FetchDataPathElement],
+        defer_ref: Option<&str>,
+    ) -> Option<NodeIndex> {
+        self.registered_group(GroupKeyRef::Entity(subgraph, merge_at, defer_ref))
+    }
+
     /// Get or create the entity fetch group for (subgraph, merge_at, defer_ref).
+    #[cfg(test)]
     pub(crate) fn get_or_create_entity_group_with_defer(
         &mut self,
         subgraph: &Arc<str>,
         merge_at: Vec<FetchDataPathElement>,
         defer_ref: Option<String>,
     ) -> NodeIndex {
-        let key = GroupKey::Entity(subgraph.clone(), merge_at.clone(), defer_ref.clone());
-        if let Some(id) = self.registered_group(&key) {
+        if let Some(id) = self.find_entity_group(subgraph, &merge_at, defer_ref.as_deref()) {
             return id;
         }
         self.add_entity_group_with_defer(subgraph, merge_at, defer_ref)
+    }
+
+    /// Whether the entity fetch group for (subgraph, merge_at, defer_ref)
+    /// exists.
+    pub(crate) fn has_entity_group(
+        &self,
+        subgraph: &Arc<str>,
+        merge_at: &[FetchDataPathElement],
+        defer_ref: Option<&String>,
+    ) -> bool {
+        self.find_entity_group(subgraph, merge_at, defer_ref.map(String::as_str))
+            .is_some()
     }
 
     /// Whether a directed edge from `parent` to `child` exists.
@@ -930,7 +1029,65 @@ impl FetchGraph {
     pub(crate) fn is_reachable(&self, from: NodeIndex, to: NodeIndex) -> bool {
         #[cfg(test)]
         tests::REACHABILITY_CHECKS.with(|checks| checks.set(checks.get() + 1));
-        petgraph::algo::has_path_connecting(&self.graph, from, to, None)
+
+        if from == to {
+            return true;
+        }
+        let depth_bounds = if self.depths_valid {
+            let (Some(from_node), Some(to_node)) =
+                (self.graph.node_weight(from), self.graph.node_weight(to))
+            else {
+                return false;
+            };
+            if from_node.pipeline_depth >= to_node.pipeline_depth {
+                return false;
+            }
+            Some((from_node.pipeline_depth, to_node.pipeline_depth))
+        } else {
+            None
+        };
+        if self
+            .graph
+            .neighbors_directed(from, Direction::Outgoing)
+            .next()
+            .is_none()
+            || self
+                .graph
+                .neighbors_directed(to, Direction::Incoming)
+                .next()
+                .is_none()
+        {
+            return false;
+        }
+        if let Some((from_depth, to_depth)) = depth_bounds
+            && from_depth + 1 == to_depth
+        {
+            return self
+                .graph
+                .neighbors_directed(from, Direction::Outgoing)
+                .any(|n| n == to);
+        }
+
+        let max_intermediate_depth = depth_bounds.map(|(_, to_depth)| to_depth);
+        let mut visited = self.graph.visit_map();
+        visited.visit(from);
+        let mut stack = vec![from];
+        while let Some(node) = stack.pop() {
+            for next in self.graph.neighbors_directed(node, Direction::Outgoing) {
+                if next == to {
+                    return true;
+                }
+                if let Some(limit) = max_intermediate_depth
+                    && self.graph[next].pipeline_depth >= limit
+                {
+                    continue;
+                }
+                if visited.visit(next) {
+                    stack.push(next);
+                }
+            }
+        }
+        false
     }
 
     /// Move sibling connector entity fetches onto one connector when its
@@ -1059,7 +1216,6 @@ impl FetchGraph {
     /// Transitively dependent nodes are NOT merged — that would create
     /// cycles (multi-hop @requires chains can revisit a subgraph at
     /// different stages).
-    #[allow(clippy::type_complexity)]
     pub(crate) fn merge_sibling_entities(&mut self) {
         // Group by (subgraph, defer scope, condition-stripped merge_at).
         // Nodes from different defer scopes never merge: the survivor keeps
@@ -1068,38 +1224,58 @@ impl FetchGraph {
         // merged groups have edges to each other, order decides how
         // relocated edge inputs interleave, which is visible in the
         // serialized plan.
-        #[allow(clippy::type_complexity)]
-        let mut groups: IndexMap<
-            (
-                Arc<str>,
-                Option<String>,
-                Vec<FetchDataPathElement>,
-                Option<String>,
-            ),
-            Vec<NodeIndex>,
-        > = IndexMap::new();
-        for node_idx in self.graph.node_indices() {
-            let node = &self.graph[node_idx];
-            if let FetchGroupKind::Entity { merge_at } = &node.kind {
-                // Only nodes for the same connector merge; merging two
-                // connectors would send one's fields to the other's endpoint.
-                let key = (
-                    node.subgraph.clone(),
-                    node.defer_ref.clone(),
-                    strip_merge_at_conditions(merge_at),
-                    node.connector
-                        .as_ref()
-                        .map(|connector| connector.id.synthetic_name()),
-                );
-                groups.entry(key).or_default().push(node_idx);
-            }
+        #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+        struct EntityGroupKey<'a> {
+            subgraph: &'a str,
+            defer_ref: Option<&'a str>,
+            merge_at: StrippedMergeAt<'a>,
+            connector: Option<(&'a str, &'a ConnectorPosition)>,
+        }
+        enum EntityGroup {
+            Single(NodeIndex),
+            Many(Vec<NodeIndex>),
         }
 
-        for (_key, group) in groups {
-            if group.len() <= 1 {
-                continue;
+        let multi_groups: Vec<Vec<NodeIndex>> = {
+            let mut groups: IndexMap<EntityGroupKey<'_>, EntityGroup, ahash::RandomState> =
+                IndexMap::with_hasher(ahash::RandomState::new());
+            for node_idx in self.graph.node_indices() {
+                let node = &self.graph[node_idx];
+                if let FetchGroupKind::Entity { merge_at } = &node.kind {
+                    // Only nodes for the same connector merge; merging two
+                    // connectors would send one's fields to the other's endpoint.
+                    let key = EntityGroupKey {
+                        subgraph: node.subgraph.as_ref(),
+                        defer_ref: node.defer_ref.as_deref(),
+                        merge_at: StrippedMergeAt(merge_at),
+                        connector: node.connector.as_ref().map(|connector| {
+                            (connector.id.subgraph_name.as_str(), &connector.id.directive)
+                        }),
+                    };
+                    match groups.entry(key) {
+                        indexmap::map::Entry::Vacant(entry) => {
+                            entry.insert(EntityGroup::Single(node_idx));
+                        }
+                        indexmap::map::Entry::Occupied(mut entry) => match entry.get_mut() {
+                            EntityGroup::Single(first) => {
+                                let first = *first;
+                                *entry.get_mut() = EntityGroup::Many(vec![first, node_idx]);
+                            }
+                            EntityGroup::Many(nodes) => nodes.push(node_idx),
+                        },
+                    }
+                }
             }
+            groups
+                .into_values()
+                .filter_map(|group| match group {
+                    EntityGroup::Single(_) => None,
+                    EntityGroup::Many(nodes) => Some(nodes),
+                })
+                .collect()
+        };
 
+        for group in multi_groups {
             // Partition into sets with no transitive dependency between members.
             let merge_sets = self.partition_by_reachability(&group);
 
@@ -1113,6 +1289,12 @@ impl FetchGraph {
                     continue;
                 }
                 for bucket in self.bucket_by_merge_compatibility(set) {
+                    if !graph_changed {
+                        if bucket.len() > 1 {
+                            graph_changed |= self.merge_exact_union_groups(bucket);
+                        }
+                        continue;
+                    }
                     // Earlier merges can connect members that were
                     // independent when the partition was computed, and
                     // merging two sets with paths into each other closes a
@@ -1124,12 +1306,9 @@ impl FetchGraph {
                         let mut safe = vec![remaining[0]];
                         let mut rest = Vec::new();
                         for &member in &remaining[1..] {
-                            if !graph_changed
-                                || safe.iter().all(|&kept| {
-                                    !self.is_reachable(kept, member)
-                                        && !self.is_reachable(member, kept)
-                                })
-                            {
+                            if safe.iter().all(|&kept| {
+                                !self.is_reachable(kept, member) && !self.is_reachable(member, kept)
+                            }) {
                                 safe.push(member);
                             } else {
                                 rest.push(member);
@@ -1151,14 +1330,20 @@ impl FetchGraph {
     /// type reached from different paths needs identical selections, so no
     /// entity gets another branch's fields.
     fn bucket_by_merge_compatibility(&self, mergeable: Vec<NodeIndex>) -> Vec<Vec<NodeIndex>> {
-        struct Bucket {
-            signatures: HashMap<Vec<String>, String>,
-            merge_at: Option<Vec<FetchDataPathElement>>,
-            input_conditions: HashMap<Name, SelectionSet>,
-            by_source_type: HashMap<Name, SourceTypeMerge>,
+        struct SourceTypeEntry<'a> {
+            conditions: ConditionSet<'a>,
+            merge: SourceTypeMerge<'a>,
+        }
+        struct Bucket<'a> {
+            signatures: Rc<FieldSignatures<'a>>,
+            by_source_type: hashbrown::HashMap<&'a Name, SourceTypeEntry<'a>>,
+            parents: Option<Vec<NodeIndex>>,
+            has_dependents: bool,
             nodes: Vec<NodeIndex>,
         }
-        let mut buckets: Vec<Bucket> = Vec::new();
+        let mut buckets: Vec<Bucket<'_>> = Vec::new();
+        let mut by_parents: hashbrown::HashMap<Vec<NodeIndex>, Vec<usize>> = Default::default();
+        let mut terminal_buckets: hashbrown::HashSet<usize> = Default::default();
         let mut unmergeable: Vec<Vec<NodeIndex>> = Vec::new();
         for n in mergeable {
             // A conflicted builder (None) must stay alone; treating it as an
@@ -1174,51 +1359,96 @@ impl FetchGraph {
             let FetchGroupKind::Entity { merge_at } = &self.graph[n].kind else {
                 continue;
             };
-            let merge_at = merge_at.clone();
-            match buckets.iter_mut().find(|bucket| {
-                signatures.iter().all(|(path, signature)| {
-                    bucket
-                        .signatures
-                        .get(path)
-                        .is_none_or(|taken| taken == signature)
-                }) && input_conditions.iter().all(|(ty, conditions)| {
-                    bucket
-                        .input_conditions
-                        .get(ty)
-                        .is_none_or(|taken| taken == conditions)
-                        && bucket
-                            .by_source_type
-                            .get(ty)
-                            .is_none_or(|taken| taken.admits(&merge_at, &signatures))
+            let merge_at = merge_at.as_slice();
+            let mut parents: Vec<_> = self
+                .graph
+                .neighbors_directed(n, Direction::Incoming)
+                .collect();
+            parents.sort_unstable();
+            parents.dedup();
+            let has_dependents = self
+                .graph
+                .neighbors_directed(n, Direction::Outgoing)
+                .next()
+                .is_some();
+            let compatible = by_parents
+                .get(&parents)
+                .into_iter()
+                .flatten()
+                .copied()
+                .chain(
+                    (!has_dependents)
+                        .then_some(&terminal_buckets)
+                        .into_iter()
+                        .flatten()
+                        .copied(),
+                )
+                .filter(|&index| {
+                    let bucket = &buckets[index];
+                    (!(has_dependents || bucket.has_dependents)
+                        || bucket.parents.as_ref() == Some(&parents))
+                        && input_conditions.all(|ty, conditions| {
+                            bucket.by_source_type.get(ty).is_none_or(|taken| {
+                                taken.conditions == *conditions
+                                    && taken.merge.admits(merge_at, &signatures)
+                            })
+                        })
+                        && signatures.is_compatible_with(&bucket.signatures)
                 })
-            }) {
-                Some(bucket) => {
-                    for ty in input_conditions.keys() {
-                        bucket
-                            .by_source_type
-                            .entry(ty.clone())
-                            .and_modify(|merge| merge.absorb(&merge_at, &signatures))
-                            .or_insert_with(|| SourceTypeMerge::new(&merge_at, &signatures));
+                .min();
+            match compatible {
+                Some(index) => {
+                    if has_dependents {
+                        terminal_buckets.remove(&index);
                     }
-                    bucket.signatures.extend(signatures);
-                    if bucket.merge_at.as_ref() != Some(&merge_at) {
-                        bucket.merge_at = None;
+                    let bucket = &mut buckets[index];
+                    let signatures = Rc::new(signatures);
+                    input_conditions.for_each_into(|ty, conditions| {
+                        match bucket.by_source_type.entry(ty) {
+                            hashbrown::hash_map::Entry::Occupied(mut occupied) => {
+                                occupied.get_mut().merge.absorb(merge_at, &signatures);
+                            }
+                            hashbrown::hash_map::Entry::Vacant(vacant) => {
+                                vacant.insert(SourceTypeEntry {
+                                    conditions,
+                                    merge: SourceTypeMerge::new(merge_at, Rc::clone(&signatures)),
+                                });
+                            }
+                        }
+                    });
+                    merge_rc_signatures(&mut bucket.signatures, &signatures);
+                    if bucket.parents.as_ref() != Some(&parents) {
+                        bucket.parents = None;
                     }
-                    for (ty, conditions) in input_conditions {
-                        bucket.input_conditions.entry(ty).or_insert(conditions);
-                    }
+                    bucket.has_dependents |= has_dependents;
                     bucket.nodes.push(n);
                 }
-                None => buckets.push(Bucket {
-                    by_source_type: input_conditions
-                        .keys()
-                        .map(|ty| (ty.clone(), SourceTypeMerge::new(&merge_at, &signatures)))
-                        .collect(),
-                    signatures,
-                    merge_at: Some(merge_at),
-                    input_conditions,
-                    nodes: vec![n],
-                }),
+                None => {
+                    let signatures = Rc::new(signatures);
+                    let mut by_source_type =
+                        hashbrown::HashMap::with_capacity(input_conditions.len());
+                    input_conditions.for_each_into(|ty, conditions| {
+                        by_source_type.insert(
+                            ty,
+                            SourceTypeEntry {
+                                conditions,
+                                merge: SourceTypeMerge::new(merge_at, Rc::clone(&signatures)),
+                            },
+                        );
+                    });
+                    let index = buckets.len();
+                    by_parents.entry(parents.clone()).or_default().push(index);
+                    if !has_dependents {
+                        terminal_buckets.insert(index);
+                    }
+                    buckets.push(Bucket {
+                        signatures,
+                        by_source_type,
+                        parents: Some(parents),
+                        has_dependents,
+                        nodes: vec![n],
+                    });
+                }
             }
         }
         buckets
@@ -1230,20 +1460,16 @@ impl FetchGraph {
 
     /// Condition selections this node's entity representation receives per
     /// source type, unioned across incoming edges since one input can be split
-    /// between parents. Two nodes disagreeing here would union into a per-type
-    /// representation neither branch's runtime objects satisfy. None if the
-    /// selections can't be unioned.
-    fn input_condition_fingerprints(&self, node: NodeIndex) -> Option<HashMap<Name, SelectionSet>> {
-        let mut fingerprints: HashMap<Name, SelectionSet> = HashMap::new();
+    /// between parents, with a zero-copy `Arc::ptr_eq` fast path for the
+    /// common single-input case. Two nodes disagreeing here would union into a
+    /// per-type representation neither branch's runtime objects satisfy. None
+    /// if the selections can't be unioned.
+    fn input_condition_fingerprints(&self, node: NodeIndex) -> Option<InputConditions<'_>> {
+        let mut fingerprints = InputConditions::Empty;
         for input in self.incoming_inputs(node) {
-            match fingerprints.entry(input.source_type_name().clone()) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    entry.get_mut().add_selection_set(input.conditions()).ok()?;
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(input.conditions().as_ref().clone());
-                }
-            }
+            fingerprints
+                .insert(input.source_type_name(), input.conditions())
+                .ok()?;
         }
         Some(fingerprints)
     }
@@ -1316,10 +1542,8 @@ impl FetchGraph {
             })
             .collect();
         let unioned = union_conditions(&paths);
-        for &n in bucket {
-            if let FetchGroupKind::Entity { merge_at } = &mut self.graph[n].kind {
-                *merge_at = unioned.clone();
-            }
+        if let FetchGroupKind::Entity { merge_at } = &mut self.graph[first].kind {
+            *merge_at = unioned;
         }
     }
 
@@ -1327,54 +1551,96 @@ impl FetchGraph {
     /// reachable from another member of the same set.
     ///
     /// The common case (type-explosion siblings, no inter-dependencies) is
-    /// handled by a cheap direct-edge check; per-member BFS is the fallback.
+    /// handled by cheap depth/leaf fast paths; per-member DFS reusing a single
+    /// visit map is the fallback.
     fn partition_by_reachability(&self, group: &[NodeIndex]) -> Vec<Vec<NodeIndex>> {
-        let member_set: HashSet<NodeIndex> = group.iter().copied().collect();
-
-        // Fast path: no direct edges between members, O(G * avg_out_degree).
-        let has_direct_edge = group.iter().any(|&node| {
-            self.graph
-                .edges_directed(node, Direction::Outgoing)
-                .any(|e| member_set.contains(&e.target()))
-        });
-        if !has_direct_edge {
-            // Transitive paths through non-members remain possible, but
-            // need a shared intermediate — impossible when every member is
-            // a leaf (out-degree 0), which makes them trivially independent.
-            let all_leaves = group.iter().all(|&node| {
-                self.graph
-                    .edges_directed(node, Direction::Outgoing)
-                    .next()
-                    .is_none()
-            });
-            if all_leaves {
-                return vec![group.to_vec()];
-            }
+        if group.is_empty() {
+            return Vec::new();
+        }
+        if group.len() == 1 {
+            return vec![group.to_vec()];
         }
 
-        // General case: BFS from each member to find reachable group peers.
-        let member_index: HashMap<NodeIndex, usize> =
+        let max_target_depth = if self.depths_valid {
+            let mut min_depth = u32::MAX;
+            let mut max_depth = 0u32;
+            for &node in group {
+                let depth = self.graph[node].pipeline_depth;
+                min_depth = min_depth.min(depth);
+                max_depth = max_depth.max(depth);
+            }
+            if min_depth == max_depth {
+                return vec![group.to_vec()];
+            }
+            Some(max_depth)
+        } else {
+            None
+        };
+
+        let can_reach_peer = |node: NodeIndex| {
+            max_target_depth.is_none_or(|max_depth| self.graph[node].pipeline_depth < max_depth)
+                && self
+                    .graph
+                    .neighbors_directed(node, Direction::Outgoing)
+                    .next()
+                    .is_some()
+        };
+        if !group.iter().copied().any(can_reach_peer) {
+            return vec![group.to_vec()];
+        }
+
+        // General case: DFS from each member that can reach a group peer.
+        let member_index: hashbrown::HashMap<NodeIndex, usize> =
             group.iter().enumerate().map(|(i, &n)| (n, i)).collect();
 
-        let mut reachable_from: Vec<HashSet<usize>> = Vec::with_capacity(group.len());
+        let mut reachable_from: Vec<ReachedPeers> = Vec::with_capacity(group.len());
+        let mut visited = self.graph.visit_map();
+        let mut visit_dirty = false;
+        let mut stack: Vec<NodeIndex> = Vec::new();
+        let mut any_reached = false;
+
         for (src_idx, &node) in group.iter().enumerate() {
-            let mut reached = HashSet::new();
-            let mut visited = HashSet::new();
-            let mut stack = vec![node];
+            if !can_reach_peer(node) {
+                reachable_from.push(ReachedPeers::Empty);
+                continue;
+            }
+            if visit_dirty {
+                self.graph.reset_map(&mut visited);
+            }
+            visit_dirty = true;
+            visited.visit(node);
+            stack.clear();
+            stack.push(node);
+
+            let mut reached = ReachedPeers::Empty;
             while let Some(current) = stack.pop() {
-                if !visited.insert(current) {
-                    continue;
-                }
-                if let Some(&idx) = member_index.get(&current)
-                    && idx != src_idx
-                {
-                    reached.insert(idx);
-                }
-                for edge in self.graph.edges_directed(current, Direction::Outgoing) {
-                    stack.push(edge.target());
+                for next in self.graph.neighbors_directed(current, Direction::Outgoing) {
+                    if let Some(max_depth) = max_target_depth
+                        && self.graph[next].pipeline_depth > max_depth
+                    {
+                        continue;
+                    }
+                    if !visited.visit(next) {
+                        continue;
+                    }
+                    if let Some(&idx) = member_index.get(&next)
+                        && idx != src_idx
+                    {
+                        reached.insert(idx);
+                        any_reached = true;
+                    }
+                    if max_target_depth
+                        .is_none_or(|max_depth| self.graph[next].pipeline_depth < max_depth)
+                    {
+                        stack.push(next);
+                    }
                 }
             }
             reachable_from.push(reached);
+        }
+
+        if !any_reached {
+            return vec![group.to_vec()];
         }
 
         let mut sets: Vec<Vec<usize>> = Vec::new();
@@ -1382,7 +1648,7 @@ impl FetchGraph {
             for set in &mut sets {
                 let conflict = set
                     .iter()
-                    .any(|&j| reachable_from[i].contains(&j) || reachable_from[j].contains(&i));
+                    .any(|&j| reachable_from[i].contains(j) || reachable_from[j].contains(i));
                 if !conflict {
                     set.push(i);
                     continue 'outer;
@@ -1400,66 +1666,248 @@ impl FetchGraph {
     fn merge_nodes_into(&mut self, survivor: NodeIndex, to_merge: &[NodeIndex]) {
         // Merging runs once, post-search, so removals and edge relocations
         // bypass the undo log.
+        if to_merge.is_empty() {
+            return;
+        }
+        self.depths_valid = false;
+
+        let mut incoming_to_survivor: hashbrown::HashMap<NodeIndex, EdgeIndex> = self
+            .graph
+            .edges_directed(survivor, Direction::Incoming)
+            .map(|e| (e.source(), e.id()))
+            .collect();
+        let mut outgoing_from_survivor: hashbrown::HashMap<NodeIndex, EdgeIndex> = self
+            .graph
+            .edges_directed(survivor, Direction::Outgoing)
+            .map(|e| (e.target(), e.id()))
+            .collect();
+        let mut incoming_buf: Vec<(EdgeIndex, NodeIndex)> = Vec::new();
+        let mut outgoing_buf: Vec<(EdgeIndex, NodeIndex)> = Vec::new();
+
         for &merged in to_merge {
+            debug_assert_ne!(merged, survivor);
             // Absorb selections from the merged node.
-            let merged_builder = self.graph[merged].selection_builder.clone();
+            let merged_builder = std::mem::take(&mut self.graph[merged].selection_builder);
             self.graph[survivor]
                 .selection_builder
-                .merge_from(&merged_builder);
+                .merge_from(merged_builder);
 
             // Relocate incoming edges.
-            let incoming: Vec<_> = self
-                .graph
-                .edges_directed(merged, Direction::Incoming)
-                .map(|e| (e.source(), e.weight().inputs.clone()))
-                .collect();
-            for (parent, inputs) in incoming {
+            incoming_buf.clear();
+            incoming_buf.extend(
+                self.graph
+                    .edges_directed(merged, Direction::Incoming)
+                    .map(|e| (e.id(), e.source())),
+            );
+            for &(edge_id, parent) in &incoming_buf {
                 if parent == survivor {
                     continue;
                 }
-                if let Some(existing) = self.find_edge(parent, survivor) {
-                    self.graph[existing].inputs.extend(inputs);
-                } else {
-                    self.graph
-                        .add_edge(parent, survivor, FetchEdgeWeight { inputs });
+                let mut inputs = std::mem::take(&mut self.graph[edge_id].inputs);
+                match incoming_to_survivor.entry(parent) {
+                    hashbrown::hash_map::Entry::Occupied(entry) => {
+                        if !inputs.is_empty() {
+                            let target_inputs = &mut self.graph[*entry.get()].inputs;
+                            if target_inputs.is_empty() {
+                                *target_inputs = inputs;
+                            } else {
+                                target_inputs.append(&mut inputs);
+                            }
+                        }
+                    }
+                    hashbrown::hash_map::Entry::Vacant(entry) => {
+                        let edge =
+                            self.graph
+                                .add_edge(parent, survivor, FetchEdgeWeight { inputs });
+                        entry.insert(edge);
+                    }
                 }
             }
 
             // Relocate outgoing edges.
-            let outgoing: Vec<_> = self
-                .graph
-                .edges_directed(merged, Direction::Outgoing)
-                .map(|e| (e.target(), e.weight().inputs.clone()))
-                .collect();
-            for (child, inputs) in outgoing {
+            outgoing_buf.clear();
+            outgoing_buf.extend(
+                self.graph
+                    .edges_directed(merged, Direction::Outgoing)
+                    .map(|e| (e.id(), e.target())),
+            );
+            for &(edge_id, child) in &outgoing_buf {
                 if child == survivor {
                     continue;
                 }
-                if let Some(existing) = self.find_edge(survivor, child) {
-                    self.graph[existing].inputs.extend(inputs);
-                } else {
-                    self.graph
-                        .add_edge(survivor, child, FetchEdgeWeight { inputs });
+                let mut inputs = std::mem::take(&mut self.graph[edge_id].inputs);
+                match outgoing_from_survivor.entry(child) {
+                    hashbrown::hash_map::Entry::Occupied(entry) => {
+                        if !inputs.is_empty() {
+                            let target_inputs = &mut self.graph[*entry.get()].inputs;
+                            if target_inputs.is_empty() {
+                                *target_inputs = inputs;
+                            } else {
+                                target_inputs.append(&mut inputs);
+                            }
+                        }
+                    }
+                    hashbrown::hash_map::Entry::Vacant(entry) => {
+                        let edge = self
+                            .graph
+                            .add_edge(survivor, child, FetchEdgeWeight { inputs });
+                        entry.insert(edge);
+                    }
                 }
             }
+        }
 
+        for &merged in to_merge.iter().rev() {
             self.graph.remove_node(merged);
         }
     }
 }
 
-/// One source type's merged fetches within a bucket.
-struct SourceTypeMerge {
-    /// The single merge path seen for this type, `None` once it spans several.
-    merge_at: Option<Vec<FetchDataPathElement>>,
-    signatures: HashMap<Vec<String>, String>,
+#[inline]
+fn conditions_eq(a: &Arc<SelectionSet>, b: &Arc<SelectionSet>) -> bool {
+    Arc::ptr_eq(a, b) || Arc::ptr_eq(&a.selections, &b.selections) || **a == **b
 }
 
-impl SourceTypeMerge {
-    fn new(merge_at: &[FetchDataPathElement], signatures: &HashMap<Vec<String>, String>) -> Self {
+enum ConditionSet<'a> {
+    Borrowed(&'a Arc<SelectionSet>),
+    Merged(SelectionSet),
+}
+
+impl<'a> ConditionSet<'a> {
+    #[inline]
+    fn new(cond: &'a Arc<SelectionSet>) -> Self {
+        Self::Borrowed(cond)
+    }
+
+    fn insert(&mut self, cond: &'a Arc<SelectionSet>) -> Result<(), FederationError> {
+        match self {
+            Self::Borrowed(existing) => {
+                if !conditions_eq(existing, cond) {
+                    let mut merged = (***existing).clone();
+                    merged.add_selection_set(cond)?;
+                    *self = Self::Merged(merged);
+                }
+            }
+            Self::Merged(merged) => {
+                merged.add_selection_set(cond)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn as_selection_set(&self) -> &SelectionSet {
+        match self {
+            Self::Borrowed(cond) => cond.as_ref(),
+            Self::Merged(merged) => merged,
+        }
+    }
+}
+
+impl PartialEq for ConditionSet<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Borrowed(a), Self::Borrowed(b)) => conditions_eq(a, b),
+            _ => self.as_selection_set() == other.as_selection_set(),
+        }
+    }
+}
+
+impl Eq for ConditionSet<'_> {}
+
+enum InputConditions<'a> {
+    Empty,
+    One(&'a Name, ConditionSet<'a>),
+    Many(hashbrown::HashMap<&'a Name, ConditionSet<'a>>),
+}
+
+impl<'a> InputConditions<'a> {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_, _) => 1,
+            Self::Many(map) => map.len(),
+        }
+    }
+
+    fn insert(&mut self, ty: &'a Name, cond: &'a Arc<SelectionSet>) -> Result<(), FederationError> {
+        match self {
+            Self::Empty => *self = Self::One(ty, ConditionSet::new(cond)),
+            Self::One(existing_ty, existing_conds) => {
+                if *existing_ty == ty {
+                    existing_conds.insert(cond)?;
+                } else {
+                    let Self::One(prev_ty, prev_conds) = std::mem::replace(self, Self::Empty)
+                    else {
+                        unreachable!()
+                    };
+                    let mut map = hashbrown::HashMap::with_capacity(2);
+                    map.insert(prev_ty, prev_conds);
+                    map.insert(ty, ConditionSet::new(cond));
+                    *self = Self::Many(map);
+                }
+            }
+            Self::Many(map) => match map.entry(ty) {
+                hashbrown::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().insert(cond)?;
+                }
+                hashbrown::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(ConditionSet::new(cond));
+                }
+            },
+        }
+        Ok(())
+    }
+
+    fn all(&self, mut f: impl FnMut(&'a Name, &ConditionSet<'a>) -> bool) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(ty, conds) => f(ty, conds),
+            Self::Many(map) => map.iter().all(|(&ty, conds)| f(ty, conds)),
+        }
+    }
+
+    fn for_each_into(self, mut f: impl FnMut(&'a Name, ConditionSet<'a>)) {
+        match self {
+            Self::Empty => {}
+            Self::One(ty, conds) => f(ty, conds),
+            Self::Many(map) => {
+                for (ty, conds) in map {
+                    f(ty, conds);
+                }
+            }
+        }
+    }
+}
+
+fn merge_rc_signatures<'a>(target: &mut Rc<FieldSignatures<'a>>, other: &Rc<FieldSignatures<'a>>) {
+    if Rc::ptr_eq(target, other) || other.is_empty() {
+        return;
+    }
+    if target.is_empty() {
+        *target = Rc::clone(other);
+        return;
+    }
+    if Rc::strong_count(target) > 1 && target.contains_all(other) {
+        return;
+    }
+    Rc::make_mut(target).merge_from(other);
+}
+
+/// One source type's merged fetches within a bucket.
+struct SourceTypeMerge<'a> {
+    /// The single merge path seen for this type, `None` once it spans several.
+    merge_at: Option<&'a [FetchDataPathElement]>,
+    signatures: Rc<FieldSignatures<'a>>,
+}
+
+impl<'a> SourceTypeMerge<'a> {
+    fn new(merge_at: &'a [FetchDataPathElement], signatures: Rc<FieldSignatures<'a>>) -> Self {
         Self {
-            merge_at: Some(merge_at.to_vec()),
-            signatures: signatures.clone(),
+            merge_at: Some(merge_at),
+            signatures,
         }
     }
 
@@ -1467,22 +1915,23 @@ impl SourceTypeMerge {
     /// every path selects the same fields on them.
     fn admits(
         &self,
-        merge_at: &[FetchDataPathElement],
-        signatures: &HashMap<Vec<String>, String>,
+        merge_at: &'a [FetchDataPathElement],
+        signatures: &FieldSignatures<'a>,
     ) -> bool {
-        self.merge_at.as_deref() == Some(merge_at) || self.signatures == *signatures
+        self.merge_at == Some(merge_at) || *self.signatures == *signatures
     }
 
     fn absorb(
         &mut self,
-        merge_at: &[FetchDataPathElement],
-        signatures: &HashMap<Vec<String>, String>,
+        merge_at: &'a [FetchDataPathElement],
+        signatures: &Rc<FieldSignatures<'a>>,
     ) {
-        if self.merge_at.as_deref() != Some(merge_at) {
+        if self.merge_at != Some(merge_at) {
             self.merge_at = None;
+            debug_assert_eq!(*self.signatures, **signatures);
+            return;
         }
-        self.signatures
-            .extend(signatures.iter().map(|(k, v)| (k.clone(), v.clone())));
+        merge_rc_signatures(&mut self.signatures, signatures);
     }
 }
 
@@ -1505,18 +1954,138 @@ impl PathDifference {
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+struct StrippedMergeAt<'a>(&'a [FetchDataPathElement]);
+
+impl PartialEq for StrippedMergeAt<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        if self.0.len() != other.0.len() {
+            return false;
+        }
+        self.0.iter().zip(other.0).all(|(a, b)| match (a, b) {
+            (FetchDataPathElement::Key(ka, _), FetchDataPathElement::Key(kb, _)) => ka == kb,
+            (FetchDataPathElement::AnyIndex(_), FetchDataPathElement::AnyIndex(_)) => true,
+            (
+                FetchDataPathElement::TypenameEquals(ta),
+                FetchDataPathElement::TypenameEquals(tb),
+            ) => ta == tb,
+            (FetchDataPathElement::Parent, FetchDataPathElement::Parent) => true,
+            _ => false,
+        })
+    }
+}
+
+impl Eq for StrippedMergeAt<'_> {}
+
+impl Hash for StrippedMergeAt<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.len().hash(state);
+        for element in self.0 {
+            match element {
+                FetchDataPathElement::Key(name, _) => {
+                    0u8.hash(state);
+                    name.hash(state);
+                }
+                FetchDataPathElement::AnyIndex(_) => {
+                    1u8.hash(state);
+                }
+                FetchDataPathElement::TypenameEquals(name) => {
+                    2u8.hash(state);
+                    name.hash(state);
+                }
+                FetchDataPathElement::Parent => {
+                    3u8.hash(state);
+                }
+            }
+        }
+    }
+}
+
+const SMALL_REACHED_LIMIT: usize = 16;
+
+#[derive(Default)]
+enum ReachedPeers {
+    #[default]
+    Empty,
+    One(usize),
+    Small(Vec<usize>),
+    Large(hashbrown::HashSet<usize>),
+}
+
+impl ReachedPeers {
+    #[inline]
+    fn insert(&mut self, peer: usize) {
+        match self {
+            Self::Empty => *self = Self::One(peer),
+            Self::One(existing) => {
+                if *existing != peer {
+                    *self = Self::Small(vec![*existing, peer]);
+                }
+            }
+            Self::Small(peers) => {
+                if !peers.contains(&peer) {
+                    if peers.len() < SMALL_REACHED_LIMIT {
+                        peers.push(peer);
+                    } else {
+                        let mut set = hashbrown::HashSet::with_capacity(peers.len() + 1);
+                        set.extend(peers.drain(..));
+                        set.insert(peer);
+                        *self = Self::Large(set);
+                    }
+                }
+            }
+            Self::Large(set) => {
+                set.insert(peer);
+            }
+        }
+    }
+
+    #[inline]
+    fn contains(&self, peer: usize) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(existing) => *existing == peer,
+            Self::Small(peers) => peers.contains(&peer),
+            Self::Large(set) => set.contains(&peer),
+        }
+    }
+}
+
 /// Whether the distinct paths are every combination of their per-element
 /// conditions, so unioning each element's conditions reaches no other path.
 fn covers_every_combination(paths: &[&[FetchDataPathElement]]) -> bool {
-    let distinct: HashSet<&[FetchDataPathElement]> = paths.iter().copied().collect();
-    let Some(first) = paths.first() else {
+    let Some((&first, rest)) = paths.split_first() else {
         return true;
     };
-    let combinations = (0..first.len()).try_fold(1usize, |product, i| {
-        let values: HashSet<&FetchDataPathElement> = distinct.iter().map(|path| &path[i]).collect();
-        product.checked_mul(values.len())
-    });
-    combinations == Some(distinct.len())
+    if rest.is_empty() || rest.iter().all(|&p| p == first) {
+        return true;
+    }
+    let mut distinct: hashbrown::HashSet<&[FetchDataPathElement]> = hashbrown::HashSet::new();
+    distinct.insert(first);
+    distinct.extend(rest.iter().copied());
+
+    let mut values: hashbrown::HashSet<&FetchDataPathElement> = hashbrown::HashSet::new();
+    let mut product = 1usize;
+    for i in 0..first.len() {
+        let first_elem = &first[i];
+        if distinct.iter().all(|path| &path[i] == first_elem) {
+            continue;
+        }
+        values.clear();
+        for path in &distinct {
+            values.insert(&path[i]);
+        }
+        let Some(next) = product.checked_mul(values.len()) else {
+            return false;
+        };
+        product = next;
+        if product > distinct.len() {
+            return false;
+        }
+    }
+    product == distinct.len()
 }
 
 /// One path with each element's conditions unioned across `paths`.
@@ -1546,11 +2115,11 @@ fn union_conditions(paths: &[&[FetchDataPathElement]]) -> Vec<FetchDataPathEleme
 
 /// `None` when any element is unconditioned, since it already matches every type.
 fn union_names<'a>(conditions: impl Iterator<Item = Option<&'a Vec<Name>>>) -> Option<Vec<Name>> {
-    let mut names = BTreeSet::new();
+    let mut names: BTreeSet<&'a Name> = BTreeSet::new();
     for condition in conditions {
-        names.extend(condition?.iter().cloned());
+        names.extend(condition?.iter());
     }
-    Some(names.into_iter().collect())
+    Some(names.into_iter().cloned().collect())
 }
 
 /// A merge_at path with all type conditions removed, for grouping sibling
@@ -2109,6 +2678,66 @@ mod tests {
         assert_eq!(g.merge_at(e1), user_path(None).as_slice());
     }
 
+    #[test]
+    fn sibling_merges_preserve_nonterminal_parent_frontiers() {
+        for same_parents in [false, true] {
+            for early_has_dependents in [false, true] {
+                for late_has_dependents in [false, true] {
+                    let mut g = FetchGraph::new();
+                    let root = g.get_or_create_root_group(&Arc::from("A"), dummy_root_type());
+                    let prerequisite = g.add_entity_group(&Arc::from("C"), user_path(None));
+                    let early = g.add_entity_group(&Arc::from("B"), user_path(None));
+                    let late = g.add_entity_group(&Arc::from("B"), user_path(None));
+                    g.add_dependency(root, prerequisite, vec![]);
+                    g.add_dependency(root, early, vec![]);
+                    g.add_dependency(if same_parents { root } else { prerequisite }, late, vec![]);
+                    if early_has_dependents || late_has_dependents {
+                        let tail = g.add_entity_group(&Arc::from("D"), user_path(None));
+                        if early_has_dependents {
+                            g.add_dependency(early, tail, vec![]);
+                        }
+                        if late_has_dependents {
+                            g.add_dependency(late, tail, vec![]);
+                        }
+                    }
+                    let before = g.node_count();
+                    g.merge_sibling_entities();
+                    let merged = same_parents || !(early_has_dependents || late_has_dependents);
+                    assert_eq!(
+                        g.node_count(),
+                        before - usize::from(merged),
+                        "same_parents={same_parents}, early_has_dependents={early_has_dependents}, late_has_dependents={late_has_dependents}"
+                    );
+                    g.pipeline_depths().unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_merge_bucket_cannot_hide_a_later_nonterminal_prerequisite() {
+        let mut g = FetchGraph::new();
+        let root = g.get_or_create_root_group(&Arc::from("A"), dummy_root_type());
+        let prerequisite = g.add_entity_group(&Arc::from("C"), user_path(None));
+        let early = g.add_entity_group(&Arc::from("B"), user_path(None));
+        let late = g.add_entity_group(&Arc::from("B"), user_path(None));
+        let nonterminal = g.add_entity_group(&Arc::from("B"), user_path(None));
+        let tail = g.add_entity_group(&Arc::from("D"), user_path(None));
+        g.add_dependency(root, prerequisite, vec![]);
+        g.add_dependency(root, early, vec![]);
+        g.add_dependency(prerequisite, late, vec![]);
+        g.add_dependency(root, nonterminal, vec![]);
+        g.add_dependency(nonterminal, tail, vec![]);
+        assert_eq!(
+            g.bucket_by_merge_compatibility(vec![early, late, nonterminal]),
+            vec![vec![early, late], vec![nonterminal]]
+        );
+        assert_eq!(
+            g.bucket_by_merge_compatibility(vec![nonterminal, early, late]),
+            vec![vec![nonterminal, early], vec![late]]
+        );
+    }
+
     fn user_input(selections: &str) -> InputContribution {
         let schema = apollo_compiler::schema::Schema::parse_and_validate(
             "type Query { user: User } type User { id: ID upc: ID }",
@@ -2257,6 +2886,251 @@ mod tests {
             checks <= siblings,
             "{checks} reachability checks for {siblings} independent siblings",
         );
+    }
+
+    #[test]
+    fn merge_sibling_entities_separates_conflicting_field_arguments() {
+        let schema = apollo_compiler::schema::Schema::parse_and_validate(
+            r#"
+            type Query { node: Node }
+            type Node { value(scale: Int): Int }
+            "#,
+            "schema.graphql",
+        )
+        .expect("valid schema");
+        let schema =
+            crate::schema::ValidFederationSchema::new(schema).expect("valid federation schema");
+
+        let build_selection = |query: &str| {
+            let op = crate::operation::Operation::parse(schema.clone(), query, "q.graphql")
+                .expect("valid operation");
+            let Some(crate::operation::Selection::Field(node_sel)) =
+                op.selection_set.selections.values().next()
+            else {
+                panic!("expected node field");
+            };
+            let subs = Arc::new(node_sel.selection_set.clone().expect("has sub-selections"));
+            let path =
+                SharedPath::new().pushed(Arc::new(OpPathElement::Field(node_sel.field.clone())));
+            (path, subs)
+        };
+
+        let (p_plain, s_plain) = build_selection(r#"{ node { value } }"#);
+        let (p_scaled, s_scaled) = build_selection(r#"{ node { value(scale: 100) } }"#);
+
+        let mut g = FetchGraph::new();
+        let root_sg: Arc<str> = Arc::from("A");
+        let sg: Arc<str> = Arc::from("B");
+        let root = g.get_or_create_root_group(&root_sg, dummy_root_type());
+
+        let e1 = g.add_entity_group(&sg, user_path(None));
+        g.append_selection(e1, &p_plain, Some(&s_plain));
+        let e2 = g.add_entity_group(&sg, user_path(None));
+        g.append_selection(e2, &p_scaled, Some(&s_scaled));
+        let e3 = g.add_entity_group(&sg, user_path(None));
+        g.append_selection(e3, &p_plain, Some(&s_plain));
+
+        g.add_dependency(root, e1, vec![]);
+        g.add_dependency(root, e2, vec![]);
+        g.add_dependency(root, e3, vec![]);
+
+        g.merge_sibling_entities();
+
+        // root + merged(e1, e3) + e2 (conflicting nested argument stays separate).
+        assert_eq!(g.node_count(), 3);
+        assert!(g.has_edge(root, e1));
+        assert!(g.has_edge(root, e2));
+    }
+
+    #[test]
+    fn merge_sibling_entities_handles_identical_arc_and_differing_input_conditions() {
+        let schema = apollo_compiler::schema::Schema::parse_and_validate(
+            r#"
+            type Query { id: ID, email: String, extra: String }
+            "#,
+            "schema.graphql",
+        )
+        .expect("valid schema");
+        let schema =
+            crate::schema::ValidFederationSchema::new(schema).expect("valid federation schema");
+
+        let parse_cond = |query: &str| {
+            let op = crate::operation::Operation::parse(schema.clone(), query, "q.graphql")
+                .expect("valid operation");
+            Arc::new(op.selection_set)
+        };
+
+        let cond_id_arc = parse_cond("{ id }");
+        let cond_id_separate_arc = parse_cond("{ id }");
+        assert!(!Arc::ptr_eq(&cond_id_arc, &cond_id_separate_arc));
+        let cond_email = parse_cond("{ email }");
+
+        let make_input = |cond: Arc<SelectionSet>| InputContribution::Requires {
+            source_type_name: apollo_compiler::name!("User"),
+            conditions: cond,
+            condition_alias_rewrites: Vec::new(),
+            needed_under: Default::default(),
+        };
+
+        let mut g = FetchGraph::new();
+        let root_sg: Arc<str> = Arc::from("A");
+        let sg: Arc<str> = Arc::from("B");
+        let root = g.get_or_create_root_group(&root_sg, dummy_root_type());
+
+        let e_arc_1 = g.add_entity_group(&sg, user_path(None));
+        let e_arc_2 = g.add_entity_group(&sg, user_path(None));
+        let e_struct_eq = g.add_entity_group(&sg, user_path(None));
+        let e_diff_cond = g.add_entity_group(&sg, user_path(None));
+
+        g.add_dependency(root, e_arc_1, vec![make_input(Arc::clone(&cond_id_arc))]);
+        g.add_dependency(root, e_arc_2, vec![make_input(Arc::clone(&cond_id_arc))]);
+        g.add_dependency(root, e_struct_eq, vec![make_input(cond_id_separate_arc)]);
+        g.add_dependency(root, e_diff_cond, vec![make_input(cond_email)]);
+
+        g.merge_sibling_entities();
+
+        // root + merged(e_arc_1, e_arc_2, e_struct_eq) + e_diff_cond.
+        assert_eq!(g.node_count(), 3);
+        assert!(g.has_edge(root, e_arc_1));
+        assert!(g.has_edge(root, e_diff_cond));
+    }
+
+    #[test]
+    fn merge_sibling_entities_source_type_merge_checks_selections_across_merge_at() {
+        let schema = apollo_compiler::schema::Schema::parse_and_validate(
+            r#"
+            type Query { a: String, b: String, id: ID }
+            "#,
+            "schema.graphql",
+        )
+        .expect("valid schema");
+        let schema =
+            crate::schema::ValidFederationSchema::new(schema).expect("valid federation schema");
+
+        let parse_field_path = |query: &str| {
+            let op = crate::operation::Operation::parse(schema.clone(), query, "q.graphql")
+                .expect("valid operation");
+            let Some(crate::operation::Selection::Field(sel)) =
+                op.selection_set.selections.values().next()
+            else {
+                panic!("expected field");
+            };
+            SharedPath::new().pushed(Arc::new(OpPathElement::Field(sel.field.clone())))
+        };
+        let cond = Arc::new(
+            crate::operation::Operation::parse(schema.clone(), "{ id }", "c.graphql")
+                .expect("valid operation")
+                .selection_set,
+        );
+        let make_input = || InputContribution::Requires {
+            source_type_name: apollo_compiler::name!("User"),
+            conditions: Arc::clone(&cond),
+            condition_alias_rewrites: Vec::new(),
+            needed_under: Default::default(),
+        };
+
+        let path_a = parse_field_path("{ a }");
+        let path_b = parse_field_path("{ b }");
+
+        let mut g = FetchGraph::new();
+        let root_sg: Arc<str> = Arc::from("A");
+        let sg: Arc<str> = Arc::from("B");
+        let root = g.get_or_create_root_group(&root_sg, dummy_root_type());
+
+        // Same source type at different merge_at paths: identical selections
+        // merge (e1 + e2), whereas a different selection at another merge_at
+        // stays separate (e3).
+        let e1 = g.add_entity_group(&sg, user_path(Some(vec![apollo_compiler::name!("Admin")])));
+        g.append_selection(e1, &path_a, None);
+        let e2 = g.add_entity_group(&sg, user_path(Some(vec![apollo_compiler::name!("Member")])));
+        g.append_selection(e2, &path_a, None);
+        let e3 = g.add_entity_group(&sg, user_path(Some(vec![apollo_compiler::name!("Guest")])));
+        g.append_selection(e3, &path_b, None);
+
+        g.add_dependency(root, e1, vec![make_input()]);
+        g.add_dependency(root, e2, vec![make_input()]);
+        g.add_dependency(root, e3, vec![make_input()]);
+
+        g.merge_sibling_entities();
+
+        // root + merged(e1, e2) + e3.
+        assert_eq!(g.node_count(), 3);
+        assert!(g.has_edge(root, e1));
+        assert!(g.has_edge(root, e3));
+    }
+
+    #[test]
+    fn merge_sibling_entities_handles_multiple_conditions_and_source_types() {
+        let schema = apollo_compiler::schema::Schema::parse_and_validate(
+            r#"
+            type Query { id: ID, email: String, orgId: ID }
+            "#,
+            "schema.graphql",
+        )
+        .expect("valid schema");
+        let schema =
+            crate::schema::ValidFederationSchema::new(schema).expect("valid federation schema");
+
+        let parse_cond = |query: &str| {
+            Arc::new(
+                crate::operation::Operation::parse(schema.clone(), query, "q.graphql")
+                    .expect("valid operation")
+                    .selection_set,
+            )
+        };
+
+        let cond_id = parse_cond("{ id }");
+        let cond_email = parse_cond("{ email }");
+        let cond_org = parse_cond("{ orgId }");
+
+        let make_input = |ty: Name, cond: Arc<SelectionSet>| InputContribution::Requires {
+            source_type_name: ty,
+            conditions: cond,
+            condition_alias_rewrites: Vec::new(),
+            needed_under: Default::default(),
+        };
+
+        let mut g = FetchGraph::new();
+        let root_sg: Arc<str> = Arc::from("A");
+        let sg: Arc<str> = Arc::from("B");
+        let root = g.get_or_create_root_group(&root_sg, dummy_root_type());
+
+        // e1 and e2 both have {id, email} on User (in opposite order) plus {orgId} on Admin -> merge.
+        // e3 has only {id} on User -> must stay separate from e1/e2.
+        let e1 = g.add_entity_group(&sg, user_path(None));
+        let e2 = g.add_entity_group(&sg, user_path(None));
+        let e3 = g.add_entity_group(&sg, user_path(None));
+
+        g.add_dependency(
+            root,
+            e1,
+            vec![
+                make_input(apollo_compiler::name!("User"), Arc::clone(&cond_id)),
+                make_input(apollo_compiler::name!("User"), Arc::clone(&cond_email)),
+                make_input(apollo_compiler::name!("Admin"), Arc::clone(&cond_org)),
+            ],
+        );
+        g.add_dependency(
+            root,
+            e2,
+            vec![
+                make_input(apollo_compiler::name!("Admin"), parse_cond("{ orgId }")),
+                make_input(apollo_compiler::name!("User"), parse_cond("{ email }")),
+                make_input(apollo_compiler::name!("User"), parse_cond("{ id }")),
+            ],
+        );
+        g.add_dependency(
+            root,
+            e3,
+            vec![make_input(apollo_compiler::name!("User"), cond_id)],
+        );
+
+        g.merge_sibling_entities();
+
+        // root + merged(e1, e2) + e3.
+        assert_eq!(g.node_count(), 3);
+        assert!(g.has_edge(root, e1));
+        assert!(g.has_edge(root, e3));
     }
 
     #[test]
@@ -2432,5 +3306,475 @@ mod tests {
         assert_eq!(g.node_count(), 1);
         g.rollback(cp);
         assert_eq!(g.node_count(), 0);
+    }
+
+    #[test]
+    fn is_reachable_fast_paths_match_petgraph_for_all_pairs() {
+        let mut g = FetchGraph::new();
+        let sg_a: Arc<str> = Arc::from("A");
+        let sg_b: Arc<str> = Arc::from("B");
+        // Build two disconnected components, a diamond, a deeper branch, and an isolated node:
+        //   r0(0) -> a1(1) -> a2(2) -> a3(3)
+        //         \-> b1(1) -> a2(2)
+        //   r1(0) -> c1(1) -> c2(2) -> c3(3) -> c4(4)
+        //   isolated(0)
+        let r0 = g.get_or_create_root_group(&sg_a, dummy_root_type());
+        let a1 = g.add_entity_group(&sg_a, vec![]);
+        let b1 = g.add_entity_group(&sg_b, vec![]);
+        let a2 = g.add_entity_group(&sg_a, user_path(None));
+        let a3 = g.add_entity_group(&sg_b, user_path(None));
+        let r1 = g.get_or_create_root_group(&sg_b, dummy_root_type());
+        let c1 = g.add_entity_group(&sg_a, vec![]);
+        let c2 = g.add_entity_group(&sg_a, vec![]);
+        let c3 = g.add_entity_group(&sg_a, vec![]);
+        let c4 = g.add_entity_group(&sg_a, vec![]);
+        let isolated = g.add_entity_group(&sg_a, vec![]);
+
+        g.add_dependency(r0, a1, vec![]);
+        g.add_dependency(r0, b1, vec![]);
+        g.add_dependency(a1, a2, vec![]);
+        g.add_dependency(b1, a2, vec![]);
+        g.add_dependency(a2, a3, vec![]);
+        g.add_dependency(r1, c1, vec![]);
+        g.add_dependency(c1, c2, vec![]);
+        g.add_dependency(c2, c3, vec![]);
+        g.add_dependency(c3, c4, vec![]);
+
+        let nodes = [r0, a1, b1, a2, a3, r1, c1, c2, c3, c4, isolated];
+        for &from in &nodes {
+            for &to in &nodes {
+                let expected = petgraph::algo::has_path_connecting(&g.graph, from, to, None);
+                assert_eq!(
+                    g.is_reachable(from, to),
+                    expected,
+                    "mismatch for {from:?} (depth {}) -> {to:?} (depth {})",
+                    g.node(from).pipeline_depth,
+                    g.node(to).pipeline_depth,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn is_reachable_stays_exact_across_depth_raising_and_rollback() {
+        let mut g = FetchGraph::new();
+        let sg_a: Arc<str> = Arc::from("A");
+        let sg_b: Arc<str> = Arc::from("B");
+        let r = g.get_or_create_root_group(&sg_a, dummy_root_type());
+        let a = g.add_entity_group(&sg_a, vec![]);
+        g.add_dependency(r, a, vec![]);
+
+        let c = g.add_entity_group(&sg_b, vec![]);
+        let d = g.add_entity_group(&sg_b, user_path(None));
+        g.add_dependency(c, d, vec![]);
+
+        let nodes = [r, a, c, d];
+        let cp = g.checkpoint();
+        g.add_dependency(a, c, vec![]);
+
+        assert_eq!(g.node(d).pipeline_depth, 3);
+        for &from in &nodes {
+            for &to in &nodes {
+                assert_eq!(
+                    g.is_reachable(from, to),
+                    petgraph::algo::has_path_connecting(&g.graph, from, to, None),
+                );
+            }
+        }
+
+        g.rollback(cp);
+        assert_eq!(g.node(c).pipeline_depth, 0);
+        assert_eq!(g.node(d).pipeline_depth, 1);
+        for &from in &nodes {
+            for &to in &nodes {
+                assert_eq!(
+                    g.is_reachable(from, to),
+                    petgraph::algo::has_path_connecting(&g.graph, from, to, None),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn is_reachable_remains_sound_after_merge_nodes_into_stales_depths() {
+        let mut g = FetchGraph::new();
+        let sg_a: Arc<str> = Arc::from("A");
+        let sg_b: Arc<str> = Arc::from("B");
+        let sg_c: Arc<str> = Arc::from("C");
+        let root = g.get_or_create_root_group(&sg_a, dummy_root_type());
+
+        // Chain 1 (shallow): root(0) -> a1(1) -> x1(2) -> b1(3)
+        // Chain 2 (deep):    root(0) -> p1(1) -> p2(2) -> p3(3) -> a2(4) -> x2(5) -> b2(6)
+        // Merging b2 into a1 creates a2 -> x2 -> a1 -> x1 -> b1 even though
+        // a2's stale pipeline_depth (4) > b1's stale pipeline_depth (3).
+        let a1 = g.add_entity_group(&sg_b, user_path(None));
+        let b2 = g.add_entity_group(&sg_b, user_path(None));
+        let a2 = g.add_entity_group(&sg_b, user_path(None));
+        let b1 = g.add_entity_group(&sg_b, user_path(None));
+        let x1 = g.add_entity_group(&sg_c, vec![]);
+        let x2 = g.add_entity_group(&sg_c, vec![]);
+        let p1 = g.add_entity_group(&sg_c, vec![]);
+        let p2 = g.add_entity_group(&sg_c, vec![]);
+        let p3 = g.add_entity_group(&sg_c, vec![]);
+
+        g.add_dependency(root, a1, vec![]);
+        g.add_dependency(a1, x1, vec![]);
+        g.add_dependency(x1, b1, vec![]);
+
+        g.add_dependency(root, p1, vec![]);
+        g.add_dependency(p1, p2, vec![]);
+        g.add_dependency(p2, p3, vec![]);
+        g.add_dependency(p3, a2, vec![]);
+        g.add_dependency(a2, x2, vec![]);
+        g.add_dependency(x2, b2, vec![]);
+
+        let mut merged_directly = g.clone();
+        merged_directly.merge_nodes_into(a1, &[b2]);
+        assert!(
+            merged_directly.node(a2).pipeline_depth > merged_directly.node(b1).pipeline_depth,
+            "test setup requires stale depths where from_depth > to_depth",
+        );
+        assert!(merged_directly.is_reachable(a2, b1));
+        assert!(!merged_directly.is_reachable(b1, a2));
+
+        g.merge_sibling_entities();
+        g.pipeline_depths()
+            .expect("sibling merging must not create a cycle when depths become stale");
+    }
+
+    #[test]
+    fn borrowed_group_lookups_and_rollback_preserve_slots() {
+        let mut g = FetchGraph::new();
+        let sg: Arc<str> = Arc::from("sg");
+        let path = user_path(None);
+        let kind = SchemaRootDefinitionKind::Query;
+
+        assert_eq!(g.find_entity_group(&sg, &path, None), None);
+        assert!(!g.has_entity_group(&sg, &path, None));
+        assert_eq!(g.find_root_hop_group(&sg, kind, &path, None), None);
+
+        let cp1 = g.checkpoint();
+        let entity_owner = g.add_entity_group_with_defer(&sg, path.clone(), None);
+        let entity_deferred =
+            g.add_entity_group_with_defer(&sg, path.clone(), Some("d1".to_string()));
+        let root_hop_owner = g.add_root_hop_group(&sg, dummy_root_type(), kind, path.clone(), None);
+
+        assert_eq!(g.find_entity_group(&sg, &path, None), Some(entity_owner));
+        assert!(g.has_entity_group(&sg, &path, None));
+        assert_eq!(
+            g.find_entity_group(&sg, &path, Some("d1")),
+            Some(entity_deferred)
+        );
+        assert!(g.has_entity_group(&sg, &path, Some(&"d1".to_string())));
+        assert_eq!(
+            g.find_root_hop_group(&sg, kind, &path, None),
+            Some(root_hop_owner)
+        );
+
+        let cp2 = g.checkpoint();
+        let dup_entity = g.add_entity_group_with_defer(&sg, path.clone(), None);
+        let dup_root_hop = g.add_root_hop_group(&sg, dummy_root_type(), kind, path.clone(), None);
+        assert_ne!(dup_entity, entity_owner);
+        assert_ne!(dup_root_hop, root_hop_owner);
+        assert_eq!(g.find_entity_group(&sg, &path, None), Some(entity_owner));
+        assert_eq!(
+            g.find_root_hop_group(&sg, kind, &path, None),
+            Some(root_hop_owner)
+        );
+
+        g.rollback(cp2);
+        assert_eq!(g.find_entity_group(&sg, &path, None), Some(entity_owner));
+        assert_eq!(
+            g.find_root_hop_group(&sg, kind, &path, None),
+            Some(root_hop_owner)
+        );
+
+        g.rollback(cp1);
+        assert_eq!(g.find_entity_group(&sg, &path, None), None);
+        assert_eq!(g.find_entity_group(&sg, &path, Some("d1")), None);
+        assert_eq!(g.find_root_hop_group(&sg, kind, &path, None), None);
+    }
+
+    #[test]
+    fn partition_by_reachability_non_leaf_mixed_and_stale_depths() {
+        let mut g = FetchGraph::new();
+        let sg_a: Arc<str> = Arc::from("A");
+        let sg_b: Arc<str> = Arc::from("B");
+        let sg_c: Arc<str> = Arc::from("C");
+        let root = g.get_or_create_root_group(&sg_a, dummy_root_type());
+
+        // Group members: a (non-leaf -> mid -> c), b (non-leaf -> other),
+        // c (non-leaf -> deep), d (leaf).
+        let a = g.add_entity_group(&sg_b, user_path(None));
+        let b = g.add_entity_group(&sg_b, user_path(None));
+        let mid = g.add_entity_group(&sg_c, vec![]);
+        let c = g.add_entity_group(&sg_b, user_path(None));
+        let d = g.add_entity_group(&sg_b, user_path(None));
+        let other = g.add_entity_group(&sg_c, vec![]);
+        let deep = g.add_entity_group(&sg_c, vec![]);
+
+        g.add_dependency(root, a, vec![]);
+        g.add_dependency(root, b, vec![]);
+        g.add_dependency(root, d, vec![]);
+        g.add_dependency(a, mid, vec![]);
+        g.add_dependency(mid, c, vec![]);
+        g.add_dependency(b, other, vec![]);
+        g.add_dependency(c, deep, vec![]);
+
+        assert!(g.depths_valid);
+        let group = vec![a, b, c, d];
+        assert_eq!(
+            g.partition_by_reachability(&group),
+            vec![vec![a, b, d], vec![c]]
+        );
+
+        // Force stale inverted depths via merge_nodes_into: a2 (stale depth 4)
+        // reaches b1 (stale depth 3) after merging b2 into a1.
+        let mut stale = FetchGraph::new();
+        let r = stale.get_or_create_root_group(&sg_a, dummy_root_type());
+        let a1 = stale.add_entity_group(&sg_b, user_path(None));
+        let b2 = stale.add_entity_group(&sg_b, user_path(None));
+        let a2 = stale.add_entity_group(&sg_b, user_path(None));
+        let b1 = stale.add_entity_group(&sg_b, user_path(None));
+        let x1 = stale.add_entity_group(&sg_c, vec![]);
+        let x2 = stale.add_entity_group(&sg_c, vec![]);
+        let p1 = stale.add_entity_group(&sg_c, vec![]);
+        let p2 = stale.add_entity_group(&sg_c, vec![]);
+        let p3 = stale.add_entity_group(&sg_c, vec![]);
+
+        stale.add_dependency(r, a1, vec![]);
+        stale.add_dependency(a1, x1, vec![]);
+        stale.add_dependency(x1, b1, vec![]);
+        stale.add_dependency(r, p1, vec![]);
+        stale.add_dependency(p1, p2, vec![]);
+        stale.add_dependency(p2, p3, vec![]);
+        stale.add_dependency(p3, a2, vec![]);
+        stale.add_dependency(a2, x2, vec![]);
+        stale.add_dependency(x2, b2, vec![]);
+
+        stale.merge_nodes_into(a1, &[b2]);
+        assert!(!stale.depths_valid);
+        assert!(stale.node(a2).pipeline_depth > stale.node(b1).pipeline_depth);
+        assert_eq!(
+            stale.partition_by_reachability(&[a2, b1]),
+            vec![vec![a2], vec![b1]]
+        );
+
+        // Fan-out exceeding SMALL_REACHED_LIMIT exercises ReachedPeers::Large.
+        let mut wide = FetchGraph::new();
+        let hub = wide.add_entity_group(&sg_b, user_path(None));
+        let mut wide_group = vec![hub];
+        for _ in 0..20 {
+            let child = wide.add_entity_group(&sg_b, user_path(None));
+            wide.add_dependency(hub, child, vec![]);
+            wide_group.push(child);
+        }
+        assert_eq!(
+            wide.partition_by_reachability(&wide_group),
+            vec![vec![hub], wide_group[1..].to_vec()]
+        );
+    }
+
+    #[test]
+    fn partition_by_reachability_depth_pruned_and_equal_depth_fast_paths() {
+        let mut g = FetchGraph::new();
+        let sg_a: Arc<str> = Arc::from("A");
+        let sg_b: Arc<str> = Arc::from("B");
+        let sg_c: Arc<str> = Arc::from("C");
+        let root = g.get_or_create_root_group(&sg_a, dummy_root_type());
+
+        // Equal-depth non-leaf siblings: all at depth 1 with outgoing edges.
+        let e1 = g.add_entity_group(&sg_b, user_path(None));
+        let e2 = g.add_entity_group(&sg_b, user_path(None));
+        let e3 = g.add_entity_group(&sg_b, user_path(None));
+        let c1 = g.add_entity_group(&sg_c, vec![]);
+        let c2 = g.add_entity_group(&sg_c, vec![]);
+        let c3 = g.add_entity_group(&sg_c, vec![]);
+        g.add_dependency(root, e1, vec![]);
+        g.add_dependency(root, e2, vec![]);
+        g.add_dependency(root, e3, vec![]);
+        g.add_dependency(e1, c1, vec![]);
+        g.add_dependency(e2, c2, vec![]);
+        g.add_dependency(e3, c3, vec![]);
+
+        assert!(g.depths_valid);
+        assert_eq!(
+            g.partition_by_reachability(&[e1, e2, e3]),
+            vec![vec![e1, e2, e3]]
+        );
+
+        // Mixed depths where only the deepest member has outgoing edges:
+        // depth-1 leaf cannot reach depth-2 non-leaf, and depth-2 non-leaf
+        // cannot reach anything at <= max_depth.
+        let leaf_d1 = g.add_entity_group(&sg_b, user_path(None));
+        let non_leaf_d2 = g.add_entity_group(&sg_b, user_path(None));
+        let deep_d3 = g.add_entity_group(&sg_c, vec![]);
+        g.add_dependency(root, leaf_d1, vec![]);
+        g.add_dependency(c1, non_leaf_d2, vec![]);
+        g.add_dependency(non_leaf_d2, deep_d3, vec![]);
+        assert_eq!(g.node(leaf_d1).pipeline_depth, 1);
+        assert_eq!(g.node(non_leaf_d2).pipeline_depth, 3);
+        assert_eq!(
+            g.partition_by_reachability(&[leaf_d1, non_leaf_d2]),
+            vec![vec![leaf_d1, non_leaf_d2]]
+        );
+
+        // Mixed depths with a branch exceeding max_depth and a peer at max_depth:
+        // e1 (depth 1) -> c1 (depth 2) -> non_leaf_d2 (depth 3) -> deep_d3 (depth 4).
+        // Group [e1 (depth 1), e2 (depth 1), non_leaf_d2 (depth 3)] has max_depth = 3.
+        let extra_deep = g.add_entity_group(&sg_c, vec![]);
+        let extra_deeper = g.add_entity_group(&sg_c, vec![]);
+        g.add_dependency(c2, extra_deep, vec![]);
+        g.add_dependency(extra_deep, extra_deeper, vec![]);
+        assert_eq!(
+            g.partition_by_reachability(&[e1, e2, non_leaf_d2]),
+            vec![vec![e1, e2], vec![non_leaf_d2]]
+        );
+    }
+
+    #[test]
+    fn merge_nodes_into_preserves_edge_weight_relocation_order_and_selections() {
+        let schema = apollo_compiler::schema::Schema::parse_and_validate(
+            "type Query { f0: String f1: String f2: String f3: String }",
+            "schema.graphql",
+        )
+        .expect("valid schema");
+        let schema =
+            crate::schema::ValidFederationSchema::new(schema).expect("valid federation schema");
+        let field_path = |query: &str| {
+            let op = crate::operation::Operation::parse(schema.clone(), query, "q.graphql")
+                .expect("valid operation");
+            let Some(crate::operation::Selection::Field(sel)) =
+                op.selection_set.selections.values().next()
+            else {
+                panic!("expected field");
+            };
+            SharedPath::new().pushed(Arc::new(OpPathElement::Field(sel.field.clone())))
+        };
+        let make_input = |type_name: Name| InputContribution::Requires {
+            source_type_name: type_name,
+            conditions: Arc::new(
+                crate::operation::Operation::parse(schema.clone(), "{ f0 }", "c.graphql")
+                    .expect("valid operation")
+                    .selection_set,
+            ),
+            condition_alias_rewrites: Vec::new(),
+            needed_under: Default::default(),
+        };
+
+        let mut g = FetchGraph::new();
+        let sg_a: Arc<str> = Arc::from("A");
+        let sg_b: Arc<str> = Arc::from("B");
+        let sg_c: Arc<str> = Arc::from("C");
+
+        let p1 = g.get_or_create_root_group(&sg_a, dummy_root_type());
+        let p2 = g.add_entity_group(&sg_a, vec![]);
+        let unrelated1 = g.add_entity_group(&sg_c, vec![]);
+        let survivor = g.add_entity_group(&sg_b, user_path(None));
+        let m1 = g.add_entity_group(&sg_b, user_path(None));
+        let m2 = g.add_entity_group(&sg_b, user_path(None));
+        let m3 = g.add_entity_group(&sg_b, user_path(None));
+        let unrelated2 = g.add_entity_group(&sg_c, vec![]);
+        let c1 = g.add_entity_group(&sg_c, vec![]);
+        let c2 = g.add_entity_group(&sg_c, vec![]);
+
+        g.append_selection(survivor, &field_path("{ f0 }"), None);
+        g.append_selection(m1, &field_path("{ f1 }"), None);
+        g.append_selection(m2, &field_path("{ f2 }"), None);
+        g.append_selection(m3, &field_path("{ f3 }"), None);
+
+        g.add_dependency(p1, unrelated1, vec![]);
+        g.add_dependency(p1, survivor, vec![make_input(apollo_compiler::name!("I0"))]);
+        g.add_dependency(p1, m1, vec![make_input(apollo_compiler::name!("I1"))]);
+        g.add_dependency(p1, m2, vec![make_input(apollo_compiler::name!("I3"))]);
+        g.add_dependency(p1, m3, vec![make_input(apollo_compiler::name!("I5"))]);
+        g.add_dependency(p1, unrelated2, vec![]);
+
+        g.add_dependency(p2, m1, vec![make_input(apollo_compiler::name!("I2"))]);
+        g.add_dependency(p2, m2, vec![make_input(apollo_compiler::name!("I4"))]);
+
+        g.add_dependency(survivor, c1, vec![make_input(apollo_compiler::name!("O0"))]);
+        g.add_dependency(m1, c1, vec![make_input(apollo_compiler::name!("O1"))]);
+        g.add_dependency(m1, c2, vec![make_input(apollo_compiler::name!("O2"))]);
+        g.add_dependency(m2, c1, vec![make_input(apollo_compiler::name!("O3"))]);
+        g.add_dependency(m2, c2, vec![make_input(apollo_compiler::name!("O4"))]);
+        g.add_dependency(m3, c2, vec![make_input(apollo_compiler::name!("O5"))]);
+
+        g.merge_nodes_into(survivor, &[m1, m2, m3]);
+
+        let selection_fields: Vec<_> = g
+            .node(survivor)
+            .selection_builder
+            .entries()
+            .iter()
+            .map(|e| match e.path().last().unwrap().as_ref() {
+                OpPathElement::Field(f) => f.name().as_str().to_string(),
+                other => panic!("unexpected element: {other:?}"),
+            })
+            .collect();
+        assert_eq!(selection_fields, vec!["f0", "f1", "f2", "f3"]);
+
+        let edge_input_names = |from: NodeIndex, to: NodeIndex| -> Vec<String> {
+            let edge = g.find_edge(from, to).expect("edge must exist");
+            g.edge_weight_raw(edge)
+                .inputs
+                .iter()
+                .map(|i| i.source_type_name().as_str().to_string())
+                .collect()
+        };
+        assert_eq!(edge_input_names(p1, survivor), vec!["I0", "I1", "I3", "I5"]);
+        assert_eq!(edge_input_names(p2, survivor), vec!["I2", "I4"]);
+        assert_eq!(edge_input_names(survivor, c1), vec!["O0", "O1", "O3"]);
+        assert_eq!(edge_input_names(survivor, c2), vec!["O2", "O4", "O5"]);
+
+        let p1_targets: Vec<NodeIndex> = g
+            .graph
+            .edges_directed(p1, Direction::Outgoing)
+            .map(|e| e.target())
+            .collect();
+        assert_eq!(p1_targets, vec![unrelated2, survivor, unrelated1]);
+    }
+
+    #[test]
+    fn covers_every_combination_handles_equal_cartesian_and_partial_sets() {
+        let path_ab = |first: &str, second: &str| {
+            vec![
+                FetchDataPathElement::Key(
+                    apollo_compiler::name!("a"),
+                    Some(vec![Name::new(first).unwrap()]),
+                ),
+                FetchDataPathElement::Key(
+                    apollo_compiler::name!("b"),
+                    Some(vec![Name::new(second).unwrap()]),
+                ),
+            ]
+        };
+
+        let ax = path_ab("A", "X");
+        let ay = path_ab("A", "Y");
+        let bx = path_ab("B", "X");
+        let by = path_ab("B", "Y");
+
+        assert!(covers_every_combination(&[]));
+        assert!(covers_every_combination(&[ax.as_slice()]));
+        assert!(covers_every_combination(&[ax.as_slice(), ax.as_slice()]));
+        assert!(covers_every_combination(&[
+            ax.as_slice(),
+            ay.as_slice(),
+            ax.as_slice()
+        ]));
+        assert!(covers_every_combination(&[
+            ax.as_slice(),
+            ay.as_slice(),
+            bx.as_slice(),
+            by.as_slice(),
+            bx.as_slice(),
+        ]));
+        assert!(!covers_every_combination(&[
+            ax.as_slice(),
+            ay.as_slice(),
+            bx.as_slice(),
+        ]));
+        assert!(!covers_every_combination(&[ax.as_slice(), by.as_slice()]));
     }
 }

@@ -151,6 +151,61 @@ supergraph:
 | `beam_width` | `16` | How many of the cheapest options for each field are considered together when revisiting choices. Wider values explore more alternatives per pass. Narrower values use less memory but need more backtracking to reach the same alternatives. |
 | `fuel` | `5000` | How much additional effort the planner can spend improving on its first plan. `0` returns the first complete plan. |
 | `timeout` | none | Optional time limit for planning a single operation, for example `500ms` or `5s`. When the limit is reached, the planner returns the best plan found so far. |
+| `strategy` | `bulb` | How the planner chooses a subgraph for each field. `bulb` runs the search described above. `greedy` plans in a single pass with no search, see [Greedy strategy](#greedy-strategy). |
+| `merge` | `slack` | With `strategy: greedy`, which step each fetch runs at. `asap` runs every fetch at the first step it can. `slack` moves entity fetches to the same subgraph onto the same step where it can, so they are sent as one request. See [Steps](#steps). |
+
+### Greedy strategy
+
+With `strategy: greedy`, the planner makes one pass over the operation and never revisits a choice. At each field it does not try the options to compare them. Instead it ranks them in this order:
+
+1. How many fetch steps it takes until the field can be fetched. Staying in the subgraph that fetched the parent object takes none. Fetching the field from another subgraph takes one more than the slowest of the `@key` and `@requires` fields that fetch needs.
+2. Whether the plan already fetches from that subgraph at the same place in the response, so that fields going to the same subgraph share one fetch.
+3. The same preferences the search uses, such as `@provides` and keys that are already available.
+
+The first option that works is kept. If the pass reaches a field it cannot plan, the planner plans the whole operation with the search instead, so `strategy: greedy` never fails an operation that `bulb` can plan. `beam_width`, `fuel`, and `timeout` only apply to operations planned by the search.
+
+The greedy strategy plans faster than the search, and its plan does not depend on the fuel budget. It can choose plans with more fetches than the search would find, because it never reconsiders an earlier choice.
+
+#### Steps
+
+With the greedy strategy, the plan runs in steps. All fetches of a step run at the same time, and a step starts when every fetch of the step before it is done. A fetch can run at any step after the fetches it depends on and before the fetches that depend on it, and the plan has as many steps as its longest chain of dependent fetches.
+
+The `merge` option picks the step for each fetch within that range:
+
+- `asap` runs every fetch at the first step it can.
+- `slack` (the default) moves entity fetches to the same subgraph so that as many of them as possible run at the same step, where they are sent as one request (see [Entity batches](#entity-batches)). A fetch is only moved when that lets it join another fetch to the same subgraph. Moving fetches never adds a step to the plan.
+
+For example, if `products` comes from one subgraph, `products.seller` from a second, and both `Product.price` and `Seller.name` from a third, `asap` fetches `price` beside the fetch of `seller` and then `name` in a later step: two requests to the third subgraph. `slack` fetches `price` in that later step too, in the same request as `name`.
+
+#### Entity batches
+
+With the greedy strategy, entity fetches to the same subgraph that run at the same step are sent as one request, shown in the query plan as an `EntityBatch` node. For example, if a fetch returns objects at `products` and at `products.seller`, and fields of both come from the same subgraph, the router sends a single request to that subgraph instead of two:
+
+```graphql
+query (
+  $representations_0: [_Any!]!
+  $representations_1: [_Any!]!
+) {
+  _entities_0: _entities(representations: $representations_0) { ... on Seller { name } }
+  _entities_1: _entities(representations: $representations_1) { ... on Product { price } }
+}
+```
+
+Each part of the batch is one of the fetches it replaces, and the router merges each part's entities and errors into the response as it would for the separate fetch. Parts that ask the same of the same kind of entity, with the same selection, `@key` and `@requires` fields, share one `_entities` field. For example, if `product.seller` and `product.reviews.author` are both `User` objects that want `name` from the same subgraph, the batch has one `_entities` field for both places. The router sends one list of representations with each distinct entity once, and puts the entities it gets back at every place they came from. A subgraph that receives a batch must accept several aliased `_entities` fields in one operation, which every Federation-compatible subgraph library does.
+
+A fetch that only runs under an `@skip` or `@include` condition can be part of a batch too. When its condition doesn't hold, the router sends no representations for that part, as it would have skipped the separate fetch.
+
+Fetches that use the fragments the router generates to compress subgraph requests (on by default, see [`generate_query_fragments`](/graphos/routing/configuration/yaml#automatic-fragment-generation)) are batched too. Fragment names are only unique within each fetch's operation, so when two parts use a fragment with the same name but a different selection, the router renames the fragments of one of them with a `__b<n>` suffix (for example, `a__b1`).
+
+The response cache does not cache entity batches: requests to a subgraph that are sent as a batch reach the subgraph on every request.
+
+```yaml title="router.yaml"
+supergraph:
+  query_planning:
+    incremental_planner:
+      enabled: true
+      strategy: greedy
+```
 
 ### Tuning recommendations
 

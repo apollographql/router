@@ -52,6 +52,7 @@ use crate::operation::SelectionSet;
 use crate::query_graph::QueryGraphNodeType;
 use crate::query_plan::PlanNode;
 use crate::query_plan::QueryPlanCost;
+use crate::query_plan::query_planner::IncrementalPlannerStrategy;
 use crate::query_plan::query_planner::SubgraphOperationCompression;
 use crate::query_plan::query_planning_traversal::QueryPlanningParameters;
 use crate::schema::position::CompositeTypeDefinitionPosition;
@@ -151,7 +152,7 @@ pub(crate) fn build_bulb_plan(
         )),
     };
     run_bulb_and_finalize(
-        &search_space,
+        search_space,
         parameters,
         selection_set,
         initial,
@@ -164,7 +165,7 @@ pub(crate) fn build_bulb_plan(
 /// Run BULB search on the initial state and finalize into a `BulbPlan`.
 #[tracing::instrument(level = "debug", skip_all, name = "run_bulb_and_finalize")]
 fn run_bulb_and_finalize(
-    search_space: &FieldRoutingSearchSpace,
+    search_space: FieldRoutingSearchSpace,
     parameters: &QueryPlanningParameters,
     selection_set: &SelectionSet,
     initial: PlanState,
@@ -186,12 +187,38 @@ fn run_bulb_and_finalize(
     );
 
     let fuel = config.fuel;
+    if parameters.config.incremental_planner.strategy == IncrementalPlannerStrategy::Greedy {
+        let mut state = initial.snapshot();
+        let check = || parameters.check_cancellation();
+        if search_space.plan_greedily(&mut state, &check)? {
+            debug!(
+                fetch_nodes = state.graph.node_count(),
+                fetch_edges = state.graph.edge_count(),
+                "greedy pass complete",
+            );
+            let evaluated = &parameters.statistics.evaluated_plan_count;
+            evaluated.set(evaluated.get() + 1);
+            let PlanState { graph, .. } = state;
+            drop(initial);
+            drop(search_space);
+            return finalize(
+                graph,
+                parameters,
+                selection_set,
+                root_kind,
+                naming,
+                has_defers,
+            );
+        }
+        debug!("greedy pass could not plan the operation, falling back to BULB search");
+    }
     let (result, stats) = bulb_search(
-        search_space,
+        &search_space,
         initial,
         config,
         parameters.check_for_cooperative_cancellation,
     );
+    drop(search_space);
 
     // Accumulate: mutation planning runs one search per top-level field and
     // the statistics span the whole operation. `evaluated_plan_count` counts
@@ -219,8 +246,7 @@ fn run_bulb_and_finalize(
         return Err(crate::error::SingleFederationError::PlanningCancelled.into());
     }
 
-    let (mut result, stats) =
-        unwrap_plan(result, stats, !parameters.disabled_subgraphs.is_empty())?;
+    let (result, stats) = unwrap_plan(result, stats, !parameters.disabled_subgraphs.is_empty())?;
 
     debug!(
         pending_remaining = result.pending.len(),
@@ -252,10 +278,28 @@ fn run_bulb_and_finalize(
         )));
     }
 
-    result
-        .graph
-        .absorb_covered_connector_fetches(&parameters.connector_index);
-    result.graph.merge_sibling_entities();
+    let PlanState { graph, .. } = result;
+    finalize(
+        graph,
+        parameters,
+        selection_set,
+        root_kind,
+        naming,
+        has_defers,
+    )
+}
+
+/// Materialize a complete plan's fetch graph into a `BulbPlan`.
+fn finalize(
+    mut graph: FetchGraph,
+    parameters: &QueryPlanningParameters,
+    selection_set: &SelectionSet,
+    root_kind: SchemaRootDefinitionKind,
+    naming: &mut OperationNaming,
+    has_defers: bool,
+) -> Result<BulbPlan, FederationError> {
+    graph.absorb_covered_connector_fetches(&parameters.connector_index);
+    graph.merge_sibling_entities();
 
     // Build DeferInfo from the selection set actually being planned (already
     // typename-restored): for mutations that is a single top-level field
@@ -282,10 +326,24 @@ fn run_bulb_and_finalize(
         // generate_fragments_unchecked; unit tests flip this flag to
         // exercise the validating path.
         skip_validation: true,
+        steps: (parameters.config.incremental_planner.strategy
+            == IncrementalPlannerStrategy::Greedy)
+            .then_some(parameters.config.incremental_planner.merge),
     };
-    let (plan, cost) = result
-        .graph
-        .to_query_plan_with_defer(&mut build_ctx, defer_info.as_ref())?;
+    let (mut plan, cost) = graph.to_query_plan_with_defer(&mut build_ctx, defer_info.as_ref())?;
+    drop(graph);
+    drop(defer_info);
+    // The greedy strategy sends entity fetches to the same subgraph that run
+    // in parallel as one request.
+    if parameters.config.incremental_planner.strategy == IncrementalPlannerStrategy::Greedy
+        && let Some(plan) = plan.as_mut()
+    {
+        crate::query_plan::entity_batch::batch_entity_fetches(
+            plan,
+            parameters.federated_query_graph.subgraph_schemas(),
+            &parameters.fetch_id_generator,
+        )?;
+    }
     naming.counter = build_ctx.operation_counter;
     naming.fetch_id_counter = build_ctx.fetch_id_counter;
 

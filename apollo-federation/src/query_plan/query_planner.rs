@@ -176,6 +176,13 @@ pub struct IncrementalPlannerConfig {
     /// Leave unset (the default) for fully deterministic, fuel-bounded
     /// planning.
     pub timeout: Option<Duration>,
+
+    /// How the planner decides where each field is fetched from.
+    pub strategy: IncrementalPlannerStrategy,
+
+    /// With the greedy strategy, which step each fetch runs at, within the
+    /// steps it can run at without making the plan deeper.
+    pub merge: GreedyMerge,
 }
 
 impl Default for IncrementalPlannerConfig {
@@ -185,8 +192,41 @@ impl Default for IncrementalPlannerConfig {
             beam_width: 16,
             fuel: 5_000,
             timeout: None,
+            strategy: Default::default(),
+            merge: Default::default(),
         }
     }
+}
+
+/// How the incremental planner decides where each field is fetched from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]
+pub enum IncrementalPlannerStrategy {
+    /// Beam search with bounded backtracking, scoring every option by trying
+    /// it. `beam_width`, `fuel` and `timeout` apply.
+    #[default]
+    Bulb,
+    /// One pass, no search: each field stays in the subgraph that fetched its
+    /// parent if it can, and otherwise goes to the subgraph that can have it
+    /// ready in the fewest fetch steps, preferring one already fetched from at
+    /// that place in the response. Options are ranked without being tried.
+    /// Falls back to `Bulb` for an operation the pass cannot plan.
+    Greedy,
+}
+
+/// With the greedy strategy, steps determine which compatible entity fetches
+/// to the same subgraph are sent as one request. Batches execute according
+/// to their dependencies, without a global barrier between steps. A fetch
+/// can be assigned any step from just after its last dependency to just
+/// before its first dependent. This picks the step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]
+pub enum GreedyMerge {
+    /// Every fetch runs at the first step it can.
+    Asap,
+    /// Terminal entity fetches to one subgraph are moved within their steps
+    /// so as many as possible run at the same step. Fetches with dependents
+    /// keep their earliest step. The plan is no deeper than with `Asap`.
+    #[default]
+    Slack,
 }
 
 #[derive(Debug, Clone, Default, Hash, Serialize)]
@@ -716,6 +756,14 @@ impl QueryPlanner {
             Some(PlanNode::Flatten(inner)) => Some(TopLevelPlanNode::Flatten(inner)),
             Some(PlanNode::Defer(inner)) => Some(TopLevelPlanNode::Defer(inner)),
             Some(PlanNode::Condition(inner)) => Some(TopLevelPlanNode::Condition(inner)),
+            // Entity fetches come after the fetch that produced the entities,
+            // so a batch is never the whole plan; keep the plan valid anyway.
+            Some(node @ PlanNode::EntityBatch(_)) => {
+                Some(TopLevelPlanNode::Sequence(SequenceNode {
+                    nodes: vec![node],
+                    node_id: NodeId(parameters.fetch_id_generator.next_id()),
+                }))
+            }
             None => None,
         };
 

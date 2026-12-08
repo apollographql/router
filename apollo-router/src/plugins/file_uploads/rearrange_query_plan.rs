@@ -101,6 +101,15 @@ fn rearrange_plan_node<'a>(
             }
             PlanNode::Fetch(fetch.clone())
         }
+        PlanNode::EntityBatch(batch) => {
+            // Extract variables used in this node.
+            for variable in batch.fetch.variable_usages.iter() {
+                if let Some((name, range)) = variable_ranges.get_key_value(variable.as_ref()) {
+                    acc_variables.entry(name).or_insert(range);
+                }
+            }
+            PlanNode::EntityBatch(batch.clone())
+        }
         PlanNode::Subscription {
             primary,
             rest,

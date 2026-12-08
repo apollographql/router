@@ -35,24 +35,24 @@
 //! ## `reuse_fragments` methods (putting everything together)
 //! Recursive optimization of selection and selection sets.
 
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::ops::Deref;
 use std::sync::Arc;
 
 use apollo_compiler::Name;
 use apollo_compiler::Node;
-use apollo_compiler::collections::HashMap;
-use apollo_compiler::collections::IndexMap;
 use apollo_compiler::executable;
 use apollo_compiler::executable::Fragment;
 use apollo_compiler::executable::FragmentMap;
 use apollo_compiler::validation::Valid;
+use hashbrown::HashTable;
 
 use super::FieldSelection;
 use super::HasSelectionKey;
 use super::InlineFragmentSelection;
 use super::Operation;
 use super::Selection;
-use super::SelectionId;
 use super::SelectionMapperReturn;
 use super::SelectionOrSet;
 use super::SelectionSet;
@@ -147,18 +147,21 @@ impl Operation {
         self,
         validate: bool,
     ) -> Result<Valid<executable::ExecutableDocument>, FederationError> {
-        let mut generator = FragmentGenerator::new(&self.selection_set);
-        let minified_selection = generator.minify(&self.selection_set)?;
-        let fragments = generator.into_inner();
+        let (minified_selection, fragments) = {
+            let mut generator = FragmentGenerator::new(&self.selection_set);
+            let minified_selection = generator.minify(&self.selection_set)?;
+            let fragments = generator.into_inner();
+            (minified_selection, fragments)
+        };
 
         let operation_type: executable::OperationType = self.root_kind.into();
         let operation = executable::Operation {
             operation_type,
-            name: self.name.clone(),
-            variables: self.variables.deref().clone(),
+            name: self.name,
+            variables: Arc::unwrap_or_clone(self.variables),
             directives: self.directives.iter().cloned().collect(),
             selection_set: minified_selection,
-            description: self.description.clone(),
+            description: self.description,
         };
         let mut document = executable::ExecutableDocument::new();
         document.operations.insert(operation);
@@ -177,30 +180,28 @@ impl Operation {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct SelectionCountKey<'a> {
+struct SelectionCountEntry<'a> {
+    hash: u64,
     type_position: &'a CompositeTypeDefinitionPosition,
     selection_set: &'a SelectionSet,
-}
-
-struct SelectionCountValue {
-    selection_id: SelectionId,
+    first_ptr: usize,
     count: usize,
-}
-
-impl SelectionCountValue {
-    fn new() -> Self {
-        SelectionCountValue {
-            selection_id: SelectionId::new(),
-            count: 0,
-        }
-    }
+    duplicate_id: Option<usize>,
 }
 
 #[derive(Default)]
 struct FragmentGenerator<'a> {
-    selection_counts: HashMap<SelectionCountKey<'a>, SelectionCountValue>,
-    minimized_fragments: IndexMap<SelectionId, Fragment>,
+    selection_counts: HashTable<SelectionCountEntry<'a>>,
+    duplicate_ptrs: hashbrown::HashMap<usize, usize>,
+    fragment_for_dup: Vec<Option<usize>>,
+    minimized_fragments: Vec<Fragment>,
+}
+
+fn is_plain_typename_field(field_selection: &FieldSelection) -> bool {
+    field_selection.selection_set.is_none()
+        && field_selection.field.name() == &*INTROSPECTION_TYPENAME_FIELD_NAME
+        && field_selection.field.directives.is_empty()
+        && field_selection.field.alias.is_none()
 }
 
 /// Returns a consistent GraphQL name for the given index.
@@ -236,39 +237,113 @@ impl<'a> FragmentGenerator<'a> {
 
     fn new(selection_set: &'a SelectionSet) -> Self {
         let mut generator = FragmentGenerator::default();
-        generator.collect_selection_usages(selection_set);
+        generator.collect_root_usages(selection_set);
         generator
     }
 
-    fn increment_selection_count(&mut self, selection_set: &'a SelectionSet) {
-        let selection_key = SelectionCountKey {
-            type_position: &selection_set.type_position,
-            selection_set,
-        };
-        let entry = self
-            .selection_counts
-            .entry(selection_key)
-            .or_insert(SelectionCountValue::new());
-        entry.count += 1;
+    fn record_selection_usage(&mut self, selection_set: &'a SelectionSet, sub_hash: u64) {
+        let mut h = ahash::AHasher::default();
+        selection_set.type_position.hash(&mut h);
+        sub_hash.hash(&mut h);
+        let hash = h.finish();
+        let ptr = std::ptr::from_ref(selection_set) as usize;
+
+        if let Some(entry) = self.selection_counts.find_mut(hash, |e| {
+            e.hash == hash
+                && e.type_position == &selection_set.type_position
+                && (Arc::ptr_eq(&e.selection_set.selections, &selection_set.selections)
+                    || e.selection_set == selection_set)
+        }) {
+            entry.count += 1;
+            let dup_id = match entry.duplicate_id {
+                Some(id) => id,
+                None => {
+                    let id = self.fragment_for_dup.len();
+                    self.fragment_for_dup.push(None);
+                    entry.duplicate_id = Some(id);
+                    self.duplicate_ptrs.insert(entry.first_ptr, id);
+                    id
+                }
+            };
+            self.duplicate_ptrs.insert(ptr, dup_id);
+        } else {
+            self.selection_counts.insert_unique(
+                hash,
+                SelectionCountEntry {
+                    hash,
+                    type_position: &selection_set.type_position,
+                    selection_set,
+                    first_ptr: ptr,
+                    count: 1,
+                    duplicate_id: None,
+                },
+                |e| e.hash,
+            );
+        }
     }
 
     /// Recursively iterate over all selections to capture counts of how many times given selection
     /// occurs within the operation.
-    fn collect_selection_usages(&mut self, selection_set: &'a SelectionSet) {
+    fn collect_root_usages(&mut self, selection_set: &'a SelectionSet) {
         for selection in selection_set.selections.values() {
             match selection {
                 Selection::Field(field) => {
                     if let Some(field_selection_set) = &field.selection_set {
-                        self.increment_selection_count(field_selection_set);
-                        self.collect_selection_usages(field_selection_set);
+                        let sub_hash = self.collect_nested_usages(field_selection_set);
+                        self.record_selection_usage(field_selection_set, sub_hash);
                     }
                 }
                 Selection::InlineFragment(frag) => {
-                    self.increment_selection_count(&frag.selection_set);
-                    self.collect_selection_usages(&frag.selection_set);
+                    let sub_hash = self.collect_nested_usages(&frag.selection_set);
+                    self.record_selection_usage(&frag.selection_set, sub_hash);
                 }
             }
         }
+    }
+
+    fn collect_nested_usages(&mut self, selection_set: &'a SelectionSet) -> u64 {
+        let mut sum: u64 = 0;
+        let mut xor: u64 = 0;
+        for selection in selection_set.selections.values() {
+            let mut hasher = ahash::AHasher::default();
+            match selection {
+                Selection::Field(field) => {
+                    0u8.hash(&mut hasher);
+                    field.field.hash(&mut hasher);
+                    if let Some(field_selection_set) = &field.selection_set {
+                        let sub_hash = self.collect_nested_usages(field_selection_set);
+                        self.record_selection_usage(field_selection_set, sub_hash);
+                        1u8.hash(&mut hasher);
+                        sub_hash.hash(&mut hasher);
+                    } else {
+                        0u8.hash(&mut hasher);
+                    }
+                }
+                Selection::InlineFragment(frag) => {
+                    1u8.hash(&mut hasher);
+                    frag.inline_fragment.hash(&mut hasher);
+                    let sub_hash = self.collect_nested_usages(&frag.selection_set);
+                    self.record_selection_usage(&frag.selection_set, sub_hash);
+                    sub_hash.hash(&mut hasher);
+                }
+            }
+            let h = hasher.finish();
+            sum = sum.wrapping_add(h);
+            xor ^= h;
+        }
+        let mut set_hasher = ahash::AHasher::default();
+        selection_set.selections.len().hash(&mut set_hasher);
+        sum.hash(&mut set_hasher);
+        xor.hash(&mut set_hasher);
+        set_hasher.finish()
+    }
+
+    fn lookup_duplicate_id(&self, selection_set: &'a SelectionSet) -> Option<usize> {
+        if self.duplicate_ptrs.is_empty() {
+            return None;
+        }
+        let ptr = std::ptr::from_ref(selection_set) as usize;
+        self.duplicate_ptrs.get(&ptr).copied()
     }
 
     /// Recursively iterates over all selections to check if their selection sets are used multiple
@@ -276,12 +351,24 @@ impl<'a> FragmentGenerator<'a> {
     /// as a named fragment.
     fn minify(
         &mut self,
-        selection_set: &SelectionSet,
+        selection_set: &'a SelectionSet,
     ) -> Result<executable::SelectionSet, FederationError> {
         let mut new_selection_set =
             executable::SelectionSet::new(selection_set.type_position.type_name().clone());
-        let mut new_selections = vec![];
-        for selection in selection_set.selections.values() {
+        let selections = selection_set.selections.values().as_slice();
+        let mut new_selections = Vec::with_capacity(selections.len());
+
+        let iter_selections = if selections.len() > 1
+            && let Selection::Field(last_field) = &selections[selections.len() - 1]
+            && is_plain_typename_field(last_field)
+        {
+            new_selections.push(self.minify_field_selection(last_field)?);
+            &selections[..selections.len() - 1]
+        } else {
+            selections
+        };
+
+        for selection in iter_selections {
             match selection {
                 Selection::Field(field) => {
                     let minified_field_selection = self.minify_field_selection(field)?;
@@ -306,13 +393,13 @@ impl<'a> FragmentGenerator<'a> {
                 }
             }
         }
-        new_selection_set.extend(new_selections);
+        new_selection_set.selections = new_selections;
         Ok(new_selection_set)
     }
 
     fn minify_field_selection(
         &mut self,
-        field_selection: &Arc<FieldSelection>,
+        field_selection: &'a Arc<FieldSelection>,
     ) -> Result<executable::Selection, FederationError> {
         let field = &field_selection.field;
         let definition = field.field_position.get(field.schema.schema())?.clone();
@@ -322,37 +409,24 @@ impl<'a> FragmentGenerator<'a> {
             .with_directives(field.directives.iter().cloned());
 
         if let Some(field_selection_set) = &field_selection.selection_set {
-            let selection_key = SelectionCountKey {
-                type_position: &field_selection_set.type_position,
-                selection_set: field_selection_set,
-            };
-            let minified_selection_set = match self.selection_counts.get(&selection_key) {
-                Some(count_entry) if count_entry.count > 1 => {
-                    // extract named fragment OR use one that already exists
-                    let unique_fragment_id = count_entry.selection_id;
-                    let fragment =
-                        if let Some(existing) = self.minimized_fragments.get(&unique_fragment_id) {
-                            existing
-                        } else {
-                            self.create_new_fragment(unique_fragment_id, field_selection_set)?
-                        };
-
-                    // create new field selection set with just a fragment spread
-                    let fragment_spread = executable::FragmentSpread::new(fragment.name.clone());
-                    let mut new_field_selection_set = executable::SelectionSet::new(
-                        field_selection_set.type_position.type_name().clone(),
-                    );
-                    new_field_selection_set.push(executable::Selection::FragmentSpread(Node::new(
-                        fragment_spread,
-                    )));
-                    new_field_selection_set
-                }
-                _ => {
-                    // minify current sub selection as it cannot be updated with a fragment reference
-                    self.minify(field_selection_set)?
-                }
-            };
-            minified_field = minified_field.with_selections(minified_selection_set.selections);
+            if let Some(dup_id) = self.lookup_duplicate_id(field_selection_set) {
+                // extract named fragment OR use one that already exists
+                let fragment_name =
+                    self.get_or_create_fragment_name(dup_id, field_selection_set)?;
+                // create new field selection set with just a fragment spread
+                let fragment_spread = executable::FragmentSpread::new(fragment_name);
+                let mut selection_set = executable::SelectionSet::new(
+                    field_selection_set.type_position.type_name().clone(),
+                );
+                selection_set.selections.push(
+                    executable::Selection::FragmentSpread(Node::new(fragment_spread)),
+                );
+                minified_field.selection_set = Some(selection_set);
+            } else {
+                // minify current sub selection as it cannot be updated with a fragment reference
+                let minified_selection_set = self.minify(field_selection_set)?;
+                minified_field.selection_set = Some(minified_selection_set);
+            }
         }
         Ok(executable::Selection::from(minified_field))
     }
@@ -360,54 +434,29 @@ impl<'a> FragmentGenerator<'a> {
     fn minify_inline_fragment_selection(
         &mut self,
         parent_selection_set: &executable::SelectionSet,
-        inline_fragment: &Arc<InlineFragmentSelection>,
+        inline_fragment: &'a Arc<InlineFragmentSelection>,
     ) -> Result<executable::Selection, FederationError> {
-        let selection_key = SelectionCountKey {
-            type_position: &inline_fragment.selection_set.type_position,
-            selection_set: &inline_fragment.selection_set,
-        };
-        let minified_selection = match self.selection_counts.get(&selection_key) {
-            Some(count_entry) if count_entry.count > 1 => {
-                // extract named fragment OR use one that already exists
-                let unique_fragment_id = count_entry.selection_id;
-                let fragment = if let Some(existing) =
-                    self.minimized_fragments.get(&unique_fragment_id)
-                {
-                    existing
-                } else {
-                    self.create_new_fragment(unique_fragment_id, &inline_fragment.selection_set)?
-                };
+        let minified_selection = if let Some(dup_id) =
+            self.lookup_duplicate_id(&inline_fragment.selection_set)
+        {
+            // extract named fragment OR use one that already exists
+            let fragment_name =
+                self.get_or_create_fragment_name(dup_id, &inline_fragment.selection_set)?;
 
-                let directives = &inline_fragment.inline_fragment.directives;
-                let skip_include_only = directives
-                    .iter()
-                    .all(|d| matches!(d.name.as_str(), "skip" | "include"));
+            let directives = &inline_fragment.inline_fragment.directives;
+            let skip_include_only = directives
+                .iter()
+                .all(|d| matches!(d.name.as_str(), "skip" | "include"));
 
-                if skip_include_only {
-                    // convert inline fragment selection to a fragment spread
-                    let spread = executable::FragmentSpread::new(fragment.name.clone())
-                        .with_directives(directives.iter().cloned());
-                    executable::Selection::from(spread)
-                } else {
-                    // cannot lift out inline selection directly as it has directives
-                    // extract named fragment from inline fragment selections
-                    let fragment_spread = executable::FragmentSpread::new(fragment.name.clone());
-                    let type_condition = inline_fragment
-                        .inline_fragment
-                        .type_condition_position
-                        .clone()
-                        .map(|type_condition| type_condition.type_name().clone());
-                    let minified_inline_fragment = parent_selection_set
-                        .new_inline_fragment(type_condition)
-                        .with_selection(fragment_spread)
-                        .with_directives(directives.iter().cloned());
-                    executable::Selection::from(minified_inline_fragment)
-                }
-            }
-            _ => {
-                // inline fragment is only used once so we should keep it
-                // still need to minify its sub selections
-                let new_inline_selection_set = self.minify(&inline_fragment.selection_set)?;
+            if skip_include_only {
+                // convert inline fragment selection to a fragment spread
+                let spread = executable::FragmentSpread::new(fragment_name)
+                    .with_directives(directives.iter().cloned());
+                executable::Selection::from(spread)
+            } else {
+                // cannot lift out inline selection directly as it has directives
+                // extract named fragment from inline fragment selections
+                let fragment_spread = executable::FragmentSpread::new(fragment_name);
                 let type_condition = inline_fragment
                     .inline_fragment
                     .type_condition_position
@@ -415,38 +464,57 @@ impl<'a> FragmentGenerator<'a> {
                     .map(|type_condition| type_condition.type_name().clone());
                 let minified_inline_fragment = parent_selection_set
                     .new_inline_fragment(type_condition)
-                    .with_selections(new_inline_selection_set.selections)
-                    .with_directives(inline_fragment.inline_fragment.directives.iter().cloned());
+                    .with_selection(fragment_spread)
+                    .with_directives(directives.iter().cloned());
                 executable::Selection::from(minified_inline_fragment)
             }
+        } else {
+            // inline fragment is only used once so we should keep it
+            // still need to minify its sub selections
+            let new_inline_selection_set = self.minify(&inline_fragment.selection_set)?;
+            let type_condition = inline_fragment
+                .inline_fragment
+                .type_condition_position
+                .clone()
+                .map(|type_condition| type_condition.type_name().clone());
+            let mut minified_inline_fragment = parent_selection_set
+                .new_inline_fragment(type_condition)
+                .with_directives(inline_fragment.inline_fragment.directives.iter().cloned());
+            minified_inline_fragment.selection_set.selections = new_inline_selection_set.selections;
+            executable::Selection::from(minified_inline_fragment)
         };
         Ok(minified_selection)
     }
 
-    fn create_new_fragment(
+    fn get_or_create_fragment_name(
         &mut self,
-        unique_fragment_id: SelectionId,
-        selection_set: &SelectionSet,
-    ) -> Result<&Fragment, FederationError> {
+        dup_id: usize,
+        selection_set: &'a SelectionSet,
+    ) -> Result<Name, FederationError> {
+        if let Some(frag_idx) = self.fragment_for_dup[dup_id] {
+            return Ok(self.minimized_fragments[frag_idx].name.clone());
+        }
         // minify current selection set and extract named fragment
         let minified_selection_set = self.minify(selection_set)?;
+        let name = self.next_name();
         let new_fragment = Fragment {
-            name: self.next_name(),
+            name: name.clone(),
             selection_set: minified_selection_set,
             directives: Default::default(),
             description: None,
         };
 
-        self.minimized_fragments
-            .insert(unique_fragment_id, new_fragment);
-        Ok(self.minimized_fragments.get(&unique_fragment_id).unwrap())
+        let frag_idx = self.minimized_fragments.len();
+        self.minimized_fragments.push(new_fragment);
+        self.fragment_for_dup[dup_id] = Some(frag_idx);
+        Ok(name)
     }
 
     /// Consumes the generator and returns the fragments it generated.
     fn into_inner(self) -> FragmentMap {
         let mut fragments = FragmentMap::default();
-        for (_, fragment) in &self.minimized_fragments {
-            fragments.insert(fragment.name.clone(), Node::new(fragment.clone()));
+        for fragment in self.minimized_fragments {
+            fragments.insert(fragment.name.clone(), Node::new(fragment));
         }
         fragments
     }
@@ -1362,6 +1430,264 @@ mod tests {
               c
             }
             "###);
+            assert_equal_ops!(&schema, &original, &minified);
+        }
+
+        #[test]
+        fn zero_duplicate_fast_path_preserves_flat_nested_and_inline_fragments() {
+            let schema_doc = r#"
+              type Query {
+                leaf: String
+                i: I
+                t: T
+              }
+
+              interface I {
+                a: String
+              }
+
+              type T implements I {
+                a: String
+                b: String
+                v: V
+              }
+
+              type V {
+                x: String
+                y: String
+              }
+            "#;
+            let schema = parse_schema(schema_doc);
+
+            let flat = parse_operation(&schema, "query { leaf }");
+            let flat_original: Valid<ExecutableDocument> = flat.clone().try_into().unwrap();
+            let flat_minified = flat.generate_fragments().unwrap();
+            assert!(flat_minified.fragments.is_empty());
+            assert_eq!(flat_minified.to_string(), flat_original.to_string());
+
+            let nested = parse_operation(
+                &schema,
+                r#"
+                query {
+                  leaf
+                  i {
+                    a
+                    ... on T {
+                      b
+                      v {
+                        x
+                      }
+                    }
+                  }
+                  t {
+                    a
+                    v {
+                      y
+                    }
+                  }
+                }
+                "#,
+            );
+            let nested_original: Valid<ExecutableDocument> = nested.clone().try_into().unwrap();
+            let nested_minified = nested.generate_fragments().unwrap();
+            assert!(nested_minified.fragments.is_empty());
+            assert_eq!(nested_minified.to_string(), nested_original.to_string());
+            assert_equal_ops!(&schema, &nested_original, &nested_minified);
+        }
+
+        #[test]
+        fn extracts_order_independent_and_triple_duplicate_selection_sets() {
+            let schema_doc = r#"
+              type Query {
+                t1: T
+                t2: T
+                t3: T
+              }
+
+              type T {
+                a: String
+                b: String
+                c: Int
+              }
+            "#;
+            let schema = parse_schema(schema_doc);
+            let query = parse_operation(
+                &schema,
+                r#"
+                query {
+                  t1 {
+                    b
+                    a
+                    c
+                  }
+                  t2 {
+                    c
+                    b
+                    a
+                  }
+                  t3 {
+                    a
+                    c
+                    b
+                  }
+                }
+                "#,
+            );
+            let original: Valid<ExecutableDocument> = query.clone().try_into().unwrap();
+            let minified = query.generate_fragments().unwrap();
+            assert_eq!(minified.fragments.len(), 1);
+            assert_eq!(
+                minified.to_string(),
+                "{\n  t1 {\n    ...a\n  }\n  t2 {\n    ...a\n  }\n  t3 {\n    ...a\n  }\n}\n\nfragment a on T {\n  b\n  a\n  c\n}\n"
+            );
+            assert_equal_ops!(&schema, &original, &minified);
+        }
+
+        #[test]
+        fn typename_ordering_in_zero_duplicate_and_extracted_fragments() {
+            let schema_doc = r#"
+              type Query {
+                trailing: T
+                middle: T
+                leading: T
+                aliasedAndDirected(flag: Boolean!): T
+                dup1: V
+                dup2: V
+              }
+
+              type T {
+                a: String
+                b: String
+                c: String
+              }
+
+              type V {
+                x: String
+                y: String
+              }
+            "#;
+            let schema = parse_schema(schema_doc);
+
+            // Zero-duplicate path: each selection set is distinct, exercising trailing/middle/leading __typename
+            let zero_dup = parse_operation(
+                &schema,
+                r#"
+                query($flag: Boolean!) {
+                  trailing {
+                    a
+                    b
+                    __typename
+                  }
+                  middle {
+                    a
+                    __typename
+                    c
+                  }
+                  leading {
+                    __typename
+                    b
+                    c
+                  }
+                  aliasedAndDirected(flag: $flag) {
+                    a
+                    t: __typename
+                    __typename @include(if: $flag)
+                    b
+                  }
+                }
+                "#,
+            );
+            let zero_dup_original: Valid<ExecutableDocument> = zero_dup.clone().try_into().unwrap();
+            let zero_dup_minified = zero_dup.generate_fragments().unwrap();
+            assert!(zero_dup_minified.fragments.is_empty());
+            assert_eq!(
+                zero_dup_minified.to_string(),
+                "query($flag: Boolean!) {\n  trailing {\n    __typename\n    a\n    b\n  }\n  middle {\n    __typename\n    a\n    c\n  }\n  leading {\n    __typename\n    b\n    c\n  }\n  aliasedAndDirected(flag: $flag) {\n    a\n    t: __typename\n    __typename @include(if: $flag)\n    b\n  }\n}\n"
+            );
+            assert_equal_ops!(&schema, &zero_dup_original, &zero_dup_minified);
+
+            // Duplicate extraction path: trailing __typename inside extracted fragment is hoisted to index 0
+            let with_dup = parse_operation(
+                &schema,
+                r#"
+                query {
+                  dup1 {
+                    x
+                    y
+                    __typename
+                  }
+                  dup2 {
+                    y
+                    __typename
+                    x
+                  }
+                }
+                "#,
+            );
+            let with_dup_original: Valid<ExecutableDocument> = with_dup.clone().try_into().unwrap();
+            let with_dup_minified = with_dup.generate_fragments().unwrap();
+            assert_eq!(
+                with_dup_minified.to_string(),
+                "{\n  dup1 {\n    ...a\n  }\n  dup2 {\n    ...a\n  }\n}\n\nfragment a on V {\n  __typename\n  x\n  y\n}\n"
+            );
+            assert_equal_ops!(&schema, &with_dup_original, &with_dup_minified);
+        }
+
+        #[test]
+        fn nested_inline_fragments_with_custom_and_conditional_directives() {
+            let schema_doc = r#"
+              directive @custom on INLINE_FRAGMENT
+
+              type Query {
+                u1: U
+                u2: U
+              }
+
+              union U = A | B
+
+              interface I {
+                id: ID!
+              }
+
+              type A implements I {
+                id: ID!
+                name: String
+              }
+
+              type B {
+                other: String
+              }
+            "#;
+            let schema = parse_schema(schema_doc);
+            let query = parse_operation(
+                &schema,
+                r#"
+                query($flag: Boolean!) {
+                  u1 {
+                    ... on I {
+                      ... on A @custom {
+                        id
+                        name
+                      }
+                    }
+                  }
+                  u2 {
+                    ... on I {
+                      ... on A @include(if: $flag) {
+                        id
+                        name
+                      }
+                    }
+                  }
+                }
+                "#,
+            );
+            let original: Valid<ExecutableDocument> = query.clone().try_into().unwrap();
+            let minified = query.generate_fragments().unwrap();
+            assert_eq!(
+                minified.to_string(),
+                "query($flag: Boolean!) {\n  u1 {\n    ... on I {\n      ... on A @custom {\n        ...a\n      }\n    }\n  }\n  u2 {\n    ... on I {\n      ...a @include(if: $flag)\n    }\n  }\n}\n\nfragment a on A {\n  id\n  name\n}\n"
+            );
             assert_equal_ops!(&schema, &original, &minified);
         }
     }

@@ -245,9 +245,8 @@ impl FieldRoutingSearchSpace {
     ) -> Result<bool, FederationError> {
         if let Selection::Field(field_sel) = &pending.selection {
             let current_node = self.qg().node_weight(pending.query_graph_node)?;
-            if let Ok(current_type) =
-                CompositeTypeDefinitionPosition::try_from(current_node.type_.clone())
-                && current_type.is_abstract_type()
+            if current_node.type_.is_abstract_type()
+                && let Some(current_type) = current_node.type_.to_composite_type()
             {
                 let current_schema = self.qg().schema_by_source(&current_node.source)?;
                 if let Ok(runtime_types) =

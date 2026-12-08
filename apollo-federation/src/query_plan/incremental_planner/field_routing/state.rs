@@ -1,10 +1,13 @@
 //! Mutable BULB search state: the pending-selection stack, the fetch graph
 //! under construction, and O(1) checkpoint/rollback over both.
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use apollo_compiler::Name;
+use petgraph::graph::EdgeIndex;
 use petgraph::graph::NodeIndex;
 
 use super::super::fetch_graph::FetchGraph;
@@ -38,7 +41,7 @@ pub(crate) struct ConditionScope {
     /// chains: mutually recursive @requires would otherwise spiral forever.
     pub(crate) depth: usize,
     /// This condition and the conditions it is nested in, innermost first.
-    ancestry: Arc<ConditionSite>,
+    ancestry: Rc<ConditionSite>,
 }
 
 /// A condition selection and the query graph node it resolves at, linked to
@@ -47,7 +50,7 @@ pub(crate) struct ConditionScope {
 struct ConditionSite {
     query_graph_node: NodeIndex,
     selection: Selection,
-    parent: Option<Arc<ConditionSite>>,
+    parent: Option<Rc<ConditionSite>>,
 }
 
 /// Anchor information for @fromContext across entity boundaries.
@@ -117,9 +120,9 @@ pub(crate) struct PendingSelection {
     /// Lazily computed routing options for this exact pending (see
     /// `cached_routing_options`). Options are a pure function of the pending
     /// and the immutable query graph, and pendings are only queried once
-    /// frozen behind an `Arc`, so first-query-wins memoization is sound.
+    /// frozen behind an `Rc`, so first-query-wins memoization is sound.
     /// Reset by `fork` since forks change the selection or position.
-    pub(crate) routing_options_memo: std::sync::OnceLock<Arc<Vec<RoutingChoice>>>,
+    pub(crate) routing_options_memo: OnceCell<Arc<Vec<RoutingChoice>>>,
 }
 
 /// Type-narrowing state a pending selection carries down the operation,
@@ -153,13 +156,23 @@ impl PendingSelection {
     pub(super) fn fork(&self, selection: Selection) -> Self {
         Self {
             selection,
-            routing_options_memo: std::sync::OnceLock::new(),
+            query_graph_node: self.query_graph_node,
+            fetch_node: self.fetch_node,
+            op_path: self.op_path.clone(),
+            path_in_fetch: self.path_in_fetch.clone(),
+            condition: self.condition.clone(),
+            provides_anchor: self.provides_anchor,
+            narrowing: self.narrowing.clone(),
+            defer_ref: self.defer_ref.clone(),
+            parent_types: self.parent_types.clone(),
+            context_anchor: self.context_anchor.clone(),
+            best_effort: self.best_effort,
             // The restriction belongs to one fork remainder only; a fork is
             // a different selection (a child, a condition, a restructured
             // shape) that may legitimately need another subgraph.
             // `commit_fork` sets it explicitly on the remainders it pushes.
             restrict_to: None,
-            ..self.clone()
+            routing_options_memo: OnceCell::new(),
         }
     }
 
@@ -184,7 +197,7 @@ impl PendingSelection {
             context_anchor: ContextAnchor::default(),
             best_effort: false,
             restrict_to: None,
-            routing_options_memo: std::sync::OnceLock::new(),
+            routing_options_memo: OnceCell::new(),
         }
     }
 
@@ -255,7 +268,7 @@ impl PendingSelection {
         dependent: NodeIndex,
         input: Option<Arc<InputContribution>>,
     ) -> Self {
-        let ancestry = Arc::new(ConditionSite {
+        let ancestry = Rc::new(ConditionSite {
             query_graph_node: self.query_graph_node,
             selection: self.selection.clone(),
             parent: self.condition.as_ref().map(|c| c.ancestry.clone()),
@@ -304,9 +317,9 @@ impl PendingSelection {
 enum PendingOp {
     /// An entry was pushed. Undo: pop and drop it.
     Pushed,
-    /// An entry was popped. Undo: push it back. Holding the `Arc` keeps
+    /// An entry was popped. Undo: push it back. Holding the `Rc` keeps
     /// this O(1) (no deep clone of the selection).
-    Popped(Arc<PendingSelection>),
+    Popped(Rc<PendingSelection>),
     /// A mid-stack entry was lifted to the top (most-constrained-first
     /// ordering). Undo: pop the top and reinsert at its original index.
     Lifted(usize),
@@ -323,7 +336,7 @@ pub(crate) struct PlanState {
     pub(crate) graph: FetchGraph,
     /// Fields/fragments not yet routed to a subgraph. Mutate only through
     /// `push_pending` / `pop_pending` so the undo log stays consistent.
-    pub(crate) pending: Vec<Arc<PendingSelection>>,
+    pub(crate) pending: Vec<Rc<PendingSelection>>,
     /// Undo log for `pending`. Checkpoints record its length; rollback
     /// replays entries in reverse.
     pending_undo: Vec<PendingOp>,
@@ -358,12 +371,18 @@ pub(crate) struct PlanState {
     /// their selections under it. Append-only; not restored on rollback
     /// (aliases only need to be stable, not predictable).
     pub(crate) condition_alias_ids: Vec<super::response_keys::AliasIdentity>,
+    /// Rollback-safe cache of `(anchor, group) -> EdgeIndex` for edges wired
+    /// by `wire_key_edge`, avoiding O(out_degree) `StableDiGraph::find_edge`
+    /// scans when multiple fields reuse the same entity group.
+    key_edges: hashbrown::HashMap<(NodeIndex, NodeIndex), EdgeIndex>,
+    key_edges_undo: Vec<(NodeIndex, NodeIndex)>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct PlanCheckpoint {
     graph_cp: FetchGraphCheckpoint,
     pending_cp: usize,
+    key_edges_cp: usize,
     dropped_fields: usize,
     type_explosions: usize,
 }
@@ -376,20 +395,33 @@ impl PlanState {
     pub(crate) fn with_graph(graph: FetchGraph, pending: Vec<PendingSelection>) -> Self {
         Self {
             graph,
-            pending: pending.into_iter().map(Arc::new).collect(),
+            pending: pending.into_iter().map(Rc::new).collect(),
             pending_undo: Vec::new(),
             dropped_fields: 0,
             type_explosions: 0,
             effort: 0,
             forced_backtracks: 0,
             condition_alias_ids: Vec::new(),
+            key_edges: hashbrown::HashMap::new(),
+            key_edges_undo: Vec::new(),
+        }
+    }
+
+    pub(super) fn lookup_key_edge(&self, anchor: NodeIndex, group: NodeIndex) -> Option<EdgeIndex> {
+        self.key_edges.get(&(anchor, group)).copied()
+    }
+
+    pub(super) fn record_key_edge(&mut self, anchor: NodeIndex, group: NodeIndex, edge: EdgeIndex) {
+        if let hashbrown::hash_map::Entry::Vacant(slot) = self.key_edges.entry((anchor, group)) {
+            slot.insert(edge);
+            self.key_edges_undo.push((anchor, group));
         }
     }
 
     /// Push a selection onto the pending stack, logging the mutation.
     pub(super) fn push_pending(&mut self, selection: PendingSelection) {
         self.effort += 1;
-        self.pending.push(Arc::new(selection));
+        self.pending.push(Rc::new(selection));
         self.pending_undo.push(PendingOp::Pushed);
     }
 
@@ -403,8 +435,8 @@ impl PlanState {
     }
 
     /// Pop the top pending selection, logging the mutation. The returned
-    /// `Arc` is shared with the undo log entry, so undo is O(1).
-    pub(super) fn pop_pending(&mut self) -> Option<Arc<PendingSelection>> {
+    /// `Rc` is shared with the undo log entry, so undo is O(1).
+    pub(super) fn pop_pending(&mut self) -> Option<Rc<PendingSelection>> {
         let popped = self.pending.pop()?;
         self.pending_undo.push(PendingOp::Popped(popped.clone()));
         Some(popped)
@@ -422,6 +454,8 @@ impl PlanState {
             effort: self.effort,
             forced_backtracks: self.forced_backtracks,
             type_explosions: self.type_explosions,
+            key_edges: self.key_edges.clone(),
+            key_edges_undo: Vec::new(),
         }
     }
 
@@ -430,6 +464,7 @@ impl PlanState {
         PlanCheckpoint {
             graph_cp: self.graph.checkpoint(),
             pending_cp: self.pending_undo.len(),
+            key_edges_cp: self.key_edges_undo.len(),
             dropped_fields: self.dropped_fields,
             type_explosions: self.type_explosions,
         }
@@ -438,6 +473,10 @@ impl PlanState {
     /// Restore to a previously saved checkpoint, undoing all mutations since.
     pub(crate) fn rollback(&mut self, cp: PlanCheckpoint) {
         self.graph.rollback(cp.graph_cp);
+        while self.key_edges_undo.len() > cp.key_edges_cp {
+            let pair = self.key_edges_undo.pop().unwrap();
+            self.key_edges.remove(&pair);
+        }
         while self.pending_undo.len() > cp.pending_cp {
             match self.pending_undo.pop().unwrap() {
                 PendingOp::Pushed => {
@@ -512,5 +551,33 @@ mod tests {
         assert_eq!(ids(&state), vec![0, 2, 3, 1]);
         state.rollback(outer);
         assert_eq!(ids(&state), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn key_edges_cache_rolls_back_across_nested_checkpoints() {
+        let mut state = PlanState::new(vec![]);
+        let a = NodeIndex::new(0);
+        let b = NodeIndex::new(1);
+        let c = NodeIndex::new(2);
+        let e1 = EdgeIndex::new(10);
+        let e2 = EdgeIndex::new(11);
+
+        state.record_key_edge(a, b, e1);
+        assert_eq!(state.lookup_key_edge(a, b), Some(e1));
+
+        let cp1 = state.checkpoint();
+        state.record_key_edge(a, c, e2);
+        // Re-recording an existing pair is a no-op and must not affect rollback.
+        state.record_key_edge(a, b, e2);
+        assert_eq!(state.lookup_key_edge(a, b), Some(e1));
+        assert_eq!(state.lookup_key_edge(a, c), Some(e2));
+
+        let snap = state.snapshot();
+        assert_eq!(snap.lookup_key_edge(a, b), Some(e1));
+        assert_eq!(snap.lookup_key_edge(a, c), Some(e2));
+
+        state.rollback(cp1);
+        assert_eq!(state.lookup_key_edge(a, b), Some(e1));
+        assert_eq!(state.lookup_key_edge(a, c), None);
     }
 }

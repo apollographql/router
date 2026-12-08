@@ -93,6 +93,7 @@ fn collect_fetches(plan: &crate::query_plan::QueryPlan) -> Vec<&crate::query_pla
         use crate::query_plan::PlanNode;
         match node {
             PlanNode::Fetch(fetch) => out.push(fetch),
+            PlanNode::EntityBatch(batch) => batch.parts.iter().for_each(|p| out.push(&p.fetch)),
             PlanNode::Sequence(seq) => seq.nodes.iter().for_each(|n| walk(n, out)),
             PlanNode::Parallel(par) => par.nodes.iter().for_each(|n| walk(n, out)),
             PlanNode::Flatten(flat) => out.extend(flat.members.iter().map(|m| &m.fetch)),
@@ -1256,7 +1257,7 @@ fn restrict_to_filters_enumerated_options() {
     let fetch_node = NodeIndex::new(0);
 
     let unfiltered = {
-        let pending = Arc::new(t_pending(&space, "y", fetch_node, None));
+        let pending = t_pending(&space, "y", fetch_node, None);
         space
             .cached_routing_options(&pending)
             .expect("options enumerate")
@@ -1267,7 +1268,7 @@ fn restrict_to_filters_enumerated_options() {
     let mut restricted = t_pending(&space, "y", fetch_node, None);
     restricted.restrict_to = Some(only.clone());
     let filtered = space
-        .cached_routing_options(&Arc::new(restricted))
+        .cached_routing_options(&restricted)
         .expect("filtered options enumerate");
     assert!(!filtered.is_empty());
     assert!(
@@ -1280,7 +1281,7 @@ fn restrict_to_filters_enumerated_options() {
     let mut elsewhere = t_pending(&space, "y", fetch_node, None);
     elsewhere.restrict_to = Some(Arc::from("<no-such-subgraph>"));
     let none = space
-        .cached_routing_options(&Arc::new(elsewhere))
+        .cached_routing_options(&elsewhere)
         .expect("filtered options enumerate");
     assert!(none.is_empty(), "restrict_to must drop every other option");
 }
@@ -1344,7 +1345,7 @@ fn cyclic_entity_group_reuse_mints_fresh_group() {
         .get_or_create_entity_group_with_defer(&s2, vec![], None);
     state.graph.add_dependency(existing, b, vec![]);
 
-    let pending = Arc::new(t_pending(&space, "y", b, None));
+    let pending = t_pending(&space, "y", b, None);
     let options = Arc::new(space.routing_options(&pending).expect("options enumerate"));
     assert!(!options.is_empty(), "y must have a key-hop option");
 
@@ -1371,10 +1372,12 @@ fn cyclic_commit_failure_does_not_doom_context_free_sibling() {
     // condition pending whose ordering edge back to `a` cycles.
     let ok_pending = t_pending(&space, "y", b, None);
     let cyclic_pending = t_pending(&space, "y", b, Some(a));
-    state.pending = vec![Arc::new(ok_pending), Arc::new(cyclic_pending)];
+    state.pending = vec![Rc::new(ok_pending), Rc::new(cyclic_pending)];
     let groups_before = state.graph.node_count();
 
-    space.fast_forward(&mut state).expect("fast forward runs");
+    space
+        .fast_forward(&mut state, &|| Ok(()))
+        .expect("fast forward runs");
 
     assert_eq!(state.dropped_fields, 1, "only the cycling pending drops");
     assert!(state.pending.is_empty());
@@ -1385,6 +1388,50 @@ fn cyclic_commit_failure_does_not_doom_context_free_sibling() {
     );
 }
 
+/// A forced chain makes no decisions, so the greedy driver's check between
+/// decisions never runs inside it: `fast_forward` checks before every
+/// commit, and stops at the first check that reports cancellation.
+#[test]
+fn fast_forward_checks_for_cancellation_between_forced_commits() {
+    let space = search_space();
+    let forced_chain = |state: &mut PlanState, b| {
+        state.pending = (0..4)
+            .map(|_| Rc::new(t_pending(&space, "y", b, None)))
+            .collect();
+    };
+
+    let (mut state, _, b) = cyclic_fixture();
+    forced_chain(&mut state, b);
+    let checks = std::cell::Cell::new(0);
+    space
+        .fast_forward(&mut state, &|| {
+            checks.set(checks.get() + 1);
+            Ok(())
+        })
+        .expect("fast forward runs");
+    assert!(state.pending.is_empty());
+    assert_eq!(checks.get(), 4, "one check per forced commit");
+
+    let (mut state, _, b) = cyclic_fixture();
+    forced_chain(&mut state, b);
+    let checks = std::cell::Cell::new(0);
+    let result = space.fast_forward(&mut state, &|| {
+        checks.set(checks.get() + 1);
+        if checks.get() == 3 {
+            Err(SingleFederationError::PlanningCancelled)
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(
+        result,
+        Err(FederationError::SingleFederationError(
+            SingleFederationError::PlanningCancelled
+        ))
+    ));
+    assert_eq!(state.pending.len(), 2, "stops before the third commit");
+}
+
 /// A second pending identical to one whose options were all exhausted
 /// fails fast from the doomed set instead of being retried. Each pending
 /// has two options, so a retry would spend another forced backtrack.
@@ -1393,11 +1440,13 @@ fn exhausted_site_fails_fast_for_identical_sibling() {
     let space = search_space();
     let (mut state, a, b) = cyclic_fixture();
     state.pending = vec![
-        Arc::new(t_pending(&space, "z", b, Some(a))),
-        Arc::new(t_pending(&space, "z", b, Some(a))),
+        Rc::new(t_pending(&space, "z", b, Some(a))),
+        Rc::new(t_pending(&space, "z", b, Some(a))),
     ];
 
-    space.fast_forward(&mut state).expect("fast forward runs");
+    space
+        .fast_forward(&mut state, &|| Ok(()))
+        .expect("fast forward runs");
 
     assert_eq!(state.dropped_fields, 2);
     assert_eq!(
@@ -1425,17 +1474,17 @@ fn exhausted_alternatives_redrive_counts_one_drop() {
     // reachable from A (via A → B → new_group), so the ordering edge
     // back to A cycles in both cases.
     let pending = t_pending(&space, "z", b, Some(a));
-    let options = space
-        .routing_options(&Arc::new(pending.clone()))
-        .expect("has options");
+    let options = space.routing_options(&pending).expect("has options");
     assert!(
         options.len() >= 2,
         "expected multiple routing options for z, got {}",
         options.len(),
     );
 
-    state.pending = vec![Arc::new(pending)];
-    space.fast_forward(&mut state).expect("fast forward runs");
+    state.pending = vec![Rc::new(pending)];
+    space
+        .fast_forward(&mut state, &|| Ok(()))
+        .expect("fast forward runs");
 
     assert!(
         state.forced_backtracks > 0,

@@ -10,6 +10,7 @@ use crate::query_plan::query_planner::QueryPlanningStatistics;
 
 pub(crate) mod conditions;
 pub(crate) mod display;
+pub(crate) mod entity_batch;
 pub(crate) mod fetch_dependency_graph;
 pub(crate) mod fetch_dependency_graph_processor;
 pub mod generate;
@@ -59,6 +60,8 @@ pub enum PlanNode {
     Defer(DeferNode),
     #[from(ConditionNode, Box<ConditionNode>)]
     Condition(Box<ConditionNode>),
+    #[from(EntityBatchNode, Box<EntityBatchNode>)]
+    EntityBatch(Box<EntityBatchNode>),
 }
 
 /// How a fetch communicates with its data source. Extensible for future
@@ -144,6 +147,87 @@ pub struct EntitySelection {
     /// an argument to a resolver. Note value setters are currently unused here, but may be used in
     /// the future.
     pub context_rewrites: Vec<Arc<FetchDataRewrite>>,
+}
+
+/// Several entity fetches to one subgraph sent as a single request. Each
+/// part stands for the fetch in `part.fetch` flattened at `part.path`:
+/// executing the batch has the same effect as executing those fetches in
+/// parallel. Its `_entities` field is in the request's operation under the
+/// part's alias, with its representations in the part's variable. Parts that
+/// ask the same of the same kind of entity share an alias and a variable.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntityBatchNode {
+    pub subgraph_name: Arc<str>,
+    /// The request's operation: one aliased `_entities` field per part.
+    pub operation_document: serializable_document::SerializableDocument,
+    pub operation_name: Option<Name>,
+    /// Client variables the operation uses.
+    pub variable_usages: Vec<Name>,
+    pub parts: Vec<EntityBatchPart>,
+    #[serde(default)]
+    pub node_id: NodeId,
+}
+
+impl EntityBatchNode {
+    /// The plan the batch stands for: its parts' fetches, flattened at their
+    /// paths and gated on their conditions, run in parallel.
+    pub fn unbatched(&self) -> PlanNode {
+        PlanNode::Parallel(ParallelNode {
+            nodes: self
+                .parts
+                .iter()
+                .map(|part| {
+                    let node = PlanNode::Flatten(FlattenNode::at_path(
+                        part.path.clone(),
+                        (*part.fetch).clone(),
+                        NodeId::default(),
+                    ));
+                    part.conditions.iter().rev().fold(node, |node, condition| {
+                        let (if_clause, else_clause) = if condition.value {
+                            (Some(Box::new(node)), None)
+                        } else {
+                            (None, Some(Box::new(node)))
+                        };
+                        PlanNode::Condition(Box::new(ConditionNode {
+                            condition_variable: condition.variable.clone(),
+                            if_clause,
+                            else_clause,
+                            node_id: NodeId::default(),
+                        }))
+                    })
+                })
+                .collect(),
+            node_id: self.node_id,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntityBatchPart {
+    /// Response key of the part's `_entities` field. Parts with the same
+    /// alias share the field.
+    pub alias: Name,
+    /// The variable the part's representations are sent in. Parts with the
+    /// same alias have the same variable.
+    pub representations_variable: Name,
+    /// Where in the response the part's entities are.
+    pub path: Vec<FetchDataPathElement>,
+    /// The fetch the part stands for, as it would be sent on its own. Its
+    /// `requires`, rewrites and `id` apply to the part.
+    pub fetch: Box<FetchNode>,
+    /// The `@skip`/`@include` conditions the fetch runs under, outermost
+    /// first. A part whose conditions do not all hold sends no
+    /// representations, as its fetch would not have been sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<EntityBatchCondition>,
+}
+
+/// A part runs only when the client variable `variable` is `value`: `true`
+/// for an `@include`, `false` for a `@skip`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntityBatchCondition {
+    pub variable: Name,
+    pub value: bool,
 }
 
 impl FetchKind {
@@ -388,6 +472,7 @@ impl PlanNode {
             Self::Flatten(_) => "Flatten",
             Self::Defer(_) => "Defer",
             Self::Condition(_) => "Condition",
+            Self::EntityBatch(_) => "EntityBatch",
         }
     }
 }

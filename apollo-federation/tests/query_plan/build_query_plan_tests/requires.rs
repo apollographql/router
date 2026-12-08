@@ -1,6 +1,7 @@
 use apollo_federation::query_plan::FetchDataRewrite;
 
 use crate::query_plan::build_query_plan_support::find_fetch_nodes_for_subgraph;
+use crate::query_plan::build_query_plan_support::test_planner_strategy;
 
 mod include_skip;
 
@@ -386,13 +387,22 @@ fn it_aliases_conflicting_requires_nested_under_an_aliased_field() {
             other => panic!("unexpected rewrite {other:?}"),
         })
         .collect::<Vec<_>>();
+    // The `x` selected second is the one aliased: the legacy planner selects `... on B` first,
+    // the incremental planner `... on A`. Either way the renames match its own operation (the
+    // router test `conflicting_requires_under_an_aliased_field_reach_the_requires_subgraph`
+    // checks the representations end to end).
+    let aliased = if test_planner_strategy().is_some() {
+        "B"
+    } else {
+        "A"
+    };
     // `o` is renamed back first, so the nested renames are keyed under `o`, not `o__alias_0`.
     assert_eq!(
         renames,
         [
-            "is/... on T3/o__alias_0 -> o",
-            "is/... on T2/o/u/... on A/x__alias_0 -> x",
-            "is/... on T3/o/u/... on A/x__alias_0 -> x",
+            "is/... on T3/o__alias_0 -> o".to_owned(),
+            format!("is/... on T2/o/u/... on {aliased}/x__alias_0 -> x"),
+            format!("is/... on T3/o/u/... on {aliased}/x__alias_0 -> x"),
         ]
     );
 }
@@ -2257,8 +2267,13 @@ fn avoids_selecting_inapplicable_key_from_parent_node() {
 // Reproduction for RH-1390: router panics at planning time when @external
 // appears on nested @key fields combined with cross-subgraph @requires.
 // New versions of composition should reject this schema in the satisfibility check.
+//
+// Only the legacy planner fails (an internal error, which `assert_plan!` turns into this panic):
+// for the @requires it wants a key Subgraph3 can resolve locally, and `id u { x }` is not one,
+// since `x` is external there. The incremental planner enters Subgraph3 once, with a
+// representation carrying both the key (`id` and `u.x` from Subgraph1) and the required `u.w`
+// (from Subgraph2).
 #[test]
-#[should_panic(expected = "validation should have required a key to be present")]
 fn external_on_nested_key_fields_with_cross_subgraph_requires() {
     let planner = planner!(
         Subgraph1: r#"
@@ -2299,20 +2314,85 @@ fn external_on_nested_key_fields_with_cross_subgraph_requires() {
           }
         "#,
     );
-    assert_plan!(
-        &planner,
-        r#"
-          {
-            t {
-              computed
-            }
-          }
-        "#,
-        @r###"
+    let plan = || {
+        assert_plan!(
+            &planner,
+            r#"
+              {
+                t {
+                  computed
+                }
+              }
+            "#,
+            @r###"
         QueryPlan {
-          todo
+          Sequence {
+            Fetch(service: "Subgraph1") {
+              {
+                t {
+                  __typename
+                  id
+                  u {
+                    x
+                  }
+                }
+              }
+            },
+            Flatten(path: "t") {
+              Fetch(service: "Subgraph2") {
+                {
+                  ... on T {
+                    __typename
+                    id
+                  }
+                } =>
+                {
+                  ... on T {
+                    u {
+                      w
+                    }
+                  }
+                }
+              },
+            },
+            Flatten(path: "t") {
+              Fetch(service: "Subgraph3") {
+                {
+                  ... on T {
+                    __typename
+                    id
+                    u {
+                      x
+                      w
+                    }
+                  }
+                } =>
+                {
+                  ... on T {
+                    computed
+                  }
+                }
+              },
+            },
+          },
         }
       "###
+        )
+    };
+    if test_planner_strategy().is_some() {
+        plan();
+        return;
+    }
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(plan))
+        .expect_err("the legacy planner should panic");
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    assert!(
+        message.contains("validation should have required a key to be present"),
+        "unexpected panic: {message}"
     );
 }
 

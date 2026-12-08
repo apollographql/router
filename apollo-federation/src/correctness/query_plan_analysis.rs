@@ -235,6 +235,9 @@ fn interpret_plan_node(
             interpret_condition_node(context, state, conditions, condition)
         }
         PlanNode::Defer(defer) => interpret_defer_node(context, state, conditions, defer),
+        PlanNode::EntityBatch(batch) => {
+            interpret_plan_node(context, state, conditions, &batch.unbatched())
+        }
     }
 }
 
