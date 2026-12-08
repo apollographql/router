@@ -7,6 +7,8 @@ use shape::Shape;
 use crate::connectors::ConnectSpec;
 use crate::connectors::Namespace;
 use crate::connectors::SourceName;
+use crate::connectors::id::ConnectedElement;
+use crate::connectors::id::ObjectCategory;
 use crate::connectors::spec::http::HTTP_ARGUMENT_NAME;
 use crate::connectors::spec::mcp::MCP_ARGUMENT_NAME;
 use crate::connectors::spec::mcp::MCP_ARGUMENTS_ARGUMENT_NAME;
@@ -63,6 +65,20 @@ impl<'schema> Mcp<'schema> {
         }
 
         let mut messages = Vec::new();
+        // A subscription maps each event on its own, and nothing unwraps a JSON-RPC reply on
+        // that path yet, so the selection would see the envelope rather than the tool's output.
+        if matches!(
+            connect.element,
+            ConnectedElement::Field {
+                parent_category: ObjectCategory::Subscription,
+                ..
+            }
+        ) {
+            messages.push(error(
+                "can't be used on a `Subscription` field yet. Call the tool from a `Query` or `Mutation` field."
+                    .to_string(),
+            ));
+        }
         if connect
             .directive
             .specified_argument_by_name(&HTTP_ARGUMENT_NAME)

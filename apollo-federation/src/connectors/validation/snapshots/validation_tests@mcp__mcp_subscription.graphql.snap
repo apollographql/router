@@ -1,0 +1,14 @@
+---
+source: apollo-federation/src/connectors/validation/mod.rs
+expression: errors
+input_file: apollo-federation/src/connectors/validation/test_data/mcp/mcp_subscription.graphql
+---
+[
+    Message {
+        code: InvalidMcp,
+        message: "`@connect(mcp:)` on `Subscription.quakes` can't be used on a `Subscription` field yet. Call the tool from a `Query` or `Mutation` field.",
+        locations: [
+            15:37..15:65,
+        ],
+    },
+]
