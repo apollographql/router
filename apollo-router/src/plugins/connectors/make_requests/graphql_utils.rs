@@ -66,12 +66,17 @@ pub(super) fn argument_value_to_json(
             .ok_or_else(|| BoxError::from("Failed to parse float"))?,
         )),
         // Validation already holds `Int` to 32 bits, but `ID` and custom scalars accept
-        // integers of any size.
-        Value::Int(i) => Ok(JSONValue::Number(
-            i.as_str()
-                .parse::<Number>()
-                .map_err(|_| "Failed to parse int")?,
-        )),
+        // integers of any size. Values outside i64 and u64 are rejected rather than
+        // rounded to a float, matching how a variable with the same value is handled.
+        Value::Int(i) => {
+            let text = i.as_str();
+            let number = text
+                .parse::<i64>()
+                .map(Number::from)
+                .or_else(|_| text.parse::<u64>().map(Number::from))
+                .map_err(|_| "Failed to parse int")?;
+            Ok(JSONValue::Number(number))
+        }
         Value::Boolean(b) => Ok(JSONValue::Bool(*b)),
         Value::List(l) => Ok(JSONValue::Array(
             l.iter()
@@ -146,4 +151,37 @@ pub(super) fn get_entity_fields<'a>(
     }
 
     Ok((root_field, typename_requested))
+}
+
+#[cfg(test)]
+mod tests {
+    use apollo_compiler::ast::IntValue;
+    use apollo_compiler::schema::Value;
+    use serde_json_bytes::Map;
+    use serde_json_bytes::json;
+
+    use super::argument_value_to_json;
+
+    fn int_to_json(text: &str) -> Result<serde_json_bytes::Value, String> {
+        argument_value_to_json(&Value::Int(IntValue::new_parsed(text)), &Map::new())
+            .map_err(|err| err.to_string())
+    }
+
+    #[test]
+    fn int_literals_within_64_bits_convert_exactly() {
+        assert_eq!(int_to_json("-9223372036854775808"), Ok(json!(i64::MIN)));
+        assert_eq!(int_to_json("18446744073709551615"), Ok(json!(u64::MAX)));
+    }
+
+    #[test]
+    fn int_literals_beyond_64_bits_are_rejected() {
+        assert_eq!(
+            int_to_json("18446744073709551616"),
+            Err("Failed to parse int".to_string())
+        );
+        assert_eq!(
+            int_to_json("-9223372036854775809"),
+            Err("Failed to parse int".to_string())
+        );
+    }
 }
