@@ -1222,6 +1222,56 @@ async fn test_mutation() {
 }
 
 #[tokio::test]
+async fn test_id_argument_above_int32() {
+    let schema = MUTATION_SCHEMA.replace("createUser(name: String!)", "createUser(name: ID!)");
+
+    for (query, variables) in [
+        (
+            "mutation { createUser(name: 3000217077) { success } }",
+            serde_json_bytes::json!({}),
+        ),
+        (
+            "mutation($name: ID!) { createUser(name: $name) { success } }",
+            serde_json_bytes::json!({ "name": 3000217077u64 }),
+        ),
+    ] {
+        let mock_server = MockServer::start().await;
+        mock_api::create_user().mount(&mock_server).await;
+
+        let response = execute(
+            &schema,
+            &mock_server.uri(),
+            query,
+            variables
+                .as_object()
+                .expect("variables should be an object")
+                .clone(),
+            None,
+            |_| {},
+        )
+        .await;
+
+        assert_eq!(
+            response,
+            serde_json::json!({ "data": { "createUser": { "success": true } } }),
+            "{query}"
+        );
+        req_asserts::matches(
+            &mock_server
+                .received_requests()
+                .await
+                .expect("mock server should record requests"),
+            vec![
+                Matcher::new()
+                    .method("POST")
+                    .body(serde_json::json!({ "username": 3000217077u64 }))
+                    .path("/user"),
+            ],
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_mutation_empty_body() {
     let mock_server = MockServer::start().await;
     Mock::given(method("POST"))
