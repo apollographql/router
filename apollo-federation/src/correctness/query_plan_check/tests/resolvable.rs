@@ -38,11 +38,10 @@ fn root_fetch(subgraph: &str, operation: &str) -> String {
         r#"{{ "Fetch": {{
             "subgraph_name": "{subgraph}",
             "variable_usages": [],
+            "fetch_kind": {{ "kind": "Root" }},
             "operation_document": "{operation}",
             "operation_kind": "query",
-            "input_rewrites": [],
-            "output_rewrites": [],
-            "context_rewrites": []
+            "output_rewrites": []
         }} }}"#
     )
 }
@@ -97,26 +96,29 @@ fn entity_plan(
     fixture.written_plan(&format!(
         r#"{{ "Sequence": {{ "nodes": [
             {catalog_fetch},
-            {{ "Flatten": {{
-                "path": [{flatten_path}],
-                "node": {{ "Fetch": {{
+            {{ "Flatten": {{ "members": [{{
+                "paths": [[{flatten_path}]],
+                "fetch": {{
                     "subgraph_name": "{subgraph}",
                     "variable_usages": [],
-                    "requires": [{{
-                        "kind": "InlineFragment",
-                        "typeCondition": "{entity_type}",
-                        "selections": [
-                            {{ "kind": "Field", "name": "__typename" }},
-                            {{ "kind": "Field", "name": "id" }}
-                        ]
-                    }}],
+                    "fetch_kind": {{
+                        "kind": "Entities",
+                        "requires": [{{
+                            "kind": "InlineFragment",
+                            "typeCondition": "{entity_type}",
+                            "selections": [
+                                {{ "kind": "Field", "name": "__typename" }},
+                                {{ "kind": "Field", "name": "id" }}
+                            ]
+                        }}],
+                        "input_rewrites": [],
+                        "context_rewrites": []
+                    }},
                     "operation_document": "query($representations: [_Any!]!) {{ _entities(representations: $representations) {{ ... on {entity_type} {{ {selections} }} }} }}",
                     "operation_kind": "query",
-                    "input_rewrites": [],
-                    "output_rewrites": [],
-                    "context_rewrites": []
-                }} }}
-            }} }}
+                    "output_rewrites": []
+                }}
+            }}] }} }}
         ] }} }}"#
     ))
 }
@@ -687,22 +689,25 @@ fn an_external_field_fetched_from_its_resolver_is_accepted() {
     let plan = fixture.written_plan(&format!(
         r#"{{ "Sequence": {{ "nodes": [
             {},
-            {{ "Flatten": {{
-                "path": [{{ "Key": ["act", null] }}, {{ "Key": ["holder", null] }}],
-                "node": {{ "Fetch": {{
+            {{ "Flatten": {{ "members": [{{
+                "paths": [[{{ "Key": ["act", null] }}, {{ "Key": ["holder", null] }}]],
+                "fetch": {{
                     "subgraph_name": "two",
                     "variable_usages": [],
-                    "requires": [{{ "kind": "InlineFragment", "typeCondition": "Holder", "selections": [
-                        {{ "kind": "Field", "name": "__typename" }},
-                        {{ "kind": "Field", "name": "id" }}
-                    ] }}],
+                    "fetch_kind": {{
+                        "kind": "Entities",
+                        "requires": [{{ "kind": "InlineFragment", "typeCondition": "Holder", "selections": [
+                            {{ "kind": "Field", "name": "__typename" }},
+                            {{ "kind": "Field", "name": "id" }}
+                        ] }}],
+                        "input_rewrites": [],
+                        "context_rewrites": []
+                    }},
                     "operation_document": "query($representations: [_Any!]!) {{ _entities(representations: $representations) {{ ... on Holder {{ source {{ code }} }} }} }}",
                     "operation_kind": "query",
-                    "input_rewrites": [],
-                    "output_rewrites": [],
-                    "context_rewrites": []
-                }} }}
-            }} }}
+                    "output_rewrites": []
+                }}
+            }}] }} }}
         ] }} }}"#,
         mutation_fetch("one", "mutation { act { holder { __typename id } } }"),
     ));

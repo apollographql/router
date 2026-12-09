@@ -16,16 +16,16 @@ use super::Fixture;
 //==================================================================================================
 // Writing plans
 
-/// A fetch to `subgraph` with no `requires`, selecting `operation`, with `rewrites` beside it.
-fn root_fetch(subgraph: &str, operation: &str, rewrites: Vec<Value>) -> Value {
+/// A fetch to `subgraph` with no `requires`, selecting `operation`. A root fetch carries no
+/// rewrites in the plan's types.
+fn root_fetch(subgraph: &str, operation: &str) -> Value {
     json!({ "Fetch": {
         "subgraph_name": subgraph,
         "variable_usages": [],
+        "fetch_kind": { "kind": "Root" },
         "operation_document": operation,
         "operation_kind": "query",
-        "input_rewrites": [],
-        "output_rewrites": [],
-        "context_rewrites": rewrites
+        "output_rewrites": []
     } })
 }
 
@@ -58,15 +58,18 @@ fn entity_fetch(
     json!({ "Fetch": {
         "subgraph_name": subgraph,
         "variable_usages": variables,
-        "requires": requires,
+        "fetch_kind": {
+            "kind": "Entities",
+            "requires": requires,
+            "input_rewrites": [],
+            "context_rewrites": rewrites
+        },
         "operation_document": format!(
             "query($representations: [_Any!]!{declarations}) \
              {{ _entities(representations: $representations) {{ {cases} }} }}"
         ),
         "operation_kind": "query",
-        "input_rewrites": [],
-        "output_rewrites": [],
-        "context_rewrites": rewrites
+        "output_rewrites": []
     } })
 }
 
@@ -98,8 +101,9 @@ fn path(written: &str) -> Value {
         .collect()
 }
 
+/// `node`, an entity fetch, merging its response at `at`.
 fn flatten(at: &str, node: Value) -> Value {
-    json!({ "Flatten": { "path": path(at), "node": node } })
+    json!({ "Flatten": { "members": [{ "paths": [path(at)], "fetch": node["Fetch"] }] } })
 }
 
 fn sequence(nodes: Vec<Value>) -> Value {
@@ -163,7 +167,6 @@ fn directory_fetch_with(store_locale: &str) -> Value {
              departments {{ locale currency {OFFER_KEY} }} }} }} \
              outlets {{ __typename locale currency {OFFER_KEY} }} }}"
         ),
-        Vec::new(),
     )
 }
 
@@ -403,7 +406,6 @@ fn rewrite_reads_only_where_the_fetch_runs_is_accepted() {
             "{{ outlets {{ __typename ... on Store {{ locale {OFFER_KEY} }} \
              ... on Department {{ locale: currency }} }} }}"
         ),
-        Vec::new(),
     );
     check(
         &stores(),
@@ -527,7 +529,6 @@ fn rewrite_climbing_past_a_non_setter_is_accepted() {
             "{{ regions {{ locale stores {{ id {OFFER_KEY} \
              departments {{ locale {OFFER_KEY} }} }} }} }}"
         ),
-        Vec::new(),
     );
     check(
         &Fixture::new(include_str!("../testdata/context_region_setter.graphql")),
@@ -639,8 +640,7 @@ fn store_only_checked(non_null: bool) -> Result<(), CorrectnessError> {
         vec![reading(1, "Store", "locale", "local")],
     );
     if non_null {
-        let document =
-            &mut plan["Sequence"]["nodes"][1]["Flatten"]["node"]["Fetch"]["operation_document"];
+        let document = &mut plan["Sequence"]["nodes"][1]["Flatten"]["members"][0]["fetch"]["operation_document"];
         *document = json!(
             document
                 .as_str()
@@ -701,7 +701,6 @@ fn union_checked(
             "{{ outlets {{ __typename ... on Store {{ {selected} {OFFER_KEY} }} \
              ... on Department {{ {selected} {OFFER_KEY} }} }} }}"
         ),
-        Vec::new(),
     );
     check(
         &union_stores(),
@@ -770,7 +769,7 @@ fn context_on_a_union_reads_its_typename_is_accepted() {
 
 /// The whole checker over a plan of one root fetch asking `stores` for the `label` of every
 /// store's offers, written `label`, with `rewrites` beside it.
-fn root_label_checked(label: &str, rewrites: Vec<Value>) -> Result<(), CorrectnessError> {
+fn root_label_checked(label: &str) -> Result<(), CorrectnessError> {
     let declarations = if label.contains('$') {
         "query($local: String) "
     } else {
@@ -781,27 +780,24 @@ fn root_label_checked(label: &str, rewrites: Vec<Value>) -> Result<(), Correctne
         root_fetch(
             "stores",
             &format!("{declarations}{{ regions {{ stores {{ offers {{ {label} }} }} }} }}"),
-            rewrites,
         ),
         &format!("{{ {} }}", offer_operation(AT_STORE, "label")),
     )
 }
 
-// A root fetch passes `label` the variable a rewrite binds to the store's `locale`, but the router
-// runs a fetch's context rewrites only when it sends representations, so `stores` gets no value.
+// A root fetch passes `label` a variable meant for the store's `locale`, but the router runs a
+// fetch's context rewrites only when it sends representations, so `stores` gets no value. The plan's
+// types give a root fetch no rewrites, so the plan passes the variable with none bound.
 #[test]
 fn argument_passed_by_a_root_fetch_is_rejected() {
-    assert_rejected(
-        root_label_checked(LABEL_LOCAL, vec![reading(1, "Store", "locale", "local")]),
-        ROOT_FETCH,
-    );
+    assert_rejected(root_label_checked(LABEL_LOCAL), ROOT_FETCH);
 }
 
 // A root fetch selects `label` with neither argument nor rewrite, which only the root obligation
 // sees.
 #[test]
 fn argument_omitted_by_a_root_fetch_is_rejected() {
-    assert_rejected(root_label_checked("label", Vec::new()), ROOT_FETCH);
+    assert_rejected(root_label_checked("label"), ROOT_FETCH);
 }
 
 //==================================================================================================
@@ -847,7 +843,6 @@ fn own_position_checked(
             root_fetch(
                 "catalog",
                 &format!("{{ {holder} {{ __typename {} }} }}", members.join(" ")),
-                Vec::new(),
             ),
             flatten(
                 at,
@@ -1019,9 +1014,11 @@ fn summary_under_checked(condition: Value) -> Result<(), CorrectnessError> {
         root_fetch(
             "catalog",
             &format!("{{ item {{ __typename {} }} }}", member("Product", "title")),
-            Vec::new(),
         ),
-        json!({ "Flatten": { "path": [{ "Key": ["item", condition] }], "node": summary } }),
+        json!({ "Flatten": { "members": [{
+            "paths": [[{ "Key": ["item", condition] }]],
+            "fetch": summary["Fetch"]
+        }] } }),
     ]);
     crate::correctness::check_plan_with_options(
         &fixture.api_schema,
@@ -1106,7 +1103,7 @@ fn pricing_checked(
     check(
         &shop_fixture(section_sets),
         sequence(vec![
-            root_fetch("catalog", CATALOG, Vec::new()),
+            root_fetch("catalog", CATALOG),
             flatten(
                 at,
                 entity_fetch(
@@ -1271,7 +1268,6 @@ fn product_label_checked(
                     member("Product", "title"),
                     member("Other", other_fetched)
                 ),
-                Vec::new(),
             ),
             flatten("item", details),
         ]),
@@ -1356,19 +1352,19 @@ fn media_label_checked(context_rewrite: Value) -> Result<(), CorrectnessError> {
         &["ctx"],
         vec![context_rewrite],
     );
-    details["Fetch"]["input_rewrites"] = json!(["Book", "Film"].map(|type_name| json!({
-        "ValueSetter": {
-            "path": [{ "TypenameEquals": type_name }, { "Key": ["__typename", null] }],
-            "set_value_to": "Media"
-        }
-    })));
+    details["Fetch"]["fetch_kind"]["input_rewrites"] =
+        json!(["Book", "Film"].map(|type_name| json!({
+            "ValueSetter": {
+                "path": [{ "TypenameEquals": type_name }, { "Key": ["__typename", null] }],
+                "set_value_to": "Media"
+            }
+        })));
     check(
         &interface_object(),
         sequence(vec![
             root_fetch(
                 "catalog",
                 "{ shelf { __typename id title media { __typename id } } }",
-                Vec::new(),
             ),
             flatten("shelf.media", details),
         ]),

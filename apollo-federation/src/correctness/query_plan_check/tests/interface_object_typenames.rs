@@ -53,19 +53,24 @@ fn entity_fetch(subgraph: &str, entry_type: &str, cases: &str, input_rewrites: V
 }
 
 fn fetch(subgraph: &str, requires: Value, operation: &str, input_rewrites: Value) -> Value {
-    let mut fetch = json!({
+    let fetch_kind = if requires.is_null() {
+        json!({ "kind": "Root" })
+    } else {
+        json!({
+            "kind": "Entities",
+            "requires": requires,
+            "input_rewrites": input_rewrites,
+            "context_rewrites": []
+        })
+    };
+    json!({ "Fetch": {
         "subgraph_name": subgraph,
         "variable_usages": [],
+        "fetch_kind": fetch_kind,
         "operation_document": operation,
         "operation_kind": "query",
-        "input_rewrites": input_rewrites,
-        "output_rewrites": [],
-        "context_rewrites": []
-    });
-    if !requires.is_null() {
-        fetch["requires"] = requires;
-    }
-    json!({ "Fetch": fetch })
+        "output_rewrites": []
+    } })
 }
 
 /// The entity fetch to `items` asking each object's `__typename`.
@@ -94,10 +99,10 @@ fn extra_fetch(entry_type: &str) -> Value {
 
 /// `node` run at `t.i`, its last element tested against `condition`.
 fn at_i(condition: Option<&[&str]>, node: Value) -> Value {
-    json!({ "Flatten": {
-        "path": [{ "Key": ["t", null] }, { "Key": ["i", condition] }],
-        "node": node
-    } })
+    json!({ "Flatten": { "members": [{
+        "paths": [[{ "Key": ["t", null] }, { "Key": ["i", condition] }]],
+        "fetch": node["Fetch"]
+    }] } })
 }
 
 fn sequence(nodes: Vec<Value>) -> Value {

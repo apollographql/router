@@ -3,11 +3,12 @@
     "subgraph_name": "catalog",
     "id": null,
     "variable_usages": [],
+    "fetch_kind": {
+      "kind": "Root"
+    },
     "operation_document": "query CatalogSections__catalog__0 { sections { __typename id ... on Hero { title } } }",
     "operation_name": "CatalogSections__catalog__0",
     "operation_kind": "query",
-    "input_rewrites": [],
-    "output_rewrites": [],
-    "context_rewrites": []
+    "output_rewrites": []
   }
 }

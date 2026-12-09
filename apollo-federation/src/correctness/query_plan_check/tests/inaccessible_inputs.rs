@@ -33,26 +33,29 @@ fn entity_fetch(subgraph: &str, inputs: &[Value], fields: &str) -> Value {
         json!({ "kind": "Field", "name": "id" }),
     ];
     selections.extend_from_slice(inputs);
-    json!({ "Flatten": {
-        "path": [{ "Key": ["t", null] }],
-        "node": { "Fetch": {
+    json!({ "Flatten": { "members": [{
+        "paths": [[{ "Key": ["t", null] }]],
+        "fetch": {
             "subgraph_name": subgraph,
             "variable_usages": [],
-            "requires": [{
-                "kind": "InlineFragment",
-                "typeCondition": "T",
-                "selections": selections
-            }],
+            "fetch_kind": {
+                "kind": "Entities",
+                "requires": [{
+                    "kind": "InlineFragment",
+                    "typeCondition": "T",
+                    "selections": selections
+                }],
+                "input_rewrites": [],
+                "context_rewrites": []
+            },
             "operation_document": format!(
                 "query($representations: [_Any!]!) \
                  {{ _entities(representations: $representations) {{ ... on T {{ {fields} }} }} }}"
             ),
             "operation_kind": "query",
-            "input_rewrites": [],
-            "output_rewrites": [],
-            "context_rewrites": []
-        } }
-    } })
+            "output_rewrites": []
+        }
+    }] } })
 }
 
 /// The client asking for `field` of `t`, with `items(arguments)` fetched from `server` and
@@ -66,11 +69,10 @@ fn checked(server: &str, arguments: &str, field: &str) -> Result<(), Correctness
         { "Fetch": {
             "subgraph_name": "base",
             "variable_usages": [],
+            "fetch_kind": { "kind": "Root" },
             "operation_document": "{ t { __typename id } }",
             "operation_kind": "query",
-            "input_rewrites": [],
-            "output_rewrites": [],
-            "context_rewrites": []
+            "output_rewrites": []
         } },
         entity_fetch(server, &[], "items { id }"),
         entity_fetch(
@@ -96,9 +98,10 @@ fn set_server_operation(fixture: &Fixture, plan: &mut QueryPlan, server: &str, a
     let PlanNode::Flatten(flatten) = &mut sequence.nodes[1] else {
         unreachable!("a flatten")
     };
-    let PlanNode::Fetch(fetch) = &mut *flatten.node else {
-        unreachable!("a fetch")
+    let [member] = flatten.members.as_mut_slice() else {
+        unreachable!("one fetch")
     };
+    let fetch = &mut member.fetch;
     let document = ExecutableDocument::parse(
         fixture.subgraphs[server].schema(),
         format!(

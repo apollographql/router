@@ -24,11 +24,10 @@ fn fetch(subgraph: &str, operation: &str) -> Value {
     json!({ "Fetch": {
         "subgraph_name": subgraph,
         "variable_usages": [],
+        "fetch_kind": { "kind": "Root" },
         "operation_document": operation,
         "operation_kind": "query",
-        "input_rewrites": [],
-        "output_rewrites": [],
-        "context_rewrites": []
+        "output_rewrites": []
     } })
 }
 
@@ -367,11 +366,16 @@ fn check_entity_members(
                 cases.join(" ")
             ),
         );
-        entity_fetch["Fetch"]["requires"] = json!(entries);
-        nodes.push(json!({ "Flatten": {
-            "path": [{ "Key": [format!("items{members}"), null] }, { "AnyIndex": names }],
-            "node": entity_fetch
-        } }));
+        entity_fetch["Fetch"]["fetch_kind"] = json!({
+            "kind": "Entities",
+            "requires": entries,
+            "input_rewrites": [],
+            "context_rewrites": []
+        });
+        nodes.push(json!({ "Flatten": { "members": [{
+            "paths": [[{ "Key": [format!("items{members}"), null] }, { "AnyIndex": names }]],
+            "fetch": entity_fetch["Fetch"]
+        }] } }));
     }
     let fields: Vec<String> = (1..=fetches).map(|field| format!("x{field}")).collect();
     let asked: Vec<String> = names

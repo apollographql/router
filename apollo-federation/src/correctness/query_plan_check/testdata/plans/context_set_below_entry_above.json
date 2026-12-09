@@ -6,173 +6,195 @@
           "subgraph_name": "a",
           "id": null,
           "variable_usages": [],
+          "fetch_kind": {
+            "kind": "Root"
+          },
           "operation_document": "query Above__a__0 { top { __typename id } }",
           "operation_name": "Above__a__0",
           "operation_kind": "query",
-          "input_rewrites": [],
-          "output_rewrites": [],
-          "context_rewrites": []
+          "output_rewrites": []
         }
       },
       {
         "Flatten": {
-          "path": [
+          "members": [
             {
-              "Key": [
-                "top",
-                null
-              ]
-            }
-          ],
-          "node": {
-            "Fetch": {
-              "subgraph_name": "b",
-              "id": null,
-              "variable_usages": [],
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Top",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ],
-              "operation_document": "query Above__b__1($representations: [_Any!]!) { _entities(representations: $representations) { ... on Top { mid { __typename id child { __typename id } } } } }",
-              "operation_name": "Above__b__1",
-              "operation_kind": "query",
-              "input_rewrites": [],
-              "output_rewrites": [],
-              "context_rewrites": []
-            }
-          }
-        }
-      },
-      {
-        "Flatten": {
-          "path": [
-            {
-              "Key": [
-                "top",
-                null
-              ]
-            },
-            {
-              "Key": [
-                "mid",
-                null
-              ]
-            }
-          ],
-          "node": {
-            "Fetch": {
-              "subgraph_name": "a",
-              "id": null,
-              "variable_usages": [],
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Mid",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ],
-              "operation_document": "query Above__a__2($representations: [_Any!]!) { _entities(representations: $representations) { ... on Mid { prop } } }",
-              "operation_name": "Above__a__2",
-              "operation_kind": "query",
-              "input_rewrites": [],
-              "output_rewrites": [],
-              "context_rewrites": []
-            }
-          }
-        }
-      },
-      {
-        "Flatten": {
-          "path": [
-            {
-              "Key": [
-                "top",
-                null
-              ]
-            },
-            {
-              "Key": [
-                "mid",
-                null
-              ]
-            },
-            {
-              "Key": [
-                "child",
-                null
-              ]
-            }
-          ],
-          "node": {
-            "Fetch": {
-              "subgraph_name": "b",
-              "id": null,
-              "variable_usages": [
-                "contextualArgument_2_0"
-              ],
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Child",
-                  "selections": [
-                    {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
-                    {
-                      "kind": "Field",
-                      "name": "id"
-                    }
-                  ]
-                }
-              ],
-              "operation_document": "query Above__b__3($representations: [_Any!]!, $contextualArgument_2_0: String) { _entities(representations: $representations) { ... on Child { use(arg: $contextualArgument_2_0) } } }",
-              "operation_name": "Above__b__3",
-              "operation_kind": "query",
-              "input_rewrites": [],
-              "output_rewrites": [],
-              "context_rewrites": [
-                {
-                  "KeyRenamer": {
-                    "path": [
-                      "Parent",
-                      {
-                        "TypenameEquals": "Mid"
-                      },
-                      {
-                        "Key": [
-                          "prop",
-                          null
-                        ]
-                      }
-                    ],
-                    "rename_key_to": "contextualArgument_2_0"
+              "paths": [
+                [
+                  {
+                    "Key": [
+                      "top",
+                      null
+                    ]
                   }
-                }
-              ]
+                ]
+              ],
+              "fetch": {
+                "subgraph_name": "b",
+                "id": null,
+                "variable_usages": [],
+                "fetch_kind": {
+                  "kind": "Entities",
+                  "requires": [
+                    {
+                      "kind": "InlineFragment",
+                      "typeCondition": "Top",
+                      "selections": [
+                        {
+                          "kind": "Field",
+                          "name": "__typename"
+                        },
+                        {
+                          "kind": "Field",
+                          "name": "id"
+                        }
+                      ]
+                    }
+                  ],
+                  "input_rewrites": [],
+                  "context_rewrites": []
+                },
+                "operation_document": "query Above__b__1($representations: [_Any!]!) { _entities(representations: $representations) { ... on Top { mid { __typename id child { __typename id } } } } }",
+                "operation_name": "Above__b__1",
+                "operation_kind": "query",
+                "output_rewrites": []
+              }
             }
-          }
+          ]
+        }
+      },
+      {
+        "Flatten": {
+          "members": [
+            {
+              "paths": [
+                [
+                  {
+                    "Key": [
+                      "top",
+                      null
+                    ]
+                  },
+                  {
+                    "Key": [
+                      "mid",
+                      null
+                    ]
+                  }
+                ]
+              ],
+              "fetch": {
+                "subgraph_name": "a",
+                "id": null,
+                "variable_usages": [],
+                "fetch_kind": {
+                  "kind": "Entities",
+                  "requires": [
+                    {
+                      "kind": "InlineFragment",
+                      "typeCondition": "Mid",
+                      "selections": [
+                        {
+                          "kind": "Field",
+                          "name": "__typename"
+                        },
+                        {
+                          "kind": "Field",
+                          "name": "id"
+                        }
+                      ]
+                    }
+                  ],
+                  "input_rewrites": [],
+                  "context_rewrites": []
+                },
+                "operation_document": "query Above__a__2($representations: [_Any!]!) { _entities(representations: $representations) { ... on Mid { prop } } }",
+                "operation_name": "Above__a__2",
+                "operation_kind": "query",
+                "output_rewrites": []
+              }
+            }
+          ]
+        }
+      },
+      {
+        "Flatten": {
+          "members": [
+            {
+              "paths": [
+                [
+                  {
+                    "Key": [
+                      "top",
+                      null
+                    ]
+                  },
+                  {
+                    "Key": [
+                      "mid",
+                      null
+                    ]
+                  },
+                  {
+                    "Key": [
+                      "child",
+                      null
+                    ]
+                  }
+                ]
+              ],
+              "fetch": {
+                "subgraph_name": "b",
+                "id": null,
+                "variable_usages": [
+                  "contextualArgument_2_0"
+                ],
+                "fetch_kind": {
+                  "kind": "Entities",
+                  "requires": [
+                    {
+                      "kind": "InlineFragment",
+                      "typeCondition": "Child",
+                      "selections": [
+                        {
+                          "kind": "Field",
+                          "name": "__typename"
+                        },
+                        {
+                          "kind": "Field",
+                          "name": "id"
+                        }
+                      ]
+                    }
+                  ],
+                  "input_rewrites": [],
+                  "context_rewrites": [
+                    {
+                      "KeyRenamer": {
+                        "path": [
+                          "Parent",
+                          {
+                            "TypenameEquals": "Mid"
+                          },
+                          {
+                            "Key": [
+                              "prop",
+                              null
+                            ]
+                          }
+                        ],
+                        "rename_key_to": "contextualArgument_2_0"
+                      }
+                    }
+                  ]
+                },
+                "operation_document": "query Above__b__3($representations: [_Any!]!, $contextualArgument_2_0: String) { _entities(representations: $representations) { ... on Child { use(arg: $contextualArgument_2_0) } } }",
+                "operation_name": "Above__b__3",
+                "operation_kind": "query",
+                "output_rewrites": []
+              }
+            }
+          ]
         }
       }
     ]

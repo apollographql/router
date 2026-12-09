@@ -718,10 +718,9 @@ const U1_TYPENAME_PLAN: &str = r#"{ "Fetch": {
     "subgraph_name": "one",
     "variable_usages": [],
     "operation_document": "{ u1 { __typename } }",
+    "fetch_kind": { "kind": "Root" },
     "operation_kind": "query",
-    "input_rewrites": [],
-    "output_rewrites": [],
-    "context_rewrites": []
+    "output_rewrites": []
 } }"#;
 
 // The supergraph's `U1` admits `A`, so the client may ask for one, but only `one` resolves `u1` and
@@ -767,10 +766,9 @@ fn directive_arguments_equal_after_coercion_are_one_call() {
             "subgraph_name": "shelf",
             "variable_usages": [],
             "operation_document": "{ nodes { __typename title @tint(x: 1) } }",
+            "fetch_kind": { "kind": "Root" },
             "operation_kind": "query",
-            "input_rewrites": [],
-            "output_rewrites": [],
-            "context_rewrites": []
+            "output_rewrites": []
         } }"#,
     );
     fixture

@@ -22,11 +22,10 @@ fn checked(subgraph: &str, label_on: bool) -> Result<(), CorrectnessError> {
     let plan = json!({ "Fetch": {
         "subgraph_name": subgraph,
         "variable_usages": [],
+        "fetch_kind": { "kind": "Root" },
         "operation_document": "{ sections { id } }",
         "operation_kind": "query",
-        "input_rewrites": [],
-        "output_rewrites": [],
-        "context_rewrites": []
+        "output_rewrites": []
     } });
     let mut inputs = PlanInputs::default();
     if label_on {

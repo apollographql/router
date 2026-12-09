@@ -21,11 +21,10 @@ pub(super) fn fetch(subgraph: &str, operation: &str) -> Value {
     json!({ "Fetch": {
         "subgraph_name": subgraph,
         "variable_usages": [],
+        "fetch_kind": { "kind": "Root" },
         "operation_document": operation,
         "operation_kind": "query",
-        "input_rewrites": [],
-        "output_rewrites": [],
-        "context_rewrites": []
+        "output_rewrites": []
     } })
 }
 
@@ -53,15 +52,18 @@ pub(super) fn entity_fetch(subgraph: &str, entries: Vec<Value>, cases: &str) -> 
     json!({ "Fetch": {
         "subgraph_name": subgraph,
         "variable_usages": [],
-        "requires": entries,
+        "fetch_kind": {
+            "kind": "Entities",
+            "requires": entries,
+            "input_rewrites": [],
+            "context_rewrites": []
+        },
         "operation_document": format!(
             "query($representations: [_Any!]!) \
              {{ _entities(representations: $representations) {{ {cases} }} }}"
         ),
         "operation_kind": "query",
-        "input_rewrites": [],
-        "output_rewrites": [],
-        "context_rewrites": []
+        "output_rewrites": []
     } })
 }
 
@@ -76,7 +78,7 @@ pub(super) fn flatten(path: &str, node: Value) -> Value {
             None => json!({ "Key": [element, null] }),
         })
         .collect();
-    json!({ "Flatten": { "path": path, "node": node } })
+    json!({ "Flatten": { "members": [{ "paths": [path], "fetch": node["Fetch"] }] } })
 }
 
 pub(super) fn sequence(nodes: Vec<Value>) -> Value {
@@ -398,22 +400,25 @@ fn info_from_right() -> Value {
         json!({ "Fetch": {
             "subgraph_name": "consumer",
             "variable_usages": ["contextualArgument_1_0"],
-            "requires": [entry("A", fields(&["__typename", "id"]))],
+            "fetch_kind": {
+                "kind": "Entities",
+                "requires": [entry("A", fields(&["__typename", "id"]))],
+                "input_rewrites": [],
+                "context_rewrites": [{ "KeyRenamer": {
+                    "path": [
+                        "Parent",
+                        { "TypenameEquals": "Setter" },
+                        { "Key": ["right", null] },
+                        { "Key": ["val", null] }
+                    ],
+                    "rename_key_to": "contextualArgument_1_0"
+                } }]
+            },
             "operation_document": "query($representations: [_Any!]!, $contextualArgument_1_0: \
                 String) { _entities(representations: $representations) { ... on A { \
                 info(c: $contextualArgument_1_0) } } }",
             "operation_kind": "query",
-            "input_rewrites": [],
-            "output_rewrites": [],
-            "context_rewrites": [{ "KeyRenamer": {
-                "path": [
-                    "Parent",
-                    { "TypenameEquals": "Setter" },
-                    { "Key": ["right", null] },
-                    { "Key": ["val", null] }
-                ],
-                "rename_key_to": "contextualArgument_1_0"
-            } }]
+            "output_rewrites": []
         } }),
     )
 }
@@ -744,15 +749,15 @@ fn dependency_above_the_deferred_path_is_read() {
         .unwrap();
 }
 
-/// A `defer` node under a flatten at `t`: its primary block, fetch 1 at `t`, gives each `T` its
+/// A `defer` node after the root fetch: its primary block, fetch 1 at `t`, gives each `T` its
 /// `v3`, and the block naming fetch 1 asks for each `U`'s `y` at `deferred_path`.
 fn check_flattened_defer(deferred_path: &str) -> Result<(), CorrectnessError> {
     let key = || fields(&["__typename", "id"]);
     let plan = sequence(vec![
         fetch("Subgraph1", "{ t { __typename id v0 } }"),
-        flatten(
-            "t",
-            defer(
+        defer(
+            flatten(
+                "t",
                 with_id(
                     entity_fetch(
                         "Subgraph2",
@@ -761,22 +766,24 @@ fn check_flattened_defer(deferred_path: &str) -> Result<(), CorrectnessError> {
                     ),
                     1,
                 ),
-                &[1],
-                flatten(
-                    deferred_path,
-                    entity_fetch("Subgraph3", vec![entry("U", key())], "... on U { y }"),
-                ),
+            ),
+            &[1],
+            flatten(
+                deferred_path,
+                entity_fetch("Subgraph3", vec![entry("U", key())], "... on U { y }"),
             ),
         ),
     ]);
     check(&deferred_labels(), plan, "{ t { v0 v3 { y } } }")
 }
 
-// The router runs a deferred block from the query root, whatever flatten its `defer` node is under,
-// so the block's path is read from the root: `t.v3` reaches the `U`s, and `v3`, written from the
-// flatten, reaches nothing. The model's `deferredBlockUnderAFlattenRunsFromTheRoot`.
+// The router runs a deferred block from the query root, so the block's path is read from the root:
+// `t.v3` reaches the `U`s, and `v3`, written from the primary block's flatten, reaches nothing. The
+// model's `deferredBlockUnderAFlattenRunsFromTheRoot` puts the `defer` node under the flatten at
+// `t`; a flatten's members are fetches in the head's plan types (#10841), so no `defer` node is ever
+// under one, and here the flatten is the primary block's.
 #[test]
-fn deferred_block_under_a_flatten_runs_from_the_root() {
+fn deferred_block_runs_from_the_root() {
     check_flattened_defer("t.v3").unwrap();
     assert!(check_flattened_defer("v3").is_err());
 }

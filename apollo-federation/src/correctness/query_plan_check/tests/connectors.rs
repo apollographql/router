@@ -18,6 +18,7 @@ use super::CorrectnessError;
 use super::Fixture;
 use crate::Supergraph;
 use crate::correctness::PlanInputs;
+use crate::query_plan::FetchNode;
 use crate::query_plan::FetchProtocol;
 use crate::query_plan::PlanNode;
 use crate::query_plan::QueryPlan;
@@ -62,10 +63,15 @@ fn with_connectors() -> PlanInputs {
 
 /// A fetch to `connectors` selecting `operation`, an entity fetch where `requires` is given.
 fn fetch(operation: &str, requires: Option<Value>) -> Value {
-    let (requires, operation) = match requires {
-        None => (json!([]), operation.to_string()),
+    let (fetch_kind, operation) = match requires {
+        None => (json!({ "kind": "Root" }), operation.to_string()),
         Some(entry) => (
-            json!([entry]),
+            json!({
+                "kind": "Entities",
+                "requires": [entry],
+                "input_rewrites": [],
+                "context_rewrites": []
+            }),
             format!(
                 "query($representations: [_Any!]!) \
                  {{ _entities(representations: $representations) {{ {operation} }} }}"
@@ -75,32 +81,34 @@ fn fetch(operation: &str, requires: Option<Value>) -> Value {
     json!({ "Fetch": {
         "subgraph_name": "connectors",
         "variable_usages": [],
-        "requires": requires,
+        "fetch_kind": fetch_kind,
         "operation_document": operation,
         "operation_kind": "query",
-        "input_rewrites": [],
-        "output_rewrites": [],
-        "context_rewrites": []
+        "output_rewrites": []
     } })
 }
 
 /// Each fetch of `plan`, in order, named for the next of `services` and sent through its
 /// connector, as the planner writes a connector fetch: its operation is the subgraph's.
 fn through_connectors(plan: &mut QueryPlan, services: &[&str]) {
+    fn rename_fetch(fetch: &mut FetchNode, services: &mut std::slice::Iter<'_, &str>) {
+        let service = services.next().expect("a service per fetch");
+        fetch.subgraph_name = Arc::from(*service);
+        fetch.protocol = FetchProtocol::Connector {
+            coordinate: format!("connectors:{service}"),
+        };
+    }
     fn rename(node: &mut PlanNode, services: &mut std::slice::Iter<'_, &str>) {
         match node {
-            PlanNode::Fetch(fetch) => {
-                let service = services.next().expect("a service per fetch");
-                fetch.subgraph_name = Arc::from(*service);
-                fetch.protocol = FetchProtocol::Connector {
-                    coordinate: format!("connectors:{service}"),
-                };
-            }
+            PlanNode::Fetch(fetch) => rename_fetch(fetch, services),
             PlanNode::Sequence(sequence) => sequence
                 .nodes
                 .iter_mut()
                 .for_each(|node| rename(node, services)),
-            PlanNode::Flatten(flatten) => rename(&mut flatten.node, services),
+            PlanNode::Flatten(flatten) => flatten
+                .members
+                .iter_mut()
+                .for_each(|member| rename_fetch(&mut member.fetch, services)),
             _ => unreachable!("not written here"),
         }
     }
@@ -188,13 +196,13 @@ fn users_then_names(sent: &[&str]) -> Value {
         .collect();
     json!({ "Sequence": { "nodes": [
         fetch("{ users { __typename id } }", None),
-        { "Flatten": {
-            "path": [{ "Key": ["users", null] }, { "AnyIndex": null }],
-            "node": fetch(
+        { "Flatten": { "members": [{
+            "paths": [[{ "Key": ["users", null] }, { "AnyIndex": null }]],
+            "fetch": fetch(
                 "... on User { name }",
                 Some(json!({ "kind": "InlineFragment", "typeCondition": "User", "selections": sent })),
-            )
-        } }
+            )["Fetch"]
+        }] } }
     ] } })
 }
 

@@ -146,21 +146,36 @@ fn fetch_json(
         .map(|variable| format!(r#""{variable}""#))
         .collect::<Vec<_>>()
         .join(", ");
+    // A root fetch carries no rewrites.
+    let kind = if requires.is_empty() {
+        assert!(
+            input_rewrites.is_empty(),
+            "a root fetch carries no rewrites"
+        );
+        r#"{ "kind": "Root" }"#.to_string()
+    } else {
+        format!(
+            r#"{{
+                "kind": "Entities",
+                "requires": [{}],
+                "input_rewrites": [{}],
+                "context_rewrites": []
+            }}"#,
+            requires.join(", "),
+            input_rewrites.join(", ")
+        )
+    };
     format!(
         r#"{{
             "subgraph_name": "{subgraph}",
             "id": null,
             "variable_usages": [{variable_usages}],
-            "requires": [{}],
+            "fetch_kind": {kind},
             "operation_document": "{operation}",
             "operation_name": null,
             "operation_kind": "query",
-            "input_rewrites": [{}],
-            "output_rewrites": [],
-            "context_rewrites": []
-        }}"#,
-        requires.join(", "),
-        input_rewrites.join(", ")
+            "output_rewrites": []
+        }}"#
     )
 }
 
@@ -169,7 +184,7 @@ fn root_then_entities(fixture: &Fixture, root: &str, path: &str, entities: &str)
     fixture.written_plan(&format!(
         r#"{{ "Sequence": {{ "nodes": [
             {{ "Fetch": {root} }},
-            {{ "Flatten": {{ "path": {path}, "node": {{ "Fetch": {entities} }} }} }}
+            {{ "Flatten": {{ "members": [{{ "paths": [{path}], "fetch": {entities} }}] }} }}
         ] }} }}"#
     ))
 }

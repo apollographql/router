@@ -31,11 +31,10 @@ fn plan_fetching(fixture: &Fixture, fetched: &str) -> QueryPlan {
     let plan = json!({ "Fetch": {
         "subgraph_name": "source",
         "variable_usages": [],
+        "fetch_kind": { "kind": "Root" },
         "operation_document": "{ item { __typename } }",
         "operation_kind": "query",
-        "input_rewrites": [],
-        "output_rewrites": [],
-        "context_rewrites": []
+        "output_rewrites": []
     } });
     let mut plan = fixture.written_plan(&plan.to_string());
     let Some(TopLevelPlanNode::Fetch(fetch)) = &mut plan.node else {

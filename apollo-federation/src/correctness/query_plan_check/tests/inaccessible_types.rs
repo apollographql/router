@@ -22,11 +22,10 @@ fn checked(operation: &str, fetched: &str) -> Result<(), CorrectnessError> {
     let plan = json!({ "Fetch": {
         "subgraph_name": "source",
         "variable_usages": [],
+        "fetch_kind": { "kind": "Root" },
         "operation_document": fetched,
         "operation_kind": "query",
-        "input_rewrites": [],
-        "output_rewrites": [],
-        "context_rewrites": []
+        "output_rewrites": []
     } });
     fixture.check(&fixture.written_plan(&plan.to_string()), operation)
 }

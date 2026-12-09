@@ -23,11 +23,10 @@ fn renaming_fetch(operation: &str, path: Value, rename_key_to: &str) -> Value {
     json!({ "Fetch": {
         "subgraph_name": "source",
         "variable_usages": [],
+        "fetch_kind": { "kind": "Root" },
         "operation_document": operation,
         "operation_kind": "query",
-        "input_rewrites": [],
-        "output_rewrites": [{ "KeyRenamer": { "path": path, "rename_key_to": rename_key_to } }],
-        "context_rewrites": []
+        "output_rewrites": [{ "KeyRenamer": { "path": path, "rename_key_to": rename_key_to } }]
     } })
 }
 

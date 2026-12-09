@@ -27,11 +27,10 @@ fn fetch(operation: &str) -> Value {
     json!({ "Fetch": {
         "subgraph_name": "source",
         "variable_usages": [],
+        "fetch_kind": { "kind": "Root" },
         "operation_document": operation,
         "operation_kind": "query",
-        "input_rewrites": [],
-        "output_rewrites": [],
-        "context_rewrites": []
+        "output_rewrites": []
     } })
 }
 

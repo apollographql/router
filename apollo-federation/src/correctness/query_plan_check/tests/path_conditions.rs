@@ -228,9 +228,7 @@ fn catalog() -> Fixture {
 /// A fetch's fields, as the JSON plan writes them after `subgraph_name`.
 const FETCH_TAIL: &str = r#""variable_usages": [],
     "operation_kind": "query",
-    "input_rewrites": [],
-    "output_rewrites": [],
-    "context_rewrites": []"#;
+    "output_rewrites": []"#;
 
 fn entities(cases: &str) -> String {
     format!(
@@ -279,18 +277,24 @@ fn root_then_entities(
         r#"{{ "Sequence": {{ "nodes": [
             {{ "Fetch": {{
                 "subgraph_name": "{root_subgraph}",
+                "fetch_kind": {{ "kind": "Root" }},
                 "operation_document": "{root}",
                 {FETCH_TAIL}
             }} }},
-            {{ "Flatten": {{
-                "path": {path},
-                "node": {{ "Fetch": {{
+            {{ "Flatten": {{ "members": [{{
+                "paths": [{path}],
+                "fetch": {{
                     "subgraph_name": "{entity_subgraph}",
-                    "requires": {requires},
+                    "fetch_kind": {{
+                        "kind": "Entities",
+                        "requires": {requires},
+                        "input_rewrites": [],
+                        "context_rewrites": []
+                    }},
                     "operation_document": "{operation}",
                     {FETCH_TAIL}
-                }} }}
-            }} }}
+                }}
+            }}] }} }}
         ] }} }}"#
     ))
 }
@@ -491,15 +495,20 @@ fn check_live_and_dead_blurb(options: CheckerOptions) -> Result<(), CorrectnessE
     let operation = entities("... on Book { blurb } ... on Film { blurb }");
     let blurb_at = |path: &[FetchDataPathElement]| {
         format!(
-            r#"{{ "Flatten": {{
-                "path": {},
-                "node": {{ "Fetch": {{
+            r#"{{ "Flatten": {{ "members": [{{
+                "paths": [{}],
+                "fetch": {{
                     "subgraph_name": "reviews",
-                    "requires": {requires},
+                    "fetch_kind": {{
+                        "kind": "Entities",
+                        "requires": {requires},
+                        "input_rewrites": [],
+                        "context_rewrites": []
+                    }},
                     "operation_document": "{operation}",
                     {FETCH_TAIL}
-                }} }}
-            }} }}"#,
+                }}
+            }}] }} }}"#,
             serde_json::to_string(path).unwrap()
         )
     };
@@ -507,6 +516,7 @@ fn check_live_and_dead_blurb(options: CheckerOptions) -> Result<(), CorrectnessE
         r#"{{ "Sequence": {{ "nodes": [
             {{ "Fetch": {{
                 "subgraph_name": "catalog",
+                "fetch_kind": {{ "kind": "Root" }},
                 "operation_document": "{{ items {{ {ITEM_KEYS} }} }}",
                 {FETCH_TAIL}
             }} }},

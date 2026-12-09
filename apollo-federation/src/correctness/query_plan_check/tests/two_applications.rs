@@ -22,40 +22,42 @@ fn base_fetch(applications: &str) -> Value {
     json!({ "Fetch": {
         "subgraph_name": "base",
         "variable_usages": [],
+        "fetch_kind": { "kind": "Root" },
         "operation_document": format!("{{ t {{ __typename id {applications} }} }}"),
         "operation_kind": "query",
-        "input_rewrites": [],
-        "output_rewrites": [],
-        "context_rewrites": []
+        "output_rewrites": []
     } })
 }
 
 /// `requiring` asked for `fields` of each `t`, its entry reading `a` as `input`, at `t`.
 fn requiring_fetch(input: Value, input_rewrites: Value, fields: &str) -> Value {
-    json!({ "Flatten": {
-        "path": [{ "Key": ["t", null] }],
-        "node": { "Fetch": {
+    json!({ "Flatten": { "members": [{
+        "paths": [[{ "Key": ["t", null] }]],
+        "fetch": {
             "subgraph_name": "requiring",
             "variable_usages": [],
-            "requires": [{
-                "kind": "InlineFragment",
-                "typeCondition": "T",
-                "selections": [
-                    { "kind": "Field", "name": "__typename" },
-                    { "kind": "Field", "name": "id" },
-                    input
-                ]
-            }],
+            "fetch_kind": {
+                "kind": "Entities",
+                "requires": [{
+                    "kind": "InlineFragment",
+                    "typeCondition": "T",
+                    "selections": [
+                        { "kind": "Field", "name": "__typename" },
+                        { "kind": "Field", "name": "id" },
+                        input
+                    ]
+                }],
+                "input_rewrites": input_rewrites,
+                "context_rewrites": []
+            },
             "operation_document": format!(
                 "query($representations: [_Any!]!) \
                  {{ _entities(representations: $representations) {{ ... on T {{ {fields} }} }} }}"
             ),
             "operation_kind": "query",
-            "input_rewrites": input_rewrites,
-            "output_rewrites": [],
-            "context_rewrites": []
-        } }
-    } })
+            "output_rewrites": []
+        }
+    }] } })
 }
 
 /// `a(n: n)` fetched alone, and one fetch serving `x` and `y` from it.

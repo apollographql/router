@@ -6,69 +6,77 @@
           "subgraph_name": "a",
           "id": null,
           "variable_usages": [],
+          "fetch_kind": {
+            "kind": "Root"
+          },
           "operation_document": "query At__a__0 { mid { __typename id prop } }",
           "operation_name": "At__a__0",
           "operation_kind": "query",
-          "input_rewrites": [],
-          "output_rewrites": [],
-          "context_rewrites": []
+          "output_rewrites": []
         }
       },
       {
         "Flatten": {
-          "path": [
+          "members": [
             {
-              "Key": [
-                "mid",
-                null
-              ]
-            }
-          ],
-          "node": {
-            "Fetch": {
-              "subgraph_name": "b",
-              "id": null,
-              "variable_usages": [
-                "contextualArgument_2_0"
+              "paths": [
+                [
+                  {
+                    "Key": [
+                      "mid",
+                      null
+                    ]
+                  }
+                ]
               ],
-              "requires": [
-                {
-                  "kind": "InlineFragment",
-                  "typeCondition": "Mid",
-                  "selections": [
+              "fetch": {
+                "subgraph_name": "b",
+                "id": null,
+                "variable_usages": [
+                  "contextualArgument_2_0"
+                ],
+                "fetch_kind": {
+                  "kind": "Entities",
+                  "requires": [
                     {
-                      "kind": "Field",
-                      "name": "__typename"
-                    },
+                      "kind": "InlineFragment",
+                      "typeCondition": "Mid",
+                      "selections": [
+                        {
+                          "kind": "Field",
+                          "name": "__typename"
+                        },
+                        {
+                          "kind": "Field",
+                          "name": "id"
+                        }
+                      ]
+                    }
+                  ],
+                  "input_rewrites": [],
+                  "context_rewrites": [
                     {
-                      "kind": "Field",
-                      "name": "id"
+                      "KeyRenamer": {
+                        "path": [
+                          {
+                            "Key": [
+                              "prop",
+                              null
+                            ]
+                          }
+                        ],
+                        "rename_key_to": "contextualArgument_2_0"
+                      }
                     }
                   ]
-                }
-              ],
-              "operation_document": "query At__b__1($representations: [_Any!]!, $contextualArgument_2_0: String) { _entities(representations: $representations) { ... on Mid { child { use(arg: $contextualArgument_2_0) } } } }",
-              "operation_name": "At__b__1",
-              "operation_kind": "query",
-              "input_rewrites": [],
-              "output_rewrites": [],
-              "context_rewrites": [
-                {
-                  "KeyRenamer": {
-                    "path": [
-                      {
-                        "Key": [
-                          "prop",
-                          null
-                        ]
-                      }
-                    ],
-                    "rename_key_to": "contextualArgument_2_0"
-                  }
-                }
-              ]
+                },
+                "operation_document": "query At__b__1($representations: [_Any!]!, $contextualArgument_2_0: String) { _entities(representations: $representations) { ... on Mid { child { use(arg: $contextualArgument_2_0) } } } }",
+                "operation_name": "At__b__1",
+                "operation_kind": "query",
+                "output_rewrites": []
+              }
             }
-          }
+          ]
         }
       }
     ]
