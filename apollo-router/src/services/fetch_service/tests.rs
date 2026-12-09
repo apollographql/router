@@ -8,6 +8,7 @@ use wiremock::ResponseTemplate;
 
 use crate::graphql;
 use crate::layers::ServiceBuilderExt;
+use crate::metrics::FutureMetricsExt as _;
 use crate::query_planner::batch_test_support::answer_inventory;
 use crate::query_planner::batch_test_support::batch_harness;
 use crate::query_planner::batch_test_support::first_response;
@@ -378,4 +379,21 @@ async fn one_answer_to_a_batch_fails_each_fetch() {
             .any(|error| error.ends_with(" at /films/0/item")),
         "{errors:?}"
     );
+}
+
+/// A query plan's batch of requests is counted apart from a client's.
+#[tokio::test]
+async fn a_plan_batch_is_counted_as_the_query_plans() {
+    async {
+        run(true, per_request(answer_inventory), |service| service).await;
+        assert_counter!(
+            "apollo.router.operations.batching",
+            1,
+            "mode" = "batch_http_link",
+            "subgraph" = "inventory",
+            "source" = "query_plan"
+        );
+    }
+    .with_metrics()
+    .await;
 }

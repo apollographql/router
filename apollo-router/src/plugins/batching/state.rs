@@ -45,6 +45,7 @@ use crate::error::FetchError;
 use crate::error::SubgraphBatchingError;
 use crate::plugins::batching::config::BatchingConfig;
 use crate::plugins::batching::metrics::BatchMetrics;
+use crate::plugins::batching::metrics::BatchSource;
 use crate::plugins::telemetry::otel::span_ext::OpenTelemetrySpanExt;
 use crate::services::http::HttpRequest;
 use crate::services::http::HttpResponse;
@@ -83,7 +84,7 @@ impl BatchQuery {
     /// A query at index 0 of a new batch of one, for tests outside this module.
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
-        Batch::query_for_index(Arc::new(Batch::spawn_handler(1)), 0)
+        Batch::query_for_index(Arc::new(Batch::spawn_handler(1, BatchSource::Client)), 0)
             .expect("index 0 exists in a batch of one")
     }
 
@@ -214,7 +215,7 @@ pub(crate) struct RequestBatchMember(BatchQuery);
 impl RequestBatchMember {
     /// A place for each of `size` fetches in a new batch of requests.
     pub(crate) fn batch(size: usize) -> Vec<Self> {
-        let batch = Arc::new(Batch::spawn_handler(size));
+        let batch = Arc::new(Batch::spawn_handler(size, BatchSource::QueryPlan));
         (0..size)
             .map(|index| {
                 let query = Batch::query_for_index(batch.clone(), index)
@@ -321,7 +322,7 @@ fn same_headers(a: &http::HeaderMap, b: &http::HeaderMap) -> bool {
 impl Batch {
     /// Creates a new batch, spawning an async task for handling updates to the
     /// batch lifecycle.
-    pub(super) fn spawn_handler(size: usize) -> Self {
+    pub(super) fn spawn_handler(size: usize, source: BatchSource) -> Self {
         tracing::debug!("New batch created with size {size}");
 
         // Create the message channel pair for sending update events to the spawned task
@@ -477,7 +478,7 @@ impl Batch {
                 }
             }
 
-            super::join_batch_requests_layer::process_batches(svc_map).await?;
+            super::join_batch_requests_layer::process_batches(svc_map, source).await?;
             Ok(())
         }.instrument(tracing::info_span!("batch_request", size)));
 
@@ -545,6 +546,7 @@ mod tests {
     use crate::graphql::Request;
     use crate::layers::ServiceExt as LayerExt;
     use crate::plugins::batching::metrics::BatchMetrics;
+    use crate::plugins::batching::metrics::BatchSource;
     use crate::services::http::HttpRequest;
     use crate::services::http::HttpResponse;
     use crate::services::router;
@@ -559,14 +561,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn it_rejects_index_out_of_bounds() {
-        let batch = Arc::new(Batch::spawn_handler(2));
+        let batch = Arc::new(Batch::spawn_handler(2, BatchSource::Client));
 
         assert!(Batch::query_for_index(batch.clone(), 2).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn it_rejects_duplicated_index_get() {
-        let batch = Arc::new(Batch::spawn_handler(2));
+        let batch = Arc::new(Batch::spawn_handler(2, BatchSource::Client));
 
         assert!(Batch::query_for_index(batch.clone(), 0).is_ok());
         assert!(Batch::query_for_index(batch.clone(), 0).is_err());
@@ -574,7 +576,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn it_limits_the_number_of_cancelled_sends() {
-        let batch = Arc::new(Batch::spawn_handler(2));
+        let batch = Arc::new(Batch::spawn_handler(2, BatchSource::Client));
 
         let bq = Batch::query_for_index(batch.clone(), 0).expect("its a valid index");
 
@@ -596,7 +598,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn it_limits_the_number_of_progressed_sends() {
         let (mock, handle) = tower_test::mock::pair::<HttpRequest, HttpResponse>();
-        let batch = Arc::new(Batch::spawn_handler(2));
+        let batch = Arc::new(Batch::spawn_handler(2, BatchSource::Client));
 
         let bq = Batch::query_for_index(batch.clone(), 0).expect("its a valid index");
 
@@ -643,7 +645,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn it_limits_the_number_of_mixed_sends() {
         let (mock, handle) = tower_test::mock::pair::<HttpRequest, HttpResponse>();
-        let batch = Arc::new(Batch::spawn_handler(2));
+        let batch = Arc::new(Batch::spawn_handler(2, BatchSource::Client));
 
         let bq = Batch::query_for_index(batch.clone(), 0).expect("its a valid index");
 
@@ -681,7 +683,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn it_limits_the_number_of_mixed_sends_two_query_hashes() {
         let (mock, handle) = tower_test::mock::pair::<HttpRequest, HttpResponse>();
-        let batch = Arc::new(Batch::spawn_handler(2));
+        let batch = Arc::new(Batch::spawn_handler(2, BatchSource::Client));
 
         let bq = Batch::query_for_index(batch.clone(), 0).expect("its a valid index");
 
@@ -849,7 +851,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn it_sends_batched_request() {
         let (mock, mut handle) = tower_test::mock::pair::<HttpRequest, HttpResponse>();
-        let batch = Arc::new(Batch::spawn_handler(2));
+        let batch = Arc::new(Batch::spawn_handler(2, BatchSource::Client));
 
         let http_client = mock.boxed_clone();
 

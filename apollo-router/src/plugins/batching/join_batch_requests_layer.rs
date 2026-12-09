@@ -17,6 +17,7 @@ use crate::error::SubgraphBatchingError;
 use crate::graphql;
 use crate::plugins::batching::config::BatchingMode;
 use crate::plugins::batching::metrics::BatchMetrics;
+use crate::plugins::batching::metrics::BatchSource;
 use crate::plugins::batching::state::BatchQuery;
 use crate::plugins::batching::state::BatchQueryInfo;
 use crate::plugins::batching::state::RequestBatchMember;
@@ -200,6 +201,7 @@ async fn process_batch(
     request: http::Request<RouterBody>,
     listener_count: usize,
     metrics: &BatchMetrics,
+    source: BatchSource,
 ) -> Result<Vec<HttpResponse>, FetchError> {
     // We need a "representative context" for a batch. We use the first context in our list of
     // contexts
@@ -210,7 +212,12 @@ async fn process_batch(
     let service_name = service.to_string();
 
     // Update our batching metrics (just before we fetch)
-    metrics.record(&BatchingMode::BatchHttpLink, listener_count, Some(service));
+    metrics.record_sent(
+        &BatchingMode::BatchHttpLink,
+        listener_count,
+        service,
+        source,
+    );
 
     // Perform the actual fetch. If this fails then we didn't manage to make the call at all, so we can't do anything with it.
     tracing::debug!("fetching from subgraph: {service}");
@@ -452,6 +459,7 @@ type BatchResult = (
 #[instrument(skip_all)]
 pub(super) async fn process_batches(
     svc_map: Vec<(String, Vec<BatchQueryInfo>)>,
+    source: BatchSource,
 ) -> Result<(), BoxError> {
     // We need to strip out the senders so that we can work with them separately.
     let mut errors = vec![];
@@ -519,6 +527,7 @@ pub(super) async fn process_batches(
                 request,
                 listener_count,
                 &metrics,
+                source,
             )
             .await;
 
@@ -551,6 +560,7 @@ mod tests {
     use crate::metrics::FutureMetricsExt as _;
     use crate::plugins::batching::config::BatchingConfig;
     use crate::plugins::batching::config::CommonBatchingConfig;
+    use crate::plugins::batching::metrics::BatchSource;
     use crate::plugins::batching::state::Batch;
     use crate::services::http::HttpRequest;
     use crate::services::http::HttpResponse;
@@ -643,7 +653,7 @@ mod tests {
     async fn it_merges_batched_requests() {
         let (mock, mut handle) = tower_test::mock::pair::<HttpRequest, HttpResponse>();
 
-        let batch = Arc::new(Batch::spawn_handler(3));
+        let batch = Arc::new(Batch::spawn_handler(3, BatchSource::Client));
         let mut requests = Vec::with_capacity(3);
         for index in 0..3 {
             let context = context_for_batch_index(&batch, index).await;
@@ -701,7 +711,7 @@ mod tests {
         async {
             let (mock, mut handle) = tower_test::mock::pair::<HttpRequest, HttpResponse>();
 
-            let batch = Arc::new(Batch::spawn_handler(3));
+            let batch = Arc::new(Batch::spawn_handler(3, BatchSource::Client));
             let mut requests = Vec::with_capacity(3);
             for index in 0..3 {
                 let context = context_for_batch_index(&batch, index).await;
@@ -734,13 +744,15 @@ mod tests {
                 "apollo.router.operations.batching.size",
                 3,
                 "mode" = "batch_http_link",
-                "subgraph" = "test_subgraph"
+                "subgraph" = "test_subgraph",
+                "source" = "client"
             );
             assert_counter!(
                 "apollo.router.operations.batching",
                 1,
                 "mode" = "batch_http_link",
-                "subgraph" = "test_subgraph"
+                "subgraph" = "test_subgraph",
+                "source" = "client"
             );
         }
         .with_metrics()
@@ -752,7 +764,7 @@ mod tests {
     async fn answer_batch_with(answer: &'static str) -> Vec<Result<HttpResponse, BoxError>> {
         let (mock, mut handle) = tower_test::mock::pair::<HttpRequest, HttpResponse>();
 
-        let batch = Arc::new(Batch::spawn_handler(3));
+        let batch = Arc::new(Batch::spawn_handler(3, BatchSource::Client));
         let mut requests = Vec::with_capacity(3);
         for index in 0..3 {
             let context = context_for_batch_index(&batch, index).await;
