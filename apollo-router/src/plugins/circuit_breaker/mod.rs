@@ -33,15 +33,15 @@
 //!
 //! - **Admission** is the router deciding whether to send the fetch at all: traffic shaping's
 //!   rate limit and load shedding, and a connector's `max_requests`. Those layers sit above the
-//!   circuit, so what they turn away never reaches it and is not recorded. Deduplication sits
-//!   between admission and the circuit, so one call to a target is one sample, and every request
-//!   joined to it receives the same answer, an open circuit's rejection included.
+//!   circuit, so what they turn away never reaches it and is not recorded.
 //! - **Execution** is everything done to fulfil an admitted fetch: the target's timeout, every
-//!   plugin hook on the fetch's path (Rhai, coprocessors, the response cache, user plugins) and
-//!   the call itself. All of it is beneath the circuit, so an open circuit turns all of it away,
-//!   cache hits included. An expired timeout reaches the circuit as the `504` or
-//!   `Error::GatewayTimeout` it is rendered into and counts, as does a coprocessor or plugin
-//!   failing the fetch with an error.
+//!   plugin hook on the fetch's path (Rhai, coprocessors, the response cache, user plugins),
+//!   subgraph deduplication and the call itself. All of it is beneath the circuit, so the circuit
+//!   judges it. Deduplication runs after the hooks, so each request joined to a fetch is its own
+//!   sample, and a failure they share counts once for each of them. An expired timeout reaches the
+//!   circuit as the `504` or `Error::GatewayTimeout` it is rendered into and counts, a coprocessor
+//!   or plugin failing the fetch counts like any failure of the target's, and a response-cache hit
+//!   counts as a success, which also means an open circuit turns cache hits away.
 //!
 //! Some answers from beneath the circuit say nothing about the target's health, and the router
 //! marks them so that the classifiers below record no outcome for them:
