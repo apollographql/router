@@ -350,3 +350,32 @@ async fn an_answer_that_is_not_json_keeps_its_status() {
         response.errors
     );
 }
+
+/// One answer to a batch of requests is not each fetch's answer, so no fetch takes it as its own.
+#[tokio::test]
+async fn one_answer_to_a_batch_fails_each_fetch() {
+    let one_answer = |request: &wiremock::Request| {
+        let requests: Vec<serde_json::Value> =
+            serde_json::from_slice(&request.body).expect("a batch of requests");
+        let pages = requests
+            .iter()
+            .find(|request| request["query"].to_string().contains("pages"))
+            .expect("pages fetch");
+        let mut answer = answer_inventory(pages);
+        answer["data"]["stockCount"] = json!(7);
+        ResponseTemplate::new(200).set_body_json(answer)
+    };
+
+    let (response, _) = run(true, one_answer, |service| service).await;
+
+    let data = serde_json::to_value(&response.data).expect("JSON");
+    assert_eq!(data["films"], json!([{ "item": { "minutes": null } }]));
+    assert_eq!(data["nested"], json!({ "stockCount": null }));
+    let errors = errors(&response);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.ends_with(" at /films/0/item")),
+        "{errors:?}"
+    );
+}

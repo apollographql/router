@@ -272,7 +272,11 @@ async fn process_batch(
         parts.status,
         parts.version,
     );
-    let exploded_bodies = split_answers(&body, contexts.len())
+    let exploded_bodies = split_answers(parts.status, &body, contexts.len())
+        .map_err(|reason| FetchError::SubrequestMalformedResponse {
+            service: service_name.clone(),
+            reason,
+        })?
         .into_iter()
         .map(router::body::from_bytes);
 
@@ -316,15 +320,39 @@ async fn process_batch(
     exploded_responses
 }
 
-/// Each request's answer from a batch's `body`. A body that is not an answer for each request
-/// goes to every request whole, so each reports it as it would have on its own.
-fn split_answers(body: &Bytes, requests: usize) -> Vec<Bytes> {
-    match serde_json::from_slice::<Vec<serde_json::Value>>(body) {
-        Ok(answers) if answers.len() == requests => answers
+/// Each request's answer from a batch's `body`. A body that cannot be any one request's data,
+/// such as an error status, a body that is not JSON, or one without `data`, goes to every request
+/// whole, so each reports it as it would have on its own. Any other body is malformed, because no
+/// request can tell which part of it is its own.
+fn split_answers(
+    status: http::StatusCode,
+    body: &Bytes,
+    requests: usize,
+) -> Result<Vec<Bytes>, String> {
+    let whole = || Ok(vec![body.clone(); requests]);
+    if !status.is_success() {
+        return whole();
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return whole();
+    };
+    match value {
+        serde_json::Value::Array(answers) if answers.len() == requests => Ok(answers
             .iter()
             .map(|answer| Bytes::from(serde_json::to_vec(answer).expect("JSON serializes")))
-            .collect(),
-        _ => vec![body.clone(); requests],
+            .collect()),
+        serde_json::Value::Array(answers) => Err(format!(
+            "expected an answer for each of {requests} requests, got {}",
+            answers.len()
+        )),
+        serde_json::Value::Object(ref object)
+            if object.get("data").is_none_or(serde_json::Value::is_null) =>
+        {
+            whole()
+        }
+        _ => Err(format!(
+            "expected an array of {requests} answers, got a single answer"
+        )),
     }
 }
 
@@ -510,6 +538,7 @@ mod tests {
 
     use futures::future::join_all;
     use rstest::rstest;
+    use tower::BoxError;
     use tower::Service as _;
     use tower::ServiceBuilder;
     use tower::ServiceExt as _;
@@ -517,6 +546,7 @@ mod tests {
     use super::JoinBatchRequestsLayer;
     use crate::Context;
     use crate::configuration::subgraph::SubgraphConfiguration;
+    use crate::error::FetchError;
     use crate::graphql;
     use crate::metrics::FutureMetricsExt as _;
     use crate::plugins::batching::config::BatchingConfig;
@@ -717,11 +747,9 @@ mod tests {
         .await;
     }
 
-    #[rstest]
-    #[case::wrong_length(r#"[{"data":{"slot0":0}},{"data":{"slot1":1}}]"#)]
-    #[case::invalid_shape(r#"{"not":"an array"}"#)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_bad_answer_reaches_each_request_whole(#[case] bad_body: &'static str) {
+    /// Sends a batch of three requests that the subgraph answers with `answer`, and returns
+    /// each request's result.
+    async fn answer_batch_with(answer: &'static str) -> Vec<Result<HttpResponse, BoxError>> {
         let (mock, mut handle) = tower_test::mock::pair::<HttpRequest, HttpResponse>();
 
         let batch = Arc::new(Batch::spawn_handler(3));
@@ -735,7 +763,7 @@ mod tests {
             let (request, responder) = handle.next_request().await.unwrap();
             responder.send_response(HttpResponse {
                 http_response: http::Response::builder()
-                    .body(body::from_bytes(bad_body))
+                    .body(body::from_bytes(answer))
                     .unwrap(),
                 context: request.context,
             });
@@ -750,15 +778,39 @@ mod tests {
             async move { service.ready().await.unwrap().call(request).await }
         });
         let results = join_all(futures).await;
+        crate::plugin::test::await_mock_driver(driver).await;
+        results
+    }
 
-        for result in results {
+    #[rstest]
+    #[case::invalid_shape(r#"{"not":"an array"}"#)]
+    #[case::errors_only(r#"{"errors":[{"message":"denied"}]}"#)]
+    #[case::not_json("unavailable")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_for_no_request_reaches_each_request_whole(#[case] answer: &'static str) {
+        for result in answer_batch_with(answer).await {
             let response = result.expect("a response");
             let body = body::into_bytes(response.http_response.into_body())
                 .await
                 .expect("a body");
-            assert_eq!(body, bad_body.as_bytes());
+            assert_eq!(body, answer.as_bytes());
         }
+    }
 
-        crate::plugin::test::await_mock_driver(driver).await;
+    #[rstest]
+    #[case::wrong_length(r#"[{"data":{"slot0":0}},{"data":{"slot1":1}}]"#)]
+    #[case::one_answer(r#"{"data":{"slot0":0}}"#)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_for_some_requests_fails_each_request(#[case] answer: &'static str) {
+        for result in answer_batch_with(answer).await {
+            let error = result.err().expect("a malformed answer");
+            assert!(
+                matches!(
+                    error.downcast_ref::<FetchError>(),
+                    Some(FetchError::SubrequestMalformedResponse { .. })
+                ),
+                "{error}"
+            );
+        }
     }
 }
