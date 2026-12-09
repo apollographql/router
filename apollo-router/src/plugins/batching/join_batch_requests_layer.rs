@@ -327,19 +327,16 @@ async fn process_batch(
     exploded_responses
 }
 
-/// Each request's answer from a batch's `body`. A body that cannot be any one request's data,
-/// such as an error status, a body that is not JSON, or one without `data`, goes to every request
-/// whole, so each reports it as it would have on its own. Any other body is malformed, because no
-/// request can tell which part of it is its own.
+/// Each request's answer from a batch's `body`. An array with one answer per request is split,
+/// whatever the status. Otherwise a failed status, a body that is not JSON, or one without `data`
+/// goes to every request whole, so each reports it as it would have on its own. Any other body is
+/// malformed, because no request can tell which part of it is its own.
 fn split_answers(
     status: http::StatusCode,
     body: &Bytes,
     requests: usize,
 ) -> Result<Vec<Bytes>, String> {
     let whole = || Ok(vec![body.clone(); requests]);
-    if !status.is_success() {
-        return whole();
-    }
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return whole();
     };
@@ -348,6 +345,7 @@ fn split_answers(
             .iter()
             .map(|answer| Bytes::from(serde_json::to_vec(answer).expect("JSON serializes")))
             .collect()),
+        _ if !status.is_success() => whole(),
         serde_json::Value::Array(answers) => Err(format!(
             "expected an answer for each of {requests} requests, got {}",
             answers.len()
@@ -759,9 +757,12 @@ mod tests {
         .await;
     }
 
-    /// Sends a batch of three requests that the subgraph answers with `answer`, and returns
-    /// each request's result.
-    async fn answer_batch_with(answer: &'static str) -> Vec<Result<HttpResponse, BoxError>> {
+    /// Sends a batch of three requests that the subgraph answers with `status` and `answer`, and
+    /// returns each request's result.
+    async fn answer_batch_with(
+        status: u16,
+        answer: &'static str,
+    ) -> Vec<Result<HttpResponse, BoxError>> {
         let (mock, mut handle) = tower_test::mock::pair::<HttpRequest, HttpResponse>();
 
         let batch = Arc::new(Batch::spawn_handler(3, BatchSource::Client));
@@ -775,6 +776,7 @@ mod tests {
             let (request, responder) = handle.next_request().await.unwrap();
             responder.send_response(HttpResponse {
                 http_response: http::Response::builder()
+                    .status(status)
                     .body(body::from_bytes(answer))
                     .unwrap(),
                 context: request.context,
@@ -795,12 +797,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::invalid_shape(r#"{"not":"an array"}"#)]
-    #[case::errors_only(r#"{"errors":[{"message":"denied"}]}"#)]
-    #[case::not_json("unavailable")]
+    #[case::invalid_shape(200, r#"{"not":"an array"}"#)]
+    #[case::errors_only(200, r#"{"errors":[{"message":"denied"}]}"#)]
+    #[case::not_json(200, "unavailable")]
+    #[case::rejected_wrong_length(400, r#"[{"errors":[]},{"errors":[]}]"#)]
+    #[case::rejected_one_answer(400, r#"{"data":{"slot0":0}}"#)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_answer_for_no_request_reaches_each_request_whole(#[case] answer: &'static str) {
-        for result in answer_batch_with(answer).await {
+    async fn an_answer_for_no_request_reaches_each_request_whole(
+        #[case] status: u16,
+        #[case] answer: &'static str,
+    ) {
+        for result in answer_batch_with(status, answer).await {
             let response = result.expect("a response");
             let body = body::into_bytes(response.http_response.into_body())
                 .await
@@ -814,7 +821,7 @@ mod tests {
     #[case::one_answer(r#"{"data":{"slot0":0}}"#)]
     #[tokio::test(flavor = "multi_thread")]
     async fn an_answer_for_some_requests_fails_each_request(#[case] answer: &'static str) {
-        for result in answer_batch_with(answer).await {
+        for result in answer_batch_with(200, answer).await {
             let error = result.err().expect("a malformed answer");
             assert!(
                 matches!(
@@ -822,6 +829,22 @@ mod tests {
                     Some(FetchError::SubrequestMalformedResponse { .. })
                 ),
                 "{error}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rejected_answer_for_each_request_is_split() {
+        let answer = r#"[{"errors":[{"message":"denied 0"}]},{"errors":[{"message":"denied 1"}]},{"errors":[{"message":"denied 2"}]}]"#;
+        for (index, result) in answer_batch_with(400, answer).await.into_iter().enumerate() {
+            let response = result.expect("a response");
+            assert_eq!(response.http_response.status(), 400);
+            let body = body::into_bytes(response.http_response.into_body())
+                .await
+                .expect("a body");
+            assert_eq!(
+                body,
+                format!(r#"{{"errors":[{{"message":"denied {index}"}}]}}"#).as_bytes()
             );
         }
     }

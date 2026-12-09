@@ -381,6 +381,34 @@ async fn one_answer_to_a_batch_fails_each_fetch() {
     );
 }
 
+/// A rejected batch with an answer for each request still gives each fetch its own answer.
+#[tokio::test]
+async fn a_rejected_batch_gives_each_fetch_its_own_errors() {
+    let answers = |request: &wiremock::Request| {
+        let requests: Vec<serde_json::Value> =
+            serde_json::from_slice(&request.body).expect("a batch of requests");
+        let answers: Vec<_> = (0..requests.len())
+            .map(|i| json!({ "errors": [{ "message": format!("denied {i}") }] }))
+            .collect();
+        ResponseTemplate::new(400).set_body_json(answers)
+    };
+
+    let (response, _) = run(true, answers, |service| service).await;
+
+    let errors = errors(&response);
+    assert!(
+        errors.iter().all(|error| !error.contains("malformed")),
+        "{errors:?}"
+    );
+    for i in 0..3 {
+        let denied = format!("denied {i}");
+        assert!(
+            errors.iter().any(|error| error.contains(&denied)),
+            "{errors:?}"
+        );
+    }
+}
+
 /// A query plan's batch of requests is counted apart from a client's.
 #[tokio::test]
 async fn a_plan_batch_is_counted_as_the_query_plans() {
