@@ -767,4 +767,82 @@ mod tests {
             "the target is called only once"
         );
     }
+
+    /// Identity a Rhai `subgraph_service` hook adds to the request must keep requests from
+    /// different tenants apart, so neither can receive the other's response.
+    #[tokio::test]
+    async fn requests_differing_only_in_hook_headers_are_not_joined() {
+        let scripts = tempfile::tempdir().expect("create script dir");
+        std::fs::write(
+            scripts.path().join("tenant.rhai"),
+            r#"
+            fn subgraph_service(service, subgraph) {
+                service.map_request(|request| {
+                    request.subgraph.headers["x-tenant"] = request.headers["x-tenant"];
+                });
+            }
+            "#,
+        )
+        .expect("write script");
+
+        // Each request is held at the subgraph until the other one arrives too. If one were
+        // joined to the other's fetch, the barrier would never fill.
+        let both_in_flight = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let service = crate::TestHarness::builder()
+            .configuration_json(serde_json::json!({
+                "traffic_shaping": { "all": { "deduplicate_query": true } },
+                "rhai": { "scripts": scripts.path(), "main": "tenant.rhai" }
+            }))
+            .unwrap()
+            .subgraph_hook(move |_name, _service| {
+                let both_in_flight = both_in_flight.clone();
+                tower::service_fn(move |request: SubgraphRequest| {
+                    let both_in_flight = both_in_flight.clone();
+                    async move {
+                        tokio::time::timeout(Duration::from_secs(5), both_in_flight.wait())
+                            .await
+                            .map_err(|_| "a request was joined to another tenant's fetch")?;
+                        let tenant = request.subgraph_request.headers()["x-tenant"]
+                            .to_str()
+                            .unwrap()
+                            .to_string();
+                        Ok::<_, BoxError>(
+                            SubgraphResponse::fake_builder()
+                                .context(request.context)
+                                .data(json!({ "topProducts": [{ "name": tenant }] }))
+                                .build(),
+                        )
+                    }
+                })
+                .boxed_clone()
+            })
+            .build_supergraph()
+            .await
+            .unwrap();
+
+        let query = |tenant: &'static str| {
+            let service = service.clone();
+            async move {
+                let request = crate::services::supergraph::Request::fake_builder()
+                    .header("x-tenant", tenant)
+                    .query("{ topProducts { name } }")
+                    .build()
+                    .unwrap();
+                let mut response = service.oneshot(request).await.unwrap();
+                response.next_response().await.unwrap()
+            }
+        };
+        let (a, b) = tokio::join!(query("a"), query("b"));
+
+        assert_eq!(
+            a.data,
+            Some(json!({ "topProducts": [{ "name": "a" }] })),
+            "{a:?}"
+        );
+        assert_eq!(
+            b.data,
+            Some(json!({ "topProducts": [{ "name": "b" }] })),
+            "{b:?}"
+        );
+    }
 }

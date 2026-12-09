@@ -31,6 +31,7 @@ use crate::Context;
 use crate::configuration::shared::HttpClientConfig;
 use crate::error::Error;
 use crate::graphql;
+use crate::http_ext::header_value_from_str;
 use crate::json_ext::Value;
 use crate::layers::ServiceBuilderExt;
 use crate::layers::async_checkpoint::AsyncCheckpointLayer;
@@ -1789,7 +1790,7 @@ pub(super) fn internalize_header_map(
     {
         for v in values {
             let key = HeaderName::from_str(k.as_ref())?;
-            let value = HeaderValue::from_str(v.as_ref())?;
+            let value = header_value_from_str(&v)?;
             output.append(key, value);
         }
     }
