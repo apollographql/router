@@ -12,21 +12,19 @@ use futures::stream::BoxStream;
 use tokio::sync::RwLock;
 use tokio::task::JoinSet;
 
-/// Records the commands each Redis node receives, from when [`Monitor::new`] returns until
-/// [`Monitor::collect`] is called.
-///
-/// Every method that reads the commands panics if a node's `MONITOR` connection closed before
-/// then, so a dropped connection fails the test instead of looking like no commands were sent.
+/// Records the commands received by Redis nodes.
 pub struct Monitor {
     tasks: JoinSet<()>,
     outputs: Vec<Arc<RwLock<SingleMonitorOutput>>>,
 }
 
 impl Monitor {
-    /// Starts monitoring the Redis node on each of `ports`.
+    /// Starts monitoring the Redis nodes on each of `ports`.
     ///
-    /// Returns once every node has accepted `MONITOR`. Panics if any node fails to, or takes longer
-    /// than five seconds.
+    /// Returns once every node has accepted `MONITOR`.
+    ///
+    /// # Panics
+    /// Panics if any node doesn't accept the `MONITOR` within 5 seconds.
     pub async fn new(ports: &[&str]) -> Self {
         let connections = tokio::time::timeout(
             Duration::from_secs(5),
@@ -57,7 +55,7 @@ impl Monitor {
         Self { tasks, outputs }
     }
 
-    /// Returns the commands observed so far. Monitoring continues.
+    /// Returns the observed commands so far.
     pub async fn snapshot(&self) -> MonitorOutput {
         let mut outputs = Vec::with_capacity(self.outputs.len());
         for output in &self.outputs {
@@ -72,9 +70,10 @@ impl Monitor {
         MonitorOutput(outputs)
     }
 
-    /// Poll [`Monitor::snapshot`] until `predicate` holds. Panics if `timeout` elapses first. Prefer
-    /// this over a fixed sleep before an assertion: it returns as soon as the awaited command lands
-    /// and fails loudly (rather than racing a fixed margin) if it never does.
+    /// Poll [`Monitor::snapshot`] until `predicate` returns true.
+    ///
+    /// # Panics
+    /// Panics if the `predicate` does not become true within the timeout.
     pub async fn wait_for(&self, timeout: Duration, predicate: impl Fn(&MonitorOutput) -> bool) {
         let start = Instant::now();
         while start.elapsed() < timeout {
@@ -86,7 +85,7 @@ impl Monitor {
         panic!("Monitor::wait_for timed out after {timeout:?}");
     }
 
-    /// Stops monitoring and returns every command observed.
+    /// Stops monitoring and returns every observed command.
     pub async fn collect(mut self) -> MonitorOutput {
         // Redis streams MONITOR output after it runs each command, so give the last commands a
         // moment to arrive.
@@ -113,6 +112,7 @@ impl From<Vec<SingleMonitorOutput>> for MonitorOutput {
 }
 
 impl MonitorOutput {
+    /// Returns only the commands affecting a specific namespace.
     pub fn namespaced(&self, namespace: &str) -> Self {
         let mut s = self.clone();
         for monitor_output in s.0.iter_mut() {
@@ -127,6 +127,7 @@ impl MonitorOutput {
         s
     }
 
+    /// Returns only the commands that were sent to either the primary or any replica.
     pub fn replicas(&self, is_replica: bool) -> Self {
         let s = self.clone();
         Self(
@@ -136,23 +137,24 @@ impl MonitorOutput {
         )
     }
 
+    /// Returns true if the given command was sent to at least one node.
     pub fn command_sent_to_any(&self, cmd: &str) -> bool {
         self.0.iter().any(|output| output.command_sent(cmd))
     }
 
+    /// Returns true if the given command was sent to all nodes.
     pub fn command_sent_to_all(&self, cmd: &str) -> bool {
         self.0.iter().all(|output| output.command_sent(cmd))
     }
 
+    /// Returns true if the given command was sent to at least one replica and NOT to a primary.
     pub fn command_sent_to_replicas_only(&self, cmd: &str) -> bool {
         let cmd_sent_to_replica = self.replicas(true).command_sent_to_any(cmd);
         let cmd_sent_to_primary = self.replicas(false).command_sent_to_any(cmd);
         cmd_sent_to_replica && !cmd_sent_to_primary
     }
 
-    /// Whether any monitored node saw `cmd` invoked with `arg` among its arguments. Useful for
-    /// attributing an otherwise-ambiguous command (e.g. a `PING` that container health probes
-    /// also emit) to a specific caller via a sentinel argument.
+    /// Returns true if any monitored node saw `cmd` with `arg` among its arguments.
     pub fn command_with_arg_sent_to_any(&self, cmd: &str, arg: &str) -> bool {
         self.0
             .iter()
@@ -190,7 +192,7 @@ impl SingleMonitorOutput {
 }
 
 /// Connects to the Redis node on `port`, returning whether it is a replica and its `MONITOR`
-/// stream. A standalone instance or a cluster primary is not a replica.
+/// stream.
 ///
 /// Each node is monitored over its own single-node connection, because fred runs `MONITOR` only
 /// on a centralized configuration.
