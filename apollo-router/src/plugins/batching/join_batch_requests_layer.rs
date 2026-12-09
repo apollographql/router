@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -18,8 +17,10 @@ use crate::error::SubgraphBatchingError;
 use crate::graphql;
 use crate::plugins::batching::config::BatchingMode;
 use crate::plugins::batching::metrics::BatchMetrics;
+use crate::plugins::batching::metrics::BatchSource;
 use crate::plugins::batching::state::BatchQuery;
 use crate::plugins::batching::state::BatchQueryInfo;
+use crate::plugins::batching::state::RequestBatchMember;
 use crate::services::http::HttpRequest;
 use crate::services::http::HttpResponse;
 use crate::services::router;
@@ -89,8 +90,16 @@ where
         self.inner.poll_ready(cx).map_err(Into::into)
     }
 
-    fn call(&mut self, req: HttpRequest) -> Self::Future {
-        let Some(query) = BatchQuery::joined_by(&req.context, &self.subgraph_name) else {
+    fn call(&mut self, mut req: HttpRequest) -> Self::Future {
+        let member = req
+            .http_request
+            .extensions_mut()
+            .remove::<RequestBatchMember>();
+        let query = match &member {
+            Some(member) => member.query().cloned(),
+            None => BatchQuery::joined_by(&req.context, &self.subgraph_name),
+        };
+        let Some(query) = query else {
             return Box::pin(self.inner.call(req));
         };
 
@@ -192,6 +201,7 @@ async fn process_batch(
     request: http::Request<RouterBody>,
     listener_count: usize,
     metrics: &BatchMetrics,
+    source: BatchSource,
 ) -> Result<Vec<HttpResponse>, FetchError> {
     // We need a "representative context" for a batch. We use the first context in our list of
     // contexts
@@ -202,7 +212,12 @@ async fn process_batch(
     let service_name = service.to_string();
 
     // Update our batching metrics (just before we fetch)
-    metrics.record(&BatchingMode::BatchHttpLink, listener_count, Some(service));
+    metrics.record_sent(
+        &BatchingMode::BatchHttpLink,
+        listener_count,
+        service,
+        source,
+    );
 
     // Perform the actual fetch. If this fails then we didn't manage to make the call at all, so we can't do anything with it.
     tracing::debug!("fetching from subgraph: {service}");
@@ -264,51 +279,13 @@ async fn process_batch(
         parts.status,
         parts.version,
     );
-    let value =
-        serde_json::from_slice(&body).map_err(|error| FetchError::SubrequestMalformedResponse {
+    let exploded_bodies = split_answers(parts.status, &body, contexts.len())
+        .map_err(|reason| FetchError::SubrequestMalformedResponse {
             service: service_name.clone(),
-            reason: error.to_string(),
-        })?;
-
-    tracing::debug!("json value from body is: {value:?}");
-
-    let array = ensure_array!(value).map_err(|error| FetchError::SubrequestMalformedResponse {
-        service: service_name.clone(),
-        reason: error.to_string(),
-    })?;
-    let mut exploded_bodies = Vec::with_capacity(array.len());
-    for value in array {
-        let object =
-            ensure_object!(value).map_err(|error| FetchError::SubrequestMalformedResponse {
-                service: service_name.clone(),
-                reason: error.to_string(),
-            })?;
-
-        // Map our Vec<u8> into Bytes
-        // Map our serde conversion error to a FetchError
-        let body = serde_json::to_vec(&object).map_err(|error| {
-            FetchError::SubrequestMalformedResponse {
-                service: service_name.clone(),
-                reason: error.to_string(),
-            }
-        })?;
-
-        exploded_bodies.push(router::body::from_bytes(body));
-    }
-
-    tracing::debug!("we have a vec of graphql_responses: {exploded_bodies:?}");
-    // Before we process our graphql responses, ensure that we have a context for each
-    // response
-    if exploded_bodies.len() != contexts.len() {
-        return Err(FetchError::SubrequestBatchingError {
-            service: service_name.clone(),
-            reason: format!(
-                "number of contexts ({}) is not equal to number of graphql responses ({})",
-                contexts.len(),
-                exploded_bodies.len()
-            ),
-        });
-    }
+            reason,
+        })?
+        .into_iter()
+        .map(router::body::from_bytes);
 
     // Build an http Response for each graphql response
     let exploded_responses = exploded_bodies
@@ -348,6 +325,40 @@ async fn process_batch(
         Err(error) => tracing::debug!("failed to build subgraph responses: {error}"),
     }
     exploded_responses
+}
+
+/// Each request's answer from a batch's `body`. An array with one answer per request is split,
+/// whatever the status. Otherwise a failed status, a body that is not JSON, or one without `data`
+/// goes to every request whole, so each reports it as it would have on its own. Any other body is
+/// malformed, because no request can tell which part of it is its own.
+fn split_answers(
+    status: http::StatusCode,
+    body: &Bytes,
+    requests: usize,
+) -> Result<Vec<Bytes>, String> {
+    let whole = || Ok(vec![body.clone(); requests]);
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return whole();
+    };
+    match value {
+        serde_json::Value::Array(answers) if answers.len() == requests => Ok(answers
+            .iter()
+            .map(|answer| Bytes::from(serde_json::to_vec(answer).expect("JSON serializes")))
+            .collect()),
+        _ if !status.is_success() => whole(),
+        serde_json::Value::Array(answers) => Err(format!(
+            "expected an answer for each of {requests} requests, got {}",
+            answers.len()
+        )),
+        serde_json::Value::Object(ref object)
+            if object.get("data").is_none_or(serde_json::Value::is_null) =>
+        {
+            whole()
+        }
+        _ => Err(format!(
+            "expected an array of {requests} answers, got a single answer"
+        )),
+    }
 }
 
 /// Notify all listeners of a batch query of the results
@@ -445,7 +456,8 @@ type BatchResult = (
 /// The HTTP client services inside the svc_map must already be readied: otherwise, it may panic.
 #[instrument(skip_all)]
 pub(super) async fn process_batches(
-    svc_map: HashMap<String, Vec<BatchQueryInfo>>,
+    svc_map: Vec<(String, Vec<BatchQueryInfo>)>,
+    source: BatchSource,
 ) -> Result<(), BoxError> {
     // We need to strip out the senders so that we can work with them separately.
     let mut errors = vec![];
@@ -513,6 +525,7 @@ pub(super) async fn process_batches(
                 request,
                 listener_count,
                 &metrics,
+                source,
             )
             .await;
 
@@ -532,6 +545,7 @@ mod tests {
 
     use futures::future::join_all;
     use rstest::rstest;
+    use tower::BoxError;
     use tower::Service as _;
     use tower::ServiceBuilder;
     use tower::ServiceExt as _;
@@ -539,10 +553,12 @@ mod tests {
     use super::JoinBatchRequestsLayer;
     use crate::Context;
     use crate::configuration::subgraph::SubgraphConfiguration;
+    use crate::error::FetchError;
     use crate::graphql;
     use crate::metrics::FutureMetricsExt as _;
     use crate::plugins::batching::config::BatchingConfig;
     use crate::plugins::batching::config::CommonBatchingConfig;
+    use crate::plugins::batching::metrics::BatchSource;
     use crate::plugins::batching::state::Batch;
     use crate::services::http::HttpRequest;
     use crate::services::http::HttpResponse;
@@ -635,7 +651,7 @@ mod tests {
     async fn it_merges_batched_requests() {
         let (mock, mut handle) = tower_test::mock::pair::<HttpRequest, HttpResponse>();
 
-        let batch = Arc::new(Batch::spawn_handler(3));
+        let batch = Arc::new(Batch::spawn_handler(3, BatchSource::Client));
         let mut requests = Vec::with_capacity(3);
         for index in 0..3 {
             let context = context_for_batch_index(&batch, index).await;
@@ -693,7 +709,7 @@ mod tests {
         async {
             let (mock, mut handle) = tower_test::mock::pair::<HttpRequest, HttpResponse>();
 
-            let batch = Arc::new(Batch::spawn_handler(3));
+            let batch = Arc::new(Batch::spawn_handler(3, BatchSource::Client));
             let mut requests = Vec::with_capacity(3);
             for index in 0..3 {
                 let context = context_for_batch_index(&batch, index).await;
@@ -726,27 +742,30 @@ mod tests {
                 "apollo.router.operations.batching.size",
                 3,
                 "mode" = "batch_http_link",
-                "subgraph" = "test_subgraph"
+                "subgraph" = "test_subgraph",
+                "source" = "client"
             );
             assert_counter!(
                 "apollo.router.operations.batching",
                 1,
                 "mode" = "batch_http_link",
-                "subgraph" = "test_subgraph"
+                "subgraph" = "test_subgraph",
+                "source" = "client"
             );
         }
         .with_metrics()
         .await;
     }
 
-    #[rstest]
-    #[case::wrong_length(r#"[{"data":{"slot0":0}},{"data":{"slot1":1}}]"#)]
-    #[case::invalid_shape(r#"{"not":"an array"}"#)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn it_propagates_subgraph_error(#[case] bad_body: &'static str) {
+    /// Sends a batch of three requests that the subgraph answers with `status` and `answer`, and
+    /// returns each request's result.
+    async fn answer_batch_with(
+        status: u16,
+        answer: &'static str,
+    ) -> Vec<Result<HttpResponse, BoxError>> {
         let (mock, mut handle) = tower_test::mock::pair::<HttpRequest, HttpResponse>();
 
-        let batch = Arc::new(Batch::spawn_handler(3));
+        let batch = Arc::new(Batch::spawn_handler(3, BatchSource::Client));
         let mut requests = Vec::with_capacity(3);
         for index in 0..3 {
             let context = context_for_batch_index(&batch, index).await;
@@ -757,7 +776,8 @@ mod tests {
             let (request, responder) = handle.next_request().await.unwrap();
             responder.send_response(HttpResponse {
                 http_response: http::Response::builder()
-                    .body(body::from_bytes(bad_body))
+                    .status(status)
+                    .body(body::from_bytes(answer))
                     .unwrap(),
                 context: request.context,
             });
@@ -772,11 +792,60 @@ mod tests {
             async move { service.ready().await.unwrap().call(request).await }
         });
         let results = join_all(futures).await;
-
-        for result in results {
-            assert!(result.is_err(), "expected error response for {bad_body:?}");
-        }
-
         crate::plugin::test::await_mock_driver(driver).await;
+        results
+    }
+
+    #[rstest]
+    #[case::invalid_shape(200, r#"{"not":"an array"}"#)]
+    #[case::errors_only(200, r#"{"errors":[{"message":"denied"}]}"#)]
+    #[case::not_json(200, "unavailable")]
+    #[case::rejected_wrong_length(400, r#"[{"errors":[]},{"errors":[]}]"#)]
+    #[case::rejected_one_answer(400, r#"{"data":{"slot0":0}}"#)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_for_no_request_reaches_each_request_whole(
+        #[case] status: u16,
+        #[case] answer: &'static str,
+    ) {
+        for result in answer_batch_with(status, answer).await {
+            let response = result.expect("a response");
+            let body = body::into_bytes(response.http_response.into_body())
+                .await
+                .expect("a body");
+            assert_eq!(body, answer.as_bytes());
+        }
+    }
+
+    #[rstest]
+    #[case::wrong_length(r#"[{"data":{"slot0":0}},{"data":{"slot1":1}}]"#)]
+    #[case::one_answer(r#"{"data":{"slot0":0}}"#)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_for_some_requests_fails_each_request(#[case] answer: &'static str) {
+        for result in answer_batch_with(200, answer).await {
+            let error = result.err().expect("a malformed answer");
+            assert!(
+                matches!(
+                    error.downcast_ref::<FetchError>(),
+                    Some(FetchError::SubrequestMalformedResponse { .. })
+                ),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rejected_answer_for_each_request_is_split() {
+        let answer = r#"[{"errors":[{"message":"denied 0"}]},{"errors":[{"message":"denied 1"}]},{"errors":[{"message":"denied 2"}]}]"#;
+        for (index, result) in answer_batch_with(400, answer).await.into_iter().enumerate() {
+            let response = result.expect("a response");
+            assert_eq!(response.http_response.status(), 400);
+            let body = body::into_bytes(response.http_response.into_body())
+                .await
+                .expect("a body");
+            assert_eq!(
+                body,
+                format!(r#"{{"errors":[{{"message":"denied {index}"}}]}}"#).as_bytes()
+            );
+        }
     }
 }

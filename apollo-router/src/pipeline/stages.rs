@@ -610,13 +610,24 @@ fn build_execution_service(
         &plugins,
     );
 
+    let request_batches = crate::layers::find_plugin::<BatchingPlugin>(&plugins)
+        .map(|batching| {
+            subgraph_services
+                .services
+                .keys()
+                .filter(|name| batching.takes_request_batches(name))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
     let fetch_service = FetchService::new(
         schema.clone(),
         Arc::new(subgraph_services),
         Arc::new(connector_services),
         subscription_plugin_conf.clone(),
         Arc::new(configuration.experimental_hoist_orphan_errors.clone()),
-    );
+    )
+    .with_request_batches(request_batches);
 
     let metrics_reference_mode = plugins
         .iter()

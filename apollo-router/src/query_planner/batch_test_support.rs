@@ -1,10 +1,13 @@
 //! A router over the catalog and inventory subgraphs the batching tests send to.
 
 use std::sync::Arc;
-use std::sync::Mutex;
 
 use serde_json::json;
 use tower::ServiceExt;
+use wiremock::Mock;
+use wiremock::MockServer;
+use wiremock::ResponseTemplate;
+use wiremock::matchers::path;
 
 use super::FlattenNode;
 use super::PlanNode;
@@ -12,10 +15,25 @@ use super::batch_operation::BatchOperation;
 use crate::TestHarness;
 use crate::graphql;
 use crate::services::execution;
-use crate::services::subgraph;
 use crate::services::supergraph;
 
 pub(crate) const BATCH_SUPERGRAPH: &str = include_str!("../testdata/batch_supergraph.graphql");
+
+/// Answers each request of `request`, which is one request or a batch of them, with `answer`.
+pub(crate) fn per_request(
+    answer: impl Fn(&serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+) -> impl Fn(&wiremock::Request) -> ResponseTemplate + Send + Sync + 'static {
+    move |request| {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).expect("a JSON body");
+        let answer = match &body {
+            serde_json::Value::Array(requests) => requests.iter().map(&answer).collect(),
+            request => answer(request),
+        };
+        ResponseTemplate::new(200)
+            .insert_header("cache-control", "public, max-age=60")
+            .set_body_json(answer)
+    }
+}
 
 /// Answers inventory as a subgraph would: every item has pages and minutes, and the stock count
 /// is 7, under whatever keys the request asks for them.
@@ -35,11 +53,12 @@ pub(crate) fn answer_inventory(request: &serde_json::Value) -> serde_json::Value
         data.insert(format!("_entities{suffix}"), entities);
     }
     let query = request["query"].as_str().unwrap_or_default();
-    if let Some(key) = ["_r0_stockCount", "_r1_stockCount", "stockCount"]
-        .into_iter()
-        .find(|key| query.contains(key))
+    if let Some(key) = (0..8)
+        .map(|member| format!("_r{member}_stockCount"))
+        .chain(["stockCount".to_string()])
+        .find(|key| query.contains(key.as_str()))
     {
-        data.insert(key.to_string(), json!(7));
+        data.insert(key, json!(7));
     }
     json!({ "data": data })
 }
@@ -63,21 +82,31 @@ fn answer_catalog(request: &serde_json::Value) -> serde_json::Value {
     } })
 }
 
-/// The requests inventory received.
-pub(crate) type Received = Arc<Mutex<Vec<serde_json::Value>>>;
-
-/// A router over catalog and inventory, which `inventory` answers in process. Each query runs
-/// `plan` in place of the planner's when given, or else the planner's plan with the inventory
-/// fetches of each parallel node sent together. `configuration` adds to the router's.
-pub(crate) fn batch_harness(
+/// A router over catalog and inventory, which `inventory` answers, and the server both run on.
+/// Each query runs `plan` in place of the planner's when given, or else the planner's plan with
+/// the inventory fetches of each parallel node sent together. `configuration` adds to the
+/// router's.
+pub(crate) async fn batch_harness(
     plan: Option<serde_json::Value>,
     configuration: serde_json::Value,
-    inventory: impl Fn(&serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
-) -> (TestHarness<'static>, Received) {
-    let received = Received::default();
-    let recorded = received.clone();
-    let inventory = Arc::new(inventory);
-    let mut config = json!({ "include_subgraph_errors": { "all": true } });
+    inventory: impl wiremock::Respond + 'static,
+) -> (TestHarness<'static>, MockServer) {
+    let subgraphs = MockServer::start().await;
+    Mock::given(path("/catalog"))
+        .respond_with(per_request(answer_catalog))
+        .mount(&subgraphs)
+        .await;
+    Mock::given(path("/inventory"))
+        .respond_with(inventory)
+        .mount(&subgraphs)
+        .await;
+    let mut config = json!({
+        "include_subgraph_errors": { "all": true },
+        "override_subgraph_url": {
+            "catalog": format!("{}/catalog", subgraphs.uri()),
+            "inventory": format!("{}/inventory", subgraphs.uri()),
+        },
+    });
     let config_object = config.as_object_mut().expect("an object");
     config_object.extend(configuration.as_object().cloned().unwrap_or_default());
     let root = plan.map(|plan| {
@@ -105,37 +134,8 @@ pub(crate) fn batch_harness(
                 })
                 .boxed_clone()
         })
-        .subgraph_hook(move |name, _| {
-            let name = name.to_string();
-            let recorded = recorded.clone();
-            let inventory = inventory.clone();
-            tower::service_fn(move |request: subgraph::Request| {
-                let body =
-                    serde_json::to_value(request.subgraph_request.body()).expect("a JSON request");
-                let answer = if name == "inventory" {
-                    recorded
-                        .lock()
-                        .expect("the received requests")
-                        .push(body.clone());
-                    inventory(&body)
-                } else {
-                    answer_catalog(&body)
-                };
-                let answer = graphql::Response::from_value(
-                    serde_json_bytes::to_value(answer).expect("a JSON answer"),
-                )
-                .expect("a GraphQL response");
-                let response = subgraph::Response::new_from_response(
-                    http::Response::new(answer),
-                    request.context,
-                    name.clone(),
-                    request.id,
-                );
-                async move { Ok(response) }
-            })
-            .boxed_clone()
-        });
-    (harness, received)
+        .with_subgraph_network_requests();
+    (harness, subgraphs)
 }
 
 fn subgraph_schemas() -> super::SubgraphSchemas {
@@ -212,6 +212,19 @@ pub(crate) async fn send(
         .build()
         .expect("a request");
     service.clone().oneshot(request).await.expect("a response")
+}
+
+/// The body of each request inventory received.
+pub(crate) async fn inventory_requests(subgraphs: &MockServer) -> Vec<serde_json::Value> {
+    let received = subgraphs
+        .received_requests()
+        .await
+        .expect("recorded requests");
+    received
+        .iter()
+        .filter(|request| request.url.path() == "/inventory")
+        .map(|request| serde_json::from_slice(&request.body).expect("a JSON body"))
+        .collect()
 }
 
 /// The client's response to `query`.

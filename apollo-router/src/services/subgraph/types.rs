@@ -35,6 +35,7 @@ use crate::plugins::authentication::APOLLO_AUTHENTICATION_JWT_CLAIMS;
 use crate::plugins::authentication::subgraph::SigningParamsConfig;
 use crate::plugins::authorization::CacheKeyMetadata;
 use crate::plugins::batching::BatchQuery;
+use crate::plugins::batching::RequestBatchMember;
 use crate::plugins::response_cache::cache_control::CacheControl;
 use crate::query_planner::batch_operation::BatchMember;
 use crate::query_planner::batch_operation::join;
@@ -216,6 +217,15 @@ impl Clone for Request {
             .cloned()
         {
             subgraph_request.extensions_mut().insert(signing_params);
+        }
+        // An APQ probe takes the fetch's place in its batch of requests.
+        if let Some(member) = self
+            .subgraph_request
+            .extensions()
+            .get::<RequestBatchMember>()
+            .cloned()
+        {
+            subgraph_request.extensions_mut().insert(member);
         }
 
         Self {
