@@ -37,6 +37,8 @@ use super::super::query_compare::conditions::boolean_condition_covered_by;
 use super::super::query_compare::conditions::canonical_boolean_condition;
 use super::super::query_compare::conditions::literals_for_directives;
 use super::context::display_path;
+use super::input_rewrites;
+use super::requires;
 use super::requires::same_keys;
 use super::returned::ReturnedTypes;
 use super::selections::admitted_types;
@@ -389,8 +391,7 @@ fn key_renaming(path: &[FetchDataPathElement], new_key: &Name) -> Option<KeyRena
 /// Where the fetch's input rewrites rename, in the order `apply_rewrites` applies them; a value
 /// setter renames nothing.
 fn key_renamings(fetch: &FetchNode) -> Vec<KeyRenaming> {
-    fetch
-        .input_rewrites
+    input_rewrites(fetch)
         .iter()
         .filter_map(|rewrite| match rewrite.as_ref() {
             FetchDataRewrite::KeyRenamer(renamer) => {
@@ -707,8 +708,7 @@ fn sets_more_than_typename(rewrite: &FetchDataRewrite) -> Option<&[FetchDataPath
 /// from one key path rename it to one, none renames from below a key path another renames from, and
 /// none renames from a key path one renames to. `Err` says which.
 pub(super) fn input_rewrites_well_formed(fetch: &FetchNode) -> Result<(), String> {
-    if let Some(path) = fetch
-        .input_rewrites
+    if let Some(path) = input_rewrites(fetch)
         .iter()
         .find_map(|rewrite| sets_more_than_typename(rewrite))
     {
@@ -717,8 +717,7 @@ pub(super) fn input_rewrites_well_formed(fetch: &FetchNode) -> Result<(), String
             display_path(path)
         ));
     }
-    if fetch
-        .input_rewrites
+    if input_rewrites(fetch)
         .iter()
         .any(|rewrite| filters_by_type(rewrite))
     {
@@ -817,8 +816,7 @@ fn key_path_type_conditions(
     allow_copy: bool,
     path: &[Name],
 ) -> Vec<KeyPathTypeCondition> {
-    fetch
-        .requires
+    requires(fetch)
         .iter()
         .flat_map(|entry| match entry {
             requires_selection::Selection::InlineFragment(fragment)
@@ -972,8 +970,7 @@ fn reread_key_paths(
     other: &(KeyPath, bool),
 ) -> bool {
     let fields_of = |path: &KeyPath| -> Vec<Option<Vec<(Name, Name)>>> {
-        fetch
-            .requires
+        requires(fetch)
             .iter()
             .flat_map(|entry| match entry {
                 requires_selection::Selection::InlineFragment(fragment) => {
@@ -1016,7 +1013,7 @@ pub(super) fn input_rewrites_idempotent(
         &apply_key_renamers(
             schema,
             type_filter_meets,
-            &fetch.input_rewrites,
+            input_rewrites(fetch),
             demand.to_vec(),
         ),
         demand,

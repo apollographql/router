@@ -21,6 +21,7 @@ use apollo_compiler::Node;
 use apollo_compiler::executable::Selection;
 
 use super::ComparisonError;
+use super::requires;
 use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::FetchDataRewrite;
 use crate::query_plan::QueryPlan;
@@ -190,7 +191,7 @@ pub(super) fn check_interface_typename_keys_unused(
         if let Ok(document) = fetch.operation_document.as_parsed() {
             response_names(document, &mut |name| reserved(name, &place))?;
         }
-        requires_keys(&fetch.requires, &mut |name| reserved(name, &place))?;
+        requires_keys(requires(fetch), &mut |name| reserved(name, &place))?;
         for rewrite in &fetch.output_rewrites {
             let (path, renamed_to) = match rewrite.as_ref() {
                 FetchDataRewrite::ValueSetter(setter) => (&setter.path, None),
