@@ -63,6 +63,7 @@ use crate::schema::type_and_directive_specification::FieldSpecification;
 use crate::schema::type_and_directive_specification::ResolvedArgumentSpecification;
 use crate::schema::type_and_directive_specification::TypeAndDirectiveSpecification;
 use crate::schema::type_and_directive_specification::UnionTypeSpecification;
+use crate::schema::validators::access_control::coerce_access_control_arguments;
 use crate::subgraph::SingleSubgraphError;
 use crate::subgraph::SubgraphError;
 use crate::supergraph::ANY_TYPE_SPEC;
@@ -106,7 +107,8 @@ pub struct Validated {
     /// Warnings raised while validating this subgraph.
     ///
     /// Only warnings live here: errors abort the transition into this state, and are carried by the
-    /// [`CompositionFailure`] instead. Connectors validation is the only producer today.
+    /// [`CompositionFailure`] instead. Connectors validation and the coercion of access control
+    /// arguments are the producers today.
     hints: Vec<CompositionHint>,
 }
 
@@ -475,7 +477,23 @@ impl Subgraph<Expanded> {
         // no longer tell that a fed2-only directive — `@override`, say — was undefined in the
         // author's fed1 schema. This is the fed1-rules pass; the fed2-rules pass happens on the way
         // to `Validated`.
-        let mut schema: FederationSchema = validate_subgraph_schema(self.state.schema)?.into();
+        let (schema, hints) = validate_subgraph_schema(&self.name, self.state.schema)?;
+        // The `Upgraded` state has nowhere to keep hints, and the fed2-rules pass can't raise these
+        // again, since what they're about is rewritten by this pass. Nothing raises a hint for a
+        // fed1 schema today: the hints are for the arguments of access control directives, which
+        // are fed2-only. If that changes, the hints need carrying to `Validated` instead of this.
+        if !hints.is_empty() {
+            bail!(
+                "Validating fed1 subgraph \"{}\" before its upgrade unexpectedly raised hints: {}",
+                self.name,
+                hints
+                    .iter()
+                    .map(|hint| hint.code())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        let mut schema: FederationSchema = schema.into();
         let field_set_scalar_name =
             schema.federation_type_name_in_schema(FEDERATION_FIELDSET_TYPE_NAME_IN_SPEC)?;
         if let Some(field_set_scalar) = schema.try_get_type(&field_set_scalar_name) {
@@ -632,12 +650,13 @@ impl Subgraph<Expanded> {
         // Connectors first: it is defined against the expanded-but-unvalidated schema, and its
         // diagnostics are more actionable than the GraphQL ones for a subgraph author.
         let mut hints = ConnectorsBlueprint::on_validation(&self)?;
-        let schema = validate_subgraph_schema(self.state.schema)
+        let (schema, validation_hints) = validate_subgraph_schema(&self.name, self.state.schema)
             .map_err(|err| SubgraphError::new_without_locations(self.name.clone(), err))?;
         hints.extend(
             crate::composite_schemas::validation::validate_source_schema(&schema)
                 .map_err(|err| SubgraphError::new_without_locations(self.name.clone(), err))?,
         );
+        hints.extend(validation_hints);
 
         Ok(Subgraph {
             name: self.name,
@@ -695,10 +714,19 @@ fn reject_supergraph_spec_links(
     }
 }
 
-/// Shared by Subgraph<Initial> and Subgraph<Upgraded>
+/// Validates a subgraph's schema, returning it with the hints that raised.
+///
+/// The arguments of access control directives are coerced into lists of lists as part of this, and
+/// the hints are for the values that weren't written that way. That's done before GraphQL
+/// validation (which rejects what coercion couldn't handle) because the schema can't be mutated
+/// after it, and before the federation validations because they expect the coerced values.
+///
+/// Shared by Subgraph<Expanded> and Subgraph<Upgraded>
 fn validate_subgraph_schema(
-    schema: FederationSchema,
-) -> Result<ValidFederationSchema, FederationError> {
+    subgraph_name: &str,
+    mut schema: FederationSchema,
+) -> Result<(ValidFederationSchema, Vec<CompositionHint>), FederationError> {
+    let hints = coerce_access_control_arguments(subgraph_name, &mut schema)?;
     let schema = schema.validate_or_return_self().map_err(|(schema, err)| {
         // Specialize GraphQL validation errors.
         let iter = err.into_errors().into_iter().map(|err| match err {
@@ -711,7 +739,7 @@ fn validate_subgraph_schema(
     })?;
 
     FederationBlueprint::on_validation(&schema)?;
-    Ok(schema)
+    Ok((schema, hints))
 }
 
 /// Validates a schema from which `@internal` elements were removed. The diagnostics keep their
@@ -767,12 +795,13 @@ impl Subgraph<Upgraded> {
         // fed2, so it only reaches this state when it is upgraded to fed3; running here keeps the
         // two paths into `Validated` equivalent.
         let mut hints = ConnectorsBlueprint::on_validation(&self)?;
-        let schema = validate_subgraph_schema(self.state.schema)
+        let (schema, validation_hints) = validate_subgraph_schema(&self.name, self.state.schema)
             .map_err(|err| SubgraphError::new_without_locations(self.name.clone(), err))?;
         hints.extend(
             crate::composite_schemas::validation::validate_source_schema(&schema)
                 .map_err(|err| SubgraphError::new_without_locations(self.name.clone(), err))?,
         );
+        hints.extend(validation_hints);
         let Some(metadata) = schema.subgraph_metadata().cloned() else {
             return Err(SubgraphError::new_without_locations(
                 self.name.clone(),
@@ -887,7 +916,8 @@ impl Subgraph<Validated> {
         let schema = validate_without_internal_elements(&self.name, schema)?;
         let to_error = |err| SubgraphError::new_without_locations(self.name.clone(), err);
         let schema = FederationSchema::new(schema).map_err(to_error)?;
-        let schema = validate_subgraph_schema(schema).map_err(to_error)?;
+        // Coercion hints were already reported when the subgraph was first validated.
+        let (schema, _) = validate_subgraph_schema(&self.name, schema).map_err(to_error)?;
         let Some(metadata) = schema.subgraph_metadata().cloned() else {
             return Err(to_error(internal_error!(
                 "Subgraph metadata is missing after removing @internal elements"

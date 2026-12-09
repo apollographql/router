@@ -230,10 +230,10 @@ async fn deduplication_requests_are_only_counted_where_enabled() {
     .await;
 }
 
-/// The timeout sits below deduplication, so a request joined to one already in flight is answered
-/// when that one times out, and the subgraph receives one request.
+/// The timeout sits above deduplication, so each joined request is answered by its own timeout,
+/// and the subgraph still receives one request.
 #[tokio::test(start_paused = true)]
-async fn deduplicated_requests_share_one_timeout() {
+async fn deduplicated_requests_each_time_out() {
     let (service, mut handle) = subgraph_service(serde_json::json!({ "subgraphs": { SUBGRAPH: {
         "deduplicate_query": true,
         "timeout": "100ms",

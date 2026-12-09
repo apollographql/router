@@ -476,7 +476,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let (mock, handle) = tower_test::mock::pair::<supergraph::Request, supergraph::Response>();
+        let (mock, _handle) = tower_test::mock::pair::<supergraph::Request, supergraph::Response>();
         let service = ServiceBuilder::new()
             .layer(EnforceOperationLimitsLayer::new(
                 &RouterLimitsConfig::default(),
@@ -490,6 +490,197 @@ mod tests {
         );
         let body = response.next_response().await.unwrap();
         assert_eq!(error_codes(&body), &["MISSING_OPERATION_COUNTS"]);
+    }
+
+    #[tokio::test]
+    async fn test_max_root_fields_counts_fragment_root_fields() {
+        let schema = Schema::parse(
+            include_str!("../../testdata/supergraph.graphql"),
+            &Default::default(),
+        )
+        .unwrap();
+        let config = RouterLimitsConfig {
+            max_root_fields: Some(1),
+            ..Default::default()
+        };
+
+        let (mock, handle) = tower_test::mock::pair::<supergraph::Request, supergraph::Response>();
+
+        let service = ServiceBuilder::new()
+            .layer(EnforceOperationLimitsLayer::new(&config))
+            .service(mock);
+
+        // 1. A direct 2-root-field query is rejected with HTTP 400 and `MAX_ROOT_FIELDS_LIMIT`:
+        let direct_2_fields = "{ me { id } topProducts { name } }";
+        let mut rejected_resp = service
+            .clone()
+            .oneshot(make_request(&schema, direct_2_fields))
+            .await
+            .unwrap();
+        assert_eq!(
+            rejected_resp.response.status(),
+            http::StatusCode::BAD_REQUEST
+        );
+        let rejected_body = rejected_resp.next_response().await.unwrap();
+        assert_eq!(error_codes(&rejected_body), &["MAX_ROOT_FIELDS_LIMIT"]);
+
+        // 2. Root fields selected through inline and named fragments count toward the limit, as
+        // documented on `RouterLimitsConfig::max_root_fields`, so 6 root fields wrapped in
+        // fragments are also rejected with HTTP 400 and `MAX_ROOT_FIELDS_LIMIT`:
+        let fragment_6_root_fields = r#"
+            query BypassMaxRootFields {
+                ... {
+                    r1: me { id }
+                    r2: me { name }
+                    r3: topProducts { name }
+                }
+                ...MoreRootFields
+            }
+            fragment MoreRootFields on Query {
+                r4: me { username }
+                r5: topProducts { upc }
+                r6: topProducts { price }
+            }
+        "#;
+        let req = make_request(&schema, fragment_6_root_fields);
+        let mut rejected_resp = service.oneshot(req).await.unwrap();
+        assert_eq!(
+            rejected_resp.response.status(),
+            http::StatusCode::BAD_REQUEST
+        );
+        let rejected_body = rejected_resp.next_response().await.unwrap();
+        assert_eq!(
+            error_codes(&rejected_body),
+            &["MAX_ROOT_FIELDS_LIMIT"],
+            "fragment-wrapped root fields should count toward max_root_fields"
+        );
+
+        // Make sure the mock service is never called, since every request should have been rejected
+        // before reaching it.
+        crate::plugin::test::assert_no_mock_calls(handle).await;
+    }
+
+    #[tokio::test]
+    async fn test_max_root_fields_counts_field_in_fragment_and_selection_once() {
+        let schema = Schema::parse(
+            include_str!("../../testdata/supergraph.graphql"),
+            &Default::default(),
+        )
+        .unwrap();
+        let config = RouterLimitsConfig {
+            max_root_fields: Some(1),
+            ..Default::default()
+        };
+
+        let (mock, mut handle) =
+            tower_test::mock::pair::<supergraph::Request, supergraph::Response>();
+        let driver = tokio::spawn(async move {
+            let (_req, responder) = handle.next_request().await.unwrap();
+            responder.send_response(supergraph::Response::fake_builder().build().unwrap());
+        });
+
+        let service = ServiceBuilder::new()
+            .layer(EnforceOperationLimitsLayer::new(&config))
+            .service(mock);
+
+        // Both selections of `me` merge into a single root field.
+        let query = "{ me { id } ... { me { name } } }";
+        let mut response = service.oneshot(make_request(&schema, query)).await.unwrap();
+        let body = response.next_response().await.unwrap();
+        assert!(body.errors.is_empty());
+
+        crate::plugin::test::await_mock_driver(driver).await;
+    }
+
+    #[tokio::test]
+    async fn test_max_root_fields_counts_repeated_fragment_spread_once() {
+        let schema = Schema::parse(
+            include_str!("../../testdata/supergraph.graphql"),
+            &Default::default(),
+        )
+        .unwrap();
+        let config = RouterLimitsConfig {
+            max_root_fields: Some(1),
+            ..Default::default()
+        };
+
+        let (mock, mut handle) =
+            tower_test::mock::pair::<supergraph::Request, supergraph::Response>();
+        let driver = tokio::spawn(async move {
+            let (_req, responder) = handle.next_request().await.unwrap();
+            responder.send_response(supergraph::Response::fake_builder().build().unwrap());
+        });
+
+        let service = ServiceBuilder::new()
+            .layer(EnforceOperationLimitsLayer::new(&config))
+            .service(mock);
+
+        let query = "{ ...Me ...Me } fragment Me on Query { me { id } }";
+        let mut response = service.oneshot(make_request(&schema, query)).await.unwrap();
+        let body = response.next_response().await.unwrap();
+        assert!(body.errors.is_empty());
+
+        crate::plugin::test::await_mock_driver(driver).await;
+    }
+
+    #[tokio::test]
+    async fn test_max_root_fields_counts_fragment_reached_through_another_fragment_once() {
+        let schema = Schema::parse(
+            include_str!("../../testdata/supergraph.graphql"),
+            &Default::default(),
+        )
+        .unwrap();
+        let config = RouterLimitsConfig {
+            max_root_fields: Some(2),
+            ..Default::default()
+        };
+
+        let (mock, mut handle) =
+            tower_test::mock::pair::<supergraph::Request, supergraph::Response>();
+        let driver = tokio::spawn(async move {
+            let (_req, responder) = handle.next_request().await.unwrap();
+            responder.send_response(supergraph::Response::fake_builder().build().unwrap());
+        });
+
+        let service = ServiceBuilder::new()
+            .layer(EnforceOperationLimitsLayer::new(&config))
+            .service(mock);
+
+        // `Me` is spread both directly and through `MeAndProducts`: two distinct root fields.
+        let query = r#"
+            { ...MeAndProducts ...Me }
+            fragment MeAndProducts on Query { ...Me topProducts { name } }
+            fragment Me on Query { me { id } }
+        "#;
+        let mut response = service.oneshot(make_request(&schema, query)).await.unwrap();
+        let body = response.next_response().await.unwrap();
+        assert!(body.errors.is_empty());
+
+        crate::plugin::test::await_mock_driver(driver).await;
+    }
+
+    #[tokio::test]
+    async fn test_max_root_fields_counts_each_alias_across_fragments() {
+        let schema = Schema::parse(
+            include_str!("../../testdata/supergraph.graphql"),
+            &Default::default(),
+        )
+        .unwrap();
+        let config = RouterLimitsConfig {
+            max_root_fields: Some(1),
+            ..Default::default()
+        };
+
+        let (mock, handle) = tower_test::mock::pair::<supergraph::Request, supergraph::Response>();
+
+        let service = ServiceBuilder::new()
+            .layer(EnforceOperationLimitsLayer::new(&config))
+            .service(mock);
+
+        let query = "{ me { id } ... { otherMe: me { name } } }";
+        let mut response = service.oneshot(make_request(&schema, query)).await.unwrap();
+        let body = response.next_response().await.unwrap();
+        assert_eq!(error_codes(&body), &["MAX_ROOT_FIELDS_LIMIT"]);
 
         crate::plugin::test::assert_no_mock_calls(handle).await;
     }

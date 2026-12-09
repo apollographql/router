@@ -131,6 +131,30 @@ directly or through its parent type. This lets you stage a new field, enum
 value, or union member with `@inaccessible` without these hints.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10888>
+### Coerce and validate the values of `@requiresScopes` and `@policy`
+
+Composition now applies GraphQL list input coercion to the `scopes` argument of `@requiresScopes` and the `policies` argument of `@policy`, and rejects scopes and policies that aren't strings.
+
+Both arguments are lists of lists, and GraphQL accepts a single value in place of a list, so `"a"` and `["a", "b"]` are valid. Composition previously didn't coerce values that aren't lists of lists, with these results:
+
+1. When composition didn't need to merge the value, it was written to the supergraph schema as it was, where the router ignored it.
+2. When composition merged the value with a different one, the merged requirement was wrong. A single value was left out of it. A flat list emptied it, which also removed the requirements it was merged with. Composition merges values when:
+   - A type or field has the directive in several subgraphs.
+   - Implementations of an interface have the directive. The interface gets the merged requirement.
+   - A field of an `@interfaceObject` type and the same field of an implementing type have the directive.
+3. The transitive access control check for `@requires` and `@fromContext` treated the value as no requirement.
+
+Each of these could result in unauthorized access to protected data.
+
+Composition now coerces the value before using it: `"a"` becomes `[["a"]]`, and `["a", "b"]` becomes `[["a"], ["b"]]`, which requires `a` **OR** `b`. Because that's easy to misread, composition reports an `IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT` hint for each value it coerces. To avoid the hint, write the value as a list of lists.
+
+Composition also now reports a `NON_STRING_AUTH_REQUIREMENT` error for a scope or policy that isn't a string, such as `[[admin]]`, `[[1]]`, or the extra level of lists in `[[["admin"]]]`. The router can only match strings, so such a requirement wasn't enforced as written.
+
+**Schemas that composed before may now fail to compose or report this hint.** Besides `NON_STRING_AUTH_REQUIREMENT`, composition can now report `MISSING_TRANSITIVE_AUTH_REQUIREMENTS` where it previously missed a requirement.
+
+**Recompose your supergraph to get the fix.** A router release with the matching fix enforces values that were written to the supergraph schema as they were, so it covers the first case above. The other two cases need recomposition.
+
+By [@sachindshinde](https://github.com/sachindshinde)
 
 ### Error on fields provided by multiple `@interfaceObject`s ([PR #10323](https://github.com/apollographql/router/pull/10323))
 
@@ -148,6 +172,113 @@ if the definitions are identical. Supergraphs that relied on this now fail to
 compose.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10323>
+
+## 🛠 Maintenance
+
+### Composition errors print shape types in the newer `shape` notation ([PR #10118](https://github.com/apollographql/router/pull/10118))
+
+Composition error messages that quote a shape now use the notation introduced by
+`shape` 0.8: `List<T>` prints as `[...T]`, `Dict<T>` as `{...T}`, and a shape
+carrying an error as `<type> (err "message")` rather than `Error<"message">`.
+
+No validation outcome changes. Anything matching on the previous strings, such as
+a test snapshot or a log query, needs updating.
+
+By [@benjamn](https://github.com/benjamn) and [@tninesling](https://github.com/tninesling) in <https://github.com/apollographql/router/pull/10118>
+
+### Connectors validation describes GraphQL types more precisely and stops losing selection errors ([PR #10233](https://github.com/apollographql/router/pull/10233))
+
+Two changes to how connectors validation reasons about shapes, both of which
+can change whether a schema composes.
+
+**A connector selection whose mapping is invalid is now reported.** It could
+previously pass validation silently, depending on whether the selection was
+named:
+
+```graphql
+selection: "a: $->echo({x: 1})->first"   # reported nothing
+selection: "$->echo({x: 1})->first"      # reported an error
+```
+
+Both forms now fail with `INVALID_SELECTION` and `Method ->first requires an
+array or string input`. The mapping was always wrong; at runtime the arrow
+passed its input through and reported the same message per request.
+
+**A field whose type is a built-in scalar now carries that scalar's shape
+rather than `Unknown`.** `ID` is `One<String, Int>`, `String` is `String`, and
+a list keeps the nullability of both itself and its elements. Because
+`Unknown` was compatible with everything, a mapping that fed one of these into
+an incompatible position could validate clean and can now be rejected: an `ID`
+no longer satisfies a `String` on the strength of saying nothing. Custom
+scalars are still `Unknown`, which is correct, since the schema does not say
+what JSON they carry.
+
+Composition messages quoting such a shape now name the real type:
+
+```
+does not accept `One<{ val: One<String, null> }, null>`
+```
+
+where it previously said `{ val: Unknown }`. Anything matching on the old
+strings, such as a test snapshot or a log query, needs updating.
+
+By [@benjamn](https://github.com/benjamn) and [@tninesling](https://github.com/tninesling) in <https://github.com/apollographql/router/pull/10233>
+
+# [2.19.0](https://crates.io/crates/apollo-federation/2.19.0) - 2026-10-22
+
+## 🐛 Fixes
+
+### Fix connector mappings misreading names that begin with a keyword or a number ([PR #10260](https://github.com/apollographql/router/pull/10260))
+
+`JSONSelection` could stop reading a name partway through and treat the rest as a
+separate selection:
+
+- **Names beginning with `null`, `true`, or `false`.** `displayName: nullableName`
+  parsed as `displayName: null ableName`, assigning `null` to `displayName` and
+  adding a selection for `ableName`. In other positions, such as
+  `$(nullField ?? "fallback")`, it failed with an opaque
+  `nom::error::ErrorKind::Eof`.
+- **Paths rooted at a number.** `alias: 1.foo` parsed as `alias: 1.0 foo`, and
+  `$(1.foo)` failed to parse.
+
+Bare keys like `nullableName` or `outer { nullableName }` were never affected.
+
+A selection list also now rejects two items that abut with an identifier character
+on each side and nothing between them, so input like `alias: 1b: 2` is an error
+rather than two selections. Minified input like `{a{x}b}` still parses.
+
+By [@benjamn](https://github.com/benjamn) in <https://github.com/apollographql/router/pull/10260>
+
+### Cache sorted out-edges during query graph followup precompute ([PR #9690](https://github.com/apollographql/router/pull/9690))
+
+During federated query graph construction, `precompute_non_trivial_followup_edges()`
+called `out_edges()` once per edge, and each of those calls filtered and sorted a
+fresh list of the tail node's outgoing edges. On connector-heavy supergraphs, where
+many synthetic subgraphs share entity types and produce a dense cross-subgraph key
+graph, the same lists were rebuilt over and over.
+
+The filtered and sorted list is now computed once per tail node and reused. The
+edge set and its order are unchanged. On a connector-expanded supergraph with 32
+connectors, total allocation during router startup drops from 5.85 GB to 0.85 GB
+and startup time drops from 40.8s to 31.7s.
+
+By [@benjamn](https://github.com/benjamn) in <https://github.com/apollographql/router/pull/9690>
+
+## 🛠 Maintenance
+
+### Connectors are validated as part of subgraph validation ([PR #10035](https://github.com/apollographql/router/pull/10035))
+
+Connectors validation used to run outside this crate, in `federation-rs`, which
+wrapped the individual composition phases and interleaved connectors work between
+them. It now runs inside `Subgraph::validate`, so `compose` owns the whole
+pipeline and connectors validation cannot be skipped. Diagnostic codes are
+unchanged.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10035>
+
+# [2.18.0](https://crates.io/crates/apollo-federation/2.18.0) - 2026-09-30
+
+## 🐛 Fixes
 
 ### Fix `GROUP_SELECTION_IS_NOT_OBJECT` for union/interface fields in nested `@connect` selections ([PR #9990](https://github.com/apollographql/router/pull/9990))
 

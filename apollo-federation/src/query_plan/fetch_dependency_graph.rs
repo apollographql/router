@@ -36,6 +36,7 @@ use super::FetchDataKeyRenamer;
 use super::query_planner::SubgraphOperationCompression;
 use crate::bail;
 use crate::display_helpers::DisplayOption;
+use crate::ensure;
 use crate::error::FederationError;
 use crate::error::SingleFederationError;
 use crate::link::graphql_definition::DeferDirectiveArguments;
@@ -2026,15 +2027,21 @@ impl FetchDependencyGraph {
         let mut next = vec![];
         let mut unhandled = vec![];
         for c in children {
-            let num_parents = self.parents_of(c).count();
-            if num_parents == 1 {
-                // The parent we have processed is the only one parent of that child; we can handle the children
+            // Only parents in the same defer block as the child can still be pending: parents in
+            // an outer block were processed before this block started (the deferred block records
+            // its dependency on them through `defer_tracking`), so the current processing pass
+            // would otherwise wait on them forever.
+            let parents: Vec<_> = self
+                .parents_relations_of(c)
+                .filter(|parent| {
+                    parent.parent_node_id != processed_index
+                        && self.has_same_defer_ref(parent.parent_node_id, c)
+                })
+                .collect();
+            if parents.is_empty() {
+                // The parent we have processed is the only pending parent of that child; we can handle the children
                 next.push(c)
             } else {
-                let parents = self
-                    .parents_relations_of(c)
-                    .filter(|parent| parent.parent_node_id != processed_index)
-                    .collect();
                 unhandled.push(UnhandledNode {
                     node: c,
                     unhandled_parents: parents,
@@ -2042,6 +2049,13 @@ impl FetchDependencyGraph {
             }
         }
         ProcessingState { next, unhandled }
+    }
+
+    fn has_same_defer_ref(&self, a: NodeIndex, b: NodeIndex) -> bool {
+        match (self.graph.node_weight(a), self.graph.node_weight(b)) {
+            (Some(a), Some(b)) => a.defer_ref == b.defer_ref,
+            _ => false,
+        }
     }
 
     fn process_node<TProcessed, TDeferred>(
@@ -2188,12 +2202,12 @@ impl FetchDependencyGraph {
             &Default::default(),
             handled_conditions.clone(),
         )?;
-        assert!(
+        ensure!(
             new_state.next.is_empty(),
             "Should not have left some ready nodes, but got {:?}",
             new_state.next
         );
-        assert!(
+        ensure!(
             new_state.unhandled.is_empty(),
             "Root nodes should have no remaining nodes unhandled, but got: [{}]",
             new_state
@@ -2239,11 +2253,23 @@ impl FetchDependencyGraph {
         // See also PORT_NOTE in `.defers_in_parent()`.
         let defers_in_current = defers_in_current.into_iter().cloned().collect::<Vec<_>>();
         for defer in defers_in_current {
-            let nodes = all_deferred_nodes
-                .get_all(&defer.label)
-                .map_or_else(Default::default, |indices| {
-                    indices.iter().copied().collect()
-                });
+            // A node can be the child of a fetch outside this defer block while also depending on
+            // a fetch inside it (e.g. after two fetches got merged). Such a node is reached through
+            // its parent in this block, so it must not also be started as a root of the block.
+            let nodes =
+                all_deferred_nodes
+                    .get_all(&defer.label)
+                    .map_or_else(Default::default, |indices| {
+                        indices
+                            .iter()
+                            .copied()
+                            .filter(|node| {
+                                !self
+                                    .parents_of(*node)
+                                    .any(|parent| self.has_same_defer_ref(parent, *node))
+                            })
+                            .collect()
+                    });
             let (main_sequence_of_defer, deferred_of_defer) = self.process_root_nodes(
                 processor,
                 nodes,
