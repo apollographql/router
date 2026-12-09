@@ -150,7 +150,8 @@ impl Visitor<'_> for HeaderValueVisitor {
     where
         E: Error,
     {
-        HeaderValue::try_from(v).map_err(|e| de::Error::custom(format!("Invalid header value {e}")))
+        crate::http_ext::header_value_from_str(v)
+            .map_err(|e| de::Error::custom(format!("Invalid header value {e}")))
     }
 }
 

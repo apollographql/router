@@ -158,7 +158,7 @@ impl From<&'_ [u8]> for TryIntoHeaderValue {
 impl From<&'_ str> for TryIntoHeaderValue {
     fn from(value: &'_ str) -> Self {
         Self {
-            result: value.try_into(),
+            result: header_value_from_str(value),
         }
     }
 }
@@ -174,7 +174,7 @@ impl From<Vec<u8>> for TryIntoHeaderValue {
 impl From<String> for TryIntoHeaderValue {
     fn from(value: String) -> Self {
         Self {
-            result: value.try_into(),
+            result: header_value_from_str(&value),
         }
     }
 }
@@ -197,6 +197,13 @@ impl Hash for TryIntoHeaderName {
             value.hash(state)
         }
     }
+}
+
+/// Converts a string to a [`HeaderValue`], accepting non-ASCII text, unlike [`HeaderValue::from_str`].
+pub(crate) fn header_value_from_str(
+    value: &str,
+) -> Result<HeaderValue, header::InvalidHeaderValue> {
+    HeaderValue::from_bytes(value.as_bytes())
 }
 
 pub(crate) fn header_map(
@@ -457,9 +464,27 @@ mod test {
     use http::Method;
     use http::Uri;
 
+    use super::TryIntoHeaderValue;
     use super::clone_http_request;
     use super::clone_http_response;
+    use super::header_value_from_str;
     use crate::http_ext::Request;
+
+    #[test]
+    fn header_value_from_str_accepts_non_ascii() {
+        let value = header_value_from_str("Одеса 😊").unwrap();
+        assert_eq!(value.as_bytes(), "Одеса 😊".as_bytes());
+    }
+
+    #[test]
+    fn try_into_header_value_accepts_non_ascii_strings() {
+        let from_str: HeaderValue = TryIntoHeaderValue::from("Одеса").try_into().unwrap();
+        let from_string: HeaderValue = TryIntoHeaderValue::from("Одеса".to_string())
+            .try_into()
+            .unwrap();
+        assert_eq!(from_str.as_bytes(), "Одеса".as_bytes());
+        assert_eq!(from_string.as_bytes(), "Одеса".as_bytes());
+    }
 
     #[test]
     fn builder() {
