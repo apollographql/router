@@ -1248,6 +1248,7 @@ async fn test_id_argument_above_int32() {
                 .clone(),
             None,
             |_| {},
+            None,
         )
         .await;
 
