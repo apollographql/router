@@ -568,7 +568,6 @@ mod tests {
         Variables {
             variables: vars.as_object().unwrap().clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         }
     }
 
@@ -763,7 +762,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -954,7 +952,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -1068,7 +1065,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -1163,7 +1159,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -1280,7 +1275,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -1432,7 +1426,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -1581,7 +1574,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -1701,7 +1693,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -1801,7 +1792,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -1906,7 +1896,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -2013,7 +2002,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -2076,7 +2064,6 @@ mod tests {
         let variables = Variables {
             variables: Default::default(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
         let supergraph_request = Arc::new(
             http::Request::builder()

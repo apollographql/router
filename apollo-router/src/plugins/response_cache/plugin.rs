@@ -1484,15 +1484,10 @@ impl CacheService {
         if request.is_part_of_batch() {
             return self.service.call(request).await;
         }
-        // Entity fetches whose entities carry different `@fromContext` values are rewritten into
-        // aliased `_entities_<i>` copies with per-entity `representations_<i>` variables. The
-        // cache only understands the plain `_entities` / `representations` shape: without the
-        // `representations` variable it would treat the request as a root query, failing it when
-        // the planned operation's `$representations` has no value while computing invalidation
-        // keys, and otherwise caching the whole batch under a key that entity invalidation can
-        // never match. Bypass the cache for such requests until it can key each alias as its own
-        // single-entity fetch. A request for several fetches is aliased the same way.
-        if request.is_aliased_entities_fetch || request.fetch_batch.is_some() {
+        // A request for several fetches, or for a fetch whose entities read different context
+        // values, renames the fetches' fields and variables, which the cache can't key. Bypass
+        // the cache for it until it can key each fetch on its own.
+        if request.fetch_batch.is_some() {
             return self.service.call(request).await;
         }
 

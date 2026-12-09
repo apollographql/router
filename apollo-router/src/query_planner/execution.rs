@@ -5,6 +5,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use futures::future::join_all;
 use futures::prelude::*;
+use indexmap::IndexMap;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::BroadcastStream;
@@ -242,7 +243,6 @@ impl PlanNode {
                             parameters.query,
                             parameters.schema,
                             &subscription_node.input_rewrites,
-                            &None,
                         ) {
                             Some(variables) => {
                                 let service = parameters.service.clone();
@@ -644,7 +644,12 @@ async fn execute_flatten(
                         with_variables(member, paths, Some(batch_member.clone()))
                     })
                     .collect();
-                vec![(parent_path.clone(), None, fetches)]
+                // One fetch at one path reports that path, as it would without a shared operation.
+                let span_path = match flatten.members.as_slice() {
+                    [member] if member.paths.len() == 1 => response_path(&member.paths[0]),
+                    _ => parent_path.clone(),
+                };
+                vec![(span_path, None, fetches)]
             }
             None => flatten
                 .members
@@ -656,9 +661,20 @@ async fn execute_flatten(
                         .iter()
                         .map(move |path| (index, member, response_path(path)))
                 })
-                .map(|(index, member, path)| {
+                .flat_map(|(index, member, path)| {
+                    // Without a shared operation, each group of entities that read the same
+                    // context values goes out on its own with the fetch's own operation.
                     let fetches = with_variables(member, vec![path.clone()], None);
-                    (path, Some(index), fetches)
+                    // A path with nothing to fetch still merges an empty object, as it would
+                    // with a shared operation.
+                    let requests: Vec<Vec<FetchWithVariables>> = if fetches.is_empty() {
+                        vec![Vec::new()]
+                    } else {
+                        fetches.into_iter().map(|fetch| vec![fetch]).collect()
+                    };
+                    requests
+                        .into_iter()
+                        .map(move |fetches| (path.clone(), Some(index), fetches))
                 })
                 .collect(),
         };
@@ -785,11 +801,9 @@ impl FetchWithVariables {
         {
             return Vec::new();
         }
-        let mut variables: Option<Variables> = None;
-        let mut sent_paths = Vec::with_capacity(paths.len());
-        let mut entity_ranges = Vec::with_capacity(paths.len());
+        let mut groups: IndexMap<Value, Vec<(Path, Variables)>> = IndexMap::default();
         for path in paths {
-            let Some(path_variables) = Variables::new(
+            let by_context = Variables::by_context(
                 fetch.kind.requires(),
                 &fetch.variable_usages,
                 parent_value,
@@ -799,9 +813,41 @@ impl FetchWithVariables {
                 parameters.schema.as_ref(),
                 fetch.kind.input_rewrites(),
                 fetch.kind.context_rewrites(),
-            ) else {
-                continue;
-            };
+            );
+            for (arguments, variables) in by_context {
+                groups
+                    .entry(arguments)
+                    .or_default()
+                    .push((path.clone(), variables));
+            }
+        }
+        let grouped = groups.len() > 1;
+        groups
+            .into_values()
+            .enumerate()
+            .filter_map(|(group, variables_by_path)| {
+                let batch_member = batch_member.as_ref().map(|member| {
+                    if grouped {
+                        Arc::new(member.for_group(group))
+                    } else {
+                        member.clone()
+                    }
+                });
+                Self::appended(fetch, variables_by_path, batch_member)
+            })
+            .collect()
+    }
+
+    /// `fetch` sending the representations of all of `variables_by_path` in one list.
+    fn appended(
+        fetch: &FetchNode,
+        variables_by_path: Vec<(Path, Variables)>,
+        batch_member: Option<Arc<BatchMember>>,
+    ) -> Option<FetchWithVariables> {
+        let mut variables: Option<Variables> = None;
+        let mut paths = Vec::with_capacity(variables_by_path.len());
+        let mut entity_ranges = Vec::with_capacity(variables_by_path.len());
+        for (path, path_variables) in variables_by_path {
             let variables = match &mut variables {
                 Some(variables) => {
                     variables.append_representations(path_variables);
@@ -814,17 +860,14 @@ impl FetchWithVariables {
                 .last()
                 .map_or(0, |range: &Range<usize>| range.end);
             entity_ranges.push(start..end);
-            sent_paths.push(path);
+            paths.push(path);
         }
-        let Some(variables) = variables else {
-            return Vec::new();
-        };
-        vec![FetchWithVariables {
+        Some(FetchWithVariables {
             fetch_node: fetch.clone(),
-            variables,
-            paths: sent_paths,
+            variables: variables?,
+            paths,
             entity_ranges,
             batch_member,
-        }]
+        })
     }
 }
