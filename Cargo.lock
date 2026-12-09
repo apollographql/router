@@ -192,13 +192,13 @@ dependencies = [
 
 [[package]]
 name = "apollo-compiler"
-version = "2.0.0-beta.2"
+version = "2.0.0-beta.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29c770fa043a08a4db8b676929e6715c618d1d35bcba7caf36cee2274526cc08"
+checksum = "d349ee659af46508135d38caf8659708fa2918466e8154c088a112979d4557b3"
 dependencies = [
- "ahash",
  "apollo-parser",
  "ariadne",
+ "foldhash 0.2.0",
  "futures",
  "indexmap 2.14.2",
  "rowan",
@@ -415,9 +415,9 @@ dependencies = [
 
 [[package]]
 name = "apollo-parser"
-version = "0.9.0-beta.2"
+version = "0.9.0-beta.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7dc28af62cc545b679f3e02c44edd48d4f256053f7df66e5c69c172daab2d88"
+checksum = "0c2db9fefc848e4e765be75a055edff0250dcbb77e2ce125da32a5fb149ef1da"
 dependencies = [
  "memchr",
  "rowan",
@@ -642,7 +642,7 @@ dependencies = [
 name = "apollo-router-benchmarks"
 version = "3.0.0-preview.1"
 dependencies = [
- "apollo-parser",
+ "apollo-compiler",
  "apollo-router",
  "apollo-smith",
  "arbitrary",
@@ -658,12 +658,11 @@ dependencies = [
 
 [[package]]
 name = "apollo-smith"
-version = "0.17.0-beta.2"
+version = "0.17.0-beta.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67d7828bfd9abe046016484d7f0c99a203b683774ddb35d49d096aff3b352601"
+checksum = "ec8832c25b51bbf85d6a46e9c100f8e73bb21a2f0ccb1a8b876c06fff12ba4a0"
 dependencies = [
  "apollo-compiler",
- "apollo-parser",
  "arbitrary",
  "indexmap 2.14.2",
  "itertools 0.13.0",
@@ -679,9 +678,6 @@ name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
-dependencies = [
- "derive_arbitrary",
-]
 
 [[package]]
 name = "arc-swap"
@@ -2349,17 +2345,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
 dependencies = [
  "serde_core",
-]
-
-[[package]]
-name = "derive_arbitrary"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b034bd7d5f032402a2479444dcc6f74e36a03f31854d41680fb240ef682a1ac"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -6497,8 +6482,8 @@ name = "router-fuzz"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "apollo-compiler",
  "apollo-federation",
- "apollo-parser",
  "apollo-router",
  "apollo-smith",
  "async-trait",
