@@ -404,11 +404,14 @@ mod test_supergraph {
     use crate::composition::CompositionFailure;
     use crate::subgraph::typestate;
 
-    #[test]
-    fn validates_connect_spec_is_known() {
-        let res = Supergraph::new(
+    // connect/v0.5 is only supported by router 3.x.
+    #[rstest::rstest]
+    #[case::v0_5("0.5")]
+    #[case::v99_99("99.99")]
+    fn validates_connect_spec_is_known(#[case] version: &str) {
+        let res = Supergraph::new(&format!(
             r#"
-        extend schema @link(url: "https://specs.apollo.dev/connect/v99.99")
+        extend schema @link(url: "https://specs.apollo.dev/connect/v{version}")
 
         # Required stuff for the supergraph to parse at all, not what we're testing
         extend schema
@@ -416,7 +419,7 @@ mod test_supergraph {
             @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION)
         directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
         scalar link__Import
-        enum link__Purpose {
+        enum link__Purpose {{
           """
           `SECURITY` features provide metadata necessary to securely resolve fields.
           """
@@ -426,12 +429,15 @@ mod test_supergraph {
           `EXECUTION` features provide metadata necessary for operation execution.
           """
           EXECUTION
-        }
-        type Query {required: ID!}
+        }}
+        type Query {{required: ID!}}
     "#,
-        )
+        ))
         .expect_err("Unknown spec version did not cause error");
-        assert_str_eq!(res.to_string(), "Unknown connect version: 99.99");
+        assert_str_eq!(
+            res.to_string(),
+            format!("Unknown connect version: {version}")
+        );
     }
 
     #[track_caller]

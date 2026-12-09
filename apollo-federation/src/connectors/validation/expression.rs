@@ -740,6 +740,7 @@ pub(crate) fn parse_mapping_argument(
 mod tests {
     use apollo_compiler::Schema;
     use rstest::rstest;
+    use strum::IntoEnumIterator;
 
     use super::*;
     use crate::connectors::ConnectSpec;
@@ -939,17 +940,7 @@ mod tests {
     #[case::entries_when_type_unknown("$config.something->entries->first.value")]
     #[case::methods_with_unknown_input(r#"$config->get("something")->slice(0, 1)"#)]
     fn valid_expressions(#[case] selection: &str) {
-        // If this fails, another ConnectSpec version has probably been added,
-        // and should be accounted for in the loop below.
-        assert_eq!(ConnectSpec::next(), ConnectSpec::V0_5);
-
-        for spec in [
-            ConnectSpec::V0_1,
-            ConnectSpec::V0_2,
-            ConnectSpec::V0_3,
-            ConnectSpec::V0_4,
-            ConnectSpec::V0_5,
-        ] {
+        for spec in ConnectSpec::iter() {
             validate_with_context(selection, scalars(), spec)
                 .expect("expression is valid for this spec version");
         }
@@ -969,17 +960,7 @@ mod tests {
     #[case::bare_field_no_var("something")]
     #[case::recursive_input_whole("$args.recursive")]
     fn common_invalid_expressions(#[case] selection: &str) {
-        // If this fails, another ConnectSpec version has probably been added,
-        // and should be accounted for in the loop below.
-        assert_eq!(ConnectSpec::next(), ConnectSpec::V0_5);
-
-        for spec in [
-            ConnectSpec::V0_1,
-            ConnectSpec::V0_2,
-            ConnectSpec::V0_3,
-            ConnectSpec::V0_4,
-            ConnectSpec::V0_5,
-        ] {
+        for spec in ConnectSpec::iter() {
             let message = validate_with_context(selection, scalars(), spec)
                 .expect_err("expression is invalid for this spec version");
             assert!(
@@ -1016,11 +997,7 @@ mod tests {
     #[case::filter_condition_error(r#"$([1])->filter($(1)->gt("x"))->joinNotNull(",")"#)]
     #[case::find_condition_error(r#"$([1])->find(@->gt("x"))"#)]
     fn invalid_expressions_with_method_shape_checking(#[case] selection: &str) {
-        // If this fails, another ConnectSpec version has probably been added,
-        // and should probably be tested here in addition to v0.3/v0.4/v0.5.
-        assert_eq!(ConnectSpec::next(), ConnectSpec::V0_5);
-
-        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4, ConnectSpec::V0_5] {
+        for spec in ConnectSpec::iter().filter(|spec| *spec >= ConnectSpec::V0_3) {
             let message = validate_with_context(selection, scalars(), spec)
                 .expect_err("expression is invalid for this spec version");
             assert!(
@@ -1044,7 +1021,7 @@ mod tests {
         "$args.string->as($s, @->slice(0, 100))->echo({ full: @, first100: $s })->jsonStringify"
     )]
     fn valid_as_var_bindings(#[case] selection: &str) {
-        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4, ConnectSpec::V0_5] {
+        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4] {
             validate_with_context(selection, scalars(), spec)
                 .expect("expression is valid for this spec version");
         }
@@ -1063,7 +1040,7 @@ mod tests {
     #[case::after_slice(r#"$args.strings->slice(0, 2)->joinNotNull(",")"#)]
     #[case::literal_with_nulls(r#"$(["a", null, 1])->joinNotNull(",")"#)]
     fn valid_join_not_null_inputs(#[case] selection: &str) {
-        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4, ConnectSpec::V0_5] {
+        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4] {
             validate_with_context(selection, scalars(), spec)
                 .expect("expression is valid for this spec version");
         }
@@ -1083,7 +1060,7 @@ mod tests {
     #[case::eq_after_match(r#"$args.string->match(["a", "x"], [@, "y"])->eq("x")"#)]
     #[case::in_after_match(r#"$args.string->match(["a", "x"], [@, "y"])->in(["x"])"#)]
     fn valid_same_type_literal_comparisons(#[case] selection: &str) {
-        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4, ConnectSpec::V0_5] {
+        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4] {
             validate_with_context(selection, scalars(), spec)
                 .expect("expression is valid for this spec version");
         }
@@ -1127,7 +1104,7 @@ mod tests {
             "runtime errors: {runtime_errors:?}"
         );
 
-        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4, ConnectSpec::V0_5] {
+        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4] {
             let result = validate_with_context(selection, Shape::unknown([]), spec);
             assert_eq!(result.is_ok(), valid, "{result:?}");
         }
@@ -1160,14 +1137,14 @@ mod tests {
     #[case::split_union(r#"$("a,b")->split($args.string->match(["a", 1], [@, ","]))"#)]
     #[case::get_union(r#"$([1, 2])->get($args.string->match(["a", 1], [@, "x"]))"#)]
     fn valid_maybe_missing_arguments(#[case] selection: &str) {
-        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4, ConnectSpec::V0_5] {
+        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4] {
             validate_with_context(selection, Shape::unknown([]), spec)
                 .expect("expression is valid for this spec version");
         }
     }
 
-    // Before connect/v0.5, result shapes of expressions that were already valid
-    // must not change, even where the runtime-accurate shape differs: an
+    // Result shapes of expressions that were already valid must not change,
+    // even where the runtime-accurate shape differs: an
     // argument that may be missing does not add `None` to a method's result,
     // and missing `->map` or array literal elements stay `None` rather than
     // becoming `Null`.
@@ -1181,17 +1158,13 @@ mod tests {
         Shape::bool([])
     )]
     #[case::missing_array_literal_element("$([$([])->first])->first->eq(1)", Shape::unknown([]))]
-    // An argument that is always missing gives no value from connect/v0.5,
-    // but the usual result shape before it.
     #[case::missing_argument_in_bool_context("$(1)->eq($([])->first)", Shape::bool([]))]
     #[case::missing_boolean_argument("$(true)->and($([])->first)", Shape::bool([]))]
-    fn result_shapes_change_only_from_v0_5(#[case] selection: &str, #[case] expected: Shape) {
+    fn result_shapes_are_unchanged(#[case] selection: &str, #[case] expected: Shape) {
         for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4] {
             validate_with_context(selection, expected.clone(), spec)
-                .expect("result shape is unchanged before connect/v0.5");
+                .expect("result shape is unchanged");
         }
-        validate_with_context(selection, expected, ConnectSpec::V0_5)
-            .expect_err("result shape mirrors the runtime from connect/v0.5");
     }
 
     // `->or` on true and `->and` on false return their input without
@@ -1212,7 +1185,7 @@ mod tests {
         );
         assert!(runtime_errors.is_empty(), "{runtime_errors:?}");
 
-        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4, ConnectSpec::V0_5] {
+        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4] {
             validate_with_context(selection, Shape::bool([]), spec)
                 .expect("expression is a boolean for this spec version");
         }
@@ -1221,8 +1194,8 @@ mod tests {
     // Validation and the runtime should agree on whether each expression has
     // an error, in every version.
     #[rstest]
-    // `->contains` and `->in` skip elements with no value, which become `null`
-    // from connect/v0.5, and `null` elements, which never match.
+    // `->contains` and `->in` skip elements with no value, and `null`
+    // elements, which never match.
     #[case::contains_missing_element(r#"$(["b", $([])->first])->contains("a")"#, true)]
     #[case::in_missing_element(r#"$("a")->in([$([])->first, "b"])"#, true)]
     #[case::contains_null_element(r#"$(["b", null])->contains("a")"#, true)]
@@ -1279,7 +1252,7 @@ mod tests {
     #[case::and_false_skips_arg_error(r#"$(false)->and($(1)->gt("x"))"#, true)]
     #[case::or_true_skips_non_bool(r#"$(true)->or("not a bool")"#, true)]
     fn shapes_agree_with_runtime(#[case] selection: &str, #[case] valid: bool) {
-        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4, ConnectSpec::V0_5] {
+        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4] {
             let (_, runtime_errors) = JSONSelection::parse_with_spec(selection, spec)
                 .expect("selection parses")
                 .apply_to(&serde_json_bytes::json!(1));
@@ -1301,7 +1274,7 @@ mod tests {
     #[case::contains(r#"$(["b", $([])->first, 1])->contains("a")"#)]
     #[case::in_array(r#"$("a")->in([$([])->first, null, 1])"#)]
     fn mismatched_elements_still_rejected(#[case] selection: &str) {
-        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4, ConnectSpec::V0_5] {
+        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4] {
             validate_with_context(selection, Shape::unknown([]), spec)
                 .expect_err("elements of another type are rejected");
         }
@@ -1317,7 +1290,7 @@ mod tests {
     #[case::match_pattern_error(r#"$(1)->match([$(1)->gt("x"), 1], [@, 2])"#)]
     #[case::unused_as_expression_error(r#"$(1)->as($e, $(1)->gt("x"))->echo(1)"#)]
     fn known_disagreements(#[case] selection: &str) {
-        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4, ConnectSpec::V0_5] {
+        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4] {
             let (_, runtime_errors) = JSONSelection::parse_with_spec(selection, spec)
                 .expect("selection parses")
                 .apply_to(&serde_json_bytes::json!(1));
@@ -1338,7 +1311,7 @@ mod tests {
     #[case::as_with_wrong_args("$args.object->as(1, 2, 3)")]
     #[case::as_with_reused_var("$([1, 2, 3])->as($o, $o)->echo($o)")]
     fn invalid_expressions_with_as_var_binding(#[case] selection: &str) {
-        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4, ConnectSpec::V0_5] {
+        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4] {
             let message = validate_with_context(selection, scalars(), spec)
                 .expect_err("expression is invalid for this spec version");
             assert!(
@@ -1350,7 +1323,7 @@ mod tests {
 
     #[test]
     fn coalescing() {
-        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4, ConnectSpec::V0_5] {
+        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4] {
             validate_with_context(
                 r#"$($args.string ?? "unknown error")"#,
                 Shape::string([]),

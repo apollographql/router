@@ -143,9 +143,7 @@ impl LitExpr {
                 let (input, _) = spaces_or_comments(input)?;
                 Self::parse_primary(input)
             }
-            ConnectSpec::V0_3 | ConnectSpec::V0_4 | ConnectSpec::V0_5 => {
-                Self::parse_with_operators(input)
-            }
+            ConnectSpec::V0_3 | ConnectSpec::V0_4 => Self::parse_with_operators(input),
         }
     }
 
@@ -909,13 +907,10 @@ mod tests {
         // As of connect/v0.4, object literals are syntactically identical to
         // a `SubSelection`, so `{a: 1}` parses as `LitExpr::Object`, wrapping
         // one `NamedSelection` per property, rather than `LitExpr::LegacyObject`
-        // (see `test_lit_expr_parse_objects_v0_3`). Behavior is identical across
-        // v0.4 and v0.5, so assert both.
+        // (see `test_lit_expr_parse_objects_v0_3`).
         #[track_caller]
         fn check_parse(input: &str, expected: LitExpr) {
-            for spec in [ConnectSpec::V0_4, ConnectSpec::V0_5] {
-                check_parse_with_spec(input, spec, expected.clone());
-            }
+            check_parse_with_spec(input, ConnectSpec::V0_4, expected);
         }
 
         fn named_number(alias: Alias, value: i64) -> NamedSelection {
@@ -1105,12 +1100,10 @@ mod tests {
             // to a `SubSelection`, so `{a: ..., b: ...}` parses as
             // `LitExpr::Object`, preserving property order as written (unlike
             // the unordered `LegacyObject` map used before v0.4, pinned in the
-            // block below). Identical across v0.4 and v0.5, so assert both.
+            // block below).
             #[track_caller]
             fn check_parse(input: &str, expected: LitExpr) {
-                for spec in [ConnectSpec::V0_4, ConnectSpec::V0_5] {
-                    check_parse_with_spec(input, spec, expected.clone());
-                }
+                check_parse_with_spec(input, ConnectSpec::V0_4, expected);
             }
 
             fn var_path(var: KnownVariable, key: &str) -> LitExpr {

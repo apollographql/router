@@ -11,8 +11,6 @@ use crate::connectors::json_selection::immutable::InputPath;
 use crate::connectors::json_selection::location::Ranged;
 use crate::connectors::json_selection::location::WithRange;
 use crate::connectors::json_selection::methods::common::could_satisfy;
-use crate::connectors::json_selection::methods::common::may_be_missing;
-use crate::connectors::json_selection::methods::common::or_missing;
 use crate::connectors::json_selection::methods::common::present_arg;
 use crate::connectors::spec::ConnectSpec;
 use crate::impl_arrow_method;
@@ -141,16 +139,11 @@ fn and_shape(
         return Shape::bool(method_name.shape_location(context.source_id()));
     }
 
-    let mut maybe_missing = false;
     if let Some(MethodArgs { args, .. }) = method_args {
         for (i, arg) in args.iter().enumerate() {
             let arg_shape =
                 arg.compute_output_shape(context, input_shape.clone(), dollar_shape.clone());
-            maybe_missing |= may_be_missing(&arg_shape);
-            let Some(arg_shape) = present_arg(context, &arg_shape) else {
-                // The method produces no value when an argument has none.
-                return Shape::none();
-            };
+            let arg_shape = present_arg(&arg_shape);
 
             // Accept anything that could be a boolean at runtime.
             if !could_satisfy(&Shape::bool([]), &arg_shape) {
@@ -165,11 +158,7 @@ fn and_shape(
         }
     }
 
-    or_missing(
-        context,
-        Shape::bool(method_name.shape_location(context.source_id())),
-        maybe_missing,
-    )
+    Shape::bool(method_name.shape_location(context.source_id()))
 }
 
 #[cfg(test)]
@@ -277,7 +266,6 @@ mod method_tests {
     #[case::v0_2(ConnectSpec::V0_2)]
     #[case::v0_3(ConnectSpec::V0_3)]
     #[case::v0_4(ConnectSpec::V0_4)]
-    #[case::v0_5(ConnectSpec::V0_5)]
     fn and_should_return_none_when_argument_evaluates_to_none(#[case] spec: ConnectSpec) {
         assert_eq!(
             selection!("$.a->and($.missing)", spec).apply_to(&json!({
@@ -396,8 +384,6 @@ mod shape_tests {
 
     #[rstest::rstest]
     #[case::v0_4(ConnectSpec::V0_4, Shape::bool([get_location()]))]
-    // Like the runtime, which returns no value for an argument with none.
-    #[case::v0_5(ConnectSpec::V0_5, Shape::none())]
     fn and_shape_should_accept_args_that_compute_as_none(
         #[case] spec: ConnectSpec,
         #[case] expected: Shape,

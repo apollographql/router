@@ -229,6 +229,8 @@ impl<T: SpecDefinition> SpecDefinitions<T> {
             .insert(definition.version().clone(), definition);
     }
 
+    // No spec version is in preview right now, but the next one will be.
+    #[allow(dead_code)]
     pub(crate) fn add_preview(&mut self, definition: T) {
         let preview_version = definition.version().clone();
         self.add(definition);
