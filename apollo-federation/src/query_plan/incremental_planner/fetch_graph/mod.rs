@@ -2,6 +2,7 @@
 //! entity inputs riding those edges, built incrementally during BULB
 //! search with checkpoint / undo-log rollback.
 
+pub(crate) mod batch;
 pub(crate) mod plan_builder;
 pub(crate) mod selection_builder;
 
@@ -12,6 +13,8 @@ use std::sync::Arc;
 
 use apollo_compiler::Name;
 use apollo_compiler::Node;
+use batch::Batch;
+use batch::BatchState;
 use indexmap::IndexMap;
 use petgraph::Direction;
 use petgraph::stable_graph::EdgeIndex;
@@ -206,6 +209,7 @@ pub(crate) struct FetchNode {
     /// Pipeline depth: longest incoming dependency chain. Maintained
     /// incrementally by FetchGraph to avoid per-call toposorts.
     pub(crate) pipeline_depth: u32,
+    pub(crate) batch: BatchState,
 }
 
 impl FetchNode {
@@ -219,6 +223,7 @@ impl FetchNode {
             context_variables: Vec::new(),
             connector: None,
             pipeline_depth: 0,
+            batch: BatchState::Solo,
         }
     }
 
@@ -259,11 +264,15 @@ pub(crate) struct FetchEdgeWeight {
 enum FetchGraphOp {
     /// A node was added. Undo: remove_node (StableDiGraph keeps indices
     /// stable).
-    AddNode { node_index: NodeIndex },
+    AddNode {
+        node_index: NodeIndex,
+    },
     /// A node claimed the reuse slot for its group key. Logged directly
     /// after the claiming node's AddNode, so LIFO undo releases the slot
     /// before removing the node. Undo: remove the entry.
-    RegisterGroup { key: GroupKey },
+    RegisterGroup {
+        key: GroupKey,
+    },
     /// An edge was added. Undo: remove_edge.
     AddEdge(EdgeIndex),
     /// An input was appended to an edge. Undo: pop last input.
@@ -285,6 +294,17 @@ enum FetchGraphOp {
         node_index: NodeIndex,
         prev_rewrites: usize,
         prev_variables: usize,
+    },
+    CreateBatch,
+    JoinBatch {
+        node_index: NodeIndex,
+        batch: usize,
+        prev: BatchState,
+    },
+    LeaveBatch {
+        node_index: NodeIndex,
+        batch: usize,
+        position: usize,
     },
 }
 
@@ -382,9 +402,11 @@ pub(crate) struct FetchGraph {
     /// LIFO undo releases it with that node.
     groups: HashMap<GroupKey, NodeIndex>,
     undo_log: Vec<FetchGraphOp>,
-    /// Sum of FETCH_COST * pipelining_factor(depth) over all nodes,
+    /// Sum of FETCH_COST * pipelining_factor(depth) over all requests,
     /// maintained incrementally as nodes and edges are added or rolled back.
     running_cost: QueryPlanCost,
+    batches: Vec<Batch>,
+    batching: bool,
 }
 
 impl FetchGraph {
@@ -394,6 +416,8 @@ impl FetchGraph {
             groups: HashMap::new(),
             undo_log: Vec::new(),
             running_cost: 0.0,
+            batches: Vec::new(),
+            batching: false,
         }
     }
 
@@ -416,6 +440,19 @@ impl FetchGraph {
                     self.running_cost -= FETCH_COST * pipelining_factor(depth);
                     self.graph.remove_node(node_index);
                 }
+                FetchGraphOp::CreateBatch => {
+                    self.batches.pop();
+                }
+                FetchGraphOp::JoinBatch {
+                    node_index,
+                    batch,
+                    prev,
+                } => self.undo_join_batch(node_index, batch, prev),
+                FetchGraphOp::LeaveBatch {
+                    node_index,
+                    batch,
+                    position,
+                } => self.undo_leave_batch(node_index, batch, position),
                 FetchGraphOp::RegisterGroup { key } => {
                     self.groups.remove(&key);
                 }
@@ -446,13 +483,20 @@ impl FetchGraph {
                     node_index,
                     old_depth,
                 } => {
+                    let charged = self.is_charged(node_index);
                     let node = &mut self.graph[node_index];
                     let cur_depth = node.pipeline_depth;
                     node.pipeline_depth = old_depth;
-                    self.running_cost -= FETCH_COST * pipelining_factor(cur_depth);
-                    self.running_cost += FETCH_COST * pipelining_factor(old_depth);
+                    if charged {
+                        self.running_cost -= FETCH_COST * pipelining_factor(cur_depth);
+                        self.running_cost += FETCH_COST * pipelining_factor(old_depth);
+                    }
                 }
             }
+        }
+        #[cfg(debug_assertions)]
+        if self.batching {
+            self.check_batches();
         }
     }
 
@@ -461,6 +505,7 @@ impl FetchGraph {
     /// so the owner's registration survives the duplicate's rollback.
     fn insert_node(&mut self, mut node: FetchNode) -> NodeIndex {
         node.pipeline_depth = 0;
+        node.batch = self.initial_batch_state(&node.kind, node.connector.is_some());
         self.running_cost += FETCH_COST * pipelining_factor(0);
         let key = group_key(&node);
         let id = self.graph.add_node(node);
@@ -661,12 +706,17 @@ impl FetchGraph {
             parent,
             child,
         );
+        self.batch_before_edge(parent, child);
         let id = self
             .graph
             .add_edge(parent, child, FetchEdgeWeight { inputs });
         self.undo_log.push(FetchGraphOp::AddEdge(id));
         let parent_depth = self.graph[parent].pipeline_depth;
         self.raise_depth(child, parent_depth + 1);
+        #[cfg(debug_assertions)]
+        if self.batching {
+            self.check_batches();
+        }
         id
     }
 
@@ -680,18 +730,27 @@ impl FetchGraph {
         let mut queue = std::collections::VecDeque::new();
         queue.push_back((node, min_depth));
         while let Some((n, new_depth)) = queue.pop_front() {
-            let cur = &mut self.graph[n];
-            if cur.pipeline_depth >= new_depth {
+            if self.graph[n].pipeline_depth >= new_depth {
                 continue;
             }
+            let batched = matches!(self.graph[n].batch, BatchState::Member(_));
+            if batched {
+                self.leave_batch(n);
+            }
+            let cur = &mut self.graph[n];
             let old_depth = cur.pipeline_depth;
             cur.pipeline_depth = new_depth;
-            self.running_cost -= FETCH_COST * pipelining_factor(old_depth);
-            self.running_cost += FETCH_COST * pipelining_factor(new_depth);
+            if self.is_charged(n) {
+                self.running_cost -= FETCH_COST * pipelining_factor(old_depth);
+                self.running_cost += FETCH_COST * pipelining_factor(new_depth);
+            }
             self.undo_log.push(FetchGraphOp::DepthChange {
                 node_index: n,
                 old_depth,
             });
+            if batched {
+                self.join_batch_at(n, new_depth);
+            }
             for edge in self.graph.edges_directed(n, Direction::Outgoing) {
                 queue.push_back((edge.target(), new_depth + 1));
             }
@@ -1061,7 +1120,8 @@ impl FetchGraph {
     /// different stages).
     #[allow(clippy::type_complexity)]
     pub(crate) fn merge_sibling_entities(&mut self) {
-        // Group by (subgraph, defer scope, condition-stripped merge_at).
+        // Group by (subgraph, defer scope, condition-stripped merge_at,
+        // connector, and pipeline depth when batching).
         // Nodes from different defer scopes never merge: the survivor keeps
         // one defer_ref, which would move the other scope's data into the
         // wrong block. IndexMap for deterministic processing order: when
@@ -1075,6 +1135,7 @@ impl FetchGraph {
                 Option<String>,
                 Vec<FetchDataPathElement>,
                 Option<String>,
+                Option<u32>,
             ),
             Vec<NodeIndex>,
         > = IndexMap::new();
@@ -1090,6 +1151,7 @@ impl FetchGraph {
                     node.connector
                         .as_ref()
                         .map(|connector| connector.id.synthetic_name()),
+                    self.batching.then_some(node.pipeline_depth),
                 );
                 groups.entry(key).or_default().push(node_idx);
             }
@@ -1140,6 +1202,9 @@ impl FetchGraph {
                     }
                 }
             }
+        }
+        if self.batching {
+            self.running_cost = self.recount_cost();
         }
     }
 
@@ -1443,6 +1508,11 @@ impl FetchGraph {
                 }
             }
 
+            if let BatchState::Member(batch) = self.graph[merged].batch {
+                self.batches[batch]
+                    .members
+                    .retain(|member| *member != merged);
+            }
             self.graph.remove_node(merged);
         }
     }
