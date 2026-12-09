@@ -184,7 +184,7 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = [
     "experimental_trace_batch_span_processor_with_async_runtime",
     "experimental_metrics_periodicreader_with_async_runtime",
 ] }
-opentelemetry-aws = "0.22"
+opentelemetry-aws = "0.21"
 rmp = "0.8"
 opentelemetry-http = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = [
