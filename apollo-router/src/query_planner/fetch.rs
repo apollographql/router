@@ -8,7 +8,6 @@ use apollo_federation::query_plan::requires_selection;
 use apollo_federation::query_plan::serializable_document::SerializableDocument;
 use apollo_federation::schema::AccessControlDirectiveNames;
 use indexmap::IndexMap;
-use indexmap::IndexSet;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::sync::broadcast::Sender;
@@ -288,9 +287,7 @@ impl Variables {
                 .and_then(Value::as_bool)
         };
         let context = SubgraphContext::new(data, schema, context_rewrites);
-        let mut groups = EntityGroups::default();
-        collect_entities(
-            &mut groups,
+        let groups = collect_entities(
             requires,
             input_rewrites,
             data,
@@ -306,10 +303,8 @@ impl Variables {
                 if let Value::Object(arguments) = &arguments {
                     variables.extend(arguments.clone());
                 }
-                let (values, inverted_paths): (Vec<Value>, Vec<Vec<Path>>) = entities
-                    .into_iter()
-                    .map(|(value, paths)| (value, paths.into_iter().collect()))
-                    .unzip();
+                let (values, inverted_paths): (Vec<Value>, Vec<Vec<Path>>) =
+                    entities.into_iter().unzip();
                 variables.insert("representations", Value::Array(values));
                 let variables = Variables {
                     variables,
@@ -336,17 +331,16 @@ impl Variables {
 }
 
 /// Each entity's representation, with the paths of the entities it stands for.
-pub(crate) type Entities = IndexMap<Value, IndexSet<Path>>;
+type Entities = IndexMap<Value, Vec<Path>>;
 
 /// Entities by the values of the context arguments they read, as an object of argument names to
 /// values. Entities of a fetch that reads no context are in one group under an empty object.
-pub(crate) type EntityGroups = IndexMap<Value, Entities>;
+type EntityGroups = IndexMap<Value, Entities>;
 
-/// Adds the representations of the entities under `current_dir` to `groups`, by the values of
-/// `context`'s arguments at each entity.
+/// The representations of the entities under `current_dir`, grouped by the values of `context`'s
+/// arguments at each entity.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn collect_entities(
-    groups: &mut EntityGroups,
+fn collect_entities(
     requires: &[requires_selection::Selection],
     input_rewrites: &Option<Vec<rewrites::DataRewrite>>,
     data: &Value,
@@ -354,7 +348,8 @@ pub(crate) fn collect_entities(
     schema: &Schema,
     boolean_variable: &dyn Fn(&str) -> Option<bool>,
     context: Option<&SubgraphContext<'_>>,
-) {
+) -> EntityGroups {
+    let mut groups = EntityGroups::default();
     data.select_values_and_paths(schema, current_dir, |path, value| {
         let mut value = execute_selection_set(value, requires, schema, None, boolean_variable);
         if !value.as_object().is_some_and(|object| !object.is_empty()) {
@@ -370,17 +365,14 @@ pub(crate) fn collect_entities(
             .into_iter()
             .map(|(name, value)| (name.into(), value))
             .collect();
-        let paths = groups
+        groups
             .entry(Value::Object(arguments))
             .or_default()
             .entry(value)
-            .or_default();
-        // Overlapping paths reach the same entity more than once, and it keeps one copy of each
-        // place so its data and errors land there once.
-        if !paths.contains(path) {
-            paths.insert(path.clone());
-        }
+            .or_default()
+            .push(path.clone());
     });
+    groups
 }
 
 #[allow(clippy::result_large_err)]
@@ -1836,38 +1828,5 @@ mod tests {
                 vec![Path(vec![key("t"), index(1)])],
             ],
         );
-    }
-
-    /// An entity repeated through a list is sent once, with each place it appears listed once in
-    /// the order the response has them, even when the same paths are collected again.
-    #[test]
-    fn a_repeated_entity_keeps_each_path_once_in_order() {
-        let schema = test_schema();
-        let requires = make_requires();
-        let path = Path(vec![key("t"), flatten()]);
-        let data = json!({ "t": vec![json!({ "__typename": "T", "id": "1" }); 3] });
-        let mut groups = EntityGroups::default();
-        for _ in 0..2 {
-            collect_entities(
-                &mut groups,
-                &requires,
-                &None,
-                &data,
-                &path,
-                &schema,
-                &|_| None,
-                None,
-            );
-        }
-        let entities = groups.values().next().expect("one group");
-        assert_eq!(entities.len(), 1);
-        let paths: Vec<_> = entities
-            .values()
-            .next()
-            .expect("one entity")
-            .iter()
-            .map(|path| path.to_string())
-            .collect();
-        assert_eq!(paths, ["/t/0", "/t/1", "/t/2"]);
     }
 }

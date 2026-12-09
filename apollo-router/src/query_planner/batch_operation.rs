@@ -14,8 +14,10 @@
 //! that read the same values. Group `g` is tagged `{i}g{g}` in place of `i`, so each group reads
 //! its own representations and context variables.
 //!
-//! The rewrite runs once per plan and is kept on the flatten node. Each request only merges the
-//! rewritten operations of the members it sends, with [`join`], so nothing is parsed per request.
+//! Each member's operation is parsed and rewritten once per plan and kept on the flatten node.
+//! Each request merges the rewritten operations of the members it sends with [`join`], and tags a
+//! copy of a member per group of its entities, so nothing is parsed per request but the groups'
+//! parts are built per request.
 
 use std::sync::Arc;
 
