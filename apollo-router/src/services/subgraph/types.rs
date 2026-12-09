@@ -19,13 +19,11 @@ use serde_json_bytes::Value;
 use sha2::Digest;
 use sha2::Sha256;
 use static_assertions::assert_impl_all;
-use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
 use tower::BoxError;
 
 use crate::Context;
-use crate::batching::BatchQuery;
 use crate::error::Error;
 use crate::graphql;
 use crate::http_ext::TryIntoHeaderName;
@@ -36,7 +34,10 @@ use crate::json_ext::Path;
 use crate::plugins::authentication::APOLLO_AUTHENTICATION_JWT_CLAIMS;
 use crate::plugins::authentication::subgraph::SigningParamsConfig;
 use crate::plugins::authorization::CacheKeyMetadata;
+use crate::plugins::batching::BatchQuery;
 use crate::plugins::response_cache::cache_control::CacheControl;
+use crate::query_planner::batch_operation::BatchMember;
+use crate::query_planner::batch_operation::join;
 use crate::query_planner::fetch::OperationKind;
 use crate::spec::QueryHash;
 
@@ -51,6 +52,11 @@ impl Display for SubgraphRequestId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)
     }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct FetchBatch {
+    pub(crate) sent: Vec<Arc<BatchMember>>,
 }
 
 assert_impl_all!(Request: Send);
@@ -69,8 +75,6 @@ pub struct Request {
     pub(crate) subgraph_name: String,
     /// Channel to send the subscription stream to listen on events coming from subgraph in a task
     pub(crate) subscription_stream: Option<mpsc::Sender<BoxGqlStream>>,
-    /// Channel triggered when the client connection has been dropped
-    pub(crate) connection_closed_signal: Option<broadcast::Receiver<()>>,
 
     pub(crate) query_hash: Arc<QueryHash>,
 
@@ -87,6 +91,15 @@ pub struct Request {
     /// plan execution walker; used by the `is_deferred` subgraph telemetry
     /// selector to split primary vs deferred fetch metrics.
     pub(crate) is_deferred_fetch: bool,
+
+    /// Whether the subgraph operation was rewritten into one aliased `_entities_<i>` copy per
+    /// entity, each with its own `$representations_<i>` variable, because the entities in this
+    /// fetch have different `@fromContext` values. Populated by the fetch service. Plugins that
+    /// rely on the plain `_entities` / `representations` request and response shape (such as
+    /// response caching) must skip such requests.
+    pub(crate) is_aliased_entities_fetch: bool,
+    /// The fetches of the query plan the request sends together, as one shared operation.
+    pub(crate) fetch_batch: Option<Arc<FetchBatch>>,
 }
 
 #[buildstructor::buildstructor]
@@ -102,7 +115,6 @@ impl Request {
         context: Context,
         subscription_stream: Option<mpsc::Sender<BoxGqlStream>>,
         subgraph_name: String,
-        connection_closed_signal: Option<broadcast::Receiver<()>>,
         executable_document: Option<Arc<Valid<apollo_compiler::ExecutableDocument>>>,
     ) -> Request {
         Self {
@@ -112,7 +124,6 @@ impl Request {
             context,
             subgraph_name,
             subscription_stream,
-            connection_closed_signal,
             // It's NOT GREAT! to have an empty hash value here.
             // This value is populated based on the subgraph query hash in the query planner code.
             // At the time of writing it's in `crate::query_planner::fetch::FetchNode::fetch_node`.
@@ -121,6 +132,8 @@ impl Request {
             executable_document,
             id: SubgraphRequestId::new(),
             is_deferred_fetch: false,
+            is_aliased_entities_fetch: false,
+            fetch_batch: None,
         }
     }
 
@@ -137,7 +150,6 @@ impl Request {
         context: Option<Context>,
         subscription_stream: Option<mpsc::Sender<BoxGqlStream>>,
         subgraph_name: Option<String>,
-        connection_closed_signal: Option<broadcast::Receiver<()>>,
     ) -> Request {
         Request::new(
             supergraph_request.unwrap_or_default(),
@@ -146,7 +158,6 @@ impl Request {
             context.unwrap_or_default(),
             subscription_stream,
             subgraph_name.unwrap_or_default(),
-            connection_closed_signal,
             None,
         )
     }
@@ -221,15 +232,13 @@ impl Clone for Request {
             context: self.context.clone(),
             subgraph_name: self.subgraph_name.clone(),
             subscription_stream: self.subscription_stream.clone(),
-            connection_closed_signal: self
-                .connection_closed_signal
-                .as_ref()
-                .map(|s| s.resubscribe()),
             query_hash: self.query_hash.clone(),
             authorization: self.authorization.clone(),
             executable_document: self.executable_document.clone(),
             id: self.id.clone(),
             is_deferred_fetch: self.is_deferred_fetch,
+            is_aliased_entities_fetch: self.is_aliased_entities_fetch,
+            fetch_batch: self.fetch_batch.clone(),
         }
     }
 }
@@ -455,6 +464,45 @@ impl Response {
 }
 
 impl Request {
+    /// Makes this the request for `sent`, given `variables` under their names in the operation
+    /// the fetches share. They go out in the operation their batch members make, and the request
+    /// carries their batch. Fails when `sent` is empty, as there is no operation to send.
+    pub(crate) fn send_fetches(
+        &mut self,
+        sent: Vec<Arc<BatchMember>>,
+        variables: Object,
+    ) -> Result<(), &'static str> {
+        let (Some(first), Some(document)) =
+            (sent.first(), join(sent.iter().map(|member| &**member)))
+        else {
+            return Err("a batch has no member to send");
+        };
+        let first = first.fetch.clone();
+        let body = self.subgraph_request.body_mut();
+        debug_assert!(
+            document.operations.iter().all(|operation| {
+                variables.keys().all(|name| {
+                    operation
+                        .variables
+                        .iter()
+                        .any(|definition| definition.name == name.as_str())
+                })
+            }),
+            "a variable sent with a batch is defined by its operation"
+        );
+        body.query = Some(document.serialize().no_indent().to_string());
+        body.operation_name = first.operation_name.as_deref().map(str::to_string);
+        body.variables = variables;
+        self.executable_document = Some(Arc::new(document));
+        // Client batching identifies a fetch by its hash, and a batch by its first member.
+        self.query_hash = first.schema_aware_hash.clone();
+        self.authorization = Arc::new(CacheKeyMetadata::combined(
+            sent.iter().map(|member| &*member.fetch.authorization),
+        ));
+        self.fetch_batch = Some(Arc::new(FetchBatch { sent }));
+        Ok(())
+    }
+
     pub(crate) fn to_sha256(
         &self,
         ignored_headers: &HashSet<String>,
@@ -977,5 +1025,12 @@ mod tests {
             req_b.to_sha256(&ignored_headers, false),
             "two requests with the same headers in different insertion orders must hash identically"
         );
+    }
+
+    #[test]
+    fn sending_no_fetches_fails() {
+        let mut request = Request::fake_builder().build();
+        assert!(request.send_fetches(Vec::new(), Object::new()).is_err());
+        assert!(request.fetch_batch.is_none());
     }
 }

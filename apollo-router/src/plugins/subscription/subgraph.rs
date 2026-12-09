@@ -112,6 +112,10 @@ where
     }
 
     fn call(&mut self, req: SubgraphRequest) -> Self::Future {
+        if !opens_subscription(&req) {
+            return Box::pin(self.inner.call(req));
+        }
+
         let inner = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, inner);
 
@@ -302,8 +306,7 @@ async fn call_websocket(
         .clamp(Duration::from_millis(500), Duration::from_secs(60));
 
     // Forward GraphQL subscription stream to WebSocket handle, with optional reconnection on
-    // connection drop. Connection lifecycle is managed by the WebSocket infrastructure, so we
-    // don't need to handle connection_closed_signal here.
+    // connection drop.
     // Use a dedicated span for the long-lived forwarding task. `info_span!` parents to the
     // current (subgraph request) span by default, so reconnect handshakes stay chained to the
     // originating trace — but because a child holds its parent only by id, the request span is
@@ -739,74 +742,72 @@ async fn setup_callback(
     Ok(ControlFlow::Continue(()))
 }
 
+/// Whether the request opens a subscription: a subscription operation with a stream to send its events to.
+fn opens_subscription(request: &SubgraphRequest) -> bool {
+    request.operation_kind == OperationKind::Subscription && request.subscription_stream.is_some()
+}
+
 async fn subgraph_request(
     notify: Notify<String, graphql::Response>,
     mut request: SubgraphRequest,
     subscription_config: Option<Arc<SubscriptionConfig>>,
     service_name: &str,
 ) -> Result<ControlFlow<SubgraphResponse, SubgraphRequest>, BoxError> {
-    if request.operation_kind == OperationKind::Subscription
-        && request.subscription_stream.is_some()
-    {
-        let subscription_config =
-            subscription_config.ok_or_else(|| FetchError::SubrequestHttpError {
-                service: service_name.to_string(),
-                reason: "subscription is not enabled".to_string(),
-                status_code: None,
-            })?;
-        let mode = subscription_config.mode.get_subgraph_config(service_name);
-        let context = request.context.clone();
+    let subscription_config =
+        subscription_config.ok_or_else(|| FetchError::SubrequestHttpError {
+            service: service_name.to_string(),
+            reason: "subscription is not enabled".to_string(),
+            status_code: None,
+        })?;
+    let mode = subscription_config.mode.get_subgraph_config(service_name);
+    let context = request.context.clone();
 
-        let dedup = subscription_config.deduplication.get(service_name);
-        let hashed_request = if dedup.enabled {
-            request.to_sha256(&dedup.ignored_headers, dedup.ignore_auth_context)
-        } else {
-            Uuid::new_v4().to_string()
-        };
+    let dedup = subscription_config.deduplication.get(service_name);
+    let hashed_request = if dedup.enabled {
+        request.to_sha256(&dedup.ignored_headers, dedup.ignore_auth_context)
+    } else {
+        Uuid::new_v4().to_string()
+    };
 
-        match &mode {
-            Some(SubscriptionMode::Passthrough(ws_conf)) => {
-                // call_websocket for passthrough mode
-                return call_websocket(
-                    notify,
-                    request,
-                    context,
-                    service_name,
-                    ws_conf,
-                    hashed_request,
-                )
-                .await
-                .map(ControlFlow::Break);
-            }
-            Some(SubscriptionMode::Callback(callback_conf)) => {
-                // This will modify the body to add `extensions` for the callback
-                // subscription protocol.
-                let control = setup_callback(
-                    notify,
-                    &mut request,
-                    context.clone(),
-                    service_name,
-                    callback_conf,
-                    hashed_request,
-                )
-                .await?;
+    match &mode {
+        Some(SubscriptionMode::Passthrough(ws_conf)) => {
+            return call_websocket(
+                notify,
+                request,
+                context,
+                service_name,
+                ws_conf,
+                hashed_request,
+            )
+            .await
+            .map(ControlFlow::Break);
+        }
+        Some(SubscriptionMode::Callback(callback_conf)) => {
+            // This will modify the body to add `extensions` for the callback
+            // subscription protocol.
+            let control = setup_callback(
+                notify,
+                &mut request,
+                context.clone(),
+                service_name,
+                callback_conf,
+                hashed_request,
+            )
+            .await?;
 
-                if let ControlFlow::Break(response) = control {
-                    return Ok(ControlFlow::Break(response));
-                }
-            }
-            _ => {
-                return Err(Box::new(FetchError::SubrequestWsError {
-                    service: service_name.to_string(),
-                    reason: "subscription mode is not enabled".to_string(),
-                }));
+            if let ControlFlow::Break(response) = control {
+                return Ok(ControlFlow::Break(response));
             }
         }
-
-        Ok(ControlFlow::Continue(request))
-    } else {
-        Ok(ControlFlow::Continue(request))
+        _ => {
+            return Err(Box::new(FetchError::SubrequestWsError {
+                service: service_name.to_string(),
+                reason: "subscription mode is not enabled".to_string(),
+            }));
+        }
     }
+
+    Ok(ControlFlow::Continue(request))
 }
 
 /// Open a WebSocket subscription stream to a subgraph. Shared by the initial

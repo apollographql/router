@@ -13,15 +13,13 @@ use apollo_compiler::Name;
 use apollo_compiler::Node;
 use apollo_compiler::ast;
 use apollo_compiler::executable;
-use apollo_compiler::name;
 use apollo_compiler::schema;
 use apollo_compiler::schema::Implementers;
-use apollo_federation::link::spec::Identity;
+use apollo_federation::utils::field_selections;
 use tower::BoxError;
 
 use crate::json_ext::Path;
 use crate::json_ext::PathElement;
-use crate::spec::Schema;
 use crate::spec::TYPENAME;
 use crate::spec::query::transform;
 use crate::spec::query::transform::TransformState;
@@ -31,12 +29,9 @@ pub(crate) struct ScopeExtractionVisitor<'a> {
     schema: &'a schema::Schema,
     fragments: HashMap<&'a Name, &'a Node<executable::Fragment>>,
     pub(crate) extracted_scopes: HashSet<String>,
-    requires_scopes_directive_name: String,
+    requires_scopes_directive_name: &'a str,
     entity_query: bool,
 }
-
-pub(crate) const REQUIRES_SCOPES_DIRECTIVE_NAME: Name = name!("requiresScopes");
-pub(crate) const REQUIRES_SCOPES_SPEC_VERSION_RANGE: &str = ">=0.1.0, <=0.1.0";
 
 impl<'a> ScopeExtractionVisitor<'a> {
     #[allow(dead_code)]
@@ -44,24 +39,20 @@ impl<'a> ScopeExtractionVisitor<'a> {
         schema: &'a schema::Schema,
         executable: &'a executable::ExecutableDocument,
         entity_query: bool,
-    ) -> Option<Self> {
-        Some(Self {
+        requires_scopes_directive_name: &'a str,
+    ) -> Self {
+        Self {
             schema,
             entity_query,
             fragments: executable.fragments.iter().collect(),
             extracted_scopes: HashSet::new(),
-            requires_scopes_directive_name: Schema::directive_name(
-                schema,
-                &Identity::requires_scopes_identity(),
-                REQUIRES_SCOPES_SPEC_VERSION_RANGE,
-                &REQUIRES_SCOPES_DIRECTIVE_NAME,
-            )?,
-        })
+            requires_scopes_directive_name,
+        }
     }
 
     fn scopes_from_field(&mut self, field: &schema::FieldDefinition) {
         self.extracted_scopes.extend(scopes_argument(
-            field.directives.get(&self.requires_scopes_directive_name),
+            field.directives.get(self.requires_scopes_directive_name),
         ));
 
         if let Some(ty) = self.schema.types.get(field.ty.inner_named_type()) {
@@ -71,7 +62,7 @@ impl<'a> ScopeExtractionVisitor<'a> {
 
     fn scopes_from_type(&mut self, ty: &schema::ExtendedType) {
         self.extracted_scopes.extend(scopes_argument(
-            ty.directives().get(&self.requires_scopes_directive_name),
+            ty.directives().get(self.requires_scopes_directive_name),
         ));
     }
 
@@ -88,7 +79,7 @@ impl<'a> ScopeExtractionVisitor<'a> {
                     return Err("expected _entities field".into());
                 }
 
-                for selection in &field.selection_set.selections {
+                for selection in field_selections(field) {
                     match selection {
                         executable::Selection::InlineFragment(f) => {
                             match f.type_condition.as_ref() {
@@ -127,7 +118,7 @@ impl traverse::Visitor for ScopeExtractionVisitor<'_> {
     fn operation(&mut self, root_type: &str, node: &executable::Operation) -> Result<(), BoxError> {
         if let Some(ty) = self.schema.types.get(root_type) {
             self.extracted_scopes.extend(scopes_argument(
-                ty.directives().get(&self.requires_scopes_directive_name),
+                ty.directives().get(self.requires_scopes_directive_name),
             ));
         }
 
@@ -215,7 +206,7 @@ pub(crate) struct ScopeFilteringVisitor<'a> {
     // the point of application
     fragments_unauthorized_paths: HashMap<String, Vec<Path>>,
     current_path: Path,
-    requires_scopes_directive_name: String,
+    requires_scopes_directive_name: &'a str,
     dry_run: bool,
 }
 
@@ -225,8 +216,9 @@ impl<'a> ScopeFilteringVisitor<'a> {
         implementers_map: &'a apollo_compiler::collections::HashMap<Name, Implementers>,
         scopes: HashSet<String>,
         dry_run: bool,
-    ) -> Option<Self> {
-        Some(Self {
+        requires_scopes_directive_name: &'a str,
+    ) -> Self {
+        Self {
             schema,
             state: TransformState::new(),
             implementers_map,
@@ -236,17 +228,12 @@ impl<'a> ScopeFilteringVisitor<'a> {
             unauthorized_paths: vec![],
             fragments_unauthorized_paths: HashMap::new(),
             current_path: Path::default(),
-            requires_scopes_directive_name: Schema::directive_name(
-                schema,
-                &Identity::requires_scopes_identity(),
-                REQUIRES_SCOPES_SPEC_VERSION_RANGE,
-                &REQUIRES_SCOPES_DIRECTIVE_NAME,
-            )?,
-        })
+            requires_scopes_directive_name,
+        }
     }
 
     fn is_field_authorized(&self, field: &schema::FieldDefinition) -> bool {
-        if let Some(directive) = field.directives.get(&self.requires_scopes_directive_name) {
+        if let Some(directive) = field.directives.get(self.requires_scopes_directive_name) {
             let mut field_scopes_sets = scopes_sets_argument(directive);
 
             // The outer array acts like a logical OR: if any of the inner arrays of scopes matches, the field
@@ -270,7 +257,7 @@ impl<'a> ScopeFilteringVisitor<'a> {
     }
 
     fn is_type_authorized(&self, ty: &schema::ExtendedType) -> bool {
-        match ty.directives().get(&self.requires_scopes_directive_name) {
+        match ty.directives().get(self.requires_scopes_directive_name) {
             None => true,
             Some(directive) => {
                 let mut type_scopes_sets = scopes_sets_argument(directive);
@@ -310,10 +297,16 @@ impl<'a> ScopeFilteringVisitor<'a> {
 
         // if all selections under the interface field are __typename or fragments with type conditions
         // then we don't need to check that they have the same authorization requirements
-        if node.selection_set.iter().all(|sel| match sel {
-            ast::Selection::Field(f) => f.name == TYPENAME,
-            ast::Selection::FragmentSpread(_) | ast::Selection::InlineFragment(_) => true,
-        }) {
+        if node
+            .selection_set
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .all(|sel| match sel {
+                ast::Selection::Field(f) => f.name == TYPENAME,
+                ast::Selection::FragmentSpread(_) | ast::Selection::InlineFragment(_) => true,
+            })
+        {
             return false;
         }
 
@@ -373,7 +366,7 @@ impl transform::Visitor for ScopeFilteringVisitor<'_> {
         node: &ast::OperationDefinition,
     ) -> Result<Option<ast::OperationDefinition>, BoxError> {
         let is_authorized = if let Some(ty) = self.schema.types.get(root_type) {
-            match ty.directives().get(&self.requires_scopes_directive_name) {
+            match ty.directives().get(self.requires_scopes_directive_name) {
                 None => true,
                 Some(directive) => {
                     let mut type_scopes_sets = scopes_sets_argument(directive);
@@ -664,10 +657,14 @@ mod tests {
     "#;
 
     fn extract(schema: &str, query: &str) -> BTreeSet<String> {
+        extract_with_directive(schema, query, "requiresScopes")
+    }
+
+    fn extract_with_directive(schema: &str, query: &str, directive_name: &str) -> BTreeSet<String> {
         let schema = Schema::parse_and_validate(schema, "schema.graphql").unwrap();
         let doc = Document::parse(query, "query.graphql").unwrap();
         let exec = doc.to_executable_validate(&schema).unwrap();
-        let mut visitor = ScopeExtractionVisitor::new(&schema, &exec, false).unwrap();
+        let mut visitor = ScopeExtractionVisitor::new(&schema, &exec, false, directive_name);
         traverse::document(&mut visitor, &exec, None).unwrap();
 
         visitor.extracted_scopes.into_iter().collect()
@@ -695,12 +692,22 @@ mod tests {
 
     #[track_caller]
     fn filter(schema: &str, query: &str, scopes: HashSet<String>) -> (Document, Vec<Path>) {
+        filter_with_directive(schema, query, scopes, "requiresScopes")
+    }
+
+    #[track_caller]
+    fn filter_with_directive(
+        schema: &str,
+        query: &str,
+        scopes: HashSet<String>,
+        directive_name: &str,
+    ) -> (Document, Vec<Path>) {
         let schema = Schema::parse_and_validate(schema, "schema.graphql").unwrap();
         let doc = Document::parse(query, "query.graphql").unwrap();
         doc.to_executable_validate(&schema).unwrap();
 
         let map = schema.implementers_map();
-        let mut visitor = ScopeFilteringVisitor::new(&schema, &map, scopes, false).unwrap();
+        let mut visitor = ScopeFilteringVisitor::new(&schema, &map, scopes, false, directive_name);
         (
             transform::document(&mut visitor, &doc).unwrap(),
             visitor.unauthorized_paths,
@@ -1516,9 +1523,9 @@ mod tests {
         }
         "#;
 
-        let extracted_scopes = extract(RENAMED_SCHEMA, QUERY);
+        let extracted_scopes = extract_with_directive(RENAMED_SCHEMA, QUERY, "scopes");
 
-        let (doc, paths) = filter(RENAMED_SCHEMA, QUERY, HashSet::new());
+        let (doc, paths) = filter_with_directive(RENAMED_SCHEMA, QUERY, HashSet::new(), "scopes");
 
         insta::assert_snapshot!(TestResult {
             query: QUERY,

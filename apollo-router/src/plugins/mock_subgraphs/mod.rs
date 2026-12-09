@@ -115,10 +115,11 @@ struct MockSubgraphsPlugin {
 #[async_trait::async_trait]
 impl PluginPrivate for MockSubgraphsPlugin {
     type Config = Config;
+    type State = ();
 
     const HIDDEN_FROM_CONFIG_JSON_SCHEMA: bool = true;
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
         Ok(Self {
             subgraph_schemas: init.subgraph_schemas.clone(),
             per_subgraph_config: init.config,
@@ -148,12 +149,16 @@ impl PluginPrivate for MockSubgraphsPlugin {
                 let mut response = http::Response::builder();
                 let body = if let Some(config) = &config {
                     *response.headers_mut().unwrap() = config.headers.0.clone();
-                    subgraph_call(config, &subgraph_schema, request.subgraph_request.body())
-                        .unwrap_or_else(|e| {
-                            graphql::Response::builder()
-                                .errors(e.into_iter().map(Into::into).collect())
-                                .build()
-                        })
+                    subgraph_call(
+                        config,
+                        subgraph_schema.schema(),
+                        request.subgraph_request.body(),
+                    )
+                    .unwrap_or_else(|e| {
+                        graphql::Response::builder()
+                            .errors(e.into_iter().map(Into::into).collect())
+                            .build()
+                    })
                 } else {
                     graphql::Response::builder()
                         .error(

@@ -47,7 +47,7 @@ use crate::services::SubgraphRequest;
 use crate::services::connector;
 use crate::services::router;
 
-register_private_plugin!("apollo", "headers", Headers);
+register_private_plugin!("apollo", "headers", Headers, mandatory);
 
 /// Request-side header configuration: propagation operations + optional masking.
 #[apollo_configuration::configuration]
@@ -323,8 +323,9 @@ fn merge_subgraph_masking(
 #[async_trait::async_trait]
 impl PluginPrivate for Headers {
     type Config = Config;
+    type State = ();
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
         use crate::services::header_masking::DirectionRules;
         use crate::services::header_masking::HeaderMaskingRules;
 
@@ -367,7 +368,7 @@ impl PluginPrivate for Headers {
             .sources
             .iter()
             .map(|(source_name, connector_config)| {
-                let mut ops = operations.clone();
+                let mut ops = all_connector_operations.clone();
                 if let Some(request) = &connector_config.request {
                     ops.append(&mut request.operations.clone());
                 }
@@ -862,6 +863,9 @@ mod test {
     use std::sync::Arc;
 
     use apollo_compiler::name;
+    use apollo_configuration::ConfigError;
+    use apollo_configuration::ConfigParser;
+    use apollo_configuration::Configuration;
     use apollo_federation::connectors::ConnectId;
     use apollo_federation::connectors::ConnectSpec;
     use apollo_federation::connectors::Connector;
@@ -883,9 +887,13 @@ mod test {
     use crate::services::SubgraphResponse;
     use crate::services::subgraph;
 
+    fn parse_yaml<T: Configuration>(text: &str) -> Result<T, ConfigError> {
+        ConfigParser::builder().build()?.parse_yaml(text)
+    }
+
     #[test]
     fn test_subgraph_config() {
-        serde_yaml::from_str::<Config>(
+        parse_yaml::<Config>(
             r#"
         subgraphs:
           products:
@@ -901,7 +909,7 @@ mod test {
 
     #[test]
     fn test_insert_config() {
-        serde_yaml::from_str::<Config>(
+        parse_yaml::<Config>(
             r#"
         all:
             request:
@@ -916,7 +924,7 @@ mod test {
 
     #[test]
     fn test_config_debug_redacts_header_values() {
-        let config = serde_yaml::from_str::<Config>(
+        let config = parse_yaml::<Config>(
             r#"
         all:
             request:
@@ -948,7 +956,7 @@ mod test {
 
     #[test]
     fn test_remove_config() {
-        serde_yaml::from_str::<Config>(
+        parse_yaml::<Config>(
             r#"
         all:
             request:
@@ -959,7 +967,7 @@ mod test {
         )
         .unwrap();
 
-        serde_yaml::from_str::<Config>(
+        parse_yaml::<Config>(
             r#"
         all:
             request:
@@ -971,7 +979,7 @@ mod test {
         .unwrap();
 
         assert!(
-            serde_yaml::from_str::<Config>(
+            parse_yaml::<Config>(
                 r#"
         all:
             request:
@@ -986,7 +994,7 @@ mod test {
 
     #[test]
     fn test_propagate_config() {
-        serde_yaml::from_str::<Config>(
+        parse_yaml::<Config>(
             r#"
         all:
             request:
@@ -997,7 +1005,7 @@ mod test {
         )
         .unwrap();
 
-        serde_yaml::from_str::<Config>(
+        parse_yaml::<Config>(
             r#"
         all:
             request:
@@ -1009,7 +1017,7 @@ mod test {
         )
         .unwrap();
 
-        serde_yaml::from_str::<Config>(
+        parse_yaml::<Config>(
             r#"
         all:
             request:
@@ -1022,7 +1030,7 @@ mod test {
         )
         .unwrap();
 
-        serde_yaml::from_str::<Config>(
+        parse_yaml::<Config>(
             r#"
         all:
             request:
@@ -1036,7 +1044,7 @@ mod test {
 
     #[test]
     fn test_masking_config_global() {
-        serde_yaml::from_str::<Config>(
+        parse_yaml::<Config>(
             r#"
         all:
             request:
@@ -1052,7 +1060,7 @@ mod test {
 
     #[test]
     fn test_masking_config_per_subgraph() {
-        serde_yaml::from_str::<Config>(
+        parse_yaml::<Config>(
             r#"
         subgraphs:
           products:
@@ -1068,7 +1076,7 @@ mod test {
 
     #[test]
     fn test_masking_config_combined_with_operations() {
-        serde_yaml::from_str::<Config>(
+        parse_yaml::<Config>(
             r#"
         all:
             request:
@@ -1087,7 +1095,7 @@ mod test {
 
     #[test]
     fn test_masking_config_response_global() {
-        let config = serde_yaml::from_str::<Config>(
+        let config = parse_yaml::<Config>(
             r#"
         all:
             response:
@@ -1112,7 +1120,7 @@ mod test {
 
     #[test]
     fn test_masking_config_response_per_subgraph_differs_from_request() {
-        let config = serde_yaml::from_str::<Config>(
+        let config = parse_yaml::<Config>(
             r#"
         subgraphs:
           products:
@@ -1233,7 +1241,7 @@ mod test {
 
     #[test]
     fn test_masking_config_disabled() {
-        let config = serde_yaml::from_str::<Config>(
+        let config = parse_yaml::<Config>(
             r#"
         all:
             request:
@@ -1533,12 +1541,13 @@ mod test {
             context: ctx,
             subgraph_name: String::from("test"),
             subscription_stream: None,
-            connection_closed_signal: None,
             query_hash: Default::default(),
             authorization: Default::default(),
             executable_document: None,
             id: SubgraphRequestId(String::new()),
             is_deferred_fetch: false,
+            is_aliased_entities_fetch: false,
+            fetch_batch: None,
         };
 
         let call = tokio::spawn(service.ready().await?.call(req));
@@ -1938,12 +1947,13 @@ mod test {
             context: Context::new(),
             subgraph_name: String::from("test"),
             subscription_stream: None,
-            connection_closed_signal: None,
             query_hash: Default::default(),
             authorization: Default::default(),
             executable_document: None,
             id: SubgraphRequestId(String::new()),
             is_deferred_fetch: false,
+            is_aliased_entities_fetch: false,
+            fetch_batch: None,
         };
         HeadersService::<tower_test::mock::Mock<SubgraphRequest, SubgraphResponse>>::modify_subgraph_request(&service.operations, &mut request);
         let headers = request
@@ -2011,12 +2021,13 @@ mod test {
             context: Context::new(),
             subgraph_name: String::from("test"),
             subscription_stream: None,
-            connection_closed_signal: None,
             query_hash: Default::default(),
             authorization: Default::default(),
             executable_document: None,
             id: SubgraphRequestId(String::new()),
             is_deferred_fetch: false,
+            is_aliased_entities_fetch: false,
+            fetch_batch: None,
         };
         HeadersService::<tower_test::mock::Mock<SubgraphRequest, SubgraphResponse>>::modify_subgraph_request(&service.operations, &mut request);
         let headers = request
@@ -2094,12 +2105,13 @@ mod test {
             context: ctx,
             subgraph_name: String::from("test"),
             subscription_stream: None,
-            connection_closed_signal: None,
             query_hash: Default::default(),
             authorization: Default::default(),
             executable_document: None,
             id: SubgraphRequestId(String::new()),
             is_deferred_fetch: false,
+            is_aliased_entities_fetch: false,
+            fetch_batch: None,
         }
     }
 
@@ -2226,6 +2238,84 @@ mod test {
 
             true
         }
+    }
+
+    async fn connector_source_headers(config: &'static str, source: &str) -> HashSet<String> {
+        let harness = PluginTestHarness::<Headers>::builder()
+            .config(config)
+            .build()
+            .await
+            .expect("test harness");
+
+        let (mock, mut handle) = tower_test::mock::pair::<
+            connector::request_service::Request,
+            connector::request_service::Response,
+        >();
+        let mut service = ServiceBuilder::new()
+            .layer(harness.connector_headers_layer(source))
+            .service(mock);
+
+        let call = tokio::spawn(
+            service
+                .ready()
+                .await
+                .unwrap()
+                .call(example_connector_request()),
+        );
+        let (request, responder) = handle.next_request().await.unwrap();
+        let TransportRequest::Http(ref http_request) = request.transport_request else {
+            panic!("expected Http transport request");
+        };
+        let names = http_request
+            .inner
+            .headers()
+            .keys()
+            .map(|name| name.as_str().to_string())
+            .filter(|name| name.starts_with("x-"))
+            .collect();
+        responder.send_response(example_connector_response(request).unwrap());
+        call.await.unwrap().unwrap();
+        names
+    }
+
+    const CONNECTOR_SCOPE_CONFIG: &str = r#"
+headers:
+  all:
+    request:
+      operations:
+        - insert:
+            name: x-subgraph-all
+            value: "1"
+  connector:
+    all:
+      request:
+        operations:
+          - insert:
+              name: x-connector-all
+              value: "1"
+    sources:
+      subgraph_name.configured:
+        request:
+          operations:
+            - insert:
+                name: x-source
+                value: "1"
+"#;
+
+    #[tokio::test]
+    async fn test_connector_source_without_config_uses_connector_all() {
+        let headers = connector_source_headers(CONNECTOR_SCOPE_CONFIG, "subgraph_name.other").await;
+        assert_eq!(headers, HashSet::from(["x-connector-all".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn test_connector_source_with_config_uses_connector_all() {
+        let headers =
+            connector_source_headers(CONNECTOR_SCOPE_CONFIG, "subgraph_name.configured").await;
+        assert_eq!(
+            headers,
+            HashSet::from(["x-connector-all".to_string(), "x-source".to_string()])
+        );
     }
 
     async fn assert_headers(

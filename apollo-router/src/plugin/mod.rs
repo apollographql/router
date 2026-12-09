@@ -20,16 +20,13 @@ pub mod serde;
 pub mod test;
 
 use std::any::TypeId;
+use std::collections::HashMap;
 use std::fmt;
-#[cfg(test)]
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
 use ::serde::Deserialize;
-use apollo_compiler::Schema;
-use apollo_compiler::validation::Valid;
 /// The crate whose `Configuration` trait every plugin's `Config` must implement.
 ///
 /// Declare a plugin's `Config` with its `#[configuration]` attribute, which needs a direct
@@ -42,6 +39,7 @@ pub use apollo_configuration;
 use apollo_configuration::Configuration;
 use apollo_configuration::ErrorCollector;
 use apollo_configuration::Validate;
+use apollo_federation::Supergraph;
 use async_trait::async_trait;
 pub use enabled::Enabled;
 use futures::future::BoxFuture;
@@ -65,16 +63,28 @@ use crate::services::execution;
 use crate::services::router;
 use crate::services::subgraph;
 use crate::services::supergraph;
-use crate::uplink::license_enforcement::LicenseState;
+use crate::uplink::license_enforcement::LicensedSetting;
 
 type ConfigFactory = for<'de> fn(
     &mut dyn erased_serde::Deserializer<'de>,
 ) -> Result<PluginConfig, erased_serde::Error>;
 
 type InstanceFactory =
-    fn(PluginInit<PluginConfig>) -> BoxFuture<'static, Result<Box<dyn DynPlugin>, BoxError>>;
+    fn(
+        PluginInit<PluginConfig>,
+        Option<&PluginState>,
+    ) -> BoxFuture<'static, Result<(Box<dyn DynPlugin>, PluginState), BoxError>>;
 
 type SchemaFactory = fn(&mut SchemaGenerator) -> schemars::Schema;
+
+type LicensedFeaturesFactory = fn(&PluginConfig, &Supergraph) -> Vec<LicensedSetting>;
+
+/// A plugin's [`PluginPrivate::State`], with its type erased so plugins of different types
+/// can be kept together.
+pub(crate) type PluginState = Arc<dyn std::any::Any + Send + Sync>;
+
+/// Each built plugin's state, by plugin name.
+pub(crate) type PluginStates = HashMap<String, PluginState>;
 
 /// A plugin's config, deserialized when the router configuration is parsed. It validates
 /// itself, so the configuration can run every plugin's rules without knowing their types.
@@ -131,8 +141,8 @@ pub struct PluginInit<T> {
     pub supergraph_sdl: Arc<String>,
     /// Router Supergraph Schema ID (SHA256 of the SDL))
     pub(crate) supergraph_schema_id: Arc<String>,
-    /// The supergraph schema (parsed)
-    pub(crate) supergraph_schema: Arc<Valid<Schema>>,
+    /// The parsed supergraph schema.
+    pub(crate) supergraph: Supergraph,
 
     /// The parsed subgraph schemas from the query planner, keyed by subgraph name
     pub(crate) subgraph_schemas: Arc<crate::query_planner::SubgraphSchemas>,
@@ -141,9 +151,6 @@ pub struct PluginInit<T> {
     pub(crate) launch_id: Option<Arc<String>>,
 
     pub(crate) notify: Notify<String, graphql::Response>,
-
-    /// User's license's state, including any limits of use
-    pub(crate) license: Arc<LicenseState>,
 
     /// The full router configuration json for use by the telemetry plugin ONLY.
     /// NEVER use this in any other plugin. Plugins should only ever access their pre-defined
@@ -160,21 +167,12 @@ where
 {
     #[cfg(test)]
     pub(crate) fn fake_new(config: T, supergraph_sdl: Arc<String>) -> Self {
-        let supergraph_schema = Arc::new(if !supergraph_sdl.is_empty() {
-            Schema::parse_and_validate(supergraph_sdl.to_string(), PathBuf::from("synthetic"))
-                .expect("failed to parse supergraph schema")
-        } else {
-            Valid::assume_valid(Schema::new())
-        });
-
         PluginInit::fake_builder()
             .config(config)
             .supergraph_schema_id(crate::spec::Schema::schema_id(&supergraph_sdl).into_inner())
             .supergraph_sdl(supergraph_sdl)
-            .supergraph_schema(supergraph_schema)
             .launch_id(Arc::new("launch_id".to_string()))
             .notify(Notify::for_tests())
-            .license(Arc::new(LicenseState::default()))
             .build()
     }
 }
@@ -184,34 +182,63 @@ impl<T> PluginInit<T>
 where
     T: for<'de> Deserialize<'de>,
 {
-    /// Create a new PluginInit builder
-    #[builder(entry = "builder", exit = "build", visibility = "pub")]
-    /// Build a new PluginInit for the supplied configuration and SDL.
-    ///
-    /// You can reuse a notify instance, or Build your own.
-    pub(crate) fn new_builder(
+    /// Shares `schema`'s parsed supergraph rather than parsing the SDL again.
+    #[builder(entry = "router_builder", exit = "build", visibility = "pub(crate)")]
+    // buildstructor rejects an elided lifetime on a reference parameter.
+    #[allow(clippy::needless_lifetimes)]
+    fn router_new_builder<'schema>(
         config: T,
-        previous_config: Option<T>,
-        supergraph_sdl: Arc<String>,
-        supergraph_schema_id: Arc<String>,
-        supergraph_schema: Arc<Valid<Schema>>,
+        schema: &'schema crate::spec::Schema,
         subgraph_schemas: Option<Arc<crate::query_planner::SubgraphSchemas>>,
-        launch_id: Option<Option<Arc<String>>>,
         notify: Notify<String, graphql::Response>,
-        license: Arc<LicenseState>,
         full_config: Option<Value>,
         original_config_yaml: Option<Arc<str>>,
     ) -> Self {
         PluginInit {
             config,
+            previous_config: None,
+            supergraph_sdl: schema.as_string().clone(),
+            supergraph_schema_id: schema.schema_id.clone().into_inner(),
+            supergraph: schema.federation_supergraph().clone(),
+            subgraph_schemas: subgraph_schemas.unwrap_or_default(),
+            launch_id: schema.launch_id.clone(),
+            notify,
+            full_config,
+            raw_yaml: original_config_yaml,
+        }
+    }
+
+    #[builder(entry = "builder", exit = "build", visibility = "pub")]
+    /// Build a new PluginInit for the supplied configuration and SDL.
+    ///
+    /// You can reuse a notify instance, or build your own.
+    ///
+    /// # Panics
+    ///
+    /// `build()` panics if `supergraph_sdl` isn't a valid supergraph. Use `try_builder` to get
+    /// an error instead. Empty SDL gives plugins a minimal supergraph.
+    pub(crate) fn new_builder(
+        config: T,
+        previous_config: Option<T>,
+        supergraph_sdl: Arc<String>,
+        supergraph_schema_id: Arc<String>,
+        subgraph_schemas: Option<Arc<crate::query_planner::SubgraphSchemas>>,
+        launch_id: Option<Option<Arc<String>>>,
+        notify: Notify<String, graphql::Response>,
+        full_config: Option<Value>,
+        original_config_yaml: Option<Arc<str>>,
+    ) -> Self {
+        let supergraph =
+            parse_supergraph(&supergraph_sdl).expect("`supergraph_sdl` must be a valid supergraph");
+        PluginInit {
+            config,
             previous_config,
             supergraph_sdl,
             supergraph_schema_id,
-            supergraph_schema,
+            supergraph,
             subgraph_schemas: subgraph_schemas.unwrap_or_default(),
             launch_id: launch_id.flatten(),
             notify,
-            license,
             full_config,
             raw_yaml: original_config_yaml,
         }
@@ -220,64 +247,70 @@ where
     #[builder(entry = "try_builder", exit = "build", visibility = "pub")]
     /// Try to build a new PluginInit for the supplied json configuration and SDL.
     ///
-    /// You can reuse a notify instance, or Build your own.
-    /// invoking build() will fail if the JSON doesn't comply with the configuration format.
+    /// You can reuse a notify instance, or build your own.
+    ///
+    /// # Errors
+    ///
+    /// `build()` returns an error if the JSON doesn't match the configuration format, or if
+    /// `supergraph_sdl` isn't a valid supergraph.
     pub(crate) fn try_new_builder(
         config: serde_json::Value,
         previous_config: Option<serde_json::Value>,
         supergraph_sdl: Arc<String>,
         supergraph_schema_id: Arc<String>,
-        supergraph_schema: Arc<Valid<Schema>>,
         subgraph_schemas: Option<Arc<crate::query_planner::SubgraphSchemas>>,
         launch_id: Option<Arc<String>>,
         notify: Notify<String, graphql::Response>,
-        license: Arc<LicenseState>,
         full_config: Option<Value>,
         original_config_yaml: Option<Arc<str>>,
     ) -> Result<Self, BoxError> {
         let config: T = serde_json::from_value(config)?;
         let previous_config = previous_config.map(serde_json::from_value).transpose()?;
+        let supergraph = parse_supergraph(&supergraph_sdl)?;
         Ok(PluginInit {
             config,
             previous_config,
             supergraph_sdl,
-            supergraph_schema,
+            supergraph,
             supergraph_schema_id,
             subgraph_schemas: subgraph_schemas.unwrap_or_default(),
             launch_id,
             notify,
-            license,
             full_config,
             raw_yaml: original_config_yaml,
         })
     }
 
-    /// Create a new PluginInit builder
+    /// Create a new PluginInit builder for tests.
+    ///
+    /// Without `supergraph_sdl`, or with an empty one, plugins see a minimal supergraph.
+    ///
+    /// # Panics
+    ///
+    /// `build()` panics if `supergraph_sdl` is set and isn't a valid supergraph.
     #[builder(entry = "fake_builder", exit = "build", visibility = "pub")]
     fn fake_new_builder(
         config: T,
         previous_config: Option<T>,
         supergraph_sdl: Option<Arc<String>>,
         supergraph_schema_id: Option<Arc<String>>,
-        supergraph_schema: Option<Arc<Valid<Schema>>>,
         subgraph_schemas: Option<Arc<crate::query_planner::SubgraphSchemas>>,
         launch_id: Option<Arc<String>>,
         notify: Option<Notify<String, graphql::Response>>,
-        license: Option<Arc<LicenseState>>,
         full_config: Option<Value>,
         original_config_yaml: Option<Arc<str>>,
     ) -> Self {
+        let supergraph = parse_supergraph(supergraph_sdl.as_deref().map_or("", String::as_str))
+            .expect("`supergraph_sdl` must be a valid supergraph");
         PluginInit {
             config,
             previous_config,
             supergraph_sdl: supergraph_sdl.unwrap_or_default(),
             supergraph_schema_id: supergraph_schema_id.unwrap_or_default(),
-            supergraph_schema: supergraph_schema
-                .unwrap_or_else(|| Arc::new(Valid::assume_valid(Schema::new()))),
+            supergraph,
             subgraph_schemas: subgraph_schemas.unwrap_or_default(),
             launch_id,
             notify: notify.unwrap_or_else(Notify::for_tests),
-            license: license.unwrap_or_default(),
             full_config,
             raw_yaml: original_config_yaml,
         }
@@ -290,18 +323,7 @@ impl PluginInit<serde_json::Value> {
     where
         T: for<'de> Deserialize<'de>,
     {
-        PluginInit::try_builder()
-            .config(self.config)
-            .and_previous_config(self.previous_config)
-            .supergraph_schema(self.supergraph_schema)
-            .supergraph_schema_id(self.supergraph_schema_id)
-            .supergraph_sdl(self.supergraph_sdl)
-            .subgraph_schemas(self.subgraph_schemas)
-            .notify(self.notify.clone())
-            .license(self.license)
-            .and_full_config(self.full_config)
-            .and_original_config_yaml(self.raw_yaml)
-            .build()
+        self.try_map_config(|config| Ok(serde_json::from_value(config)?))
     }
 }
 
@@ -313,11 +335,10 @@ impl<T> PluginInit<T> {
             previous_config,
             supergraph_sdl: self.supergraph_sdl.clone(),
             supergraph_schema_id: self.supergraph_schema_id.clone(),
-            supergraph_schema: self.supergraph_schema.clone(),
+            supergraph: self.supergraph.clone(),
             subgraph_schemas: self.subgraph_schemas.clone(),
             launch_id: self.launch_id.clone(),
             notify: self.notify.clone(),
-            license: self.license.clone(),
             full_config: self.full_config.clone(),
             raw_yaml: self.raw_yaml.clone(),
         }
@@ -332,15 +353,26 @@ impl<T> PluginInit<T> {
             previous_config: self.previous_config.map(&convert).transpose()?,
             supergraph_sdl: self.supergraph_sdl,
             supergraph_schema_id: self.supergraph_schema_id,
-            supergraph_schema: self.supergraph_schema,
+            supergraph: self.supergraph,
             subgraph_schemas: self.subgraph_schemas,
             launch_id: self.launch_id,
             notify: self.notify,
-            license: self.license,
             full_config: self.full_config,
             raw_yaml: self.raw_yaml,
         })
     }
+}
+
+/// Parses `supergraph_sdl`, or returns a minimal supergraph when it's empty.
+fn parse_supergraph(supergraph_sdl: &str) -> Result<Supergraph, BoxError> {
+    static MINIMAL: Lazy<Supergraph> = Lazy::new(|| {
+        Supergraph::new_with_router_specs(include_str!("../testdata/minimal_supergraph.graphql"))
+            .expect("the minimal supergraph is valid")
+    });
+    if supergraph_sdl.is_empty() {
+        return Ok(MINIMAL.clone());
+    }
+    Ok(Supergraph::new_with_router_specs(supergraph_sdl)?)
 }
 
 /// Factories for plugin schema and configuration.
@@ -348,9 +380,14 @@ impl<T> PluginInit<T> {
 pub struct PluginFactory {
     pub(crate) name: String,
     pub(crate) hidden_from_config_json_schema: bool,
+    /// Whether the router builds this plugin even when the configuration has no section for
+    /// it, with its default config. Set by registering it with
+    /// `register_private_plugin!(…, mandatory)`.
+    pub(crate) mandatory: bool,
     config_factory: ConfigFactory,
     instance_factory: InstanceFactory,
     schema_factory: SchemaFactory,
+    licensed_features_factory: LicensedFeaturesFactory,
     pub(crate) type_id: TypeId,
 }
 
@@ -384,19 +421,45 @@ impl PluginFactory {
         PluginFactory {
             name: plugin_factory_name,
             hidden_from_config_json_schema: P::HIDDEN_FROM_CONFIG_JSON_SCHEMA,
+            mandatory: false,
             config_factory: |deserializer| {
                 let config: P::Config = erased_serde::deserialize(deserializer)?;
                 Ok(PluginConfig::new(config))
             },
-            instance_factory: |init| {
+            instance_factory: |init, previous| {
+                let state: Arc<P::State> = Arc::new(
+                    previous
+                        .map(|previous| {
+                            previous
+                                .downcast_ref::<P::State>()
+                                .expect("a plugin's state is always built as its own State type")
+                                .clone()
+                        })
+                        .unwrap_or_default(),
+                );
                 Box::pin(async move {
                     let init = init.try_map_config(|config| config.typed())?;
-                    let plugin = P::new(init).await?;
-                    Ok(Box::new(plugin) as Box<dyn DynPlugin>)
+                    let plugin = P::new(init, state.clone()).await?;
+                    Ok((Box::new(plugin) as Box<dyn DynPlugin>, state as PluginState))
                 })
             },
             schema_factory: |generator| generator.subschema_for::<<P as PluginPrivate>::Config>(),
+            // Panics rather than reporting no settings, which would pass the license check.
+            licensed_features_factory: |config, supergraph| {
+                let config = config
+                    .downcast_ref::<P::Config>()
+                    .expect("a plugin's section is always parsed or built as its own Config type");
+                P::licensed_features(config, supergraph)
+            },
             type_id: TypeId::of::<P>(),
+        }
+    }
+
+    /// Marks the plugin as built even when the configuration has no section for it.
+    pub(crate) fn into_mandatory(self) -> Self {
+        Self {
+            mandatory: true,
+            ..self
         }
     }
 
@@ -419,12 +482,23 @@ impl PluginFactory {
         Ok(self.parse_config(&mut deserializer)?)
     }
 
-    /// Constructs the plugin from config deserialized by [`Self::parse_config`].
+    /// The config the plugin runs with when the configuration has no section for it.
+    pub(crate) fn default_config(&self) -> Result<PluginConfig, BoxError> {
+        self.parse_config_value(Value::Object(serde_json::Map::new()))
+    }
+
+    /// Constructs the plugin from config deserialized by [`Self::parse_config`], and returns
+    /// it with its state: a copy of `previous`, the state of its instance in the running
+    /// pipeline, or the default state when there is none.
+    ///
+    /// # Panics
+    /// Panics when `previous` was built by another plugin.
     pub(crate) async fn create_from_config(
         &self,
         init: PluginInit<PluginConfig>,
-    ) -> Result<Box<dyn DynPlugin>, BoxError> {
-        (self.instance_factory)(init).await
+        previous: Option<&PluginState>,
+    ) -> Result<(Box<dyn DynPlugin>, PluginState), BoxError> {
+        (self.instance_factory)(init, previous).await
     }
 
     /// Deserializes `init`'s config and constructs the plugin from it.
@@ -434,7 +508,8 @@ impl PluginFactory {
         init: PluginInit<serde_json::Value>,
     ) -> Result<Box<dyn DynPlugin>, BoxError> {
         let init = init.try_map_config(|config| self.parse_config_value(config))?;
-        self.create_from_config(init).await
+        let (plugin, _) = self.create_from_config(init, None).await?;
+        Ok(plugin)
     }
 
     #[cfg(test)]
@@ -452,6 +527,16 @@ impl PluginFactory {
 
     pub(crate) fn create_schema(&self, generator: &mut SchemaGenerator) -> schemars::Schema {
         (self.schema_factory)(generator)
+    }
+
+    /// The settings in `config`, parsed by [`Self::parse_config`], that need a license.
+    /// See [`PluginPrivate::licensed_features`].
+    pub(crate) fn licensed_features(
+        &self,
+        config: &PluginConfig,
+        supergraph: &Supergraph,
+    ) -> Vec<LicensedSetting> {
+        (self.licensed_features_factory)(config, supergraph)
     }
 }
 
@@ -748,11 +833,41 @@ pub(crate) trait PluginPrivate: Send + Sync + 'static {
     /// this section. The config is then passed to [`Plugin::new`] as part of [`PluginInit`].
     type Config: Configuration + Clone + Send + Sync + 'static;
 
+    /// What this plugin keeps across reloads; `()` for a plugin that keeps nothing.
+    ///
+    /// The router keeps the state of every running plugin. On a reload, each new instance
+    /// gets a clone of the state its running instance holds, or `Default` when the running
+    /// pipeline didn't build this plugin, as the `state` argument of [`new`](Self::new). A
+    /// plugin updates its state in place while it serves. A reload that fails drops its
+    /// clones, so the running pipeline's state is untouched, and the next attempt clones it
+    /// again.
+    ///
+    /// `clone()` must return an independent copy, so that the running pipeline and the one
+    /// being built never share state. A derived `Clone` on a state holding `Arc<Mutex<_>>`
+    /// clones the handle, not what it guards: implement `Clone` to copy what is inside.
+    ///
+    /// Telemetry instruments don't belong in the state: [`activate`](Self::activate) can
+    /// install new meter providers, and instruments from the previous ones stop reporting.
+    /// Create them when the service stacks are built.
+    type State: Clone + Default + Send + Sync + 'static;
+
     const HIDDEN_FROM_CONFIG_JSON_SCHEMA: bool = false;
 
-    /// This is invoked once after the router starts and compiled-in
-    /// plugins are registered.
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError>
+    /// The settings in `config` that need a license feature, when the router serves
+    /// `supergraph`.
+    ///
+    /// The startup license check calls this for every plugin with a section in the router
+    /// configuration, and refuses to start or reload when the license lacks the feature a
+    /// returned setting needs. Return only settings that are in effect: a section that turns a
+    /// licensed feature off, or whose feature `supergraph` doesn't use, needs no license. The
+    /// default returns nothing.
+    fn licensed_features(_config: &Self::Config, _supergraph: &Supergraph) -> Vec<LicensedSetting> {
+        Vec::new()
+    }
+
+    /// Builds the plugin, at startup and again on every reload. `state` is this instance's
+    /// [`State`](Self::State), which the router keeps for the next reload.
+    async fn new(init: PluginInit<Self::Config>, state: Arc<Self::State>) -> Result<Self, BoxError>
     where
         Self: Sized;
 
@@ -844,8 +959,9 @@ where
     P: PluginUnstable,
 {
     type Config = <P as PluginUnstable>::Config;
+    type State = ();
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError>
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError>
     where
         Self: Sized,
     {
@@ -1125,6 +1241,22 @@ macro_rules! register_private_plugin {
             #[linkme(crate = $crate::_private::linkme)]
             static REGISTER_PLUGIN: Lazy<PluginFactory> = Lazy::new(|| {
                 $crate::plugin::PluginFactory::new_private::<$plugin_type>($group, $name)
+            });
+        };
+    };
+    // A plugin the router builds even when the configuration has no section for it.
+    ($group: literal, $name: literal, $plugin_type: ident, mandatory) => {
+        //  Artificial scope to avoid naming collisions
+        const _: () = {
+            use $crate::_private::PLUGINS;
+            use $crate::_private::PluginFactory;
+            use $crate::_private::once_cell::sync::Lazy;
+
+            #[$crate::_private::linkme::distributed_slice(PLUGINS)]
+            #[linkme(crate = $crate::_private::linkme)]
+            static REGISTER_PLUGIN: Lazy<PluginFactory> = Lazy::new(|| {
+                $crate::plugin::PluginFactory::new_private::<$plugin_type>($group, $name)
+                    .into_mandatory()
             });
         };
     };

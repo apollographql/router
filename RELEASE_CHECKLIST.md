@@ -175,8 +175,9 @@ Start following the steps below to start a release PR.  The process is **not ful
    Running this command will:
 
      - Bump the necessary versions to the version specified, including those in the documentation.
-     - Run our compliance checks and update the `licenses.html` file as appropriate.
-     - Ensure we're not using any incompatible licenses in the release.
+     - Update the `licenses.html` file as appropriate.
+
+   It does not run `cargo deny`. On the pushed tag, CI's `check_compliance` job checks all security advisories, and publishing waits for it to pass. To catch an advisory before you tag, run `cargo xtask check-compliance`.
 
 7. Now, review and stage the changes produced by the previous step.  This is most safely done using the `--patch` (or `-p`) flag to `git add` (`-u` ignores untracked files).
 
@@ -237,8 +238,9 @@ Start following the steps below to start a release PR.  The process is **not ful
 
      - Bump the necessary versions to the version specified, including those in the documentation.
      - Migrate the current set of `/.changesets/*.md` files into `/CHANGELOG.md` using the version specified.
-     - Run our compliance checks and update the `licenses.html` file as appropriate.
-     - Ensure we're not using any incompatible licenses in the release.
+     - Update the `licenses.html` file as appropriate.
+
+   It does not run `cargo deny`. On the release PR, CI's `check_compliance` job fails only on security advisories the PR introduces. On the pushed tag it checks all advisories, and publishing waits for it to pass. To catch an existing advisory before you tag, run `cargo xtask check-compliance`.
 
 7. **MANUALLY CHECK AND UPDATE** the `federation-version-support.mdx` to make sure it shows the version of Federation which is supported by the Router.
 
@@ -418,13 +420,7 @@ Start following the steps below to start a release PR.  The process is **not ful
     gh --repo "${APOLLO_ROUTER_RELEASE_GITHUB_REPO}" release edit v"${APOLLO_ROUTER_RELEASE_VERSION}" -F ./this_release.md
     ```
 
-15. (Optional) To have a "social banner" for this release, run [this `htmlq` command](https://crates.io/crates/htmlq) (`cargo install htmlq`, or on MacOS `brew install htmlq`; its `jq` for HTML), open the link it produces, copy the image to your clipboard:
-
-    ```
-    curl -s "https://github.com/apollographql/router/releases/tag/v${APOLLO_ROUTER_RELEASE_VERSION}" | htmlq 'meta[property="og:image"]' --attribute content
-    ```
-
-16. Proceed to [Reconciling `main` back to `dev`](#reconciling-main-back-to-dev) to bring the release's version bumps and CHANGELOG updates back into `dev`.
+15. Proceed to [Reconciling `main` back to `dev`](#reconciling-main-back-to-dev) to bring the release's version bumps and CHANGELOG updates back into `dev`.
 
 ### Reconciling `main` back to `dev`
 

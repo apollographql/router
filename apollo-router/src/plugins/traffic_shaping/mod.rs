@@ -12,6 +12,7 @@ mod timeout;
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_federation::connectors::runtime::http_json_transport::TransportRequest;
@@ -44,6 +45,7 @@ use crate::layers::DEFAULT_BUFFER_SIZE;
 use crate::layers::OptionLayer;
 use crate::layers::ServiceBuilderExt;
 use crate::layers::unconstrained_buffer::UnconstrainedBufferLayer;
+use crate::pipeline::HttpClientTarget;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginPrivate;
 use crate::services::RouterResponse;
@@ -90,7 +92,7 @@ struct Shaping {
     #[schemars(with = "String", default)]
     /// Enable timeout for incoming requests
     timeout: Option<apollo_configuration::types::Duration>,
-    /// Enable HTTP2 for subgraphs
+    /// Whether to use HTTP/2 for subgraph requests: `enable`, `disable` (default) or `http2only`.
     http2: Option<Http2Config>,
     /// DNS resolution strategy for subgraphs
     dns_resolution_strategy: Option<DnsResolutionStrategy>,
@@ -114,10 +116,10 @@ struct Shaping {
 #[apollo_configuration::configuration]
 #[derive(PartialEq)]
 pub(crate) enum Http2Config {
-    #[config(default)]
-    /// Enable HTTP2 for subgraphs
+    /// Offer HTTP/2 and HTTP/1.1, and use HTTP/2 when the server supports it
     Enable,
-    /// Disable HTTP2 for subgraphs
+    #[config(default)]
+    /// Use HTTP/1.1 only (default)
     Disable,
     /// Only HTTP2 is active
     // The macro renames variants to snake_case; this keeps the lowercase name.
@@ -202,7 +204,7 @@ struct ConnectorShaping {
     #[schemars(with = "String", default)]
     /// Enable timeout for connectors requests
     timeout: Option<apollo_configuration::types::Duration>,
-    /// Enable HTTP2 for connectors
+    /// Whether to use HTTP/2 for connector requests: `enable`, `disable` (default) or `http2only`.
     experimental_http2: Option<Http2Config>,
     /// DNS resolution strategy for connectors
     dns_resolution_strategy: Option<DnsResolutionStrategy>,
@@ -329,8 +331,9 @@ pub(crate) struct TrafficShaping {
 #[async_trait::async_trait]
 impl PluginPrivate for TrafficShaping {
     type Config = Config;
+    type State = ();
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
         Ok(Self {
             config: init.config,
             rate_limit_subgraphs: Mutex::new(HashMap::new()),
@@ -433,7 +436,7 @@ impl TrafficShaping {
     pub(crate) fn subgraph_client_config(
         &self,
         service_name: &str,
-    ) -> crate::configuration::shared::Client {
+    ) -> crate::configuration::shared::HttpClientConfig {
         Self::merge_config(
             self.config.all.as_ref(),
             self.config.subgraphs.get(service_name),
@@ -445,21 +448,12 @@ impl TrafficShaping {
     pub(crate) fn connector_client_config(
         &self,
         source_name: &str,
-    ) -> crate::configuration::shared::Client {
+    ) -> crate::configuration::shared::HttpClientConfig {
         let source_config = self.config.connector.sources.get(source_name).cloned();
         Self::merge_config(self.config.connector.all.as_ref(), source_config.as_ref())
             .map(Into::into)
             .unwrap_or_default()
     }
-}
-
-/// What a layer shared by subgraphs and connector sources applies to.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ShapingTarget<'a> {
-    /// A subgraph, by name.
-    Subgraph(&'a str),
-    /// A connector source, keyed by `<subgraph name>.<source name>`.
-    ConnectorSource(&'a str),
 }
 
 /// The layers traffic shaping applies to each subgraph and connector source.
@@ -494,10 +488,10 @@ impl TrafficShaping {
 
     /// Returns a layer that rejects a request to `target` when the rate limit beneath it is not
     /// ready, instead of waiting.
-    pub(crate) fn load_shed_layer(&self, target: ShapingTarget<'_>) -> OptionLayer<LoadShedLayer> {
+    pub(crate) fn load_shed_layer(&self, target: &HttpClientTarget) -> OptionLayer<LoadShedLayer> {
         let shaped = match target {
-            ShapingTarget::Subgraph(name) => self.subgraph_shaping(name).is_some(),
-            ShapingTarget::ConnectorSource(source) => {
+            HttpClientTarget::Subgraph(name) => self.subgraph_shaping(name).is_some(),
+            HttpClientTarget::ConnectorSource(source) => {
                 self.connector_source_shaping(source).is_some()
             }
         };
@@ -510,16 +504,16 @@ impl TrafficShaping {
     /// from the layer has an independent counter.
     pub(crate) fn rate_limit_layer(
         &self,
-        target: ShapingTarget<'_>,
+        target: &HttpClientTarget,
     ) -> OptionLayer<RateLimitLayer> {
         let (rate_limits, key, conf) = match target {
-            ShapingTarget::Subgraph(name) => (
+            HttpClientTarget::Subgraph(name) => (
                 &self.rate_limit_subgraphs,
                 name,
                 self.subgraph_shaping(name)
                     .and_then(|shaping| shaping.global_rate_limit),
             ),
-            ShapingTarget::ConnectorSource(source) => (
+            HttpClientTarget::ConnectorSource(source) => (
                 &self.rate_limit_sources,
                 source,
                 self.connector_source_shaping(source)
@@ -682,10 +676,10 @@ impl TrafficShaping {
     }
 }
 
-impl From<Shaping> for crate::configuration::shared::Client {
+impl From<Shaping> for crate::configuration::shared::HttpClientConfig {
     fn from(shaping: Shaping) -> Self {
         Self {
-            http2: shaping.http2,
+            http2: shaping.http2.unwrap_or_default(),
             dns_resolution_strategy: shaping.dns_resolution_strategy,
             pool_idle_timeout: resolve_pool_idle_timeout(shaping.pool_idle_timeout),
             experimental_http2_keep_alive_interval: shaping
@@ -700,10 +694,10 @@ impl From<Shaping> for crate::configuration::shared::Client {
     }
 }
 
-impl From<ConnectorShaping> for crate::configuration::shared::Client {
+impl From<ConnectorShaping> for crate::configuration::shared::HttpClientConfig {
     fn from(shaping: ConnectorShaping) -> Self {
         Self {
-            http2: shaping.experimental_http2,
+            http2: shaping.experimental_http2.unwrap_or_default(),
             dns_resolution_strategy: shaping.dns_resolution_strategy,
             pool_idle_timeout: resolve_pool_idle_timeout(shaping.pool_idle_timeout),
             experimental_http2_keep_alive_interval: shaping
@@ -745,7 +739,7 @@ fn rate_limit_error() -> graphql::Error {
         .build()
 }
 
-register_private_plugin!("apollo", "traffic_shaping", TrafficShaping);
+register_private_plugin!("apollo", "traffic_shaping", TrafficShaping, mandatory);
 
 #[cfg(test)]
 mod test {
@@ -770,6 +764,7 @@ mod test {
     use crate::pipeline::connect_apq_redis;
     use crate::pipeline::connect_query_plan_redis;
     use crate::pipeline::create_plugins;
+    use crate::pipeline::tests::stage_stack::query_parsing_plugins;
     use crate::plugin::DynPlugin;
     use crate::plugin::test::MockSubgraph;
     use crate::query_planner::QueryPlannerService;
@@ -853,7 +848,7 @@ mod test {
             "../../../../apollo-router-benchmarks/benches/fixtures/supergraph.graphql"
         );
 
-        let config: Configuration = serde_yaml::from_str(
+        let config: Configuration = yaml_serde::from_str(
             r#"
         supergraph:
             # TODO(@goto-bus-stop): need to update the mocks and remove this, #6013
@@ -868,8 +863,11 @@ mod test {
         let qp_arc = QueryPlannerService::create_planner(&schema, &config).unwrap();
         let subgraph_schemas = crate::query_planner::build_subgraph_schemas(&qp_arc);
 
-        let query_parser_service =
-            crate::pipeline::build_query_parsing_service(schema.clone(), config.clone());
+        let query_parser_service = crate::pipeline::build_query_parsing_service(
+            schema.clone(),
+            config.clone(),
+            &query_parsing_plugins().await,
+        );
 
         let plugins = Arc::new(
             create_plugins(
@@ -890,11 +888,12 @@ mod test {
                         })),
                     ),
                 ]),
-                Default::default(),
+                None,
                 None,
             )
             .await
-            .expect("create plugins should work"),
+            .expect("create plugins should work")
+            .0,
         );
 
         for (_, plugin) in plugins.iter() {
@@ -911,19 +910,15 @@ mod test {
             query_plan_cache,
         );
 
-        let subgraph_services = crate::pipeline::build_subgraph_services(
-            ["accounts", "reviews", "products"]
-                .into_iter()
-                .map(|name| {
-                    (
-                        name.to_string(),
-                        crate::services::http::test_http_client_service(name),
-                    )
-                })
-                .collect(),
-            &plugins,
-            &config,
-        );
+        let mut http_services = indexmap::IndexMap::new();
+        for name in ["accounts", "reviews", "products"] {
+            http_services.insert(
+                name.to_string(),
+                crate::pipeline::tests::stage_stack::test_http_client_service(name).await,
+            );
+        }
+        let subgraph_services =
+            crate::pipeline::build_subgraph_services(http_services, &plugins, &config);
         let supergraph_service = build_supergraph_pipeline(
             query_planner_service,
             schema.clone(),
@@ -960,7 +955,7 @@ mod test {
     async fn it_returns_valid_response_for_deduplicated_variables() {
         // Variable deduplication is now unconditionally enabled, so an empty
         // traffic shaping config is sufficient.
-        let config = serde_yaml::from_str::<serde_json::Value>("{}").unwrap();
+        let config = yaml_serde::from_str::<serde_json::Value>("{}").unwrap();
         // Build a traffic shaping plugin
         let plugin = get_traffic_shaping_plugin(&config).await;
         let router = build_mock_router_with_variable_dedup_optimization(plugin).await;
@@ -969,7 +964,7 @@ mod test {
 
     #[test]
     fn test_merge_config() {
-        let config = serde_yaml::from_str::<Config>(
+        let config = yaml_serde::from_str::<Config>(
             r#"
         all:
           deduplicate_query: true
@@ -999,7 +994,7 @@ mod test {
 
     #[test]
     fn test_merge_http2_all() {
-        let config = serde_yaml::from_str::<Config>(
+        let config = yaml_serde::from_str::<Config>(
             r#"
         all:
           http2: disable
@@ -1042,7 +1037,7 @@ mod test {
 
     #[tokio::test]
     async fn test_subgraph_client_config() {
-        let config = serde_yaml::from_str::<Config>(
+        let config = yaml_serde::from_str::<Config>(
             r#"
         all:
           http2: disable
@@ -1060,14 +1055,17 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config.subgraph_client_config("products"),
-            crate::configuration::shared::Client {
-                http2: Some(Http2Config::Enable),
+            crate::configuration::shared::HttpClientConfig {
+                http2: Http2Config::Enable,
                 dns_resolution_strategy: Some(DnsResolutionStrategy::Ipv6ThenIpv4),
                 pool_idle_timeout: default_pool_idle_timeout(),
                 ..Default::default()
@@ -1075,8 +1073,8 @@ mod test {
         );
         assert_eq!(
             shaping_config.subgraph_client_config("reviews"),
-            crate::configuration::shared::Client {
-                http2: Some(Http2Config::Disable),
+            crate::configuration::shared::HttpClientConfig {
+                http2: Http2Config::Disable,
                 dns_resolution_strategy: Some(DnsResolutionStrategy::Ipv4Only),
                 pool_idle_timeout: default_pool_idle_timeout(),
                 ..Default::default()
@@ -1084,8 +1082,8 @@ mod test {
         );
         assert_eq!(
             shaping_config.subgraph_client_config("this_doesnt_exist"),
-            crate::configuration::shared::Client {
-                http2: Some(Http2Config::Disable),
+            crate::configuration::shared::HttpClientConfig {
+                http2: Http2Config::Disable,
                 dns_resolution_strategy: Some(DnsResolutionStrategy::Ipv6Only),
                 pool_idle_timeout: default_pool_idle_timeout(),
                 ..Default::default()
@@ -1093,9 +1091,89 @@ mod test {
         );
     }
 
+    #[tokio::test]
+    async fn test_http2_omitted_inherits_from_all() {
+        let config = yaml_serde::from_str::<Config>(
+            r#"
+        all:
+          http2: enable
+        subgraphs:
+          products:
+            pool_idle_timeout: 2s
+        connector:
+          all:
+            experimental_http2: enable
+          sources:
+            my_source:
+              pool_idle_timeout: 3s
+        "#,
+        )
+        .unwrap();
+
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            shaping_config.subgraph_client_config("products").http2,
+            Http2Config::Enable,
+            "a subgraph block that omits http2 inherits it from all"
+        );
+        assert_eq!(
+            shaping_config.connector_client_config("my_source").http2,
+            Http2Config::Enable,
+            "a source block that omits experimental_http2 inherits it from all"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_http2_omitted_everywhere_defaults_to_disable() {
+        let config = yaml_serde::from_str::<Config>(
+            r#"
+        all:
+          pool_idle_timeout: 20s
+        subgraphs:
+          products:
+            pool_idle_timeout: 2s
+        connector:
+          all:
+            pool_idle_timeout: 20s
+          sources:
+            my_source:
+              pool_idle_timeout: 3s
+        "#,
+        )
+        .unwrap();
+
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+        for subgraph in ["products", "unconfigured"] {
+            assert_eq!(
+                shaping_config.subgraph_client_config(subgraph).http2,
+                Http2Config::Disable,
+                "subgraph {subgraph}"
+            );
+        }
+        for source in ["my_source", "unconfigured"] {
+            assert_eq!(
+                shaping_config.connector_client_config(source).http2,
+                Http2Config::Disable,
+                "connector source {source}"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn it_rate_limit_router_requests() {
-        let config = serde_yaml::from_str::<serde_json::Value>(
+        let config = yaml_serde::from_str::<serde_json::Value>(
             r#"
         router:
             global_rate_limit:
@@ -1168,7 +1246,7 @@ mod test {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn it_timeout_router_requests() {
-        let config = serde_yaml::from_str::<serde_json::Value>(
+        let config = yaml_serde::from_str::<serde_json::Value>(
             r#"
         router:
             timeout: 1ns
@@ -1208,7 +1286,7 @@ mod test {
 
     #[tokio::test]
     async fn test_subgraph_pool_idle_timeout_override_and_fallback() {
-        let config = serde_yaml::from_str::<Config>(
+        let config = yaml_serde::from_str::<Config>(
             r#"
         all:
           pool_idle_timeout: 10s
@@ -1225,9 +1303,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1264,7 +1345,7 @@ mod test {
 
     #[tokio::test]
     async fn test_subgraph_pool_idle_timeout_null() {
-        let config = serde_yaml::from_str::<Config>(
+        let config = yaml_serde::from_str::<Config>(
             r#"
         all:
           pool_idle_timeout: null
@@ -1281,9 +1362,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1320,7 +1404,7 @@ mod test {
 
     #[tokio::test]
     async fn test_connector_pool_idle_timeout_override_and_fallback() {
-        let config = serde_yaml::from_str::<Config>(
+        let config = yaml_serde::from_str::<Config>(
             r#"
         connector:
           all:
@@ -1338,9 +1422,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1377,7 +1464,7 @@ mod test {
 
     #[tokio::test]
     async fn test_pool_idle_timeout_uses_default_when_not_configured() {
-        let config = serde_yaml::from_str::<Config>(
+        let config = yaml_serde::from_str::<Config>(
             r#"
         all:
           http2: disable
@@ -1387,9 +1474,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1402,7 +1492,7 @@ mod test {
 
     #[tokio::test]
     async fn test_pool_idle_timeout_uses_default_without_all_block() {
-        let config = serde_yaml::from_str::<Config>(
+        let config = yaml_serde::from_str::<Config>(
             r#"
         subgraphs:
           products:
@@ -1419,9 +1509,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1467,7 +1560,7 @@ mod test {
 
     #[tokio::test]
     async fn test_subgraph_keep_alive_override_and_fallback() {
-        let config = serde_yaml::from_str::<Config>(
+        let config = yaml_serde::from_str::<Config>(
             r#"
         all:
           experimental_http2_keep_alive_interval: 30s
@@ -1481,9 +1574,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1520,7 +1616,7 @@ mod test {
 
     #[tokio::test]
     async fn test_connector_keep_alive_override_and_fallback() {
-        let config = serde_yaml::from_str::<Config>(
+        let config = yaml_serde::from_str::<Config>(
             r#"
         connector:
           all:
@@ -1535,9 +1631,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1574,11 +1673,14 @@ mod test {
 
     #[tokio::test]
     async fn test_keep_alive_is_none_when_not_configured() {
-        let config = serde_yaml::from_str::<Config>("{}").unwrap();
+        let config = yaml_serde::from_str::<Config>("{}").unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1600,7 +1702,7 @@ mod test {
     async fn it_raises_different_errors_for_timeouts_and_rate_limits() {
         // expected behavior: the first request sent will timeout, the second request will return
         // immediately due to the ratelimit
-        let config: serde_json::Value = serde_yaml::from_str(
+        let config: serde_json::Value = yaml_serde::from_str(
             r#"
         router:
             global_rate_limit:

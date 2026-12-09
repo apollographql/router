@@ -691,7 +691,9 @@ fn coerce_selection_set_values(
                     _ = coerce_value(&schema.types, &mut arg.value, &definition.ty, &options);
                 }
                 coerce_directive_application_values(schema, &mut field.directives, options);
-                coerce_selection_set_values(schema, &mut field.selection_set, options);
+                if let Some(selection_set) = &mut field.selection_set {
+                    coerce_selection_set_values(schema, selection_set, options);
+                }
             }
             executable::Selection::FragmentSpread(frag) => {
                 let frag = frag.make_mut();

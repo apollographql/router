@@ -18,7 +18,58 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## 📚 Documentation
 -->
 
-# [2.18.x](unreleased) - Unreleased
+# [3.x](unreleased) - Unreleased
+
+## ❗ BREAKING CHANGES ❗
+
+### Reject subgraphs that link supergraph specs ([PR #10938](https://github.com/apollographql/router/pull/10938))
+
+Subgraphs may only link the federation, link and connect specs, and must import
+supported directives such as `@requiresScopes` or `@cost` through the federation
+spec. Federation 2 composition warns about other `specs.apollo.dev` links with
+`SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH`. Composition now rejects them with a
+`SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH` error instead.
+
+To migrate, replace the direct spec link with a federation spec import, e.g.
+replace `@link(url: "https://specs.apollo.dev/requiresScopes/v0.1", import: ["@requiresScopes"])`
+with `@link(url: "https://specs.apollo.dev/federation/v2.12", import: ["@requiresScopes"])`.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10938>
+
+### Add a minimum hint level to `CompositionOptions` ([PR #10962](https://github.com/apollographql/router/pull/10962))
+
+`CompositionOptions` has a new `hint_level` field. `compose` drops hints below
+this level from both successful and failed results. For example,
+`HintLevel::Warn` filters out all `DEBUG` and `INFO` hints. The default is
+`HintLevel::Debug`, which keeps every hint.
+
+`HintLevel` now derives `Ord`, `Copy`, `Eq`, `Hash` and `Default`, and is
+re-exported from `apollo_federation::composition`.
+
+Code that builds `CompositionOptions` with a struct literal must set
+`hint_level` or use `..Default::default()`.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10962>
+
+## 🚀 Features
+
+### Support the GraphQL September 2026 specification ([PR #10981](https://github.com/apollographql/router/pull/10981))
+
+Composition now uses `apollo-compiler` 2.0.0-beta.2, which implements the
+GraphQL September 2026 specification.
+
+- Directive definitions accept directives. Composition keeps `@deprecated` on
+  composed directive definitions. Other directives applied to a directive
+  definition are not composed, and composition emits a
+  `DIRECTIVE_COMPOSITION_WARN` hint for each one.
+- Operations may now contain empty selection sets, such as `product {}`. Field
+  sets in `@key`, `@requires` and `@provides` still reject them, with
+  `KEY_INVALID_FIELDS`, `REQUIRES_INVALID_FIELDS` and `PROVIDES_INVALID_FIELDS`
+  respectively.
+
+By [@tninesling](https://github.com/tninesling) in <https://github.com/apollographql/router/pull/10981>
+
+# [2.x](unreleased) - Unreleased
 
 ## ❗ BREAKING CHANGES ❗
 
@@ -32,6 +83,22 @@ previously composed successfully will now produce composition errors.
 By [@tninesling](https://github.com/tninesling) in <https://github.com/apollographql/router/pull/10119>
 
 ## 🚀 Features
+
+### Warn when subgraphs link supergraph specs ([PR #10937](https://github.com/apollographql/router/pull/10937))
+
+Subgraphs should only link the federation, link and connect specs, and import
+supported directives such as `@requiresScopes` or `@cost` through the federation
+spec. Linking a supergraph spec directly (e.g.
+`@link(url: "https://specs.apollo.dev/requiresScopes/v0.1", import: ["@requiresScopes"])`)
+still composes, but those links skip handling that federation imports get, such as
+access control propagation and federation version gating, so the directives are
+only partially applied to the supergraph.
+
+Composition now raises a `SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH` warning for every
+`specs.apollo.dev` link in a subgraph other than the federation, link and connect
+specs. Federation 3 will reject these links.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10937>
 
 ### Support `@oneOf` input object composition ([PR #10124](https://github.com/apollographql/router/pull/10124))
 
@@ -53,6 +120,17 @@ defines it.
 By [@tninesling](https://github.com/tninesling) in <https://github.com/apollographql/router/pull/10124>
 
 ## 🐛 Fixes
+
+### Skip partial-definition hints for `@inaccessible` output elements ([PR #10888](https://github.com/apollographql/router/pull/10888))
+
+Composition no longer emits `INCONSISTENT_OBJECT_VALUE_TYPE_FIELD`,
+`INCONSISTENT_INTERFACE_VALUE_TYPE_FIELD`,
+`INCONSISTENT_ENUM_VALUE_FOR_OUTPUT_ENUM`, or `INCONSISTENT_UNION_MEMBER` when
+the element that only some subgraphs define is marked `@inaccessible`, either
+directly or through its parent type. This lets you stage a new field, enum
+value, or union member with `@inaccessible` without these hints.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10888>
 
 ### Error on fields provided by multiple `@interfaceObject`s ([PR #10323](https://github.com/apollographql/router/pull/10323))
 

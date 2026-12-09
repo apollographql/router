@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::num::NonZeroU32;
+use std::num::NonZeroU64;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +35,7 @@ use crate::query_graph::QueryGraphNodeType;
 use crate::query_graph::build_federated_query_graph;
 use crate::query_graph::condition_resolver::ConditionResolverCache;
 use crate::query_graph::path_tree::OpPathTree;
+use crate::query_plan::NodeId;
 use crate::query_plan::PlanNode;
 use crate::query_plan::QueryPlan;
 use crate::query_plan::SequenceNode;
@@ -236,6 +238,31 @@ pub struct QueryPlannerDebugConfig {
     ///
     /// The default value is None, which specifies no limit.
     pub paths_limit: Option<u32>,
+
+    /// The default for max number of non-local selections is 100000, but that
+    /// default can be altered with `APOLLO_ROUTER_MAX_NON_LOCAL_SELECTIONS`
+    /// environment variable. The query planning process is aborted if this
+    /// number is reached.
+    ///
+    /// Since query planning configuration is part of the cache key, setting or
+    /// changing the value of this env var will clear the query planner cache and
+    /// cause replanning of the previously cached query plans.
+    ///
+    /// If the env var value is unable to be parsed into a `NonZeroU64`, the default
+    /// value is used and a warn message is emitted which can be found in the logs.
+    /// An info log is emitted when that env var value parsed and is set.
+    ///
+    /// This env var is intentionally undocumented. It is meant for troubleshooting
+    /// purposes when investigating query plan and operation complexity in regards
+    /// to non-local selection sets, an internal to query planner measurement for
+    /// the number of selection sets that cannot be optimized due to not being local
+    /// to the selection set currently being explored.
+    ///
+    /// The number of non-local selections explored for a given plan is tracked in
+    /// `apollo.router.query_planning.plan.non_local_selections` histogram and is
+    /// available to everyone. This histogram uses fixed bucket boundaries of 100,
+    /// 1000, 25000, 50000, 100000, and 150000.
+    pub max_non_local_selections: NonZeroU64,
 }
 
 impl Default for QueryPlannerDebugConfig {
@@ -243,6 +270,7 @@ impl Default for QueryPlannerDebugConfig {
         Self {
             max_evaluated_plans: NonZeroU32::new(10_000).unwrap(),
             paths_limit: None,
+            max_non_local_selections: NonZeroU64::new(100_000).unwrap(),
         }
     }
 }
@@ -264,6 +292,9 @@ pub struct QueryPlanningStatistics {
     /// the budget ran out.
     #[serde(default, skip_serializing_if = "cell_is_none")]
     pub fuel_remaining: Cell<Option<u64>>,
+    /// `non_local_selections_count` can be `None`, if
+    /// `QueryPlanOptions::non_local_selections_limit_enabled` is `false`
+    pub non_local_selections_count: Option<u64>,
 }
 
 fn cell_is_none(cell: &Cell<Option<u64>>) -> bool {
@@ -576,12 +607,14 @@ impl QueryPlanner {
             SubgraphOperationCompression::Disabled
         };
         let client_labels = Arc::new(client_labels);
+        let fetch_id_generator = Arc::new(FetchIdGenerator::new());
         let mut processor = FetchDependencyGraphToQueryPlanProcessor::new(
             normalized_operation.variables.clone(),
             normalized_operation.directives.clone(),
             operation_compression,
             operation.name.clone(),
             client_labels.as_ref().clone(),
+            fetch_id_generator.clone(),
         );
         let mut parameters = QueryPlanningParameters {
             supergraph_schema: self.supergraph_schema.clone(),
@@ -603,7 +636,7 @@ impl QueryPlanner {
             ),
             connector_index: self.connector_index.clone(),
             check_for_cooperative_cancellation: options.check_for_cooperative_cancellation,
-            fetch_id_generator: Arc::new(FetchIdGenerator::new()),
+            fetch_id_generator,
             disabled_subgraphs: self
                 .federated_query_graph
                 .subgraphs()
@@ -648,6 +681,7 @@ impl QueryPlanner {
                 TopLevelPlanNode::Subscription(crate::query_plan::SubscriptionNode {
                     primary: root_node,
                     rest: None,
+                    node_id: NodeId(parameters.fetch_id_generator.next_id()),
                 }),
             ),
             Some(PlanNode::Sequence(root_node)) if is_subscription => {
@@ -660,11 +694,13 @@ impl QueryPlanner {
                 };
                 let rest = PlanNode::Sequence(SequenceNode {
                     nodes: rest.to_vec(),
+                    node_id: NodeId(parameters.fetch_id_generator.next_id()),
                 });
                 Some(TopLevelPlanNode::Subscription(
                     crate::query_plan::SubscriptionNode {
                         primary,
                         rest: Some(Box::new(rest)),
+                        node_id: NodeId(parameters.fetch_id_generator.next_id()),
                     },
                 ))
             }
@@ -687,6 +723,7 @@ impl QueryPlanner {
             node: root_node,
             statistics: QueryPlanningStatistics {
                 best_plan_cost: cost,
+                non_local_selections_count: non_local_selection_state.as_ref().map(|s| s.count),
                 ..statistics
             },
         };
@@ -1015,7 +1052,10 @@ fn compute_plan_internal(
         let plan = match nodes.len() {
             0 => None,
             1 => Some(nodes.remove(0)),
-            _ => Some(PlanNode::Sequence(SequenceNode { nodes })),
+            _ => Some(PlanNode::Sequence(SequenceNode {
+                nodes,
+                node_id: NodeId(parameters.fetch_id_generator.next_id()),
+            })),
         };
         (plan, vec![], None, f64::NAN)
     } else if root_kind == SchemaRootDefinitionKind::Mutation {
@@ -1101,9 +1141,11 @@ fn compute_plan_for_defer_conditionals(
     non_local_selection_state: &mut Option<non_local_selections_estimation::State>,
     resolver_cache: &mut ConditionResolverCache,
 ) -> Result<(Option<PlanNode>, QueryPlanCost), FederationError> {
+    let ids = parameters.fetch_id_generator.clone();
     generate_condition_nodes(
         parameters.operation.clone(),
         defer_conditions.iter(),
+        &ids,
         &mut |op| {
             parameters.operation = op;
             compute_plan_internal(
@@ -1120,6 +1162,7 @@ fn compute_plan_for_defer_conditionals(
 fn generate_condition_nodes<'a>(
     op: Arc<Operation>,
     mut conditions: impl Clone + Iterator<Item = (&'a Name, &'a IndexSet<String>)>,
+    ids: &FetchIdGenerator,
     on_final_operation: &mut impl FnMut(
         Arc<Operation>,
     ) -> Result<(Option<PlanNode>, f64), FederationError>,
@@ -1130,16 +1173,18 @@ fn generate_condition_nodes<'a>(
             let else_op = Arc::unwrap_or_clone(op.clone()).reduce_defer(labels)?;
             let if_op = op;
             let (if_node, if_cost) =
-                generate_condition_nodes(if_op, conditions.clone(), on_final_operation)?;
+                generate_condition_nodes(if_op, conditions.clone(), ids, on_final_operation)?;
             let (else_node, else_cost) = generate_condition_nodes(
                 Arc::new(else_op),
                 conditions.clone(),
+                ids,
                 on_final_operation,
             )?;
             let node = ConditionNode {
                 condition_variable: cond.clone(),
                 if_clause: if_node.map(Box::new),
                 else_clause: else_node.map(Box::new),
+                node_id: NodeId(ids.next_id()),
             };
             Ok((
                 Some(PlanNode::Condition(Box::new(node))),
@@ -1645,6 +1690,7 @@ type User
             evaluated_plan_count: Cell::new(10),
             evaluated_plan_paths: Cell::new(20),
             best_plan_cost: f64::NAN,
+            non_local_selections_count: Some(30),
             ..Default::default()
         };
         let serialized = serde_json::to_string_pretty(&stats).expect("Serializing");
@@ -1652,7 +1698,8 @@ type User
         {
           "evaluated_plan_count": 10,
           "evaluated_plan_paths": 20,
-          "best_plan_cost": null
+          "best_plan_cost": null,
+          "non_local_selections_count": 30
         }
         "###);
 

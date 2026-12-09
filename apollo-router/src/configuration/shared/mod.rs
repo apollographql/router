@@ -17,9 +17,10 @@ pub(crate) const DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_sec
 /// HTTP client configuration
 #[apollo_configuration::configuration]
 #[derive(PartialEq)]
-pub(crate) struct Client {
-    /// Use HTTP/2 to communicate with the coprocessor.
-    pub(crate) http2: Option<Http2Config>,
+pub(crate) struct HttpClientConfig {
+    /// Whether to use HTTP/2 for coprocessor requests: `enable`, `disable` (default) or `http2only`.
+    #[config(default)]
+    pub(crate) http2: Http2Config,
 
     /// Specify a DNS resolution strategy to use when resolving the coprocessor URL.
     pub(crate) dns_resolution_strategy: Option<DnsResolutionStrategy>,
@@ -28,7 +29,7 @@ pub(crate) struct Client {
     #[schemars(with = "Option<String>", transform = without_default)]
     /// Specify a timeout for idle sockets being kept-alive in the client's connection pool.
     /// Defaults to 15 seconds; `null` disables idle eviction.
-    // std's Duration has no Validate impl; callers build Client with it directly.
+    // std Duration has no Validate impl, but the type guarantees validity.
     #[config(default = default_pool_idle_timeout(), skip_validate)]
     pub(crate) pool_idle_timeout: Option<Duration>,
 
@@ -36,7 +37,7 @@ pub(crate) struct Client {
     /// unset (the default), keep-alive pings are disabled.
     #[serde(deserialize_with = "humantime_serde::deserialize")]
     #[schemars(with = "Option<String>", default)]
-    // std's Duration has no Validate impl; callers build Client with it directly.
+    // std Duration has no Validate impl, but the type guarantees validity.
     #[config(skip_validate)]
     pub(crate) experimental_http2_keep_alive_interval: Option<Duration>,
 
@@ -46,16 +47,17 @@ pub(crate) struct Client {
     // `unwrap_or(DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT)`'ed at the callsite.
     #[serde(deserialize_with = "humantime_serde::deserialize")]
     #[schemars(with = "Option<String>", default)]
-    // std's Duration has no Validate impl; callers build Client with it directly.
+    // std Duration has no Validate impl, but the type guarantees validity.
     #[config(skip_validate)]
     pub(crate) experimental_http2_keep_alive_timeout: Option<Duration>,
 }
 
+#[cfg(any(test, feature = "snapshot"))]
 #[buildstructor::buildstructor]
-impl Client {
+impl HttpClientConfig {
     /// An omitted or `None` `pool_idle_timeout` gets the 15s default, including through
-    /// `and_pool_idle_timeout(None)`. To disable idle eviction, construct `Client` directly with
-    /// `pool_idle_timeout: None`.
+    /// `and_pool_idle_timeout(None)`. To disable idle eviction, just use struct initialization
+    /// syntax with `pool_idle_timeout: None`.
     #[builder]
     pub(crate) fn new(
         http2: Option<Http2Config>,
@@ -65,7 +67,7 @@ impl Client {
         experimental_http2_keep_alive_timeout: Option<Duration>,
     ) -> Self {
         Self {
-            http2,
+            http2: http2.unwrap_or_default(),
             dns_resolution_strategy,
             pool_idle_timeout: pool_idle_timeout.or_else(default_pool_idle_timeout),
             experimental_http2_keep_alive_interval,
@@ -119,13 +121,13 @@ mod tests {
         #[case] yaml: &str,
         #[case] expected: Option<Duration>,
     ) {
-        let client: Client = serde_yaml::from_str(yaml).unwrap();
+        let client: HttpClientConfig = yaml_serde::from_str(yaml).unwrap();
         assert_eq!(client.pool_idle_timeout, expected);
     }
 
     #[test]
     fn test_pool_idle_timeout_default_when_omitted() {
-        let client: Client = serde_yaml::from_str("{}").unwrap();
+        let client: HttpClientConfig = yaml_serde::from_str("{}").unwrap();
         assert_eq!(client.pool_idle_timeout, Some(DEFAULT_POOL_IDLE_TIMEOUT));
     }
 
@@ -137,15 +139,24 @@ mod tests {
 
     #[test]
     fn test_client_default_has_pool_idle_timeout() {
-        let client = Client::default();
+        let client = HttpClientConfig::default();
         assert_eq!(client.pool_idle_timeout, Some(DEFAULT_POOL_IDLE_TIMEOUT));
-        assert_eq!(client, serde_yaml::from_str::<Client>("{}").unwrap());
-        assert_eq!(client, Client::builder().build());
+        assert_eq!(
+            client,
+            yaml_serde::from_str::<HttpClientConfig>("{}").unwrap()
+        );
+        assert_eq!(client, HttpClientConfig::builder().build());
+    }
+
+    #[test]
+    fn test_http2_default_when_omitted() {
+        let client: HttpClientConfig = yaml_serde::from_str("{}").unwrap();
+        assert_eq!(client.http2, Http2Config::Disable);
     }
 
     #[test]
     fn test_client_deny_unknown_fields() {
-        let result: Result<Client, _> = serde_yaml::from_str("bogus_field: true");
+        let result: Result<HttpClientConfig, _> = yaml_serde::from_str("bogus_field: true");
         assert!(result.is_err());
     }
 
@@ -164,7 +175,7 @@ mod tests {
         #[case] yaml: &str,
         #[case] expected: Option<Duration>,
     ) {
-        let client: Client = serde_yaml::from_str(yaml).unwrap();
+        let client: HttpClientConfig = yaml_serde::from_str(yaml).unwrap();
         assert_eq!(client.experimental_http2_keep_alive_interval, expected);
     }
 
@@ -183,7 +194,7 @@ mod tests {
         #[case] yaml: &str,
         #[case] expected: Option<Duration>,
     ) {
-        let client: Client = serde_yaml::from_str(yaml).unwrap();
+        let client: HttpClientConfig = yaml_serde::from_str(yaml).unwrap();
         assert_eq!(client.experimental_http2_keep_alive_timeout, expected);
     }
 }

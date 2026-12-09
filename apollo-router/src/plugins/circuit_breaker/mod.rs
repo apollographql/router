@@ -76,10 +76,10 @@ use tower::BoxError;
 
 use self::service::CircuitLayer;
 use self::service::Target;
-use crate::batching::BatchQuery;
 use crate::graphql;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginPrivate;
+use crate::plugins::batching::BatchQuery;
 use crate::services::SubgraphResponse;
 use crate::services::connector;
 use crate::services::connector::request_service::TransportOutcome;
@@ -190,8 +190,9 @@ pub(crate) struct CircuitBreaker {
 #[async_trait::async_trait]
 impl PluginPrivate for CircuitBreaker {
     type Config = Config;
+    type State = ();
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
         let config = init.config;
 
         Ok(Self {

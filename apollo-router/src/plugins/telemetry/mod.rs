@@ -233,8 +233,9 @@ impl EnabledFeatures {
 #[async_trait::async_trait]
 impl PluginPrivate for Telemetry {
     type Config = config::Conf;
+    type State = ();
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
         // Log whether we received previous configuration for testing
         // In a followup PR we will be detecting if exporters need to be refreshed, and at this point
         // this debug logging will disappear.
@@ -686,7 +687,7 @@ fn convert(
     }
 }
 
-register_private_plugin!("apollo", "telemetry", Telemetry);
+register_private_plugin!("apollo", "telemetry", Telemetry, mandatory);
 
 /// CustomTraceIdPropagator to set custom trace_id for our tracing system
 /// coming from headers

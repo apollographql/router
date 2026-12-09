@@ -68,12 +68,12 @@ impl Selection {
 
                 let alias = field.alias.as_ref().map(|x| x.as_str().into());
 
-                let selection_set = if field.selection_set.selections.is_empty() {
-                    None
-                } else {
-                    Some(
-                        field
-                            .selection_set
+                let selection_set = field
+                    .selection_set
+                    .as_ref()
+                    .filter(|s| !s.is_empty())
+                    .map(|selection_set| {
+                        selection_set
                             .selections
                             .iter()
                             .filter_map(|selection| {
@@ -87,9 +87,9 @@ impl Selection {
                                 )
                                 .transpose()
                             })
-                            .collect::<Result<_, _>>()?,
-                    )
-                };
+                            .collect::<Result<_, _>>()
+                    })
+                    .transpose()?;
 
                 Some(Self::Field {
                     alias,

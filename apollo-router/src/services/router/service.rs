@@ -47,6 +47,7 @@ use crate::services::RouterRequest;
 use crate::services::RouterResponse;
 use crate::services::SupergraphRequest;
 use crate::services::SupergraphResponse;
+use crate::services::layers::content_negotiation::GRAPHQL_JSON_RESPONSE_CONTENT_TYPE_HEADER_VALUE;
 use crate::services::layers::content_negotiation::GRAPHQL_JSON_RESPONSE_HEADER_VALUE;
 use crate::services::router;
 use crate::services::subgraph::http::APPLICATION_JSON_HEADER_VALUE;
@@ -92,95 +93,97 @@ where
     }
 
     fn call(&mut self, mut req: RouterRequest) -> Self::Future {
+        let Some(level) = req
+            .context
+            .extensions()
+            .with_lock(|ext| ext.get::<DisplayRouterRequest>().cloned())
+            .map(|d| d.0)
+        else {
+            return Box::pin(self.inner.call(req));
+        };
+
         let inner = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, inner);
 
         Box::pin(async move {
-            if let Some(level) = req
-                .context
-                .extensions()
-                .with_lock(|ext| ext.get::<DisplayRouterRequest>().cloned())
-                .map(|d| d.0)
-            {
-                // XXX(@goto-bus-stop): a better implementation of this might be to wrap the body
-                // type, and log automatically once it is out of data. It also wouldn't require the
-                // `is_fixed_size` workaround below.
-                let RouterRequest {
-                    context,
-                    router_request,
-                } = req;
-                let (parts, body) = router_request.into_parts();
+            // XXX(@goto-bus-stop): a better implementation of this might be to wrap the body
+            // type, and log automatically once it is out of data. It also wouldn't require the
+            // `is_fixed_size` workaround below.
+            let RouterRequest {
+                context,
+                router_request,
+            } = req;
+            let (parts, body) = router_request.into_parts();
 
-                // Only show the "receive_body" span if we haven't received the body yet, to prevent
-                // having multiple of those spans
-                let is_fixed_size = body.size_hint().exact().is_some();
-                let bytes = if is_fixed_size {
-                    router::body::into_bytes(body).await?
-                } else {
-                    router::body::into_bytes(body)
-                        .instrument(tracing::debug_span!("receive_body"))
-                        .await?
-                };
+            // Only show the "receive_body" span if we haven't received the body yet, to prevent
+            // having multiple of those spans
+            let is_fixed_size = body.size_hint().exact().is_some();
+            let bytes = if is_fixed_size {
+                router::body::into_bytes(body).await?
+            } else {
+                router::body::into_bytes(body)
+                    .instrument(tracing::debug_span!("receive_body"))
+                    .await?
+            };
 
-                let mut attrs = Vec::with_capacity(5);
+            let mut attrs = Vec::with_capacity(5);
+            #[cfg(test)]
+            let mut headers: indexmap::IndexMap<String, http::HeaderValue> = parts
+                .headers
+                .clone()
+                .into_iter()
+                .filter_map(|(name, val)| Some((name?.to_string(), val)))
+                .collect();
+            #[cfg(test)]
+            headers.sort_keys();
+            #[cfg(not(test))]
+            let headers = &parts.headers;
+
+            let header_string = {
                 #[cfg(test)]
-                let mut headers: indexmap::IndexMap<String, http::HeaderValue> = parts
-                    .headers
-                    .clone()
-                    .into_iter()
-                    .filter_map(|(name, val)| Some((name?.to_string(), val)))
-                    .collect();
-                #[cfg(test)]
-                headers.sort_keys();
+                {
+                    // Deterministic output for snapshot/log assertions.
+                    format!("{:?}", headers)
+                }
                 #[cfg(not(test))]
-                let headers = &parts.headers;
+                {
+                    crate::services::header_masking::masked_headers_for_log(
+                        &context,
+                        crate::services::header_masking::Direction::Request,
+                        None,
+                        headers,
+                    )
+                }
+            };
+            attrs.push(KeyValue::new(
+                HTTP_REQUEST_HEADERS,
+                opentelemetry::Value::String(header_string.into()),
+            ));
+            attrs.push(KeyValue::new(
+                HTTP_REQUEST_METHOD,
+                opentelemetry::Value::String(format!("{}", parts.method).into()),
+            ));
+            attrs.push(KeyValue::new(
+                HTTP_REQUEST_URI,
+                opentelemetry::Value::String(format!("{}", parts.uri).into()),
+            ));
+            attrs.push(KeyValue::new(
+                HTTP_REQUEST_VERSION,
+                opentelemetry::Value::String(format!("{:?}", parts.version).into()),
+            ));
+            attrs.push(KeyValue::new(
+                HTTP_REQUEST_BODY,
+                opentelemetry::Value::String(
+                    format!("{:?}", String::from_utf8_lossy(&bytes)).into(),
+                ),
+            ));
+            log_event(level, "router.request", attrs, "");
 
-                let header_string = {
-                    #[cfg(test)]
-                    {
-                        // Deterministic output for snapshot/log assertions.
-                        format!("{:?}", headers)
-                    }
-                    #[cfg(not(test))]
-                    {
-                        crate::services::header_masking::masked_headers_for_log(
-                            &context,
-                            crate::services::header_masking::Direction::Request,
-                            None,
-                            headers,
-                        )
-                    }
-                };
-                attrs.push(KeyValue::new(
-                    HTTP_REQUEST_HEADERS,
-                    opentelemetry::Value::String(header_string.into()),
-                ));
-                attrs.push(KeyValue::new(
-                    HTTP_REQUEST_METHOD,
-                    opentelemetry::Value::String(format!("{}", parts.method).into()),
-                ));
-                attrs.push(KeyValue::new(
-                    HTTP_REQUEST_URI,
-                    opentelemetry::Value::String(format!("{}", parts.uri).into()),
-                ));
-                attrs.push(KeyValue::new(
-                    HTTP_REQUEST_VERSION,
-                    opentelemetry::Value::String(format!("{:?}", parts.version).into()),
-                ));
-                attrs.push(KeyValue::new(
-                    HTTP_REQUEST_BODY,
-                    opentelemetry::Value::String(
-                        format!("{:?}", String::from_utf8_lossy(&bytes)).into(),
-                    ),
-                ));
-                log_event(level, "router.request", attrs, "");
-
-                let body = router::body::from_bytes(bytes);
-                req = RouterRequest {
-                    context,
-                    router_request: http::Request::from_parts(parts, body),
-                };
-            }
+            let body = router::body::from_bytes(bytes);
+            req = RouterRequest {
+                context,
+                router_request: http::Request::from_parts(parts, body),
+            };
 
             inner.call(req).await
         })
@@ -271,6 +274,7 @@ where
         let ClientRequestAccepts {
             wildcard: accepts_wildcard,
             json: accepts_json,
+            graphql_response_json: accepts_graphql_response_json,
             multipart_defer: accepts_multipart_defer,
             multipart_subscription: accepts_multipart_subscription,
         } = context
@@ -309,9 +313,16 @@ where
                 {
                     let errors = response.errors.clone();
 
-                    parts
-                        .headers
-                        .insert(CONTENT_TYPE, APPLICATION_JSON_HEADER_VALUE.clone());
+                    parts.headers.insert(
+                        CONTENT_TYPE,
+                        // If the client specifically accepts `application/graphql-response+json`, we prefer that over `application/json` in the response's `Content-Type` header.
+                        // `q=` is not parsed at the moment
+                        if accepts_graphql_response_json {
+                            GRAPHQL_JSON_RESPONSE_CONTENT_TYPE_HEADER_VALUE.clone()
+                        } else {
+                            APPLICATION_JSON_HEADER_VALUE.clone()
+                        },
+                    );
                     let body: Result<String, BoxError> = tracing::trace_span!("serialize_response")
                         .in_scope(|| {
                             let body = serde_json::to_string(&response)?;

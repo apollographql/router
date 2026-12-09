@@ -1,4 +1,4 @@
-//! Construction of the router's serving pipeline from configuration, schema, and license.
+//! Construction of the router's serving pipeline from configuration and schema.
 //!
 //! A [`Pipeline`] is one immutable, fully wired instance of the router's request-handling
 //! stack, plus the pieces a hot reload needs from it (configuration, schema, plugins, and
@@ -46,13 +46,14 @@
 //!
 //! # Hot reload
 //!
-//! On a reload, [`build_pipeline`] receives the previous pipeline's configuration and
-//! in-memory query-plan cache. The telemetry bootstrap is skipped — the global tracer and
-//! meter providers from first boot stay installed until the telemetry plugin's
-//! `activate()` swaps in new ones — and warm-up draws its queries from the previous
-//! cache. Plugin instantiation, planner creation, Redis connects, and stack assembly all
-//! run from scratch, so the old pipeline keeps serving unchanged until the state machine
-//! swaps the new one in.
+//! On a reload, [`build_pipeline`] receives the previous pipeline's configuration,
+//! in-memory query-plan cache and plugin states. The telemetry bootstrap is skipped — the
+//! global tracer and meter providers from first boot stay installed until the telemetry
+//! plugin's `activate()` swaps in new ones — and warm-up draws its queries from the
+//! previous cache. Plugin instantiation, planner creation, Redis connects, and stack
+//! assembly all run from scratch, and each plugin starts from a copy of its previous
+//! state, so the old pipeline keeps serving unchanged until the state machine swaps the
+//! new one in.
 //!
 //! Plugin construction order (and with it, hook order at every stack above) is defined
 //! once, in [`plugins`] ([`create_plugins`]).
@@ -80,6 +81,7 @@ pub(crate) use self::acquire::create_query_planner;
 use self::acquire::maybe_bootstrap_telemetry;
 pub(crate) use self::acquire::parse_http_client_inputs;
 pub(crate) use self::plugins::create_plugins;
+pub(crate) use self::stages::HttpClientTarget;
 pub(crate) use self::stages::build_apq_expander;
 #[cfg(test)]
 pub(crate) use self::stages::build_connector_request_services;
@@ -97,6 +99,7 @@ use crate::Endpoint;
 use crate::ListenAddr;
 use crate::configuration::Configuration;
 use crate::plugin::DynPlugin;
+use crate::plugin::PluginStates;
 use crate::query_planner::InMemoryQueryPlanCache;
 use crate::query_planner::warmup;
 use crate::router_factory::RouterFactory;
@@ -106,7 +109,6 @@ use crate::services::router;
 use crate::services::router::pipeline_handle::PipelineHandle;
 use crate::services::supergraph;
 use crate::spec::Schema;
-use crate::uplink::license_enforcement::LicenseState;
 
 mod acquire;
 mod plugins;
@@ -114,37 +116,33 @@ mod stages;
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// Builds a serving pipeline from configuration, schema, and license.
+/// Builds a serving pipeline from configuration and schema.
 ///
 /// Runs the acquire, activate, and assemble phases the module docs describe. On a hot
-/// reload, pass the previous pipeline's configuration and in-memory query-plan cache.
-/// `build_pipeline` then skips the early telemetry activation, and warm-up replays a
+/// reload, pass the previous pipeline's configuration, in-memory query-plan cache and
+/// plugin states. `build_pipeline` then skips the early telemetry activation, each plugin
+/// starts from a copy of its previous state, and warm-up replays a
 /// configurable sample of the previously cached queries against the new planner.
 pub(crate) async fn build_pipeline(
     configuration: Arc<Configuration>,
     schema: Arc<Schema>,
     previous_config: Option<Arc<Configuration>>,
     previous_cache: Option<InMemoryQueryPlanCache>,
+    previous_states: Option<Arc<PluginStates>>,
     extra_plugins: Option<Vec<(String, Box<dyn DynPlugin>)>>,
-    license: Arc<LicenseState>,
 ) -> Result<Pipeline, BoxError> {
     // Bootstrap telemetry before creating any spans: on first boot the global tracer
     // provider is still the no-op bootstrap provider, so a span created earlier would
     // never be exported and every span under it would arrive as an orphan.
-    let bootstrap_telemetry_plugin = maybe_bootstrap_telemetry(
-        &configuration,
-        &schema,
-        &license,
-        previous_config.as_deref(),
-    )
-    .await?;
+    let bootstrap_telemetry_plugin =
+        maybe_bootstrap_telemetry(&configuration, &schema, previous_config.as_deref()).await?;
 
     let acquired = acquire(
         &configuration,
         &schema,
         previous_config,
+        previous_states.as_deref(),
         extra_plugins,
-        license,
         bootstrap_telemetry_plugin,
     )
     .instrument(tracing::info_span!("prepare_pipeline"))
@@ -189,6 +187,7 @@ fn assemble(
         query_planner,
         subgraph_schemas,
         plugins,
+        plugin_states,
         http_client_inputs,
         query_plan_redis,
         apq_redis,
@@ -204,7 +203,8 @@ fn assemble(
         query_plan_cache.clone(),
     );
     let apq_expander = build_apq_expander(&configuration, apq_redis);
-    let query_parsing_service = build_query_parsing_service(schema.clone(), configuration.clone());
+    let query_parsing_service =
+        build_query_parsing_service(schema.clone(), configuration.clone(), &plugins);
 
     let supergraph_service = tracing::info_span!("supergraph_creation").in_scope(|| {
         let (subgraph_http_services, connector_http_services) =
@@ -245,6 +245,7 @@ fn assemble(
     Pipeline {
         schema,
         plugins,
+        plugin_states,
         in_memory_query_plan_cache: query_plan_cache.in_memory_cache(),
         service,
         warmup_service,
@@ -261,24 +262,20 @@ pub(crate) async fn build_supergraph_for_test_harness(
     configuration: Arc<Configuration>,
     schema: Arc<Schema>,
     extra_plugins: Vec<(String, Box<dyn DynPlugin>)>,
-    license: Arc<LicenseState>,
 ) -> Result<(Arc<Plugins>, supergraph::BoxCloneService), BoxError> {
     let (query_planner, subgraph_schemas) = create_query_planner(&schema, &configuration)?;
-    let plugins: Arc<Plugins> = Arc::new(
-        create_plugins(
-            &configuration,
-            &schema,
-            subgraph_schemas.clone(),
-            None,
-            Some(extra_plugins),
-            license,
-            None,
-        )
-        .instrument(tracing::info_span!("plugins"))
-        .await?
-        .into_iter()
-        .collect(),
-    );
+    let (plugins, _) = create_plugins(
+        &configuration,
+        &schema,
+        subgraph_schemas.clone(),
+        None,
+        Some(extra_plugins),
+        None,
+        None,
+    )
+    .instrument(tracing::info_span!("plugins"))
+    .await?;
+    let plugins = Arc::new(plugins);
     let http_client_inputs = parse_http_client_inputs(&plugins, &schema, &configuration)?;
     let query_plan_redis = connect_query_plan_redis(&configuration).await?;
 
@@ -317,6 +314,8 @@ pub(crate) async fn build_supergraph_for_test_harness(
 pub(crate) struct Pipeline {
     pub(crate) schema: Arc<Schema>,
     pub(crate) plugins: Arc<Plugins>,
+    /// Each plugin's state, which the next reload copies.
+    pub(crate) plugin_states: Arc<PluginStates>,
     in_memory_query_plan_cache: InMemoryQueryPlanCache,
     service: router::BoxCloneService,
     warmup_service: warmup::BoxCloneService,
@@ -341,6 +340,10 @@ impl RouterFactory for Pipeline {
 
     fn pipeline_handle(&self) -> Arc<PipelineHandle> {
         self.pipeline_handle.clone()
+    }
+
+    fn plugins(&self) -> Arc<Plugins> {
+        self.plugins.clone()
     }
 }
 
@@ -392,7 +395,8 @@ pub(crate) async fn from_supergraph_mock_with_configuration(
         .build_common()
         .await
         .unwrap();
-    let query_parsing_service = build_query_parsing_service(schema.clone(), configuration.clone());
+    let query_parsing_service =
+        build_query_parsing_service(schema.clone(), configuration.clone(), &plugins);
 
     let apq_expander = build_apq_expander(
         &configuration,

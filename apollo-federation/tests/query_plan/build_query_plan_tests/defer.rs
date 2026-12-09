@@ -89,6 +89,49 @@ fn defer_test_normalizes_if_false() {
 }
 
 #[test]
+fn defer_test_drops_empty_fragment() {
+    let planner = planner!(
+        config = config_with_defer(),
+        Subgraph1: r#"
+        type Query {
+            t: T
+        }
+
+        type T @key(fields: "id") {
+            id: ID!
+        }
+        "#,
+        Subgraph2: r#"
+        type T @key(fields: "id") {
+            id: ID!
+            v1: Int
+            v2: Int
+        }
+        "#,
+    );
+    assert_plan!(planner,
+        r#"
+            {
+              t {
+                ... @defer {}
+              }
+            }
+        "#,
+        @r###"
+    QueryPlan {
+      Fetch(service: "Subgraph1") {
+        {
+          t {
+            __typename @include(if: false)
+          }
+        }
+      },
+    }
+    "###
+    );
+}
+
+#[test]
 fn defer_test_normalizes_if_true() {
     let planner = planner!(
         config = config_with_defer(),
@@ -2751,7 +2794,7 @@ fn defer_test_defer_with_mutliple_conditions_and_labels() {
               Defer {
                 Primary {
                   { t { x u { a } } }:
-                  Fetch(service: "Subgraph1", id: 2) {
+                  Fetch(service: "Subgraph1", id: 11) {
                     {
                       t {
                         __typename
@@ -2766,7 +2809,7 @@ fn defer_test_defer_with_mutliple_conditions_and_labels() {
                     }
                   },
                 }, [
-                  Deferred(depends: [2], path: "t", label: "foo") {
+                  Deferred(depends: [11], path: "t", label: "foo") {
                     { y }:
                     Flatten(path: "t") {
                       Fetch(service: "Subgraph2") {
@@ -2784,7 +2827,7 @@ fn defer_test_defer_with_mutliple_conditions_and_labels() {
                       },
                     },
                   },
-                  Deferred(depends: [2], path: "t/u") {
+                  Deferred(depends: [11], path: "t/u") {
                     { b }:
                     Flatten(path: "t.u") {
                       Fetch(service: "Subgraph3") {
@@ -2813,7 +2856,7 @@ fn defer_test_defer_with_mutliple_conditions_and_labels() {
                 Primary {
                   { t { x y } }:
                   Sequence {
-                    Fetch(service: "Subgraph1", id: 3) {
+                    Fetch(service: "Subgraph1", id: 19) {
                       {
                         t {
                           __typename
@@ -2839,7 +2882,7 @@ fn defer_test_defer_with_mutliple_conditions_and_labels() {
                     },
                   },
                 }, [
-                  Deferred(depends: [3], path: "t", label: "bar") {
+                  Deferred(depends: [19], path: "t", label: "bar") {
                     { u { a b } }:
                     Sequence {
                       Flatten(path: "t") {

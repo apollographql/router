@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_compiler::Schema;
+use apollo_federation::schema::ValidFederationSchema;
 use apollo_redaction::Redacted;
 use futures::StreamExt;
 use http::HeaderName;
@@ -56,7 +57,6 @@ use crate::router_factory::RouterFactory;
 use crate::router_factory::RouterServiceFactory;
 use crate::services::subgraph;
 use crate::services::supergraph;
-use crate::uplink::license_enforcement::LicenseState;
 
 const SCHEMA: &str = include_str!("../../testdata/orga_supergraph_cache_key.graphql");
 const SCHEMA_CACHE_TAG: &str =
@@ -205,7 +205,9 @@ fn remove_debug_extensions_key(response: &mut graphql::Response) -> bool {
 
 #[tokio::test]
 async fn insert() {
-    let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+    let valid_schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap())
+            .unwrap();
     let query = "query { currentUser { activeOrganization { id creatorUser { __typename id } } } }";
 
     let subgraphs = serde_json::json!({
@@ -380,7 +382,9 @@ async fn insert() {
 
 #[tokio::test]
 async fn insert_with_custom_key() {
-    let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+    let valid_schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap())
+            .unwrap();
     let query = "query { currentUser { activeOrganization { id creatorUser { __typename id } } } }";
 
     let subgraphs = serde_json::json!({
@@ -567,7 +571,9 @@ async fn insert_with_custom_key() {
 
 #[tokio::test]
 async fn already_expired_cache_control() {
-    let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+    let valid_schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap())
+            .unwrap();
     let query = "query { currentUser { activeOrganization { id creatorUser { __typename id } } } }";
 
     let subgraphs = serde_json::json!({
@@ -736,7 +742,9 @@ async fn already_expired_cache_control() {
 
 #[tokio::test]
 async fn insert_without_debug_header() {
-    let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+    let valid_schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap())
+            .unwrap();
     let query = "query { currentUser { activeOrganization { id creatorUser { __typename id } } } }";
 
     let subgraphs = serde_json::json!({
@@ -891,8 +899,10 @@ async fn insert_without_debug_header() {
 
 #[tokio::test]
 async fn insert_with_requires() {
-    let valid_schema =
-        Arc::new(Schema::parse_and_validate(SCHEMA_REQUIRES, "test.graphql").unwrap());
+    let valid_schema = ValidFederationSchema::new(
+        Schema::parse_and_validate(SCHEMA_REQUIRES, "test.graphql").unwrap(),
+    )
+    .unwrap();
     let query = "query { topProducts { name shippingEstimate price } }";
 
     let subgraphs = MockedSubgraphs([
@@ -1066,8 +1076,10 @@ async fn insert_with_requires() {
 
 #[tokio::test]
 async fn insert_with_nested_field_set() {
-    let valid_schema =
-        Arc::new(Schema::parse_and_validate(SCHEMA_NESTED_KEYS, "test.graphql").unwrap());
+    let valid_schema = ValidFederationSchema::new(
+        Schema::parse_and_validate(SCHEMA_NESTED_KEYS, "test.graphql").unwrap(),
+    )
+    .unwrap();
     let query = "query { allProducts { name createdBy { name country { a } } } }";
 
     let subgraphs = serde_json::json!({
@@ -1240,7 +1252,9 @@ async fn insert_with_nested_field_set() {
 
 #[tokio::test]
 async fn no_cache_control() {
-    let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+    let valid_schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap())
+            .unwrap();
     let query = "query { currentUser { activeOrganization { id creatorUser { __typename id } } } }";
 
     let subgraphs = serde_json::json!({
@@ -1366,9 +1380,69 @@ async fn no_cache_control() {
     "#);
 }
 
+/// With `enabled: false` the plugin adds nothing to the client response, even though it is built
+/// because the `response_cache` section is present. With `enabled: true` and no subgraph cached,
+/// it still merges the subgraphs' `Cache-Control` into the client response.
+#[rstest]
+#[case::enabled(true, true)]
+#[case::disabled(false, false)]
+#[tokio::test]
+async fn client_cache_control_header_follows_enabled(
+    #[case] enabled: bool,
+    #[case] expect_header: bool,
+) {
+    let subgraphs = serde_json::json!({
+        "user": {
+            "query": {
+                "currentUser": {
+                    "activeOrganization": {
+                        "__typename": "Organization",
+                        "id": "1",
+                    }
+                }
+            },
+            "headers": {"cache-control": "public, max-age=60"},
+        },
+        "orga": {
+            "entities": [
+                {
+                    "__typename": "Organization",
+                    "id": "1",
+                    "creatorUser": {
+                        "__typename": "User",
+                        "id": 2
+                    }
+                }
+            ],
+            "headers": {"cache-control": "public, max-age=60"},
+        },
+    });
+
+    let service = TestHarness::builder()
+        .configuration_json(serde_json::json!({
+            "experimental_mock_subgraphs": subgraphs,
+            "response_cache": { "enabled": enabled },
+        }))
+        .unwrap()
+        .schema(SCHEMA)
+        .build_supergraph()
+        .await
+        .unwrap();
+
+    let request = supergraph::Request::fake_builder()
+        .query("query { currentUser { activeOrganization { id creatorUser { __typename id } } } }")
+        .build()
+        .unwrap();
+    let response = service.oneshot(request).await.unwrap();
+
+    assert_eq!(get_cache_control_header(&response).is_some(), expect_header);
+}
+
 #[tokio::test]
 async fn no_store_from_request() {
-    let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+    let valid_schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap())
+            .unwrap();
     let query = "query { currentUser { activeOrganization { id creatorUser { __typename id } } } }";
 
     let subgraphs = serde_json::json!({
@@ -1552,7 +1626,9 @@ async fn no_store_from_request() {
 // causing insert_entities_in_result to produce `_entities: []` and entity fields to be null.
 #[tokio::test]
 async fn no_cache_from_request() {
-    let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+    let valid_schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap())
+            .unwrap();
     let query = "query { currentUser { activeOrganization { id creatorUser { __typename id } } } }";
 
     let subgraphs = serde_json::json!({
@@ -1699,7 +1775,7 @@ async fn no_cache_from_request() {
 async fn private_only() {
     async {
         let query = "query { currentUser { activeOrganization { id creatorUser { __typename id } } } }";
-        let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+        let valid_schema = ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap()).unwrap();
 
         let subgraphs = serde_json::json!({
             "user": {
@@ -1896,7 +1972,9 @@ async fn private_only() {
 #[tokio::test]
 async fn private_and_public() {
     let query = "query { currentUser { activeOrganization { id creatorUser { __typename id } } } orga(id: \"2\") { name } }";
-    let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+    let valid_schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap())
+            .unwrap();
 
     let subgraphs = serde_json::json!({
         "user": {
@@ -2112,7 +2190,7 @@ async fn private_and_public() {
 async fn polymorphic_private_and_public() {
     async {
         let query = "query { currentUser { activeOrganization { id creatorUser { __typename id } } } orga(id: \"2\") { name } }";
-        let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+        let valid_schema = ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap()).unwrap();
 
         let subgraphs = serde_json::json!({
             "user": {
@@ -2507,7 +2585,7 @@ async fn polymorphic_private_and_public() {
 async fn private_without_private_id() {
     async {
         let query = "query { currentUser { activeOrganization { id creatorUser { __typename id } } } }";
-        let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+        let valid_schema = ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap()).unwrap();
 
         let subgraphs = serde_json::json!({
             "user": {
@@ -2665,7 +2743,9 @@ async fn private_without_private_id() {
 #[tokio::test]
 async fn no_data() {
     let query = "query { currentUser { allOrganizations { id name } } }";
-    let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+    let valid_schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap())
+            .unwrap();
 
     let subgraphs = MockedSubgraphs([
         ("user", MockSubgraph::builder().with_json(
@@ -2924,7 +3004,9 @@ async fn no_data() {
 #[tokio::test]
 async fn missing_entities() {
     let query = "query { currentUser { allOrganizations { id name } } }";
-    let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+    let valid_schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap())
+            .unwrap();
     let subgraphs = MockedSubgraphs([
         ("user", MockSubgraph::builder().with_json(
             serde_json::json! {{"query":"{currentUser{allOrganizations{__typename id}}}"}},
@@ -3124,7 +3206,7 @@ async fn missing_entities() {
 #[tokio::test(flavor = "multi_thread")]
 async fn invalidate_by_cache_tag() {
     async move {
-        let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+        let valid_schema = ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap()).unwrap();
         let query = "query { currentUser { activeOrganization { id creatorUser { __typename id } } } }";
         let subgraphs = serde_json::json!({
             "user": {
@@ -3341,7 +3423,7 @@ async fn invalidate_by_cache_tag() {
 #[tokio::test(flavor = "multi_thread")]
 async fn complex_cache_tag() {
     async move {
-        let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA_CACHE_TAG, "test.graphql").unwrap());
+        let valid_schema = ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA_CACHE_TAG, "test.graphql").unwrap()).unwrap();
         let query = "query { currentUser { activeOrganization { ... on Organization { id creatorUser { __typename id } } } } }";
         let subgraphs = serde_json::json!({
             "user": {
@@ -3466,8 +3548,10 @@ async fn setup_cdn_invalidation_gating_test(
     cdn_invalidation_enabled: bool,
     extension_tag: Option<&str>,
 ) -> supergraph::Response {
-    let valid_schema =
-        Arc::new(Schema::parse_and_validate(SCHEMA_CACHE_TAG, "test.graphql").unwrap());
+    let valid_schema = ValidFederationSchema::new(
+        Schema::parse_and_validate(SCHEMA_CACHE_TAG, "test.graphql").unwrap(),
+    )
+    .unwrap();
     // `creatorUser` is `@join__field(graph: ORGA)` only, so requesting it forces an actual
     // `_entities` fetch to `orga` — requesting only `id` (a key field) lets `user` answer the
     // whole query itself, with no entity fetch at all.
@@ -3677,7 +3761,7 @@ async fn fine_grained_tags_stay_off_context_when_cdn_invalidation_disabled() {
 async fn cdn_invalidation_debug_reflects_outcome_and_truncation() {
     async move {
         let valid_schema =
-            Arc::new(Schema::parse_and_validate(SCHEMA_CACHE_TAG, "test.graphql").unwrap());
+            ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA_CACHE_TAG, "test.graphql").unwrap()).unwrap();
         let query = "query { currentUser { activeOrganization { ... on Organization { id creatorUser { __typename id } } } } }";
         let orga_entity = serde_json::json!({
             "__typename": "Organization",
@@ -3882,7 +3966,7 @@ async fn cdn_invalidation_debug_reflects_outcome_and_truncation() {
 async fn cdn_invalidation_header_excludes_deferred_payload_tags() {
     async move {
         let valid_schema =
-            Arc::new(Schema::parse_and_validate(SCHEMA_CACHE_TAG, "test.graphql").unwrap());
+            ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA_CACHE_TAG, "test.graphql").unwrap()).unwrap();
         let query = "query { currentUser { id ... @defer { activeOrganization { ... on Organization { id creatorUser { __typename id } } } } } }";
         let subgraphs = serde_json::json!({
             "user": {
@@ -4022,8 +4106,10 @@ async fn setup_cdn_invalidation_hit_test(
     cache_tag_index_enabled: bool,
     extension_tag: Option<&str>,
 ) -> (supergraph::Response, supergraph::Response) {
-    let valid_schema =
-        Arc::new(Schema::parse_and_validate(SCHEMA_CACHE_TAG, "test.graphql").unwrap());
+    let valid_schema = ValidFederationSchema::new(
+        Schema::parse_and_validate(SCHEMA_CACHE_TAG, "test.graphql").unwrap(),
+    )
+    .unwrap();
     let query = "query { currentUser { activeOrganization { ... on Organization { id creatorUser { __typename id } } } } }";
     let mut orga_entity = serde_json::json!({
         "__typename": "Organization",
@@ -4218,7 +4304,7 @@ async fn cdn_invalidation_header_persists_extension_tag_across_cache_hit(
 async fn cdn_invalidation_header_unions_hit_and_miss_entities_in_the_same_request() {
     async move {
         let valid_schema =
-            Arc::new(Schema::parse_and_validate(SCHEMA_CACHE_TAG, "test.graphql").unwrap());
+            ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA_CACHE_TAG, "test.graphql").unwrap()).unwrap();
         let query = "query { currentUser { allOrganizations { id name } } }";
 
         // Shared namespace so the second storage/service can see what the first cached —
@@ -4450,7 +4536,7 @@ async fn cdn_invalidation_header_unions_hit_and_miss_entities_in_the_same_reques
 #[tokio::test(flavor = "multi_thread")]
 async fn invalidate_by_type() {
     async move {
-        let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+        let valid_schema = ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap()).unwrap();
         let query = "query { currentUser { activeOrganization { id creatorUser { __typename id } } } }";
         let subgraphs = serde_json::json!({
             "user": {
@@ -4662,7 +4748,9 @@ async fn invalidate_by_type() {
 #[tokio::test]
 async fn failure_mode() {
     async {
-        let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+        let valid_schema =
+            ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap())
+                .unwrap();
         let query =
             "query { currentUser { activeOrganization { id creatorUser { __typename id } } } }";
 
@@ -4835,7 +4923,7 @@ async fn failure_mode() {
 #[tokio::test]
 async fn failure_mode_reconnect() {
     async {
-        let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+        let valid_schema = ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap()).unwrap();
         let query =
             "query { currentUser { activeOrganization { id creatorUser { __typename id } } } }";
 
@@ -4894,7 +4982,7 @@ async fn failure_mode_reconnect() {
         let storage = Storage::new(&Config::test(false,"failure_mode_reconnect"), drop_rx)
             .await
             .unwrap();
-        storage.truncate_namespace().await.unwrap();
+        storage.truncate_namespace_for_test().await.unwrap();
 
         let response_cache =
             ResponseCache::without_storage_for_failure_mode(map, valid_schema.clone())
@@ -5088,7 +5176,9 @@ async fn failure_mode_reconnect() {
 /// `Cache-Control: no-store` to prevent intermediate caches from caching a partial/error response.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_store_on_subgraph_timeout() {
-    let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+    let valid_schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap())
+            .unwrap();
     // This query spans two subgraphs: `user` (returns data) and `orga` (entity lookup).
     let query = "query { currentUser { activeOrganization { id creatorUser { __typename id } } } }";
 
@@ -5202,7 +5292,9 @@ async fn no_store_on_subgraph_timeout() {
 /// incomplete or error response.
 #[tokio::test]
 async fn no_store_on_partial_subgraph_failure() {
-    let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+    let valid_schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap())
+            .unwrap();
     // This query spans two subgraphs: `user` (returns data) and `orga` (entity lookup).
     let query = "query { currentUser { activeOrganization { id creatorUser { __typename id } } } }";
 
@@ -5362,7 +5454,6 @@ async fn create_connector_cache_factory_with_schema(
             Arc::new(crate::spec::Schema::parse(schema, &config).unwrap()),
             None,
             None,
-            Arc::new(LicenseState::Licensed { limits: None }),
         )
         .await
         .unwrap()
@@ -5477,7 +5568,9 @@ async fn setup_send_cache_control_test(
         .into_iter()
         .collect(),
     );
-    let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+    let valid_schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap())
+            .unwrap();
     let response_cache = ResponseCache::for_test(
         storage.clone(),
         subgraphs_conf,
@@ -7230,7 +7323,9 @@ async fn partial_entity_hit_stores_fetched_entity_under_its_own_ttl() {
         service.oneshot(request).await.unwrap()
     }
 
-    let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+    let valid_schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap())
+            .unwrap();
     let (drop_tx, drop_rx) = tokio::sync::broadcast::channel(2);
     let storage = Storage::new(&Config::test(false, &Uuid::new_v4().to_string()), drop_rx)
         .await
@@ -7509,7 +7604,9 @@ impl ToggledSubgraphHarness {
         healthy_data: serde_json_bytes::Value,
         with_private_id: bool,
     ) -> Self {
-        let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+        let valid_schema =
+            ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap())
+                .unwrap();
         let mode = Arc::new(std::sync::Mutex::new(ToggledSubgraphResponse::Healthy));
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
@@ -7780,7 +7877,9 @@ async fn response_with_errors_is_not_reported_as_stored() {
 /// In an entity batch, only the entity an error points at is reported as not stored.
 #[tokio::test]
 async fn entity_with_error_is_not_reported_as_stored() {
-    let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+    let valid_schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap())
+            .unwrap();
     let subgraphs = MockedSubgraphs([
         ("user", MockSubgraph::builder().with_json(
             serde_json::json! {{"query":"{currentUser{allOrganizations{__typename id}}}"}},
@@ -8279,7 +8378,9 @@ async fn entity_error_harness(
     drop_tx: tokio::sync::broadcast::Sender<()>,
     orga_responses: Vec<OrgaResponse>,
 ) -> supergraph::BoxCloneService {
-    let valid_schema = Arc::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap());
+    let valid_schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(SCHEMA, "test.graphql").unwrap())
+            .unwrap();
     let orga_subgraph = orga_responses
         .into_iter()
         .fold(MockSubgraph::builder(), |builder, response| {
@@ -8750,4 +8851,303 @@ async fn entity_error_without_index_in_path_on_partial_cache_hit() {
       ]
     }
     "#);
+}
+
+/// A mock Redis that answers every read like [`super::AlwaysHit`] and records the commands it
+/// receives, so a test can check both that the cache did not answer a request from storage and
+/// that it did not store the response.
+#[derive(Debug)]
+struct RecordingHit {
+    hit: super::AlwaysHit,
+    commands: std::sync::Mutex<Vec<String>>,
+}
+
+impl RecordingHit {
+    fn new(data: serde_json_bytes::Value) -> Self {
+        Self {
+            hit: super::AlwaysHit::new(data),
+            commands: Default::default(),
+        }
+    }
+
+    fn commands(&self) -> Vec<String> {
+        self.commands.lock().unwrap().clone()
+    }
+}
+
+impl fred::mocks::Mocks for RecordingHit {
+    fn process_command(
+        &self,
+        command: fred::mocks::MockCommand,
+    ) -> Result<fred::types::Value, fred::error::Error> {
+        self.commands.lock().unwrap().push(command.cmd.to_string());
+        self.hit.process_command(command)
+    }
+}
+
+/// An entity fetch whose entities have different `@fromContext` values is sent as one aliased
+/// `_entities_<i>` copy per context, each with its own `representations_<i>` variable instead of
+/// `representations`. The cache does not understand that shape: it would key the fetch as a root
+/// query, which entity invalidation can never match. Such a fetch must go straight to the
+/// subgraph, and its response must not be stored.
+///
+/// This exercises the cache service on a hand-built request, so it can also show what the cache
+/// does to such a request without the mark. The planner, the fetch service and the cache are
+/// run together in [`aliased_context_entity_fetch_bypasses_cache_end_to_end`].
+#[tokio::test]
+async fn aliased_context_entity_fetch_bypasses_cache() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    const ALIASED_QUERY: &str = "query QueryLL__Subgraph1__1($representations_0: [_Any!]!, $representations_1: [_Any!]!, $contextualArgument_1_0_0: String, $contextualArgument_1_0_1: String) { _entities_0: _entities(representations: $representations_0) { ... on U { field(a: $contextualArgument_1_0_0) } } _entities_1: _entities(representations: $representations_1) { ... on U { field(a: $contextualArgument_1_0_1) } } }";
+    let subgraph_schema = Schema::parse_and_validate(
+        r#"
+        scalar _Any
+        union _Entity = U
+        type Query { _entities(representations: [_Any!]!): [_Entity]! }
+        type U { id: ID! field(a: String): Int }
+        "#,
+        "subgraph.graphql",
+    )
+    .unwrap();
+    // The fetch service attaches the operation as planned, before it was aliased.
+    let document = Arc::new(
+        apollo_compiler::ExecutableDocument::parse_and_validate(
+            &subgraph_schema,
+            "query QueryLL__Subgraph1__1($representations: [_Any!]!, $contextualArgument_1_0: String) { _entities(representations: $representations) { ... on U { field(a: $contextualArgument_1_0) } } }",
+            "operation.graphql",
+        )
+        .unwrap(),
+    );
+    let aliased_data = serde_json_bytes::json!({
+        "_entities_0": [{ "id": "3", "field": 3456 }],
+        "_entities_1": [{ "id": "4", "field": 222 }]
+    });
+    let store = Arc::new(RecordingHit::new(
+        serde_json_bytes::json!({ "_entities": [{ "id": "0", "field": 0 }] }),
+    ));
+
+    let subgraph_calls = Arc::new(AtomicUsize::new(0));
+    let subgraph = {
+        let calls = subgraph_calls.clone();
+        let data = aliased_data.clone();
+        tower::service_fn(move |request: subgraph::Request| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let data = data.clone();
+            async move {
+                let mut headers = http::HeaderMap::new();
+                headers.insert(CACHE_CONTROL, HeaderValue::from_static("public"));
+                Ok::<_, tower::BoxError>(
+                    subgraph::Response::fake_builder()
+                        .subgraph_name(request.subgraph_name)
+                        .context(request.context)
+                        .data(data)
+                        .headers(headers)
+                        .build(),
+                )
+            }
+        })
+        .boxed_clone()
+    };
+    let mut cache =
+        super::plugin::subgraph_cache_for_test(subgraph, "Subgraph1", store.clone()).await;
+
+    let request = |is_aliased_entities_fetch: bool| {
+        let mut request = subgraph::Request::fake_builder()
+            .subgraph_name("Subgraph1")
+            .subgraph_request(
+                http::Request::builder()
+                    .body(
+                        graphql::Request::fake_builder()
+                            .query(ALIASED_QUERY)
+                            .operation_name("QueryLL__Subgraph1__1")
+                            .variable("contextualArgument_1_0_0", "prop value 1")
+                            .variable("contextualArgument_1_0_1", "prop value 2")
+                            .variable(
+                                "representations_0",
+                                serde_json_bytes::json!([{ "__typename": "U", "id": "3" }]),
+                            )
+                            .variable(
+                                "representations_1",
+                                serde_json_bytes::json!([{ "__typename": "U", "id": "4" }]),
+                            )
+                            .build(),
+                    )
+                    .unwrap(),
+            )
+            .build();
+        request.executable_document = Some(document.clone());
+        request.is_aliased_entities_fetch = is_aliased_entities_fetch;
+        request
+    };
+
+    let response = cache
+        .ready()
+        .await
+        .unwrap()
+        .call(request(true))
+        .await
+        .unwrap();
+    assert_eq!(
+        subgraph_calls.load(Ordering::SeqCst),
+        1,
+        "the aliased fetch must reach the subgraph"
+    );
+    assert_eq!(response.response.body().data, Some(aliased_data));
+    assert!(
+        store.commands().is_empty(),
+        "the cache must neither look up nor store the aliased fetch, but sent {:?}",
+        store.commands()
+    );
+
+    // The same request not marked as aliased shows the mark is what keeps it out of the cache:
+    // the cache takes it for a root query and fails it while computing the root fields'
+    // invalidation keys, since the planned operation's `$representations` has no value, so the
+    // subgraph never sees it.
+    let result = cache.ready().await.unwrap().call(request(false)).await;
+    assert!(
+        result.is_err(),
+        "the cache must not pass the unmarked fetch through intact"
+    );
+    assert_eq!(
+        subgraph_calls.load(Ordering::SeqCst),
+        1,
+        "the cache must not send the unmarked fetch to the subgraph"
+    );
+}
+
+/// The end-to-end counterpart of [`aliased_context_entity_fetch_bypasses_cache`]: the planner
+/// and the fetch service produce the aliased fetch and mark it, and the response cache leaves it
+/// alone while caching the root fetch in Redis as usual. Nothing here spells out the planned
+/// operations, so the test follows the planner's output.
+#[tokio::test]
+async fn aliased_context_entity_fetch_bypasses_cache_end_to_end() {
+    const SCHEMA_SET_CONTEXT: &str =
+        include_str!("../../../tests/fixtures/set_context/supergraph.graphql");
+    let valid_schema = ValidFederationSchema::new(
+        Schema::parse_and_validate(SCHEMA_SET_CONTEXT, "test.graphql").unwrap(),
+    )
+    .unwrap();
+    // `U.field` takes its argument from the enclosing `T.prop` through `@fromContext`. The two
+    // `T`s have different `prop`s, so the fetch for `field` carries one aliased `_entities` copy
+    // per `U`.
+    let query = "query QueryLL { tList { id uList { field } } }";
+    let subgraphs = serde_json::json!({
+        "Subgraph1": {
+            "query": {
+                "tList": [
+                    {
+                        "__typename": "T",
+                        "id": "1",
+                        "prop": "prop value 1",
+                        "uList": [{ "__typename": "U", "id": "3" }]
+                    },
+                    {
+                        "__typename": "T",
+                        "id": "2",
+                        "prop": "prop value 2",
+                        "uList": [{ "__typename": "U", "id": "4" }]
+                    }
+                ]
+            },
+            "entities": [
+                { "__typename": "U", "id": "3", "field": 3456 },
+                { "__typename": "U", "id": "4", "field": 222 }
+            ],
+            "headers": { "cache-control": "public" },
+        },
+    });
+
+    let (drop_tx, drop_rx) = tokio::sync::broadcast::channel(2);
+    let storage = Storage::new(&Config::test(false, &Uuid::new_v4().to_string()), drop_rx)
+        .await
+        .unwrap();
+    let subgraphs_conf = create_subgraph_conf(
+        [(
+            "Subgraph1".to_string(),
+            Subgraph {
+                redis: None,
+                private_id: None,
+                enabled: true.into(),
+                ttl: None,
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+    );
+    let response_cache = ResponseCache::for_test(
+        storage.clone(),
+        subgraphs_conf,
+        valid_schema,
+        false,
+        drop_tx,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let service = TestHarness::builder()
+        .configuration_json(serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "experimental_mock_subgraphs": subgraphs,
+        }))
+        .unwrap()
+        .schema(SCHEMA_SET_CONTEXT)
+        .extra_private_plugin(response_cache)
+        .build_supergraph()
+        .await
+        .unwrap();
+
+    let request = supergraph::Request::fake_builder()
+        .query(query)
+        .context(Context::new())
+        .header(
+            HeaderName::from_static(CACHE_DEBUG_HEADER_NAME),
+            HeaderValue::from_static("true"),
+        )
+        .build()
+        .unwrap();
+    let mut response = service.oneshot(request).await.unwrap();
+
+    // The cache handled the root `tList` fetch and nothing else: the aliased entity fetch left
+    // no entry behind.
+    let cache_keys = get_cache_keys_context(&response).expect("missing cache keys");
+    let handled: Vec<_> = cache_keys
+        .iter()
+        .map(|entry| (&entry.kind, &entry.source))
+        .collect();
+    assert_eq!(
+        handled,
+        [(
+            &CacheEntryKind::RootFields {
+                root_fields: vec!["tList".to_string()]
+            },
+            &CacheKeySource::Subgraph
+        )]
+    );
+
+    let response = response.next_response().await.unwrap();
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data,
+        Some(serde_json_bytes::json!({
+            "tList": [
+                { "id": "1", "uList": [{ "field": 3456 }] },
+                { "id": "2", "uList": [{ "field": 222 }] }
+            ]
+        }))
+    );
+
+    // Once the root fetch is stored, Redis holds its document and the cache tag indexes that
+    // point at it, and nothing for the entities: no `U` document, keyed by representation, and no
+    // `U` cache tag index.
+    wait_for_cache(&storage, expected_cached_keys(&cache_keys)).await;
+    let keys = storage.all_keys_in_namespace_for_test().await.unwrap();
+    assert!(keys.contains(&cache_keys[0].key), "{keys:?}");
+    assert!(
+        keys.iter()
+            .all(|key| !key.contains(":representation:") && !key.ends_with(":type:U")),
+        "the cache must not store the entity fetch, but Redis holds {keys:?}"
+    );
 }

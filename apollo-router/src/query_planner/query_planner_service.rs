@@ -1,6 +1,7 @@
 //! Calls out to the apollo-federation crate
 
 use std::fmt::Debug;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::task::Poll;
@@ -12,6 +13,8 @@ use apollo_federation::error::FederationError;
 use apollo_federation::error::SingleFederationError;
 use apollo_federation::query_plan::query_planner::QueryPlanOptions;
 use apollo_federation::query_plan::query_planner::QueryPlanner;
+use apollo_federation::query_plan::query_planner::QueryPlannerDebugConfig;
+use apollo_federation::schema::AccessControlDirectiveNames;
 use futures::future::BoxFuture;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::MeterProvider as _;
@@ -76,6 +79,57 @@ pub(crate) fn non_local_selections_check_enabled() -> bool {
     })
 }
 
+const ENV_MAX_NON_LOCAL_SELECTIONS: &str = "APOLLO_ROUTER_MAX_NON_LOCAL_SELECTIONS";
+/// The default for max number of non-local selections is 100000 defined in
+/// [`QueryPlannerDebugConfig::max_non_local_selections`], but that default can
+/// be altered with `APOLLO_ROUTER_MAX_NON_LOCAL_SELECTIONS` environment
+/// variable. The query planning process is aborted if this number is reached.
+///
+/// Since query planning configuration is part of the cache key, setting or
+/// changing the value of this env var will clear the query planner cache and
+/// cause replanning of the previously cached query plans.
+///
+/// If the env var value is unable to be parsed into a `NonZeroU64`, the default
+/// value is used and a warn message is emitted which can be found in the logs.
+/// An info log is emitted when that env var value parsed and is set.
+///
+/// This env var is intentionally undocumented. It is meant for troubleshooting
+/// purposes when investigating query plan and operation complexity in regards
+/// to non-local selection sets, an internal to query planner measurement for
+/// the number of selection sets that cannot be optimized due to not being local
+/// to the selection set currently being explored.
+///
+/// The number of non-local selections explored for a given plan is tracked in
+/// `apollo.router.query_planning.plan.non_local_selections` histogram and is
+/// available to everyone. This histogram defaults to bucket boundaries of 100,
+/// 1000, 25000, 50000, 100000, and 150000 (see [`NON_LOCAL_SELECTIONS_BUCKETS`]).
+pub(crate) fn max_non_local_selections() -> NonZeroU64 {
+    static MAX: OnceLock<NonZeroU64> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let default = QueryPlannerDebugConfig::default().max_non_local_selections;
+        let Ok(value) = std::env::var(ENV_MAX_NON_LOCAL_SELECTIONS) else {
+            return default;
+        };
+        match value.parse::<NonZeroU64>() {
+            Ok(limit) => {
+                tracing::info!(
+                    limit = limit,
+                    "non-local selections limit set"
+                );
+                limit
+            }
+            Err(_) => {
+                tracing::warn!(
+                    value = value,
+                    default = default,
+                    "falling back to default max non-local selection due to invalid {ENV_MAX_NON_LOCAL_SELECTIONS} value"
+                );
+                default
+            }
+        }
+    })
+}
+
 /// A query planner that calls out to the apollo-federation crate.
 ///
 /// No caching is performed. To cache, wrap in a [`CachingQueryPlanner`].
@@ -86,6 +140,7 @@ pub(crate) struct QueryPlannerService {
     subgraph_schemas: Arc<HashedSubgraphSchemas>,
     configuration: Arc<Configuration>,
     enable_authorization_directives: bool,
+    authorization_directives: AccessControlDirectiveNames,
     authorization_config: Arc<authorization::Conf>,
     _federation_instrument: ObservableGauge<u64>,
     signature_normalization_algorithm: ApolloSignatureNormalizationAlgorithm,
@@ -207,6 +262,7 @@ impl QueryPlannerService {
             evaluated_plan_paths: plan.statistics.evaluated_plan_paths.clone().into_inner() as u64,
             fuel_consumed: plan.statistics.fuel_consumed.get(),
             fuel_remaining: plan.statistics.fuel_remaining.get(),
+            non_local_selections_count: plan.statistics.non_local_selections_count,
         })
     }
 
@@ -228,6 +284,9 @@ impl QueryPlannerService {
     ) -> Self {
         let enable_authorization_directives =
             AuthorizationPlugin::enable_directives(&configuration, &schema);
+        let authorization_directives = schema
+            .federation_supergraph()
+            .access_control_directive_names();
         let federation_instrument = federation_version_instrument(schema.federation_version());
         let signature_normalization_algorithm =
             TelemetryConfig::signature_normalization_algorithm(&configuration);
@@ -238,6 +297,7 @@ impl QueryPlannerService {
             schema,
             subgraph_schemas,
             enable_authorization_directives,
+            authorization_directives,
             authorization_config: Arc::new(AuthorizationPlugin::configuration(&configuration)),
             configuration,
             _federation_instrument: federation_instrument,
@@ -247,14 +307,13 @@ impl QueryPlannerService {
 
     async fn parse_selections(
         &self,
-        query: String,
         operation_name: Option<&str>,
         doc: &ParsedDocument,
     ) -> Result<Query, QueryPlannerError> {
         let executable = &doc.executable;
 
-        let (fragments, operation, defer_stats, schema_aware_hash) =
-            Query::extract_query_information(&self.schema, &query, executable, operation_name)?;
+        let (fragments, operation, defer_stats) =
+            Query::extract_query_information(&self.schema, executable, operation_name)?;
 
         let subselections = crate::spec::query::subselections::collect_subselections(
             &self.configuration,
@@ -263,7 +322,6 @@ impl QueryPlannerService {
             &defer_stats,
         )?;
         Ok(Query {
-            string: query,
             fragments,
             operation,
             filtered_query: None,
@@ -274,7 +332,6 @@ impl QueryPlannerService {
             subselections,
             defer_stats,
             is_original: true,
-            schema_aware_hash,
         })
     }
 
@@ -300,7 +357,11 @@ impl QueryPlannerService {
                     // XXX(@goto-bus-stop): Maybe we can use the `QueryPlanner::subgraph_schemas`
                     // type here directly to avoid having this additional subgraph_schemas field
                     root_node.init_parsed_operations_and_hash_subqueries(&self.subgraph_schemas)?;
-                    root_node.extract_authorization_metadata(self.schema.supergraph_schema(), &key);
+                    root_node.extract_authorization_metadata(
+                        self.schema.supergraph_schema(),
+                        &self.authorization_directives,
+                        &key,
+                    );
                     Ok(())
                 },
             )
@@ -312,6 +373,7 @@ impl QueryPlannerService {
             evaluated_plan_paths,
             fuel_consumed,
             fuel_remaining,
+            non_local_selections_count,
         } = plan_result;
 
         // If the query is filtered, we want to generate the signature using the original query and generate the
@@ -346,6 +408,9 @@ impl QueryPlannerService {
             "Number of paths (including intermediate ones) considered to plan a query before starting to generate a plan",
             evaluated_plan_paths
         );
+        if let Some(non_local_selections_count) = non_local_selections_count {
+            metric_query_planning_non_local_selections(non_local_selections_count);
+        }
         let span = tracing::Span::current();
         if let Some(fuel_consumed) = fuel_consumed {
             span.record("query_planning.fuel_consumed", fuel_consumed);
@@ -473,16 +538,17 @@ impl QueryPlannerService {
         compute_job_type: ComputeJobType,
     ) -> Result<QueryPlannerContent, MaybeBackPressureError<QueryPlannerError>> {
         let mut selections = self
-            .parse_selections(
-                key.original_query.clone(),
-                key.operation_name.as_deref(),
-                &doc,
-            )
+            .parse_selections(key.operation_name.as_deref(), &doc)
             .await?;
 
         // TODO(@goto-bus-stop): this is not a query planning concern
         let filter_res = if self.enable_authorization_directives {
-            AuthorizationPlugin::filter_query(&self.authorization_config, &key, &self.schema)?
+            AuthorizationPlugin::filter_query(
+                &self.authorization_config,
+                &key,
+                &self.schema,
+                &self.authorization_directives,
+            )?
         } else {
             FilterResult::Unchanged
         };
@@ -538,11 +604,7 @@ impl QueryPlannerService {
 
         if key.filtered_query != key.original_query {
             let mut filtered = self
-                .parse_selections(
-                    key.filtered_query.clone(),
-                    key.operation_name.as_deref(),
-                    &doc,
-                )
+                .parse_selections(key.operation_name.as_deref(), &doc)
                 .await?;
             filtered.is_original = false;
             selections.filtered_query = Some(Arc::new(filtered));
@@ -576,6 +638,13 @@ pub(crate) const FUEL_BUCKETS: &[f64] = &[
     1_000_000.0,
 ];
 
+/// Default buckets for the non-local selections histogram. They bracket the
+/// default limit of 100,000 to observe how close operations get to it. The
+/// 150,000 bucket catches plans allowed by a raised
+/// `APOLLO_ROUTER_MAX_NON_LOCAL_SELECTIONS`.
+pub(crate) const NON_LOCAL_SELECTIONS_BUCKETS: &[f64] =
+    &[100.0, 1_000.0, 25_000.0, 50_000.0, 100_000.0, 150_000.0];
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct QueryPlanResult {
     pub(super) formatted_query_plan: Option<Arc<String>>,
@@ -584,6 +653,7 @@ pub(crate) struct QueryPlanResult {
     pub(super) evaluated_plan_paths: u64,
     pub(super) fuel_consumed: Option<u64>,
     pub(super) fuel_remaining: Option<u64>,
+    pub(super) non_local_selections_count: Option<u64>,
 }
 
 /// The outcome of a query-planning attempt. Shared across query-planning metrics (e.g.
@@ -638,6 +708,15 @@ pub(crate) fn metric_query_planning_plan_duration(
         "planner" = planner,
         "outcome" = outcome,
         "job.type" = compute_job_type
+    );
+}
+
+pub(crate) fn metric_query_planning_non_local_selections(count: u64) {
+    u64_histogram_with_unit!(
+        "apollo.router.query_planning.plan.non_local_selections",
+        "Number of non-local selections estimated during query planning traversal",
+        "{selection}",
+        count
     );
 }
 
@@ -826,12 +905,9 @@ mod tests {
             }
         }}"#);
         // Aliases
-        // FIXME: uncomment myName alias when this is fixed:
-        // https://github.com/apollographql/router/issues/3263
         s!(r#"query Q { me {
             username
-            # myName:
-             name {
+            myName: name {
                 firstName: first
                 ... @defer(label: "A") { lastName: last }
             }
@@ -943,6 +1019,19 @@ mod tests {
                 }
             }
         }}"#);
+        // The same labeled @defer which is used under sibling type conditions
+        s!(r#"
+            query Q { topProducts {
+                upc
+                ... on Book { ...Deferred }
+                ... on Furniture { ...Deferred }
+            }}
+            fragment Deferred on Product {
+                ... @defer(label: "A") {
+                    name
+                }
+            }
+        "#);
     }
 
     async fn subselections_keys(query: &str, planner: &QueryPlannerService) -> String {
@@ -952,7 +1041,9 @@ mod tests {
             subselections: &HashMap<SubSelectionKey, SubSelectionValue>,
         ) {
             match node {
-                PlanNode::Defer { primary, deferred } => {
+                PlanNode::Defer {
+                    primary, deferred, ..
+                } => {
                     if let Some(subselection) = primary.subselection.clone() {
                         assert!(
                             subselections
@@ -986,19 +1077,17 @@ mod tests {
                         }
                     }
                 }
-                PlanNode::Sequence { nodes } | PlanNode::Parallel { nodes } => {
+                PlanNode::Sequence { nodes, .. } | PlanNode::Parallel { nodes, .. } => {
                     for node in nodes {
                         check_query_plan_coverage(node, parent_label, subselections)
                     }
                 }
-                PlanNode::Fetch(_) => {}
-                PlanNode::Flatten(flatten) => {
-                    check_query_plan_coverage(&flatten.node, parent_label, subselections)
-                }
+                PlanNode::Fetch(_) | PlanNode::Flatten(_) => {}
                 PlanNode::Condition {
                     condition: _,
                     if_clause,
                     else_clause,
+                    ..
                 } => {
                     if let Some(node) = if_clause {
                         check_query_plan_coverage(node, parent_label, subselections)
@@ -1314,6 +1403,22 @@ mod tests {
             )
             .await
             .expect("query plans");
+    }
+
+    #[test(tokio::test)]
+    async fn test_non_local_selections_histogram() {
+        async {
+            plan_example_query(Configuration::default()).await;
+
+            assert_histogram_exists!(
+                "apollo.router.query_planning.plan.non_local_selections",
+                u64
+            );
+            assert_histogram_count!("apollo.router.query_planning.plan.non_local_selections", 1);
+            assert_histogram_sum!("apollo.router.query_planning.plan.non_local_selections", 7);
+        }
+        .with_metrics()
+        .await;
     }
 
     #[test(tokio::test)]

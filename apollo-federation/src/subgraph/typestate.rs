@@ -46,6 +46,7 @@ use crate::link::link_spec_definition::LINK_DIRECTIVE_URL_ARGUMENT_NAME;
 use crate::link::spec::Identity;
 use crate::link::spec::Version;
 use crate::link::spec_definition::SpecDefinition;
+use crate::link::spec_registry::APOLLO_SPEC_DOMAIN;
 use crate::query_graph::build_query_graph::FEDERATED_GRAPH_ROOT_SOURCE;
 use crate::schema::FederationSchema;
 use crate::schema::blueprint::FederationBlueprint;
@@ -62,6 +63,7 @@ use crate::schema::type_and_directive_specification::FieldSpecification;
 use crate::schema::type_and_directive_specification::ResolvedArgumentSpecification;
 use crate::schema::type_and_directive_specification::TypeAndDirectiveSpecification;
 use crate::schema::type_and_directive_specification::UnionTypeSpecification;
+use crate::subgraph::SingleSubgraphError;
 use crate::subgraph::SubgraphError;
 use crate::supergraph::ANY_TYPE_SPEC;
 use crate::supergraph::CompositionHint;
@@ -271,16 +273,37 @@ impl Subgraph<Initial> {
     }
 
     /// Given a schema that is assumed to _not_ be a fed2 schema (it does not have a `@link` to the federation spec),
-    /// converts the schema to a fed2 schema by adding `@link` to the last known federation spec.
+    /// converts the schema to a fed2 schema by adding `@link` to federation v2.15, the last 2.x
+    /// version.
     ///
     /// - It is assumed to have no `@link` to the federation spec.
-    /// - Returns an equivalent subgraph with a `@link` added with latest federation spec.
+    /// - Returns an equivalent subgraph with a `@link` added to federation v2.15.
     /// - Based on the `include_all_imports` param, we either import ALL directive definitions OR just up to fed v2.4
     /// - This is mainly for testing and not optimized.
+    ///
+    /// Use [`Self::into_fed3_test_subgraph`] to link federation v3.
     // PORT_NOTE: Corresponds to `asFed2SubgraphDocument` function in JS, but simplified.
     pub fn into_fed2_test_subgraph(self, include_all_imports: bool) -> Result<Self, SubgraphError> {
+        let federation_spec = FederationSpecDefinition::for_version(&Version {
+            major: 2,
+            minor: 15,
+        })
+        .expect("federation v2.15 is a known version");
+        self.into_test_subgraph(federation_spec, include_all_imports)
+    }
+
+    /// Same as [`Self::into_fed2_test_subgraph`], but adds a `@link` to the latest federation spec
+    /// (v3.x), so v3-only directives are imported too when `include_all_imports` is set.
+    pub fn into_fed3_test_subgraph(self, include_all_imports: bool) -> Result<Self, SubgraphError> {
+        self.into_test_subgraph(FederationSpecDefinition::latest(), include_all_imports)
+    }
+
+    fn into_test_subgraph(
+        self,
+        federation_spec: &FederationSpecDefinition,
+        include_all_imports: bool,
+    ) -> Result<Self, SubgraphError> {
         let mut schema = self.state.schema;
-        let federation_spec = FederationSpecDefinition::latest();
         // we cannot use FederationSpecDefinition::add_elements_to_schema as we don't have FederationSchema yet
         let imports: Vec<Node<Value>> = if include_all_imports {
             federation_spec
@@ -365,7 +388,13 @@ impl Subgraph<Initial> {
     }
 
     fn expand_links_internal(self) -> Result<Subgraph<Expanded>, FederationError> {
-        let schema = expand_schema(self.state.schema)?;
+        let mut schema = self.state.schema;
+        // A GraphQL Federation source schema carries no `@link`; stamp the implicit federation
+        // link before expansion, or it would be expanded as a Fed 1 schema.
+        if crate::composite_schemas::detection::is_composite_source_schema(&schema) {
+            crate::composite_schemas::detection::stamp_federation_link(&mut schema);
+        }
+        let schema = expand_schema(schema)?;
         let orphan_extension_types = self.state.orphan_extension_types;
         let Some(metadata) = schema.subgraph_metadata().cloned() else {
             bail!(
@@ -599,11 +628,16 @@ impl Subgraph<Expanded> {
     /// those that do.
     pub fn validate(self) -> Result<Subgraph<Validated>, CompositionFailure> {
         tracing::debug!("Subgraph<Expanded>: validate `{}`", self.name);
+        reject_supergraph_spec_links(&self.name, &self.state.schema)?;
         // Connectors first: it is defined against the expanded-but-unvalidated schema, and its
         // diagnostics are more actionable than the GraphQL ones for a subgraph author.
-        let hints = ConnectorsBlueprint::on_validation(&self)?;
+        let mut hints = ConnectorsBlueprint::on_validation(&self)?;
         let schema = validate_subgraph_schema(self.state.schema)
             .map_err(|err| SubgraphError::new_without_locations(self.name.clone(), err))?;
+        hints.extend(
+            crate::composite_schemas::validation::validate_source_schema(&schema)
+                .map_err(|err| SubgraphError::new_without_locations(self.name.clone(), err))?,
+        );
 
         Ok(Subgraph {
             name: self.name,
@@ -614,6 +648,49 @@ impl Subgraph<Expanded> {
                 metadata: self.state.metadata,
                 hints,
             },
+        })
+    }
+}
+
+/// Subgraphs may only link the federation, link and connect specs. Other Apollo specs are
+/// supergraph specs, and their directives are imported through the federation spec instead.
+/// Linking them directly skips the handling those imports get, such as access control
+/// propagation and federation version gating.
+fn reject_supergraph_spec_links(
+    subgraph_name: &str,
+    schema: &FederationSchema,
+) -> Result<(), SubgraphError> {
+    let Some(links) = schema.metadata() else {
+        return Ok(());
+    };
+    let allowed = [
+        Identity::link_identity(),
+        Identity::federation_identity(),
+        Identity::connect_identity(),
+    ];
+    let errors: Vec<_> = links
+        .all_links()
+        .filter(|link| {
+            link.url.identity.domain == APOLLO_SPEC_DOMAIN && !allowed.contains(&link.url.identity)
+        })
+        .map(|link| SingleSubgraphError {
+            error: SingleFederationError::SupergraphSpecLinkedInSubgraph {
+                message: format!(
+                    "The \"{}\" spec cannot be linked in a subgraph. Subgraphs should only link \
+                     the federation, link and connect specs, and import supported directives \
+                     through the federation spec.",
+                    link.url
+                ),
+            },
+            locations: link.line_column_range.clone().into_iter().collect(),
+        })
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(SubgraphError {
+            subgraph: subgraph_name.to_owned(),
+            errors,
         })
     }
 }
@@ -635,6 +712,20 @@ fn validate_subgraph_schema(
 
     FederationBlueprint::on_validation(&schema)?;
     Ok(schema)
+}
+
+/// Validates a schema from which `@internal` elements were removed. The diagnostics keep their
+/// source locations, which `validate_subgraph_schema` reduces to message text. A failure here
+/// means source-schema validation accepted a schema whose removal is invalid, so the location
+/// points the author at the declaration involved.
+fn validate_without_internal_elements(
+    subgraph_name: &str,
+    schema: Schema,
+) -> Result<Schema, SubgraphError> {
+    schema
+        .validate()
+        .map(|valid| valid.into_inner())
+        .map_err(|invalid| SubgraphError::from_diagnostic_list(subgraph_name, invalid.errors))
 }
 
 /// Shared by Subgraph<Expanded> and Subgraph<Upgraded>
@@ -671,12 +762,17 @@ fn normalize_root_types_in_subgraph_schema(
 impl Subgraph<Upgraded> {
     pub fn validate(self) -> Result<Subgraph<Validated>, CompositionFailure> {
         tracing::debug!("Subgraph<Upgraded>: validate `{}`", self.name);
+        reject_supergraph_spec_links(&self.name, &self.state.schema)?;
         // See the note in `Subgraph::<Expanded>::validate`. A connectors subgraph is necessarily
         // fed2, so it only reaches this state when it is upgraded to fed3; running here keeps the
         // two paths into `Validated` equivalent.
-        let hints = ConnectorsBlueprint::on_validation(&self)?;
+        let mut hints = ConnectorsBlueprint::on_validation(&self)?;
         let schema = validate_subgraph_schema(self.state.schema)
             .map_err(|err| SubgraphError::new_without_locations(self.name.clone(), err))?;
+        hints.extend(
+            crate::composite_schemas::validation::validate_source_schema(&schema)
+                .map_err(|err| SubgraphError::new_without_locations(self.name.clone(), err))?,
+        );
         let Some(metadata) = schema.subgraph_metadata().cloned() else {
             return Err(SubgraphError::new_without_locations(
                 self.name.clone(),
@@ -764,6 +860,49 @@ impl Subgraph<Validated> {
 
     pub fn take_hints(&mut self) -> Vec<CompositionHint> {
         std::mem::take(&mut self.state.hints)
+    }
+
+    /// This subgraph without its `@internal` elements, which are local to the source schema and
+    /// are not merged (see [`crate::composite_schemas::internal`]). Unchanged when the subgraph
+    /// applies no GraphQL Federation directive.
+    pub(crate) fn without_internal_elements(self) -> Result<Self, SubgraphError> {
+        let metadata = &self.state.metadata;
+        if !metadata.uses_composite_directives() {
+            return Ok(self);
+        }
+        let Some(names) = crate::composite_schemas::CompositeNames::new(
+            &self.state.schema,
+            metadata.federation_spec_definition(),
+        ) else {
+            return Ok(self);
+        };
+        let mut schema = self.state.schema.schema().clone().into_inner();
+        if !crate::composite_schemas::internal::remove_internal_elements(
+            &mut schema,
+            &names.internal,
+            &names.require,
+        ) {
+            return Ok(self);
+        }
+        let schema = validate_without_internal_elements(&self.name, schema)?;
+        let to_error = |err| SubgraphError::new_without_locations(self.name.clone(), err);
+        let schema = FederationSchema::new(schema).map_err(to_error)?;
+        let schema = validate_subgraph_schema(schema).map_err(to_error)?;
+        let Some(metadata) = schema.subgraph_metadata().cloned() else {
+            return Err(to_error(internal_error!(
+                "Subgraph metadata is missing after removing @internal elements"
+            )));
+        };
+        Ok(Subgraph {
+            name: self.name,
+            url: self.url,
+            state: Validated {
+                schema,
+                orphan_extension_types: self.state.orphan_extension_types,
+                metadata,
+                hints: self.state.hints,
+            },
+        })
     }
 }
 
@@ -1138,9 +1277,18 @@ impl FederationSchema {
         //            (https://github.com/apollographql/federation/blob/e17173bf9e7b3fdee42a9ee0ac4bd269de67e374/internals-js/src/federation.ts#L2505)
         //            Many corpus subgraphs have `_Entity` definitions that do not exactly match
         //            the one computed by composition. Reporting error here will break them.
-        _ = ANY_TYPE_SPEC.check_or_add(self, None);
+        // A GraphQL Federation source schema resolves entities through its `@lookup` fields, not
+        // through `_entities`, so it gets neither `_entities` nor the `_Entity` and `_Any` types.
+        let is_source_schema = self
+            .subgraph_metadata()
+            .is_some_and(|metadata| metadata.is_composite_schema());
+        if !is_source_schema {
+            _ = ANY_TYPE_SPEC.check_or_add(self, None);
+        }
         _ = SERVICE_TYPE_SPEC.check_or_add(self, None);
-        _ = self.entity_type_spec()?.check_or_add(self, None);
+        if !is_source_schema {
+            _ = self.entity_type_spec()?.check_or_add(self, None);
+        }
 
         // Add the root `Query` Type (if not already present) and get the actual name in the schema.
         let query_root_pos = SchemaRootDefinitionPosition {
@@ -1288,6 +1436,25 @@ mod tests {
     use super::*;
     use crate::subgraph::test_utils::build_and_validate;
     use crate::subgraph::test_utils::build_for_errors;
+
+    #[test]
+    fn invalid_schema_after_removing_internal_elements_reports_locations() {
+        let schema = Schema::parse(
+            r#"
+                interface Lookups { productBySku: Int }
+                type Query implements Lookups { productById: Int }
+            "#,
+            "a",
+        )
+        .expect("builds");
+        let error = validate_without_internal_elements("a", schema)
+            .expect_err("`Query` does not implement `Lookups`");
+        assert_eq!(error.subgraph, "a");
+        assert!(
+            error.errors.iter().all(|e| !e.locations.is_empty()),
+            "{error:?}"
+        );
+    }
 
     #[test]
     fn detects_federation_1_subgraphs_correctly() {

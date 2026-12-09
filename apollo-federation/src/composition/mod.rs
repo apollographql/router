@@ -6,6 +6,7 @@ use tracing::instrument;
 
 pub use crate::composition::satisfiability::validate_satisfiability;
 use crate::error::CompositionError;
+use crate::error::SingleFederationError;
 use crate::merger::merge::Merger;
 pub use crate::schema::schema_upgrader::upgrade_subgraphs_if_necessary;
 use crate::schema::validators::connectors::validate_override_on_connector;
@@ -16,6 +17,7 @@ use crate::subgraph::typestate::Initial;
 use crate::subgraph::typestate::Subgraph;
 use crate::subgraph::typestate::Validated;
 pub use crate::supergraph::CompositionHint;
+pub use crate::supergraph::HintLevel;
 pub use crate::supergraph::Merged;
 pub use crate::supergraph::Satisfiable;
 pub use crate::supergraph::Supergraph;
@@ -54,6 +56,9 @@ impl From<Vec<CompositionError>> for CompositionFailure {
 pub struct CompositionOptions {
     /// Maximum allowable number of outstanding subgraph paths to validate during satisfiability.
     pub max_validation_subgraph_paths: Option<usize>,
+    /// Hints below this level are dropped from the composition result. Defaults to
+    /// [`HintLevel::Debug`], which keeps every hint.
+    pub hint_level: HintLevel,
 }
 
 /// Mirrors the JS `compose` function.
@@ -75,11 +80,16 @@ pub fn compose(
     // early returns would otherwise drop whatever had been gathered so far.
     let mut early_hints: Vec<CompositionHint> = vec![];
 
+    let hint_level = options.hint_level;
     let mut result = compose_subgraphs(subgraphs, options, &mut early_hints);
-    match &mut result {
-        Ok(supergraph) => prepend_hints(supergraph.hints_mut(), early_hints),
-        Err(failure) => prepend_hints(&mut failure.hints, early_hints),
-    }
+    let hints = match &mut result {
+        Ok(supergraph) => supergraph.hints_mut(),
+        Err(failure) => &mut failure.hints,
+    };
+    prepend_hints(hints, early_hints);
+    // Filtering once here, rather than where each hint is raised, covers every stage that can
+    // produce hints with a single check.
+    hints.retain(|hint| *hint.level() >= hint_level);
     result
 }
 
@@ -153,6 +163,11 @@ pub fn expand_subgraphs(
 #[instrument(skip(subgraphs))]
 pub fn pre_merge_validations(subgraphs: &[Subgraph<Validated>]) -> Result<(), CompositionFailure> {
     validate_consistent_root_fields(subgraphs).map_err(CompositionFailure::from_errors)?;
+    let selection_map_errors =
+        crate::composite_schemas::cross_schema::validate_selection_maps(subgraphs);
+    if !selection_map_errors.is_empty() {
+        return Err(CompositionFailure::from_errors(selection_map_errors));
+    }
     // TODO: (FED-713) Implement any pre-merge validations that require knowledge of all subgraphs.
     Ok(())
 }
@@ -162,6 +177,40 @@ pub fn merge_subgraphs(
     subgraphs: Vec<Subgraph<Validated>>,
     options: &CompositionOptions,
 ) -> Result<Supergraph<Merged>, CompositionFailure> {
+    // Checked here rather than in `compose`, so that callers running the stages one by one get the
+    // same gate.
+    if !crate::composite_schemas::graphql_federation_enabled() {
+        let errors: Vec<CompositionError> = subgraphs
+            .iter()
+            .filter(|subgraph| subgraph.metadata().uses_composite_directives())
+            .map(|subgraph| CompositionError::SubgraphError {
+                subgraph: subgraph.name.clone(),
+                error: SingleFederationError::GraphQLFederationNotEnabled {
+                    message: "The subgraph applies GraphQL Federation directives (@lookup, \
+                              @internal, @is, @require), which composition does not support yet."
+                        .to_string(),
+                },
+                locations: Vec::new(),
+            })
+            .collect();
+        if !errors.is_empty() {
+            return Err(CompositionFailure::from_errors(errors));
+        }
+    }
+    // `@internal` elements are local to their source schema and are not merged.
+    let mut errors = Vec::new();
+    let subgraphs: Vec<Subgraph<Validated>> = subgraphs
+        .into_iter()
+        .filter_map(|subgraph| {
+            subgraph
+                .without_internal_elements()
+                .map_err(|e| errors.extend(e.to_composition_errors()))
+                .ok()
+        })
+        .collect();
+    if !errors.is_empty() {
+        return Err(CompositionFailure::from_errors(errors));
+    }
     let merger = Merger::new(subgraphs, options.clone()).map_err(|e| {
         CompositionFailure::from_errors(vec![CompositionError::InternalError {
             message: e.to_string(),

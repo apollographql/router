@@ -67,6 +67,7 @@ use crate::query_graph::path_tree::PathTreeChild;
 use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::FetchDataRewrite;
 use crate::query_plan::FetchDataValueSetter;
+use crate::query_plan::NodeId;
 use crate::query_plan::QueryPlanCost;
 use crate::query_plan::conditions::Conditions;
 use crate::query_plan::conditions::remove_conditions_from_selection_set;
@@ -2891,6 +2892,7 @@ impl FetchDependencyGraphNode {
         self.cached_cost.unwrap()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn to_plan_node(
         &self,
         query_graph: &QueryGraph,
@@ -2899,6 +2901,7 @@ impl FetchDependencyGraphNode {
         operation_directives: &DirectiveList,
         operation_compression: &mut SubgraphOperationCompression,
         operation_name: Option<Name>,
+        fetch_id_generator: &FetchIdGenerator,
     ) -> Result<Option<super::PlanNode>, FederationError> {
         if self.selection_set.selection_set.selections.is_empty() {
             return Ok(None);
@@ -2990,13 +2993,17 @@ impl FetchDependencyGraphNode {
                 .iter()
                 .filter_map(|s| match s {
                     executable::Selection::Field(field) => Some(
-                        trim_requires_selection_set(&field.selection_set).map(|selections| {
-                            requires_selection::Selection::Field(requires_selection::Field {
-                                alias: None,
-                                name: field.name.clone(),
-                                selections,
-                            })
-                        }),
+                        field
+                            .selection_set
+                            .as_ref()
+                            .map_or(Ok(Vec::new()), trim_requires_selection_set)
+                            .map(|selections| {
+                                requires_selection::Selection::Field(requires_selection::Field {
+                                    alias: None,
+                                    name: field.name.clone(),
+                                    selections,
+                                })
+                            }),
                     ),
                     executable::Selection::InlineFragment(inline_fragment) => {
                         let conditions = inline_fragment
@@ -3026,38 +3033,52 @@ impl FetchDependencyGraphNode {
                 })
                 .collect()
         }
-        let node = super::PlanNode::Fetch(Box::new(super::FetchNode {
+        let kind = if self.is_entity_fetch {
+            super::FetchKind::Entities(super::EntitySelection {
+                requires: input_nodes
+                    .as_ref()
+                    .map(executable::SelectionSet::try_from)
+                    .transpose()?
+                    .map(|selection_set| trim_requires_selection_set(&selection_set))
+                    .transpose()?
+                    .unwrap_or_default(),
+                input_rewrites: self.input_rewrites.clone(),
+                context_rewrites: self
+                    .context_inputs
+                    .iter()
+                    .cloned()
+                    .map(|r| Arc::new(r.into()))
+                    .collect(),
+            })
+        } else if self.context_inputs.is_empty() {
+            super::FetchKind::Root
+        } else {
+            bail!(
+                "root fetch to {} reads context values, which only entity fetches can",
+                self.subgraph_name
+            );
+        };
+        let fetch = super::FetchNode {
             subgraph_name: self.subgraph_name.clone(),
             protocol: Default::default(),
             id: self.id.get().copied(),
             variable_usages,
-            requires: input_nodes
-                .as_ref()
-                .map(executable::SelectionSet::try_from)
-                .transpose()?
-                .map(|selection_set| trim_requires_selection_set(&selection_set))
-                .transpose()?
-                .unwrap_or_default(),
+            kind,
             operation_document: SerializableDocument::from_parsed(operation_document),
             operation_name,
             operation_kind: self.root_kind.into(),
-            input_rewrites: self.input_rewrites.clone(),
             output_rewrites,
-            context_rewrites: self
-                .context_inputs
-                .iter()
-                .cloned()
-                .map(|r| Arc::new(r.into()))
-                .collect(),
-        }));
+            node_id: NodeId(fetch_id_generator.next_id()),
+        };
 
         Ok(Some(if let Some(path) = self.merge_at.clone() {
-            super::PlanNode::Flatten(super::FlattenNode {
+            super::PlanNode::Flatten(super::FlattenNode::at_path(
                 path,
-                node: Box::new(node),
-            })
+                fetch,
+                NodeId(fetch_id_generator.next_id()),
+            ))
         } else {
-            node
+            super::PlanNode::Fetch(Box::new(fetch))
         }))
     }
 

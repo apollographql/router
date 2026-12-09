@@ -619,13 +619,17 @@ fn misc_conflicting_subgraph_names_sanitization() {
 
 mod supergraph_spec_imports {
     use apollo_federation::subgraph::typestate::Subgraph;
-    use insta::assert_snapshot;
 
     use crate::composition::assert_composition_errors;
     use crate::composition::compose;
 
+    const POLICY_LINK_ERROR: (&str, &str) = (
+        "SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH",
+        r#"[accounts] The "https://specs.apollo.dev/policy/v0.1" spec cannot be linked in a subgraph. Subgraphs should only link the federation, link and connect specs, and import supported directives through the federation spec."#,
+    );
+
     #[test]
-    fn fed2_with_explicit_supergraph_spec_import_propagates_policy() {
+    fn fed2_with_explicit_supergraph_spec_import_errors() {
         let sdl = r#"
             extend schema
                 @link(url: "https://specs.apollo.dev/federation/v2.5", import: ["@key"])
@@ -642,9 +646,8 @@ mod supergraph_spec_imports {
         "#;
         let subgraph =
             Subgraph::parse("accounts", "http://accounts/graphql", sdl).expect("valid subgraph");
-
-        let supergraph = compose(vec![subgraph]).expect("composition should succeed");
-        assert_snapshot!(supergraph.schema().schema());
+        let result = compose(vec![subgraph]);
+        assert_composition_errors(&result, &[POLICY_LINK_ERROR]);
     }
 
     #[test]
@@ -707,7 +710,7 @@ mod supergraph_spec_imports {
     }
 
     #[test]
-    fn fed1_with_link_bootstrap_and_supergraph_spec_import_propagates_policy() {
+    fn fed1_with_link_bootstrap_and_supergraph_spec_import_errors() {
         let sdl = r#"
             schema
                 @link(url: "https://specs.apollo.dev/link/v1.0")
@@ -737,9 +740,8 @@ mod supergraph_spec_imports {
         "#;
         let subgraph =
             Subgraph::parse("accounts", "http://accounts/graphql", sdl).expect("valid subgraph");
-
-        let supergraph = compose(vec![subgraph]).expect("composition should succeed");
-        assert_snapshot!(supergraph.schema().schema());
+        let result = compose(vec![subgraph]);
+        assert_composition_errors(&result, &[POLICY_LINK_ERROR]);
     }
 
     #[test]
@@ -841,4 +843,62 @@ fn misc_requires_rejected_when_sibling_field_returns_query_root() {
     };
 
     compose_as_fed2_subgraphs(&[owner, requirer]).expect("composition should succeed");
+}
+
+/// GraphQL Federation source schemas define `@key`, `@provides` and `@requires` with
+/// `fields: FieldSelectionSet!`. On federation v3.0 these compose when `FieldSelectionSet` is
+/// imported, and it doesn't end up in the supergraph or the API schema.
+#[test]
+fn misc_field_selection_set_definitions_with_fed3() {
+    let subgraph_a = Subgraph::parse(
+        "subgraphA",
+        "http://subgraphA",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@key", "@provides", "@requires", "@external", "FieldSelectionSet"])
+
+        type Query {
+          t: T @provides(fields: "name")
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          name: String @external
+          weight: Int @external
+          shipping: Int @requires(fields: "weight")
+        }
+
+        directive @key(fields: FieldSelectionSet!, resolvable: Boolean = true) repeatable on OBJECT | INTERFACE
+        directive @provides(fields: FieldSelectionSet!) on FIELD_DEFINITION
+        directive @requires(fields: FieldSelectionSet!) on FIELD_DEFINITION
+        scalar FieldSelectionSet
+        "#,
+    )
+    .expect("valid subgraph");
+
+    let subgraph_b = Subgraph::parse(
+        "subgraphB",
+        "http://subgraphB",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@key", "@shareable"])
+
+        type T @key(fields: "id") {
+          id: ID!
+          name: String @shareable
+          weight: Int @shareable
+        }
+        "#,
+    )
+    .expect("valid subgraph");
+
+    let result = compose(vec![subgraph_a, subgraph_b])
+        .unwrap_or_else(|e| panic!("composition should succeed: {e:?}"));
+
+    let supergraph = result.schema().schema();
+    assert!(!supergraph.types.contains_key("FieldSelectionSet"));
+    let api_schema = result
+        .to_api_schema(Default::default())
+        .expect("valid API schema");
+    assert!(!api_schema.schema().types.contains_key("FieldSelectionSet"));
 }

@@ -15,7 +15,9 @@ use apollo_compiler::name;
 use apollo_compiler::schema::Schema;
 
 use super::*;
+use crate::query_plan::EntitySelection;
 use crate::query_plan::FetchDataKeyRenamer;
+use crate::query_plan::FetchKind;
 use crate::query_plan::serializable_document::SerializableDocument;
 
 const SCHEMA_STR: &str = r#"
@@ -268,10 +270,9 @@ fn context_met_given(
         operation_document: SerializableDocument::from_parsed(Arc::new(operation)),
         operation_name: None,
         operation_kind: executable::OperationType::Query,
-        input_rewrites: Default::default(),
         output_rewrites: Vec::new(),
-        context_rewrites: rewrites,
         protocol: Default::default(),
+        node_id: Default::default(),
     };
     // Outside a deferred block, what a fetch can read is everything fetched before it. Every path
     // here ends at a `U`, so the `requires` is taken as written at `U`: written at another type, it

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::Arc;
 
@@ -6,6 +7,7 @@ use apollo_compiler::ast;
 use apollo_compiler::validation::Valid;
 use apollo_federation::query_plan::requires_selection;
 use apollo_federation::query_plan::serializable_document::SerializableDocument;
+use apollo_federation::schema::AccessControlDirectiveNames;
 use indexmap::IndexSet;
 use serde::Deserialize;
 use serde::Serialize;
@@ -14,7 +16,9 @@ use tower::ServiceExt;
 use tracing::Instrument;
 use tracing::instrument;
 
+use super::batch_operation::BatchMember;
 use super::log::SubfetchTrace;
+use super::plan::NodeId;
 use super::rewrites;
 use super::selection::execute_selection_set;
 use super::subgraph_context::ContextualArguments;
@@ -27,6 +31,7 @@ use crate::graphql::Request;
 use crate::json_ext;
 use crate::json_ext::Object;
 use crate::json_ext::Path;
+use crate::json_ext::PathElement;
 use crate::json_ext::Value;
 use crate::json_ext::ValueExt;
 use crate::plugins::authorization::AuthorizationPlugin;
@@ -35,6 +40,7 @@ use crate::query_planner::HashedSubgraphSchemas;
 use crate::query_planner::SubgraphSchemas;
 use crate::services::SubgraphRequest;
 use crate::services::fetch::ErrorMapping;
+use crate::services::fetch::FetchWithVariables;
 use crate::services::subgraph::BoxCloneService;
 use crate::spec::Query;
 use crate::spec::QueryHash;
@@ -104,10 +110,10 @@ pub(crate) struct FetchNode {
     /// The name of the service or subgraph that the fetch is querying.
     pub(crate) service_name: Arc<str>,
 
-    /// The data that is required for the subgraph fetch.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    #[serde(default)]
-    pub(crate) requires: Vec<requires_selection::Selection>,
+    /// Root or entity fetch, with what it sends from data already in the response. Serialized
+    /// as `fetchKind`, since a fetch's `PlanNode` and the fetch kind itself are tagged `kind`.
+    #[serde(rename = "fetchKind")]
+    pub(crate) kind: FetchKind,
 
     /// The variables that are used for the subgraph fetch.
     pub(crate) variable_usages: Vec<Arc<str>>,
@@ -124,14 +130,8 @@ pub(crate) struct FetchNode {
     /// Optional id used by Deferred nodes
     pub(crate) id: Option<String>,
 
-    // Optionally describes a number of "rewrites" that query plan executors should apply to the data that is sent as input of this fetch.
-    pub(crate) input_rewrites: Option<Vec<rewrites::DataRewrite>>,
-
     // Optionally describes a number of "rewrites" to apply to the data that received from a fetch (and before it is applied to the current in-memory results).
     pub(crate) output_rewrites: Option<Vec<rewrites::DataRewrite>>,
-
-    // Optionally describes a number of "rewrites" to apply to the data that has already been received further up the tree
-    pub(crate) context_rewrites: Option<Vec<rewrites::DataRewrite>>,
 
     // hash for the query and relevant parts of the schema. if two different schemas provide the exact same types, fields and directives
     // affecting the query, then they will have the same hash
@@ -141,6 +141,65 @@ pub(crate) struct FetchNode {
     // authorization metadata for the subgraph query
     #[serde(default)]
     pub(crate) authorization: Arc<CacheKeyMetadata>,
+
+    /// The id of the node that sends this fetch: its own, or its flatten's.
+    #[serde(default)]
+    pub(crate) node_id: NodeId,
+}
+
+/// Whether a fetch selects from a root operation type or from `_entities`, and what it sends
+/// from data already in the response to do so.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "kind")]
+pub(crate) enum FetchKind {
+    /// A fetch from a root operation type, at the response root or below it.
+    Root,
+    /// One `_entities` selection under `$representations`.
+    Entities(EntitySelection),
+}
+
+/// The `_entities` selection of an entity fetch.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EntitySelection {
+    /// The data that is required for the subgraph fetch.
+    pub(crate) requires: Vec<requires_selection::Selection>,
+
+    // Optionally describes a number of "rewrites" that query plan executors should apply to the data that is sent as input of this fetch.
+    pub(crate) input_rewrites: Option<Vec<rewrites::DataRewrite>>,
+
+    // Optionally describes a number of "rewrites" to apply to the data that has already been received further up the tree
+    pub(crate) context_rewrites: Option<Vec<rewrites::DataRewrite>>,
+}
+
+impl FetchKind {
+    pub(crate) fn is_entities(&self) -> bool {
+        matches!(self, Self::Entities(_))
+    }
+
+    /// The `requires` of an entity fetch, and nothing for a root fetch.
+    pub(crate) fn requires(&self) -> &[requires_selection::Selection] {
+        match self {
+            Self::Root => &[],
+            Self::Entities(selection) => &selection.requires,
+        }
+    }
+
+    /// The input rewrites of an entity fetch, and none for a root fetch.
+    pub(crate) fn input_rewrites(&self) -> &Option<Vec<rewrites::DataRewrite>> {
+        match self {
+            Self::Root => &None,
+            Self::Entities(selection) => &selection.input_rewrites,
+        }
+    }
+
+    /// The context rewrites of an entity fetch, and none for a root fetch.
+    pub(crate) fn context_rewrites(&self) -> &Option<Vec<rewrites::DataRewrite>> {
+        match self {
+            Self::Root => &None,
+            Self::Entities(selection) => &selection.context_rewrites,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -183,25 +242,38 @@ impl Variables {
             }));
 
             let mut inverted_paths: Vec<Vec<Path>> = Vec::new();
+            let mut inverted_contexts: Vec<Vec<usize>> = Vec::new();
             let mut values: IndexSet<Value> = IndexSet::default();
             data.select_values_and_paths(schema, current_dir, |path, value| {
-                // first get contextual values that are required
-                if let Some(context) = subgraph_context.as_mut() {
-                    context.execute_on_path(path);
-                }
-
                 let mut value =
                     execute_selection_set(value, requires, schema, None, &boolean_variable);
                 if value.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+                    // Resolve the contextual values for this entity and record its context
+                    // index. This happens only for entities that produce a representation:
+                    // a `null` or type-mismatched entity is never sent to the subgraph, so it
+                    // must not claim an aliased `_entities_<i>` copy (and its
+                    // `$representations_<i>` variable) in the operation either.
+                    let context_index = match subgraph_context.as_mut() {
+                        Some(context) => context.execute_on_path(path),
+                        None => 0,
+                    };
+
                     rewrites::apply_rewrites(schema, &mut value, input_rewrites);
                     match values.get_index_of(&value) {
                         Some(index) => {
+                            // Identical representation values are collapsed. Only add the path & context.
                             inverted_paths[index].push(path.clone());
+                            inverted_contexts[index].push(context_index);
+                            debug_assert!(
+                                inverted_paths[index].len() == inverted_contexts[index].len()
+                            );
                         }
                         None => {
                             inverted_paths.push(vec![path.clone()]);
+                            inverted_contexts.push(vec![context_index]);
                             values.insert(value);
                             debug_assert!(inverted_paths.len() == values.len());
+                            debug_assert!(inverted_contexts.len() == values.len());
                         }
                     }
                 }
@@ -211,13 +283,27 @@ impl Variables {
                 return None;
             }
 
-            let representations = Value::Array(Vec::from_iter(values));
+            let representations: Vec<Value> = Vec::from_iter(values);
             let contextual_arguments = match subgraph_context.as_mut() {
-                Some(context) => context.add_variables_and_get_args(&mut variables),
+                Some(context) => {
+                    context.add_variables_and_get_args(&mut variables, inverted_contexts)
+                }
                 None => None,
             };
 
-            variables.insert("representations", representations);
+            if let Some(ref ctx_args) = contextual_arguments {
+                // Per-context singleton representation arrays: each `representations_<ctx>`
+                // holds only the single representation needed for that context.
+                for (rep_idx, ctxs) in ctx_args.inverted_contexts.iter().enumerate() {
+                    for &ctx_idx in ctxs {
+                        let key = format!("representations_{ctx_idx}");
+                        let val = Value::Array(vec![representations[rep_idx].clone()]);
+                        variables.insert(key, val);
+                    }
+                }
+            } else {
+                variables.insert("representations", Value::Array(representations));
+            }
             Some(Variables {
                 variables,
                 inverted_paths,
@@ -254,62 +340,363 @@ impl Variables {
     }
 }
 
-impl FetchNode {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn subgraph_fetch(
+impl Variables {
+    /// Adds the representations `other` collects after these, so one fetch sends them together.
+    pub(crate) fn append_representations(&mut self, other: Variables) {
+        debug_assert!(self.contextual_arguments.is_none() && other.contextual_arguments.is_none());
+        let Some(Value::Array(theirs)) = other.variables.get("representations") else {
+            return;
+        };
+        let Some(Value::Array(mine)) = self.variables.get_mut("representations") else {
+            return;
+        };
+        mine.extend(theirs.iter().cloned());
+        self.inverted_paths.extend(other.inverted_paths);
+    }
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) async fn send_to_subgraph(
+    service: BoxCloneService,
+    subgraph_request: SubgraphRequest,
+    service_name: &str,
+    current_dir: &Path,
+    subfetch_trace: Option<&SubfetchTrace>,
+) -> Result<graphql::Response, Error> {
+    let (_parts, response) = service
+        .oneshot(subgraph_request)
+        .instrument(tracing::trace_span!("subfetch_stream"))
+        .await
+        .map_to_graphql_error(service_name.to_string(), current_dir)?
+        .response
+        .into_parts();
+
+    if let Some(subfetch_trace) = subfetch_trace {
+        super::log::trace_subfetch(service_name, subfetch_trace, &response);
+    }
+
+    if !response.is_primary() {
+        return Err(FetchError::SubrequestUnexpectedPatchResponse {
+            service: service_name.to_string(),
+        }
+        .to_graphql_error(Some(current_dir.to_owned())));
+    }
+    Ok(response)
+}
+
+fn errors_by_member<'a>(
+    members: impl Iterator<Item = Option<&'a BatchMember>> + Clone,
+    errors: Vec<Error>,
+) -> Vec<Vec<Error>> {
+    let mut by_member: Vec<Vec<Error>> = vec![Vec::new(); members.clone().count()];
+    for mut error in errors {
+        let head = match error.path.as_mut().and_then(|path| path.0.first_mut()) {
+            Some(PathElement::Key(head, _)) => Some(head),
+            _ => None,
+        };
+        let owner = head.and_then(|head| {
+            members.clone().enumerate().find_map(|(position, member)| {
+                let own = member?.own_key(head)?;
+                *head = own.to_string();
+                Some(position)
+            })
+        });
+        match owner {
+            Some(position) => by_member[position].push(error),
+            None => {
+                // A shared operation roots an error without a path at the empty path, where a
+                // fetch on its own would leave it without one.
+                if error.path.as_ref().is_some_and(|path| path.is_empty()) {
+                    error.path = None;
+                }
+                for errors in &mut by_member {
+                    errors.push(error.clone());
+                }
+            }
+        }
+    }
+    by_member
+}
+
+/// Each fetch's own response, from the response to `fetches` sent together.
+pub(crate) fn split_response(
+    fetches: &[FetchWithVariables],
+    response: graphql::Response,
+) -> Vec<graphql::Response> {
+    if let [fetch] = fetches
+        && fetch.batch_member.is_none()
+    {
+        return vec![response];
+    }
+    let members = fetches.iter().map(|fetch| fetch.batch_member.as_deref());
+    split_by_member(members, response)
+}
+
+/// For a response to `fetches` sent together whose data an execution error nulled, whether each
+/// fetch owns one of its errors. None when no fetch does, since the router cannot tell which
+/// one failed. A response without data was rejected before execution, for example over an alias
+/// limit the shared operation exceeds, so every fetch is blamed and goes out again on its own.
+pub(crate) fn blamed_fetches(
+    fetches: &[FetchWithVariables],
+    response: &graphql::Response,
+) -> Option<Vec<bool>> {
+    if fetches.len() < 2 {
+        return None;
+    }
+    match &response.data {
+        None => return Some(vec![true; fetches.len()]),
+        Some(Value::Null) => {}
+        Some(_) => return None,
+    }
+    let mut blamed = vec![false; fetches.len()];
+    for error in &response.errors {
+        let Some(PathElement::Key(head, _)) = error.path.as_ref().and_then(|path| path.0.first())
+        else {
+            continue;
+        };
+        let owner = fetches.iter().position(|fetch| {
+            fetch
+                .batch_member
+                .as_ref()
+                .is_some_and(|member| member.own_key(head).is_some())
+        });
+        if let Some(owner) = owner {
+            blamed[owner] = true;
+        }
+    }
+    blamed.contains(&true).then_some(blamed)
+}
+
+/// Each member's own response, from the response to `members` sent together.
+pub(crate) fn split_by_member<'a>(
+    members: impl Iterator<Item = Option<&'a BatchMember>> + Clone,
+    response: graphql::Response,
+) -> Vec<graphql::Response> {
+    let mut data = match response.data {
+        Some(Value::Object(data)) => Some(data),
+        _ => None,
+    };
+    errors_by_member(members.clone(), response.errors)
+        .into_iter()
+        .zip(members)
+        .map(|(errors, member)| {
+            let data = data.as_mut().map(|data| {
+                let own = member.map(|member| member.take_own_data(data));
+                Value::Object(own.unwrap_or_default())
+            });
+            graphql::Response::builder()
+                .and_data(data)
+                .errors(errors)
+                .build()
+        })
+        .collect()
+}
+
+impl FetchWithVariables {
+    /// The fetch's data at its paths, and its errors where it would report each on its own.
+    pub(crate) fn merge_response(
         &self,
-        service: BoxCloneService,
-        subgraph_request: SubgraphRequest,
-        current_dir: &Path,
         schema: &Schema,
-        paths: Vec<Vec<Path>>,
-        subfetch_trace: Option<SubfetchTrace>,
+        response: graphql::Response,
         hoist_orphan_errors: bool,
     ) -> (Value, Vec<Error>) {
-        let (_parts, response) = match service
-            .oneshot(subgraph_request)
-            .instrument(tracing::trace_span!("subfetch_stream"))
-            .await
-            .map_to_graphql_error(self.service_name.to_string(), current_dir)
-        {
-            Err(e) => {
-                return (Value::default(), vec![e]);
-            }
-            Ok(res) => res.response.into_parts(),
-        };
-
-        if let Some(subfetch_trace) = &subfetch_trace {
-            super::log::trace_subfetch(&self.service_name, subfetch_trace, &response);
-        }
-
-        if !response.is_primary() {
-            return (
-                Value::default(),
-                vec![
-                    FetchError::SubrequestUnexpectedPatchResponse {
-                        service: self.service_name.to_string(),
-                    }
-                    .to_graphql_error(Some(current_dir.to_owned())),
-                ],
+        let inverted_paths = &self.variables.inverted_paths;
+        let contexts = self
+            .variables
+            .contextual_arguments
+            .as_ref()
+            .map(|arguments| arguments.inverted_contexts.clone());
+        let mut value = Value::default();
+        let mut errors = Vec::new();
+        for (index, response) in self.responses_at_paths(response) {
+            let (path_value, path_errors) = self.fetch_node.response_at_path(
+                schema,
+                &self.paths[index],
+                inverted_paths,
+                contexts.clone(),
+                response,
+                hoist_orphan_errors,
             );
+            if !path_value.is_null() {
+                value.type_aware_deep_merge(path_value, schema);
+            }
+            errors.extend(expand_flattened_errors(
+                path_errors,
+                self.entity_paths_at(index),
+            ));
         }
-
-        let (value, errors) =
-            self.response_at_path(schema, current_dir, paths, response, hoist_orphan_errors);
-
         (value, errors)
     }
 
+    /// `error`, for a request that failed, at each of the fetch's paths.
+    pub(crate) fn failure(&self, error: &Error) -> Vec<Error> {
+        self.paths
+            .iter()
+            .enumerate()
+            .flat_map(|(index, path)| {
+                let mut error = error.clone();
+                error.path = Some(path.clone());
+                expand_flattened_errors(vec![error], self.entity_paths_at(index))
+            })
+            .collect()
+    }
+
+    /// The entity paths the fetch reached from `paths[index]`.
+    fn entity_paths_at(&self, index: usize) -> &[Vec<Path>] {
+        self.entity_ranges
+            .get(index)
+            .and_then(|range| self.variables.inverted_paths.get(range.clone()))
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn shared_variable(&self, own: &str) -> Option<&Arc<str>> {
+        self.batch_member.as_ref()?.shared_variable(own)
+    }
+
+    /// Each path the fetch's response is read at, with what is read there. An entity fetch reads
+    /// all of it at its first path, and at each other path the errors that name no entity, which
+    /// a fetch at that path alone would report there. A root fetch reads all of it at each path.
+    fn responses_at_paths(&self, response: graphql::Response) -> Vec<(usize, graphql::Response)> {
+        if !self.fetch_node.kind.is_entities() {
+            return (0..self.paths.len())
+                .map(|index| (index, response.clone()))
+                .collect();
+        }
+        let orphans: Vec<Error> = response
+            .errors
+            .iter()
+            .filter(|error| !names_an_entity(error))
+            .cloned()
+            .collect();
+        let mut responses = Vec::new();
+        if !self.paths.is_empty() {
+            responses.push((0, response));
+        }
+        if !orphans.is_empty() {
+            responses.extend((1..self.paths.len()).map(|index| {
+                let orphans = graphql::Response::builder().errors(orphans.clone()).build();
+                (index, orphans)
+            }));
+        }
+        responses
+    }
+}
+
+fn names_an_entity(error: &Error) -> bool {
+    error.path.as_ref().is_some_and(|path| {
+        matches!(
+            path.0.as_slice(),
+            [PathElement::Key(key, _), PathElement::Index(_), ..] if key == "_entities"
+        )
+    })
+}
+
+/// When a subgraph returns an unexpected response (ie not a body with
+/// at least one of errors or data), the errors surfaced by the router
+/// include an @ in the path. This indicates the error should be applied
+/// to all elements in the array.
+pub(crate) fn expand_flattened_errors(errors: Vec<Error>, paths: &[Vec<Path>]) -> Vec<Error> {
+    let mut expanded = Vec::new();
+    for error in errors {
+        if let Some(error_path) = error.path.as_ref()
+            && error_path
+                .iter()
+                .any(|element| matches!(element, PathElement::Flatten(_)))
+        {
+            for path in paths.iter().flatten() {
+                if error_path.equal_if_flattened(path) {
+                    let mut error = error.clone();
+                    error.path = Some(path.clone());
+                    expanded.push(error);
+                }
+            }
+            continue;
+        }
+        expanded.push(error);
+    }
+    expanded
+}
+
+fn insert_entity_at_paths(value: &mut Value, paths: &[Path], entity: Value) {
+    if paths.len() > 1 {
+        for path in &paths[1..] {
+            let _ = value.insert(path, entity.clone());
+        }
+    }
+
+    if let Some(path) = paths.first() {
+        let _ = value.insert(path, entity);
+    }
+}
+
+fn remap_entity_error(error: &Error, values_path: &Path, entity_error_path: &Path) -> Error {
+    let mut new_error = Error::builder()
+        .locations(error.locations.clone())
+        // Append to the entity's path the error's path without `_entities` (or aliased
+        // `_entities_<context>`) and the entity index.
+        .path(Path::from_iter(
+            values_path
+                .0
+                .iter()
+                .chain(&entity_error_path.0[2..])
+                .cloned(),
+        ))
+        .message(error.message.clone())
+        .and_extension_code(error.extension_code())
+        .extensions(error.extensions.clone())
+        // Re-use the original ID so we don't double count this error.
+        .apollo_id(error.apollo_id())
+        .build();
+    new_error.set_span_event_emitted(error.span_event_emitted());
+    new_error
+}
+
+enum AliasedErrorHandling {
+    Remap(Path),
+    Ignore,
+    Fallback,
+}
+
+/// Determine how to handle potentially aliased error paths.
+/// - If `path` is accepted, converts it from subgraph response into the supergraph response path
+///   and returns `Remap`.
+/// - If `path` is from a wrong context path, returns `Ignore`.
+/// - If none of them applies, returns `Fallback`.
+///
+/// With singleton representations, error paths have the form
+/// `["_entities_<context>", 0, "field", ...]` where the index is always 0.
+/// Uses a pre-built `context_to_path` map for O(1) lookup per error.
+fn aliased_error_handling(
+    path: &Path,
+    context_to_path: Option<&HashMap<usize, Path>>,
+) -> AliasedErrorHandling {
+    match (path.0.first(), path.0.get(1), context_to_path) {
+        (
+            Some(json_ext::PathElement::Key(alias, None)),
+            Some(json_ext::PathElement::Index(_)),
+            Some(context_to_path),
+        ) if alias.starts_with("_entities_") => {
+            // Parse context index from the alias name "_entities_<ctx>"
+            let Some(context_index) = alias["_entities_".len()..].parse::<usize>().ok() else {
+                return AliasedErrorHandling::Fallback;
+            };
+            match context_to_path.get(&context_index) {
+                Some(p) => AliasedErrorHandling::Remap(p.clone()),
+                None => AliasedErrorHandling::Ignore,
+            }
+        }
+        _ => AliasedErrorHandling::Fallback,
+    }
+}
+impl FetchNode {
     pub(crate) fn deferred_fetches(
         current_dir: &Path,
-        id: &Option<String>,
+        id: &str,
         deferred_fetches: &std::collections::HashMap<String, Sender<(Value, Vec<Error>)>>,
         value: &Value,
         errors: &[Error],
     ) {
-        if let Some(id) = id
-            && let Some(sender) = deferred_fetches.get(id.as_str())
-        {
+        if let Some(sender) = deferred_fetches.get(id) {
             u64_counter!(
                 "apollo.router.operations.defer.fetch",
                 "Number of deferred responses fetched from subgraphs",
@@ -339,11 +726,12 @@ impl FetchNode {
         &'a self,
         schema: &Schema,
         current_dir: &'a Path,
-        inverted_paths: Vec<Vec<Path>>,
+        inverted_paths: &[Vec<Path>],
+        inverted_contexts: Option<Vec<Vec<usize>>>,
         response: graphql::Response,
         hoist_orphan_errors: bool,
     ) -> (Value, Vec<Error>) {
-        if !self.requires.is_empty() {
+        if self.kind.is_entities() {
             let entities_path = Path(vec![json_ext::PathElement::Key(
                 "_entities".to_string(),
                 None,
@@ -366,6 +754,20 @@ impl FetchNode {
                 current_dir.clone()
             };
 
+            // Pre-build a mapping from context index to its supergraph path so that
+            // aliased error remapping is O(1) per error instead of a linear scan
+            // through inverted_contexts. Each context index maps to exactly one path.
+            let context_to_path: Option<HashMap<usize, Path>> =
+                inverted_contexts.as_ref().map(|inv_contexts| {
+                    let mut map = HashMap::new();
+                    for (paths, contexts) in inverted_paths.iter().zip(inv_contexts.iter()) {
+                        for (path, &ctx_idx) in paths.iter().zip(contexts.iter()) {
+                            map.insert(ctx_idx, path.clone());
+                        }
+                    }
+                    map
+                });
+
             let mut errors: Vec<Error> = vec![];
             for mut error in response.errors {
                 // the locations correspond to the subgraph query and cannot be linked to locations
@@ -382,21 +784,7 @@ impl FetchNode {
                                 for values_path in
                                     inverted_paths.get(*i).iter().flat_map(|v| v.iter())
                                 {
-                                    let mut new_error = Error::builder()
-                                        .locations(error.locations.clone())
-                                        // append to the entity's path the error's path without
-                                        //`_entities` and the index
-                                        .path(Path::from_iter(
-                                            values_path.0.iter().chain(&path.0[2..]).cloned(),
-                                        ))
-                                        .message(error.message.clone())
-                                        .and_extension_code(error.extension_code())
-                                        .extensions(error.extensions.clone())
-                                        // re-use the original ID so we don't double count this error
-                                        .apollo_id(error.apollo_id())
-                                        .build();
-                                    new_error.set_span_event_emitted(error.span_event_emitted());
-                                    errors.push(new_error)
+                                    errors.push(remap_entity_error(&error, values_path, path))
                                 }
                             }
                             _ => {
@@ -405,8 +793,16 @@ impl FetchNode {
                             }
                         }
                     } else {
-                        error.path = Some(error_dir.clone());
-                        errors.push(error);
+                        match aliased_error_handling(path, context_to_path.as_ref()) {
+                            AliasedErrorHandling::Remap(values_path) => {
+                                errors.push(remap_entity_error(&error, &values_path, path))
+                            }
+                            AliasedErrorHandling::Ignore => {}
+                            AliasedErrorHandling::Fallback => {
+                                error.path = Some(error_dir.clone());
+                                errors.push(error);
+                            }
+                        }
                     }
                 } else {
                     error.path = Some(error_dir.clone());
@@ -416,29 +812,68 @@ impl FetchNode {
 
             // we have to nest conditions and do early returns here
             // because we need to take ownership of the inner value
-            if let Some(Value::Object(mut map)) = response.data
-                && let Some(entities) = map.remove("_entities")
-            {
-                tracing::trace!("received entities: {:?}", &entities);
+            if let Some(Value::Object(mut map)) = response.data {
+                if let Some(entities) = map.remove("_entities") {
+                    tracing::trace!("received entities: {:?}", &entities);
 
-                if let Value::Array(array) = entities {
-                    let mut value = Value::default();
+                    // `_entities` response array must match with the `inverted_paths` vector.
+                    if let Value::Array(array) = entities {
+                        let mut value = Value::default();
 
-                    for (index, mut entity) in array.into_iter().enumerate() {
-                        rewrites::apply_rewrites(schema, &mut entity, &self.output_rewrites);
+                        for (index, mut entity) in array.into_iter().enumerate() {
+                            rewrites::apply_rewrites(schema, &mut entity, &self.output_rewrites);
 
-                        if let Some(paths) = inverted_paths.get(index) {
-                            if paths.len() > 1 {
-                                for path in &paths[1..] {
-                                    let _ = value.insert(path, entity.clone());
-                                }
-                            }
-
-                            if let Some(path) = paths.first() {
-                                let _ = value.insert(path, entity);
+                            if let Some(paths) = inverted_paths.get(index) {
+                                insert_entity_at_paths(&mut value, paths, entity);
                             }
                         }
+                        return (value, errors);
                     }
+                }
+
+                // If `_entities` is not present, then check the aliased versions of it.
+                let mut value = Value::default();
+                let mut saw_aliases = false;
+
+                // Every `_entities_<i>` response array is a singleton containing
+                // only the representation needed for that context. For each
+                // `inverted_paths` entry, the correct context index (`i`) is
+                // determined by the corresponding `inverted_contexts` entry.
+                //
+                // NOTE: this loop relies on every path having its own context index, so
+                // that each `_entities_<i>` alias is claimed by exactly one path. It removes
+                // the alias from the response map and consumes its array on first use. If
+                // context indices are ever shared between paths (e.g. by deduplicating
+                // identical context values in `SubgraphContext`), the second path would find
+                // the alias already removed and silently receive no data. In that case this
+                // must be changed to read the alias without removing it.
+                for (paths, contexts) in inverted_paths
+                    .iter()
+                    .zip(inverted_contexts.unwrap_or_default().into_iter())
+                {
+                    for (path, context) in paths.iter().zip(contexts.into_iter()) {
+                        let alias = format!("_entities_{context}");
+                        let Some(entities) = map.remove(alias.as_str()) else {
+                            continue;
+                        };
+                        tracing::trace!("received aliased entities (as {alias}): {:?}", &entities);
+                        saw_aliases = true;
+
+                        let Value::Array(array) = entities else {
+                            return (Value::Null, errors);
+                        };
+
+                        // Each alias's representations array is a singleton.
+                        let Some(mut entity) = array.into_iter().next() else {
+                            continue;
+                        };
+
+                        rewrites::apply_rewrites(schema, &mut entity, &self.output_rewrites);
+                        insert_entity_at_paths(&mut value, std::slice::from_ref(path), entity);
+                    }
+                }
+
+                if saw_aliases {
                     return (value, errors);
                 }
             }
@@ -507,7 +942,7 @@ impl FetchNode {
         subgraph_schemas: &SubgraphSchemas,
     ) -> Result<(), ValidationErrors> {
         let schema = &subgraph_schemas[self.service_name.as_ref()];
-        self.operation.init_parsed(schema)?;
+        self.operation.init_parsed(schema.schema())?;
         Ok(())
     }
 
@@ -516,7 +951,8 @@ impl FetchNode {
         subgraph_schemas: &HashedSubgraphSchemas,
     ) -> Result<(), ValidationErrors> {
         let subgraph_schema = &subgraph_schemas[self.service_name.as_ref()];
-        self.operation.init_parsed(&subgraph_schema.schema)?;
+        self.operation
+            .init_parsed(subgraph_schema.schema.schema())?;
         self.schema_aware_hash = Arc::new(subgraph_schema.hash.operation_hash(
             self.operation.as_serialized(),
             self.operation_name.as_deref(),
@@ -527,6 +963,7 @@ impl FetchNode {
     pub(crate) fn extract_authorization_metadata(
         &mut self,
         schema: &Valid<apollo_compiler::Schema>,
+        directives: &AccessControlDirectiveNames,
         global_authorisation_cache_key: &CacheKeyMetadata,
     ) {
         let doc = ExecutableDocument::parse(
@@ -540,7 +977,8 @@ impl FetchNode {
             &doc,
             self.operation_name.as_deref(),
             schema,
-            !self.requires.is_empty(),
+            self.kind.is_entities(),
+            directives,
         );
 
         // we need to intersect the cache keys because the global key already takes into account
@@ -565,6 +1003,7 @@ mod tests {
     use crate::Context;
     use crate::plugins::connectors::declared_errors::ConnectorDeclaredErrors;
     use crate::plugins::connectors::declared_errors::DECLARED_ERROR_MARKER;
+    use crate::query_planner::subgraph_context::build_operation_with_aliasing;
 
     fn test_schema() -> Schema {
         let sdl = r#"
@@ -597,17 +1036,24 @@ mod tests {
     fn make_fetch_node(requires: Vec<requires_selection::Selection>) -> FetchNode {
         FetchNode {
             service_name: "test".into(),
-            requires,
+            kind: if requires.is_empty() {
+                FetchKind::Root
+            } else {
+                FetchKind::Entities(EntitySelection {
+                    requires,
+                    input_rewrites: None,
+                    context_rewrites: None,
+                })
+            },
             variable_usages: vec![],
             operation: SerializableDocument::from_string("{ me }"),
             operation_name: None,
             operation_kind: OperationKind::Query,
             id: None,
-            input_rewrites: None,
             output_rewrites: None,
-            context_rewrites: None,
             schema_aware_hash: Default::default(),
             authorization: Default::default(),
+            node_id: Default::default(),
         }
     }
 
@@ -679,7 +1125,8 @@ mod tests {
             data,
             ..Default::default()
         };
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (value, errors) =
+            node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert!(errors.is_empty());
         assert_eq!(value, expected);
@@ -728,7 +1175,7 @@ mod tests {
             .error(make_error(error_path))
             .build();
 
-        let (_, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (_, errors) = node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].path.as_ref().unwrap(), &expected_path);
@@ -755,7 +1202,7 @@ mod tests {
             .error(graphql::Error::builder().message("error 3").build())
             .build();
 
-        let (_, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (_, errors) = node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert_eq!(errors.len(), 3);
         assert_eq!(
@@ -784,7 +1231,7 @@ mod tests {
             )
             .build();
 
-        let (_, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (_, errors) = node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].extension_code().as_deref(), Some("UNAUTHORIZED"));
@@ -834,7 +1281,7 @@ mod tests {
             .error(make_error(error_path))
             .build();
 
-        let (_, errors) = node.response_at_path(&schema, &current_dir, vec![], response, true);
+        let (_, errors) = node.response_at_path(&schema, &current_dir, &[], None, response, true);
 
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].path.as_ref().unwrap(), &expected_path);
@@ -869,7 +1316,7 @@ mod tests {
             .error(make_error(error_path))
             .build();
 
-        let (_, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (_, errors) = node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].path.as_ref().unwrap(), &expected_path);
@@ -893,8 +1340,14 @@ mod tests {
             }))
             .build();
 
-        let (value, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, response, false);
+        let (value, errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            None,
+            response,
+            false,
+        );
 
         assert!(errors.is_empty());
         let top = value.as_object().unwrap().get("topField").unwrap();
@@ -918,8 +1371,14 @@ mod tests {
             }))
             .build();
 
-        let (value, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, response, false);
+        let (value, errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            None,
+            response,
+            false,
+        );
 
         assert!(errors.is_empty());
         let arr = value
@@ -964,8 +1423,14 @@ mod tests {
             )
             .build();
 
-        let (_value, mut errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, response, false);
+        let (_value, mut errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            None,
+            response,
+            false,
+        );
 
         // One error per path the entity landed at, each naming that path...
         assert_eq!(errors.len(), 2);
@@ -1003,7 +1468,8 @@ mod tests {
             .data(json!({"_entities": []}))
             .build();
 
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (value, errors) =
+            node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert!(errors.is_empty());
         assert_eq!(value, Value::default());
@@ -1025,8 +1491,14 @@ mod tests {
             }))
             .build();
 
-        let (value, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, response, false);
+        let (value, errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            None,
+            response,
+            false,
+        );
 
         assert!(errors.is_empty());
         let arr = value
@@ -1037,6 +1509,140 @@ mod tests {
             .as_array()
             .unwrap();
         assert_eq!(arr[0], json!({"name": "Alice"}));
+    }
+
+    #[test]
+    fn entity_fetch_aliased_entities_uses_singleton_representations() {
+        let schema = test_schema();
+        let node = make_fetch_node(make_requires());
+        let current_dir = Path(vec![key("users"), flatten()]);
+        let inverted_paths = vec![
+            vec![Path(vec![key("users"), index(0)])],
+            vec![Path(vec![key("users"), index(1)])],
+            vec![Path(vec![key("users"), index(2)])],
+        ];
+        let inverted_contexts = vec![vec![0], vec![1], vec![2]];
+        // Each context's representations array is a singleton.
+        let response = graphql::Response::builder()
+            .data(json!({
+                "_entities_0": [{"name": "Alice-0"}],
+                "_entities_1": [{"name": "Bob-1"}],
+                "_entities_2": [{"name": "Charlie-2"}]
+            }))
+            .build();
+
+        let (value, errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            Some(inverted_contexts),
+            response,
+            false,
+        );
+
+        assert!(errors.is_empty());
+        let arr = value
+            .as_object()
+            .unwrap()
+            .get("users")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(arr[0], json!({"name": "Alice-0"}));
+        assert_eq!(arr[1], json!({"name": "Bob-1"}));
+        assert_eq!(arr[2], json!({"name": "Charlie-2"}));
+    }
+
+    #[test]
+    fn entity_fetch_aliased_entities_dedup_uses_singleton_representations() {
+        // Test with deduplication: 4 entities collapse into 3 representations.
+        // Entity 0 -> rep 0, context 0
+        // Entity 1 -> rep 1, context 1
+        // Entity 2 -> rep 2, context 2
+        // Entity 3 -> rep 2, context 3 (shares representation with entity 2)
+        let schema = test_schema();
+        let node = make_fetch_node(make_requires());
+        let current_dir = Path(vec![key("users"), flatten()]);
+        let inverted_paths = vec![
+            vec![Path(vec![key("users"), index(0)])],
+            vec![Path(vec![key("users"), index(1)])],
+            vec![
+                Path(vec![key("users"), index(2)]),
+                Path(vec![key("users"), index(3)]),
+            ],
+        ];
+        let inverted_contexts = vec![vec![0], vec![1], vec![2, 3]];
+        let response = graphql::Response::builder()
+            .data(json!({
+                "_entities_0": [{"name": "Alice-0"}],
+                "_entities_1": [{"name": "Bob-1"}],
+                "_entities_2": [{"name": "Charlie-2"}],
+                "_entities_3": [{"name": "Charlie-3"}]
+            }))
+            .build();
+
+        let (value, errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            Some(inverted_contexts),
+            response,
+            false,
+        );
+
+        assert!(errors.is_empty());
+        let arr = value
+            .as_object()
+            .unwrap()
+            .get("users")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(arr[0], json!({"name": "Alice-0"}));
+        assert_eq!(arr[1], json!({"name": "Bob-1"}));
+        assert_eq!(arr[2], json!({"name": "Charlie-2"}));
+        assert_eq!(arr[3], json!({"name": "Charlie-3"}));
+    }
+
+    #[test]
+    fn entity_fetch_error_with_aliased_entities_singleton_representations() {
+        let schema = test_schema();
+        let node = make_fetch_node(make_requires());
+        let current_dir = Path(vec![key("users"), flatten()]);
+        let inverted_paths = vec![
+            vec![Path(vec![key("users"), index(0)])],
+            vec![Path(vec![key("users"), index(1)])],
+        ];
+        let inverted_contexts = vec![vec![0], vec![1]];
+        // With singleton representations, error indices are always 0.
+        let response = graphql::Response::builder()
+            .data(json!({
+                "_entities_0": [null],
+                "_entities_1": [null]
+            }))
+            .error(
+                graphql::Error::builder()
+                    .message("error on context 1")
+                    .path(Path(vec![key("_entities_1"), index(0), key("name")]))
+                    .build(),
+            )
+            .build();
+
+        let (_, errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            Some(inverted_contexts),
+            response,
+            false,
+        );
+
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].message, "error on context 1");
+        assert_eq!(
+            errors[0].path.as_ref().unwrap(),
+            &Path(vec![key("users"), index(1), key("name")])
+        );
     }
 
     #[test]
@@ -1058,8 +1664,14 @@ mod tests {
             )
             .build();
 
-        let (_, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, response, false);
+        let (_, errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            None,
+            response,
+            false,
+        );
 
         assert_eq!(errors.len(), 1);
         assert_eq!(
@@ -1088,7 +1700,8 @@ mod tests {
         let (_, errors) = node.response_at_path(
             &schema,
             &current_dir,
-            vec![vec![Path(vec![key("data"), index(0)])]],
+            &[vec![Path(vec![key("data"), index(0)])]],
+            None,
             response,
             false,
         );
@@ -1116,8 +1729,14 @@ mod tests {
             )
             .build();
 
-        let (_, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, response, false);
+        let (_, errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            None,
+            response,
+            false,
+        );
 
         assert_eq!(errors.len(), 2);
         assert_eq!(
@@ -1145,7 +1764,7 @@ mod tests {
             )
             .build();
 
-        let (_, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (_, errors) = node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert!(errors.is_empty());
     }
@@ -1167,8 +1786,14 @@ mod tests {
             )
             .build();
 
-        let (_, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, response, false);
+        let (_, errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            None,
+            response,
+            false,
+        );
 
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].extension_code().as_deref(), Some("FORBIDDEN"));
@@ -1199,8 +1824,14 @@ mod tests {
             )
             .build();
 
-        let (_, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, response, false);
+        let (_, errors) = node.response_at_path(
+            &schema,
+            &current_dir,
+            &inverted_paths,
+            None,
+            response,
+            false,
+        );
 
         assert_eq!(errors.len(), 1);
         assert_eq!(
@@ -1223,7 +1854,8 @@ mod tests {
             )
             .build();
 
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (value, errors) =
+            node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert_eq!(value, Value::Null);
         assert_eq!(errors.len(), 1);
@@ -1239,7 +1871,8 @@ mod tests {
             .data(json!({"something": "else"}))
             .build();
 
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (value, errors) =
+            node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert_eq!(value, Value::Null);
         assert!(errors.is_empty());
@@ -1254,7 +1887,8 @@ mod tests {
             .error(graphql::Error::builder().message("subgraph error").build())
             .build();
 
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (value, errors) =
+            node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert_eq!(value, Value::Null);
         assert_eq!(errors.len(), 1);
@@ -1282,7 +1916,8 @@ mod tests {
             )
             .build();
 
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, true);
+        let (value, errors) =
+            node.response_at_path(&schema, &current_dir, &[], None, response, true);
 
         assert_eq!(value, Value::Null);
         assert_eq!(errors.len(), 3);
@@ -1317,7 +1952,8 @@ mod tests {
             )
             .build();
 
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, true);
+        let (value, errors) =
+            node.response_at_path(&schema, &current_dir, &[], None, response, true);
 
         assert_eq!(value, Value::Null);
         assert_eq!(errors.len(), 2);
@@ -1340,7 +1976,8 @@ mod tests {
             .data(json!({"_entities": "not_an_array"}))
             .build();
 
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (value, errors) =
+            node.response_at_path(&schema, &current_dir, &[], None, response, false);
 
         assert_eq!(value, Value::Null);
         assert!(errors.is_empty());
@@ -1357,7 +1994,8 @@ mod tests {
             .error(graphql::Error::builder().message("bad entities").build())
             .build();
 
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, true);
+        let (value, errors) =
+            node.response_at_path(&schema, &current_dir, &[], None, response, true);
 
         assert_eq!(value, Value::Null);
         assert_eq!(errors.len(), 1);
@@ -1376,7 +2014,8 @@ mod tests {
             ..Default::default()
         };
 
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, true);
+        let (value, errors) =
+            node.response_at_path(&schema, &current_dir, &[], None, response, true);
 
         assert_eq!(value, Value::Null);
         assert_eq!(errors.len(), 1);
@@ -1410,7 +2049,7 @@ mod tests {
             .build();
 
         let (_, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, response, true);
+            node.response_at_path(&schema, &current_dir, &inverted_paths, None, response, true);
 
         assert_eq!(errors.len(), 3);
         assert_eq!(
@@ -1474,6 +2113,221 @@ mod tests {
                 ],
                 vec![Path(vec![key("t"), index(1)])],
             ],
+        );
+    }
+
+    /// Supergraph for the `@fromContext` tests below. `U.field(a:)` takes its
+    /// argument from the `prop` of the enclosing `T`, and `T.uList` is a list
+    /// of nullable `U`, so a `null` list element is a valid response value.
+    fn context_test_schema() -> Schema {
+        let sdl = r#"
+            schema
+                @link(url: "https://specs.apollo.dev/link/v1.0")
+                @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION)
+            {
+                query: Query
+            }
+            directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+            directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
+            directive @join__graph(name: String!, url: String!) on ENUM_VALUE
+
+            scalar link__Import
+            scalar join__FieldSet
+
+            enum link__Purpose { SECURITY EXECUTION }
+
+            enum join__Graph {
+                TEST @join__graph(name: "test", url: "http://localhost:4001/graphql")
+            }
+
+            type Query {
+                tList: [T]
+            }
+
+            type T @join__type(graph: TEST, key: "id") {
+                id: ID!
+                prop: String
+                uList: [U]
+            }
+
+            type U @join__type(graph: TEST, key: "id") {
+                id: ID!
+                field(a: String): Int
+            }
+        "#;
+        Schema::parse(sdl, &Configuration::default()).unwrap()
+    }
+
+    /// The subgraph the entity fetch below is sent to.
+    fn context_test_subgraph_schema() -> Valid<apollo_compiler::Schema> {
+        let sdl = r#"
+            scalar _Any
+            union _Entity = T | U
+
+            type Query {
+                tList: [T]
+                _entities(representations: [_Any!]!): [_Entity]!
+            }
+
+            type T {
+                id: ID!
+                prop: String
+                uList: [U]
+            }
+
+            type U {
+                id: ID!
+                field(a: String): Int
+            }
+        "#;
+        apollo_compiler::Schema::parse_and_validate(sdl, "subgraph.graphql").unwrap()
+    }
+
+    /// `requires` for the entity fetch: `... on U { __typename id }`.
+    fn make_u_requires() -> Vec<requires_selection::Selection> {
+        vec![requires_selection::Selection::InlineFragment(
+            requires_selection::InlineFragment {
+                type_condition: Some(name!("U")),
+                conditions: vec![],
+                selections: vec![
+                    requires_selection::Selection::Field(requires_selection::Field {
+                        alias: None,
+                        name: name!("__typename"),
+                        selections: Vec::new(),
+                    }),
+                    requires_selection::Selection::Field(requires_selection::Field {
+                        alias: None,
+                        name: name!("id"),
+                        selections: Vec::new(),
+                    }),
+                ],
+            },
+        )]
+    }
+
+    /// Regression test for per-context `$representations_<i>` variables.
+    ///
+    /// Mirrors the `tList.@.uList.@` plan from the `set_context` integration
+    /// tests, except that the second `T`'s list has a `null` element. A `null`
+    /// entity produces no representation, but it still visits the context
+    /// resolver and so consumes a context index. The aliased operation must
+    /// not declare a non-null `$representations_<i>` for an index that has no
+    /// value in the variables map, or the subgraph will reject the whole
+    /// request as missing a required variable.
+    #[test]
+    fn aliased_operation_declares_only_variables_that_are_provided() {
+        let schema = context_test_schema();
+        let subgraph_schema = context_test_subgraph_schema();
+        let request = Arc::new(
+            http::Request::builder()
+                .body(graphql::Request::builder().build())
+                .unwrap(),
+        );
+
+        // Data from the first fetch, `{ tList { __typename prop id uList { __typename id } } }`.
+        let data = json!({
+            "tList": [
+                {
+                    "__typename": "T",
+                    "prop": "prop value 1",
+                    "id": "1",
+                    "uList": [{ "__typename": "U", "id": "3" }]
+                },
+                {
+                    "__typename": "T",
+                    "prop": "prop value 2",
+                    "id": "2",
+                    "uList": [null, { "__typename": "U", "id": "4" }]
+                }
+            ]
+        });
+        let current_dir = Path(vec![key("tList"), flatten(), key("uList"), flatten()]);
+        // The plan's context rewrite: from the entity, go up to the enclosing `T` and read
+        // its `prop` into `$contextualArgument_1_0`.
+        let context_rewrites = vec![rewrites::DataRewrite::KeyRenamer(
+            rewrites::DataKeyRenamer {
+                path: Path(vec![
+                    key(".."),
+                    json_ext::PathElement::Fragment("T".to_string()),
+                    key("prop"),
+                ]),
+                rename_key_to: name!("contextualArgument_1_0"),
+            },
+        )];
+
+        let variables = Variables::new(
+            &make_u_requires(),
+            &["contextualArgument_1_0".into()],
+            &data,
+            &current_dir,
+            &request,
+            &Query::empty_for_tests(),
+            &schema,
+            &None,
+            &Some(context_rewrites),
+        )
+        .expect("two entities have representations");
+
+        // The two non-null entities sit under parents with different `prop`
+        // values, so the fetch has to be aliased per context.
+        let contextual_arguments = variables
+            .contextual_arguments
+            .as_ref()
+            .expect("contexts differ, so the operation must be aliased");
+
+        // Only the two entities that produced a representation get a context
+        // index, so there are exactly two aliased copies: index 0 for
+        // tList/0/uList/0 and index 1 for tList/1/uList/1. The `null` at
+        // tList/1/uList/0 claims neither a representation nor a context.
+        assert_eq!(contextual_arguments.count, 2);
+        assert_eq!(
+            variables.inverted_paths,
+            vec![
+                vec![Path(vec![key("tList"), index(0), key("uList"), index(0)])],
+                vec![Path(vec![key("tList"), index(1), key("uList"), index(1)])],
+            ],
+        );
+        assert_eq!(
+            contextual_arguments.inverted_contexts,
+            vec![vec![0], vec![1]]
+        );
+        assert_eq!(
+            variables.variables.get("representations_0"),
+            Some(&json!([{ "__typename": "U", "id": "3" }])),
+        );
+        assert_eq!(
+            variables.variables.get("representations_1"),
+            Some(&json!([{ "__typename": "U", "id": "4" }])),
+        );
+
+        let mut operation = SerializableDocument::from_string(
+            "query QueryLL__Subgraph1__1($representations: [_Any!]!, $contextualArgument_1_0: String) { \
+                _entities(representations: $representations) { \
+                    ... on U { field(a: $contextualArgument_1_0) } \
+                } \
+            }",
+        );
+        operation.init_parsed(&subgraph_schema).unwrap();
+        let aliased =
+            build_operation_with_aliasing(&operation, contextual_arguments, &subgraph_schema)
+                .expect("aliased operation validates against the subgraph schema");
+
+        let declared: Vec<String> = aliased
+            .operations
+            .iter()
+            .flat_map(|op| op.variables.iter())
+            .map(|v| v.name.to_string())
+            .collect();
+        let missing: Vec<&String> = declared
+            .iter()
+            .filter(|name| !variables.variables.contains_key(name.as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "aliased operation declares variables with no value: {missing:?}\n\
+             declared: {declared:?}\n\
+             provided: {:?}",
+            variables.variables.keys().collect::<Vec<_>>()
         );
     }
 }

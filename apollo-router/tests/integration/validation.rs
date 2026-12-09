@@ -134,18 +134,6 @@ async fn test_validation_error() {
           }
         },
         {
-          "message": "Field \"topProducts\" of type \"Query\" must have a selection of subfields. Did you mean \"topProducts { ... }\"?",
-          "locations": [
-            {
-              "line": 1,
-              "column": 75
-            }
-          ],
-          "extensions": {
-            "code": "GRAPHQL_VALIDATION_FAILED"
-          }
-        },
-        {
           "message": "Int cannot represent value: 5.5",
           "locations": [
             {
@@ -233,7 +221,7 @@ async fn variable_validation_mode_propagates_fully(
     }
 
     let mut router = IntegrationTest::builder()
-        .config(serde_yaml::to_string(&config).unwrap())
+        .config(yaml_serde::to_string(&config).unwrap())
         .supergraph(PathBuf::from(
             "tests/fixtures/supergraph_input_variables.graphql",
         ))

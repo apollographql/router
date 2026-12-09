@@ -11,7 +11,9 @@ use crate::Configuration;
 use crate::Context;
 use crate::TestHarness;
 use crate::graphql;
+use crate::pipeline::tests::stage_stack::query_parsing_plugins;
 use crate::plugin::test::MockSubgraph;
+use crate::plugins::batching::config::BatchingConfig;
 use crate::plugins::subscription::notification::Notify;
 use crate::services::router::ClientRequestAccepts;
 use crate::services::subgraph;
@@ -1363,7 +1365,11 @@ async fn batching_defer_unsupported_and_incorrect_header() {
         },
     }))
     .unwrap();
-    let batching = configuration.batching.clone();
+    let batching_config = configuration
+        .plugin_config("apollo.batching")
+        .expect("batching config exists")
+        .typed::<BatchingConfig>()
+        .expect("batching config of known type");
 
     let service = TestHarness::builder()
         .configuration(Arc::new(configuration))
@@ -1374,7 +1380,7 @@ async fn batching_defer_unsupported_and_incorrect_header() {
 
     let context = Context::new();
     context.extensions().with_lock(|lock| {
-        lock.insert(batching);
+        lock.insert(Arc::new(batching_config));
     });
 
     let request = supergraph::Request::fake_builder()
@@ -1404,7 +1410,11 @@ async fn batching_defer_unsupported_and_incorrect_variable() {
         },
     }))
     .unwrap();
-    let batching = configuration.batching.clone();
+    let batching_config = configuration
+        .plugin_config("apollo.batching")
+        .expect("batching config exists")
+        .typed::<BatchingConfig>()
+        .expect("batching config of known type");
 
     let service = TestHarness::builder()
         .configuration(Arc::new(configuration))
@@ -1417,7 +1427,7 @@ async fn batching_defer_unsupported_and_incorrect_variable() {
     // XXX(@goto-bus-stop): not ideal but this implies that the `Accept` header was passed in
     // correctly; the router service is normally responsible for populating this context value
     context.extensions().with_lock(|lock| {
-        lock.insert(batching);
+        lock.insert(Arc::new(batching_config));
     });
 
     let request = supergraph::Request::fake_builder()
@@ -3929,6 +3939,7 @@ async fn test_cache_warmup() {
     let query_parsing_service = crate::pipeline::build_query_parsing_service(
         schema.clone(),
         Arc::new(configuration.clone()),
+        &query_parsing_plugins().await,
     );
     let pq_layer = PersistedQueryExpander::new(&configuration).await.unwrap();
 
@@ -4410,5 +4421,87 @@ async fn query_plan_complexity_exceeded_returns_bad_request() {
             .get("code")
             .and_then(|c| c.as_str()),
         Some("QUERY_PLAN_COMPLEXITY_EXCEEDED")
+    );
+}
+
+#[tokio::test]
+async fn empty_deferred_fragment_keeps_the_field() {
+    let service = TestHarness::builder()
+        .configuration_json(serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "experimental_mock_subgraphs": {
+                "user": { "query": { "currentUser": { "__typename": "User", "id": "0" } } },
+            },
+        }))
+        .unwrap()
+        .schema(SCHEMA)
+        .build_supergraph()
+        .await
+        .unwrap();
+
+    let request = supergraph::Request::fake_builder()
+        .query("{ currentUser { ... @defer {} } }")
+        .context(defer_context())
+        .build()
+        .unwrap();
+    let mut stream = service.oneshot(request).await.unwrap();
+    let mut responses = Vec::new();
+    while let Some(response) = stream.next_response().await {
+        responses.push(serde_json::to_value(response).unwrap());
+    }
+
+    assert_eq!(
+        responses,
+        vec![serde_json::json!({ "data": { "currentUser": {} } })]
+    );
+}
+
+#[tokio::test]
+async fn skipped_selection_beside_defer_stays_in_primary() {
+    let service = TestHarness::builder()
+        .configuration_json(serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "experimental_mock_subgraphs": {
+                "user": {
+                    "query": {
+                        "currentUser": {
+                            "__typename": "User",
+                            "id": "0",
+                            "activeOrganization": { "__typename": "Organization", "id": "1" },
+                        },
+                    },
+                    "entities": [{ "__typename": "User", "id": "0", "name": "Ada" }],
+                },
+            },
+        }))
+        .unwrap()
+        .schema(SCHEMA)
+        .build_supergraph()
+        .await
+        .unwrap();
+
+    let request = supergraph::Request::fake_builder()
+        .query("{ currentUser { activeOrganization { id @skip(if: true) } ... @defer { name } } }")
+        .context(defer_context())
+        .build()
+        .unwrap();
+    let mut stream = service.oneshot(request).await.unwrap();
+    let mut responses = Vec::new();
+    while let Some(response) = stream.next_response().await {
+        responses.push(serde_json::to_value(response).unwrap());
+    }
+
+    assert_eq!(
+        responses,
+        vec![
+            serde_json::json!({
+                "data": { "currentUser": { "activeOrganization": {} } },
+                "hasNext": true
+            }),
+            serde_json::json!({
+                "hasNext": false,
+                "incremental": [{ "data": { "name": "Ada" }, "path": ["currentUser"] }]
+            }),
+        ]
     );
 }

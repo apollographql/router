@@ -1,16 +1,14 @@
 //! Plugin instantiation for the acquire phase of
-//! [`build_pipeline`](super::build_pipeline): ordering, license gating, and construction
+//! [`build_pipeline`](super::build_pipeline): ordering and construction
 //! of every Apollo and user plugin.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use serde_json::Map;
 use serde_json::Value;
 use tower::BoxError;
 use tracing::Instrument;
 
-use crate::AllowedFeature;
 use crate::configuration::APOLLO_PLUGIN_PREFIX;
 use crate::configuration::Configuration;
 use crate::configuration::ConfigurationError;
@@ -18,28 +16,29 @@ use crate::plugin::DynPlugin;
 use crate::plugin::PluginConfig;
 use crate::plugin::PluginFactory;
 use crate::plugin::PluginInit;
+use crate::plugin::PluginState;
+use crate::plugin::PluginStates;
 use crate::plugins::telemetry::reload::otel::apollo_opentelemetry_initialized;
 use crate::query_planner::SubgraphSchemas;
 use crate::services::Plugins;
 use crate::spec::Schema;
-use crate::uplink::license_enforcement::LicenseState;
 
-/// Processes the plugins in the order below and returns the built instances keyed by name.
+/// Processes the plugins in the order below and returns the built instances and their
+/// states, keyed by name. On a reload, each plugin's state is a copy of its entry in
+/// `previous_states`.
 ///
 /// Mandatory plugins are instantiated even with no user config for them; optional
-/// plugins only when configured. A plugin that maps to a license-restricted feature is
-/// skipped, with a warning, when the license does not allow that feature. A
-/// pre-activated telemetry instance is spliced in directly instead of being built a
-/// second time.
+/// plugins only when configured. A pre-activated telemetry instance is spliced in directly
+/// instead of being built a second time.
 pub(crate) async fn create_plugins(
     configuration: &Configuration,
     schema: &Schema,
     subgraph_schemas: Arc<SubgraphSchemas>,
-    initial_telemetry_plugin: Option<Box<dyn DynPlugin>>,
+    initial_telemetry_plugin: Option<(Box<dyn DynPlugin>, PluginState)>,
     extra_plugins: Option<Vec<(String, Box<dyn DynPlugin>)>>,
-    license: Arc<LicenseState>,
     previous_config: Option<Arc<Configuration>>,
-) -> Result<Plugins, BoxError> {
+    previous_states: Option<&PluginStates>,
+) -> Result<(Plugins, PluginStates), BoxError> {
     let extra = extra_plugins.unwrap_or_default();
     let apollo_telemetry_plugin_mandatory = apollo_opentelemetry_initialized();
 
@@ -60,17 +59,15 @@ pub(crate) async fn create_plugins(
             .collect(),
         configuration,
         previous_config: previous_config.as_deref(),
+        previous_states,
         plugin_instances: Plugins::default(),
+        plugin_states: PluginStates::default(),
         errors: Vec::new(),
-        context: PluginInit::builder()
+        context: PluginInit::router_builder()
             .config(())
-            .supergraph_sdl(schema.as_string().clone())
-            .supergraph_schema_id(schema.schema_id.clone().into_inner())
-            .supergraph_schema(Arc::new(schema.supergraph_schema().clone()))
+            .schema(schema)
             .subgraph_schemas(subgraph_schemas)
-            .launch_id(schema.launch_id.clone())
             .notify(configuration.notify.clone())
-            .license(license)
             .and_original_config_yaml(configuration.raw_yaml.clone())
             .build(),
     };
@@ -110,7 +107,10 @@ pub(crate) async fn create_plugins(
                 // router service, so telemetry records the rejection.
                 registrar.add_mandatory("telemetry").await;
             }
-            Some(plugin) => {
+            Some((plugin, state)) => {
+                let _ = registrar
+                    .plugin_states
+                    .insert("apollo.telemetry".to_string(), state);
                 let _ = registrar
                     .plugin_instances
                     .insert("apollo.telemetry".to_string(), plugin);
@@ -129,7 +129,7 @@ pub(crate) async fn create_plugins(
     registrar.add_optional("forbid_mutations").await;
     registrar.add_optional("subscription").await;
     registrar.add_optional("override_subgraph_url").await;
-    registrar.add_optional("authorization").await;
+    registrar.add_mandatory("authorization").await;
     registrar.add_optional("authentication").await;
     registrar.add_optional("preview_file_uploads").await;
     registrar.add_mandatory("progressive_override").await;
@@ -149,6 +149,7 @@ pub(crate) async fn create_plugins(
     // Implements no wrap hook, so this position only sets construction order: its layers are
     // placed in `pipeline::stages`, outside every plugin's subgraph and connector request hooks.
     registrar.add_optional("circuit_breaker").await;
+    registrar.add_mandatory("batching").await;
     registrar.add_user_plugins(extra).await;
 
     // Because this plugin intercepts subgraph requests
@@ -174,7 +175,10 @@ struct PluginRegistrar<'a> {
     configuration: &'a Configuration,
     /// The configuration of the pipeline being replaced, on a hot reload.
     previous_config: Option<&'a Configuration>,
+    /// The states of the running pipeline's plugins, on a hot reload.
+    previous_states: Option<&'a PluginStates>,
     plugin_instances: Plugins,
+    plugin_states: PluginStates,
     errors: Vec<ConfigurationError>,
     /// The initialisation context every plugin shares; only the configuration differs.
     context: PluginInit<()>,
@@ -213,10 +217,14 @@ impl PluginRegistrar<'_> {
         let span = Self::plugin_span(&full_name);
         async {
             let factory = self.take_factory(&full_name);
+            debug_assert!(
+                factory.mandatory,
+                "{full_name} is built as mandatory but not registered as mandatory"
+            );
             let plugin_config = match self.configuration.plugin_config(&full_name) {
                 Some(config) => config.clone(),
                 // Without a section, the plugin runs with its default config.
-                None => match factory.parse_config_value(Value::Object(Map::new())) {
+                None => match factory.default_config() {
                     Ok(config) => config,
                     Err(error) => {
                         self.errors.push(ConfigurationError::PluginConfiguration {
@@ -246,35 +254,23 @@ impl PluginRegistrar<'_> {
     }
 
     /// Instantiates the Apollo plugin named `apollo.<name>` when the configuration has a
-    /// section for it. When the plugin maps to a license-restricted feature and the
-    /// license does not allow that feature, the method skips the plugin and logs a
-    /// warning.
+    /// section for it. The license is not checked here: the startup license check has
+    /// already refused any setting the license doesn't cover.
     async fn add_optional(&mut self, name: &str) {
         let full_name = format!("apollo.{name}");
         let span = Self::plugin_span(&full_name);
         async {
             let factory = self.take_factory(&full_name);
+            debug_assert!(
+                !factory.mandatory,
+                "{full_name} is registered as mandatory but built as optional"
+            );
             let Some(plugin_config) = self.configuration.plugin_config(&full_name).cloned() else {
                 return;
             };
-            // A plugin whose name maps to no restricted feature is not license-gated.
-            let allowed = match AllowedFeature::from_plugin_name(name) {
-                Some(feature) => self
-                    .context
-                    .license
-                    .get_allowed_features()
-                    .contains(&feature),
-                None => true,
-            };
-            if allowed {
-                let previous_config = self.previous_apollo_config(&full_name);
-                self.add_plugin(full_name, factory, plugin_config, previous_config, None)
-                    .await;
-            } else {
-                tracing::warn!(
-                    "{full_name} plugin is not registered, {full_name} is a restricted feature that requires a license"
-                );
-            }
+            let previous_config = self.previous_apollo_config(&full_name);
+            self.add_plugin(full_name, factory, plugin_config, previous_config, None)
+                .await;
         }
         .instrument(span)
         .await;
@@ -317,11 +313,16 @@ impl PluginRegistrar<'_> {
         previous_config: Option<PluginConfig>,
         full_config: Option<Value>,
     ) {
+        let previous_state = self.previous_states.and_then(|states| states.get(&name));
         let mut plugin_init = self.context.with_config(plugin_config, previous_config);
         plugin_init.full_config = full_config;
 
-        match factory.create_from_config(plugin_init).await {
-            Ok(plugin) => {
+        match factory
+            .create_from_config(plugin_init, previous_state)
+            .await
+        {
+            Ok((plugin, state)) => {
+                let _ = self.plugin_states.insert(name.clone(), state);
                 let _ = self.plugin_instances.insert(name, plugin);
             }
             Err(err) => self.errors.push(ConfigurationError::PluginConfiguration {
@@ -331,13 +332,13 @@ impl PluginRegistrar<'_> {
         }
     }
 
-    /// Returns the built plugin instances, or the aggregated configuration errors if any
-    /// plugin failed to build.
+    /// Returns the built plugin instances and their states, or the aggregated configuration
+    /// errors if any plugin failed to build.
     ///
     /// # Panics
     /// Panics when a registered Apollo plugin factory was never claimed by an `add_*`
     /// call, meaning the plugin is missing from the ordering list in [`create_plugins`].
-    fn finish(self) -> Result<Plugins, BoxError> {
+    fn finish(self) -> Result<(Plugins, PluginStates), BoxError> {
         let unused_apollo_plugin_names = self.factories.keys().copied().collect::<Vec<_>>();
         if !unused_apollo_plugin_names.is_empty() {
             panic!(
@@ -366,7 +367,7 @@ impl PluginRegistrar<'_> {
 
             Err(configuration_errors(&self.errors))
         } else {
-            Ok(self.plugin_instances)
+            Ok((self.plugin_instances, self.plugin_states))
         }
     }
 }

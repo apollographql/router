@@ -1,7 +1,6 @@
 //! Tower fetcher for subgraphs.
 
 use std::collections::HashMap;
-use std::error::Error as _;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::task::Poll;
@@ -198,13 +197,7 @@ async fn call_http(
             .await
             .map_err(|err| {
                 tracing::error!(fetch_error = ?err);
-                // HACK(@goto-bus-stop): the error ends up double-boxed because we mix `axum::Error` and
-                // `tower::BoxError` types, so we have to look into the source error here.
-                if err
-                    .source()
-                    .and_then(|source| source.downcast_ref::<ResponseSizeLimitError>())
-                    .is_some()
-                {
+                if ResponseSizeLimitError::find(&err).is_some() {
                     tracing::Span::current()
                         .record("apollo.subgraph.response.aborted", "response_size_limit");
                 } else {
@@ -385,7 +378,8 @@ mod tests {
     use crate::graphql::Request;
     use crate::graphql::Response;
     use crate::metrics::FutureMetricsExt;
-    use crate::plugins::limits::response_size_limit::SubgraphResponseSizeLimit;
+    use crate::pipeline::tests::stage_stack::test_http_client_service;
+    use crate::pipeline::tests::stage_stack::test_http_client_service_with;
     use crate::plugins::subscription::CallbackMode;
     use crate::plugins::subscription::HeartbeatInterval;
     use crate::plugins::subscription::SUBSCRIPTION_CALLBACK_HMAC_KEY;
@@ -401,7 +395,6 @@ mod tests {
     use crate::protocols::websocket::ServerMessage;
     use crate::protocols::websocket::WebSocketProtocol;
     use crate::query_planner::fetch::OperationKind;
-    use crate::services::http::test_http_client_service;
     use crate::services::layers::apq::subgraph::SubgraphApqLayer;
     use crate::services::layers::apq::subgraph::SubgraphApqService;
     use crate::services::layers::content_negotiation::GRAPHQL_JSON_RESPONSE_HEADER_VALUE;
@@ -855,6 +848,15 @@ mod tests {
         }
     }
 
+    async fn http_client_service_with_response_size_limit(
+        limit: &str,
+    ) -> crate::services::http::BoxCloneService {
+        let limits = serde_json::json!({ "subgraph": { "subgraphs": {
+            "test": { "http_max_response_size": limit }
+        } } });
+        test_http_client_service_with("test", &[("apollo.limits", limits)]).await
+    }
+
     /// Wraps a bare `SubgraphService` with `SubgraphContentNegotiationLayer`, mirroring
     /// the position it occupies in the `build_subgraph_service` pipeline function. Most
     /// unit tests construct a `SubgraphService` directly and call it without that stack,
@@ -912,7 +914,7 @@ mod tests {
         let spawned_task = tokio::task::spawn(emulate_subgraph_with_callback_data(listener));
         let subgraph_service = with_subscription_layer(SubgraphService::new(
             "testbis",
-            test_http_client_service("testbis"),
+            test_http_client_service("testbis").await,
         ));
         let (tx, _rx) = mpsc::channel(2);
         let url = Uri::from_str(&format!("http://{socket_addr}")).unwrap();
@@ -948,7 +950,7 @@ mod tests {
         tokio::task::spawn(emulate_subgraph_application_graphql_response(listener));
         let subgraph_service = with_content_negotiation_layer(SubgraphService::new(
             "test",
-            test_http_client_service("test"),
+            test_http_client_service("test").await,
         ));
 
         let url = Uri::from_str(&format!("http://{socket_addr}")).unwrap();
@@ -974,7 +976,7 @@ mod tests {
         tokio::task::spawn(emulate_subgraph_application_json_response(listener));
         let subgraph_service = with_content_negotiation_layer(SubgraphService::new(
             "test",
-            test_http_client_service("test"),
+            test_http_client_service("test").await,
         ));
 
         let url = Uri::from_str(&format!("http://{socket_addr}")).unwrap();
@@ -1001,7 +1003,7 @@ mod tests {
         tokio::task::spawn(emulate_subgraph_panic(listener));
         let subgraph_service = with_content_negotiation_layer(SubgraphService::new(
             "test",
-            test_http_client_service("test"),
+            test_http_client_service("test").await,
         ));
 
         let url = Uri::from_str(&format!("http://{socket_addr}")).unwrap();
@@ -1031,7 +1033,7 @@ mod tests {
         tokio::task::spawn(emulate_subgraph_ok_status_invalid_response(listener));
         let subgraph_service = with_content_negotiation_layer(SubgraphService::new(
             "test",
-            test_http_client_service("test"),
+            test_http_client_service("test").await,
         ));
 
         let url = Uri::from_str(&format!("http://{socket_addr}")).unwrap();
@@ -1060,13 +1062,10 @@ mod tests {
         tokio::task::spawn(emulate_subgraph_large_response(listener));
         let subgraph_service = with_content_negotiation_layer(SubgraphService::new(
             "test",
-            test_http_client_service("test"),
+            http_client_service_with_response_size_limit("10B").await,
         ));
 
         let context = Context::new();
-        context
-            .extensions()
-            .with_lock(|e| e.insert(SubgraphResponseSizeLimit(10)));
 
         let url = Uri::from_str(&format!("http://{socket_addr}")).unwrap();
         let response = subgraph_service
@@ -1113,7 +1112,7 @@ mod tests {
         tokio::task::spawn(emulate_subgraph_truncated_body(listener));
         let subgraph_service = with_content_negotiation_layer(SubgraphService::new(
             "test",
-            test_http_client_service("test"),
+            test_http_client_service("test").await,
         ));
 
         let url = Uri::from_str(&format!("http://{socket_addr}")).unwrap();
@@ -1152,16 +1151,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket_addr = listener.local_addr().unwrap();
         tokio::task::spawn(emulate_subgraph_application_json_response(listener));
+        // Limit of 1000 bytes — well above {"data": null} (14 bytes)
         let subgraph_service = with_content_negotiation_layer(SubgraphService::new(
             "test",
-            test_http_client_service("test"),
+            http_client_service_with_response_size_limit("1000B").await,
         ));
 
         let context = Context::new();
-        // Limit of 1000 bytes — well above {"data": null} (14 bytes)
-        context
-            .extensions()
-            .with_lock(|e| e.insert(SubgraphResponseSizeLimit(1000)));
 
         let url = Uri::from_str(&format!("http://{socket_addr}")).unwrap();
         let response = subgraph_service
@@ -1192,7 +1188,7 @@ mod tests {
         );
         let subgraph_service = with_content_negotiation_layer(SubgraphService::new(
             "test",
-            test_http_client_service("test"),
+            test_http_client_service("test").await,
         ));
 
         let url = Uri::from_str(&format!("http://{socket_addr}")).unwrap();
@@ -1227,7 +1223,7 @@ mod tests {
         );
         let subgraph_service = with_content_negotiation_layer(SubgraphService::new(
             "test",
-            test_http_client_service("test"),
+            test_http_client_service("test").await,
         ));
 
         let url = Uri::from_str(&format!("http://{socket_addr}")).unwrap();
@@ -1260,7 +1256,7 @@ mod tests {
         let spawned_task = tokio::task::spawn(emulate_correct_websocket_server(listener));
         let subgraph_service = with_subscription_layer(SubgraphService::new(
             "test",
-            test_http_client_service("test"),
+            test_http_client_service("test").await,
         ));
         let (tx, rx) = mpsc::channel(2);
         let mut rx_stream = ReceiverStream::new(rx);
@@ -1305,7 +1301,7 @@ mod tests {
             let socket_addr = listener.local_addr().unwrap();
             tokio::task::spawn(emulate_incorrect_websocket_server(listener));
             let subgraph_service = with_subscription_layer(
-                SubgraphService::new("test", test_http_client_service("test")),
+                SubgraphService::new("test", test_http_client_service("test").await),
             );
             let (tx, _rx) = mpsc::channel(2);
 
@@ -1352,7 +1348,7 @@ mod tests {
                 tokio::task::spawn(emulate_websocket_server_that_completes(listener));
             let subgraph_service = with_subscription_layer(SubgraphService::new(
                 "test",
-                test_http_client_service("test"),
+                test_http_client_service("test").await,
             ));
             let (tx, rx) = mpsc::channel(2);
             let mut rx_stream = ReceiverStream::new(rx);
@@ -1494,7 +1490,7 @@ mod tests {
             )
             .layer(SubgraphService::new(
                 "test",
-                test_http_client_service("test"),
+                test_http_client_service("test").await,
             ));
 
             let url = Uri::from_str(&format!("ws://{socket_addr}")).unwrap();
@@ -1591,7 +1587,7 @@ mod tests {
 
             // Configure reconnect — the Complete should suppress it entirely.
             let subgraph_service = with_subscription_layer_reconnect(
-                SubgraphService::new("test", test_http_client_service("test")),
+                SubgraphService::new("test", test_http_client_service("test").await),
                 5,
             );
 
@@ -2313,7 +2309,7 @@ mod tests {
         ));
 
         let subgraph_service = with_subscription_layer_reconnect(
-            SubgraphService::new("test", test_http_client_service("test")),
+            SubgraphService::new("test", test_http_client_service("test").await),
             1,
         );
 
@@ -2391,7 +2387,7 @@ mod tests {
             ));
 
         let subgraph_service = with_subscription_layer_reconnect_protocol(
-            SubgraphService::new("test", test_http_client_service("test")),
+            SubgraphService::new("test", test_http_client_service("test").await),
             1,
             WebSocketProtocol::SubscriptionsTransportWs,
         );
@@ -2461,7 +2457,7 @@ mod tests {
             let spawned_task = tokio::task::spawn(emulate_websocket_server_that_drops(listener));
 
             let subgraph_service = with_subscription_layer_reconnect(
-                SubgraphService::new("test", test_http_client_service("test")),
+                SubgraphService::new("test", test_http_client_service("test").await),
                 1,
             );
 
@@ -2560,7 +2556,7 @@ mod tests {
             let spawned_task = tokio::task::spawn(emulate_websocket_server_that_drops(listener));
 
             let subgraph_service = with_subscription_layer_reconnect(
-                SubgraphService::new("test", test_http_client_service("test")),
+                SubgraphService::new("test", test_http_client_service("test").await),
                 0,
             );
 
@@ -2658,7 +2654,7 @@ mod tests {
             ));
 
             let subgraph_service = with_subscription_layer_reconnect(
-                SubgraphService::new("test", test_http_client_service("test")),
+                SubgraphService::new("test", test_http_client_service("test").await),
                 1,
             );
 
@@ -2738,7 +2734,7 @@ mod tests {
             ));
 
             let subgraph_service = with_subscription_layer_reconnect(
-                SubgraphService::new("test", test_http_client_service("test")),
+                SubgraphService::new("test", test_http_client_service("test").await),
                 1,
             );
 
@@ -2827,7 +2823,7 @@ mod tests {
         let spawned_task = tokio::task::spawn(emulate_websocket_server_that_drops(listener));
 
         let subgraph_service = with_subscription_layer_reconnect(
-            SubgraphService::new("test", test_http_client_service("test")),
+            SubgraphService::new("test", test_http_client_service("test").await),
             1,
         );
 
@@ -2905,7 +2901,7 @@ mod tests {
 
             // Reconnect is configured — the terminal Error must suppress it entirely.
             let subgraph_service = with_subscription_layer_reconnect(
-                SubgraphService::new("test", test_http_client_service("test")),
+                SubgraphService::new("test", test_http_client_service("test").await),
                 5,
             );
 
@@ -3005,7 +3001,7 @@ mod tests {
                 Arc::from("test"),
             )
             .layer(
-                SubgraphService::new("test", test_http_client_service("test")),
+                SubgraphService::new("test", test_http_client_service("test").await),
             );
 
             let (tx, rx) = mpsc::channel(2);
@@ -3115,7 +3111,7 @@ mod tests {
                 Arc::from("test"),
             )
             .layer(
-                SubgraphService::new("test", test_http_client_service("test")),
+                SubgraphService::new("test", test_http_client_service("test").await),
             );
 
             let (tx, rx) = mpsc::channel(2);
@@ -3207,7 +3203,7 @@ mod tests {
         tokio::task::spawn(emulate_subgraph_closing_connections(listener));
         let subgraph_service = with_content_negotiation_layer(SubgraphService::new(
             "test",
-            test_http_client_service("test"),
+            test_http_client_service("test").await,
         ));
 
         let url = Uri::from_str(&format!("http://{socket_addr}")).unwrap();
@@ -3238,7 +3234,7 @@ mod tests {
         tokio::task::spawn(emulate_subgraph_bad_request(listener));
         let subgraph_service = with_content_negotiation_layer(SubgraphService::new(
             "test",
-            test_http_client_service("test"),
+            test_http_client_service("test").await,
         ));
 
         let url = Uri::from_str(&format!("http://{socket_addr}")).unwrap();
@@ -3272,7 +3268,7 @@ mod tests {
 
         let subgraph_service = with_content_negotiation_layer(SubgraphService::new(
             "test",
-            test_http_client_service("test"),
+            test_http_client_service("test").await,
         ));
 
         let url = Uri::from_str(&format!("http://{socket_addr}")).unwrap();
@@ -3302,7 +3298,7 @@ mod tests {
 
         let subgraph_service = with_content_negotiation_layer(SubgraphService::new(
             "test",
-            test_http_client_service("test"),
+            test_http_client_service("test").await,
         ));
 
         let url = Uri::from_str(&format!("http://{socket_addr}")).unwrap();
@@ -3332,7 +3328,7 @@ mod tests {
 
         let subgraph_service = with_content_negotiation_layer(SubgraphService::new(
             "test",
-            test_http_client_service("test"),
+            test_http_client_service("test").await,
         ));
 
         let url = Uri::from_str(&format!("http://{socket_addr}")).unwrap();
@@ -3361,7 +3357,7 @@ mod tests {
         tokio::task::spawn(emulate_subgraph_unauthorized(listener));
         let subgraph_service = with_content_negotiation_layer(SubgraphService::new(
             "test",
-            test_http_client_service("test"),
+            test_http_client_service("test").await,
         ));
 
         let url = Uri::from_str(&format!("http://{socket_addr}")).unwrap();

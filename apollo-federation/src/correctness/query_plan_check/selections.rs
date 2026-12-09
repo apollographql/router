@@ -66,6 +66,7 @@ use super::representation::SchemaTypeLookup;
 use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::FetchDataRewrite;
 use crate::schema::ValidFederationSchema;
+use crate::utils::field_selections;
 
 //==================================================================================================
 // Accumulating fetch selection set
@@ -92,8 +93,10 @@ pub(super) fn inline_fragment_spreads(
         match selection {
             Selection::Field(field) => {
                 let mut copy = (**field).clone();
-                copy.selection_set.selections =
-                    inline_fragment_spreads(&field.selection_set.selections, fragments)?;
+                if let Some(selection_set) = &mut copy.selection_set {
+                    selection_set.selections =
+                        inline_fragment_spreads(field_selections(field), fragments)?;
+                }
                 out.push(Selection::Field(Node::new(copy)));
             }
             Selection::InlineFragment(fragment) => {
@@ -761,7 +764,7 @@ fn selections_under_key(
                 }
                 let inner = selections_at(
                     schema,
-                    &field.selection_set.selections,
+                    field_selections(field),
                     type_condition,
                     path,
                     mounted,
@@ -769,8 +772,10 @@ fn selections_under_key(
                 let reproduced = wrap_non_empty(
                     |selections| {
                         let mut copy = (**field).clone();
-                        copy.selection_set =
-                            selection_set(field.selection_set.ty.clone(), selections);
+                        copy.selection_set = Some(selection_set(
+                            field.ty().inner_named_type().clone(),
+                            selections,
+                        ));
                         Selection::Field(Node::new(copy))
                     },
                     inner,
@@ -932,15 +937,17 @@ fn rename_key_under(
                 if field.response_name() == name && applies(schema, type_filter, guards) =>
             {
                 let mut copy = (*field).clone();
-                copy.selection_set.selections = rename_key_at(
-                    schema,
-                    applies,
-                    &[],
-                    &[],
-                    path,
-                    new_key,
-                    std::mem::take(&mut copy.selection_set.selections),
-                );
+                if let Some(selection_set) = &mut copy.selection_set {
+                    selection_set.selections = rename_key_at(
+                        schema,
+                        applies,
+                        &[],
+                        &[],
+                        path,
+                        new_key,
+                        std::mem::take(&mut selection_set.selections),
+                    );
+                }
                 Selection::Field(Node::new(copy))
             }
             Selection::InlineFragment(fragment) => {

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -22,7 +23,6 @@ use crate::graphql::Request;
 use crate::graphql::Response;
 use crate::json_ext::Object;
 use crate::json_ext::Path;
-use crate::json_ext::PathElement;
 use crate::json_ext::Value;
 use crate::json_ext::ValueExt;
 use crate::plugins::subscription::SubscriptionConfig;
@@ -33,16 +33,19 @@ use crate::query_planner::DEFER_DEFERRED_SPAN_NAME;
 use crate::query_planner::DEFER_PRIMARY_SPAN_NAME;
 use crate::query_planner::DEFER_SPAN_NAME;
 use crate::query_planner::FLATTEN_SPAN_NAME;
+use crate::query_planner::FlattenMember;
 use crate::query_planner::FlattenNode;
 use crate::query_planner::PARALLEL_SPAN_NAME;
 use crate::query_planner::Primary;
 use crate::query_planner::SEQUENCE_SPAN_NAME;
 use crate::query_planner::SubgraphSchemas;
+use crate::query_planner::batch_operation::BatchMember;
 use crate::query_planner::fetch::FetchNode;
 use crate::query_planner::fetch::Variables;
 use crate::services::FetchRequest;
 use crate::services::fetch;
 use crate::services::fetch::ErrorMapping;
+use crate::services::fetch::FetchWithVariables;
 use crate::services::fetch::SubscriptionRequest;
 use crate::services::fetch_service::FetchService;
 use crate::spec::Query;
@@ -159,7 +162,7 @@ impl PlanNode {
             let mut errors;
 
             match self {
-                PlanNode::Sequence { nodes } => {
+                PlanNode::Sequence { nodes, .. } => {
                     value = parent_value.clone();
                     errors = Vec::new();
                     async {
@@ -183,7 +186,7 @@ impl PlanNode {
                     ))
                     .await
                 }
-                PlanNode::Parallel { nodes } => {
+                PlanNode::Parallel { nodes, .. } => {
                     value = Value::default();
                     errors = Vec::new();
                     async {
@@ -211,25 +214,10 @@ impl PlanNode {
                     ))
                     .await
                 }
-                PlanNode::Flatten(FlattenNode { path, node }) => {
-                    // Note that the span must be `info` as we need to pick this up in apollo tracing
-                    let current_dir = current_dir.join(path.remove_empty_key_root());
-                    let (v, err) = node
-                        .execute_recursively(
-                            parameters,
-                            // this is the only command that actually changes the "current dir"
-                            &current_dir,
-                            parent_value,
-                            sender,
-                        )
-                        .instrument(tracing::info_span!(
-                            FLATTEN_SPAN_NAME,
-                            "graphql.path" = %current_dir,
-                            "otel.kind" = "INTERNAL"
-                        ))
-                        .await;
-                    value = v;
-                    errors = err;
+                PlanNode::Flatten(flatten) => {
+                    // this is the only command that actually changes the "current dir"
+                    (value, errors) =
+                        execute_flatten(parameters, current_dir, parent_value, flatten).await;
                 }
                 PlanNode::Subscription {
                     primary: subscription_node,
@@ -291,93 +279,14 @@ impl PlanNode {
                     }
                 }
                 PlanNode::Fetch(fetch_node) => {
-                    // The client closed the connection, we are still executing the request pipeline,
-                    // but we won't send unused trafic to subgraph
-                    if parameters
-                        .context
-                        .extensions()
-                        .with_lock(|lock| lock.get::<CanceledRequest>().is_some())
-                    {
-                        value = Value::Object(Object::default());
-                        errors = Vec::new();
-                    } else {
-                        match Variables::new(
-                            &fetch_node.requires,
-                            &fetch_node.variable_usages,
-                            parent_value,
-                            current_dir,
-                            parameters.supergraph_request,
-                            parameters.query,
-                            parameters.schema.as_ref(),
-                            &fetch_node.input_rewrites,
-                            &fetch_node.context_rewrites,
-                        ) {
-                            Some(variables) => {
-                                let paths = variables.inverted_paths.clone();
-                                let service = parameters.service.clone();
-                                let request = fetch::Request::Fetch(
-                                    FetchRequest::builder()
-                                        .context(parameters.context.clone())
-                                        .fetch_node(fetch_node.clone())
-                                        .supergraph_request(parameters.supergraph_request.clone())
-                                        .variables(variables)
-                                        .current_dir(current_dir.clone())
-                                        .is_deferred(parameters.is_deferred)
-                                        .build(),
-                                );
-                                let raw_errors;
-                                (value, raw_errors) =
-                                    match service.oneshot(request).await.map_to_graphql_error(
-                                        fetch_node.service_name.to_string(),
-                                        current_dir,
-                                    ) {
-                                        Ok(r) => r,
-                                        Err(e) => (Value::default(), vec![e]),
-                                    };
-
-                                // When a subgraph returns an unexpected response (ie not a body with
-                                // at least one of errors or data), the errors surfaced by the router
-                                // include an @ in the path. This indicates the error should be applied
-                                // to all elements in the array.
-                                errors = Vec::default();
-                                for err in raw_errors {
-                                    if let Some(err_path) = err.path.as_ref()
-                                        && err_path
-                                            .iter()
-                                            .any(|elem| matches!(elem, PathElement::Flatten(_)))
-                                    {
-                                        for path in paths.iter().flatten() {
-                                            if err_path.equal_if_flattened(path) {
-                                                let mut err = err.clone();
-                                                err.path = Some(path.clone());
-                                                errors.push(err);
-                                            }
-                                        }
-
-                                        continue;
-                                    }
-
-                                    errors.push(err);
-                                }
-
-                                FetchNode::deferred_fetches(
-                                    current_dir,
-                                    &fetch_node.id,
-                                    parameters.deferred_fetches,
-                                    &value,
-                                    &errors,
-                                );
-                            }
-                            None => {
-                                value = Value::Object(Object::default());
-                                errors = Vec::new();
-                            }
-                        };
-                    }
+                    (value, errors) = fetch_node
+                        .execute(parameters, current_dir, parent_value)
+                        .await;
                 }
                 PlanNode::Defer {
                     primary: Primary { node, .. },
                     deferred,
+                    ..
                 } => {
                     value = parent_value.clone();
                     errors = Vec::new();
@@ -459,6 +368,7 @@ impl PlanNode {
                     condition,
                     if_clause,
                     else_clause,
+                    ..
                 } => {
                     value = Value::default();
                     errors = Vec::new();
@@ -526,6 +436,35 @@ impl PlanNode {
 
             (value, errors)
         })
+    }
+}
+
+impl FetchNode {
+    async fn execute(
+        &self,
+        parameters: &ExecutionParameters<'_>,
+        current_dir: &Path,
+        parent_value: &Value,
+    ) -> (Value, Vec<Error>) {
+        let fetches = FetchWithVariables::at_paths(
+            parameters,
+            parent_value,
+            self,
+            vec![current_dir.clone()],
+            None,
+        );
+        let sent = !fetches.is_empty();
+        let (value, errors) = send_fetches(parameters, fetches).await;
+        if sent && let Some(id) = &self.id {
+            FetchNode::deferred_fetches(
+                current_dir,
+                id,
+                parameters.deferred_fetches,
+                &value,
+                &errors,
+            );
+        }
+        (value, errors)
     }
 }
 
@@ -649,10 +588,8 @@ impl DeferredNode {
                     )
                     .await
                 {
-                    tracing::error!(
-                        "error sending deferred response at path {}: {:?}",
-                        deferred_path,
-                        e
+                    tracing::debug!(
+                        "could not send deferred response at path {deferred_path}: {e}"
                     );
                 };
                 drop(tx);
@@ -673,14 +610,221 @@ impl DeferredNode {
                     )
                     .await
                 {
-                    tracing::error!(
-                        "error sending deferred response at path {}: {:?}",
-                        deferred_path,
-                        e
+                    tracing::debug!(
+                        "could not send deferred response at path {deferred_path}: {e}"
                     );
                 }
                 drop(tx);
             };
         }
+    }
+}
+
+async fn execute_flatten(
+    parameters: &ExecutionParameters<'_>,
+    parent_path: &Path,
+    parent_value: &Value,
+    flatten: &FlattenNode,
+) -> (Value, Vec<Error>) {
+    let response_path = |path: &Path| parent_path.join(path.remove_empty_key_root());
+    let with_variables = |member: &FlattenMember, paths, batch_member| {
+        FetchWithVariables::at_paths(parameters, parent_value, &member.fetch, paths, batch_member)
+    };
+    // Each request carries the index of the member it was sent for, or None when it carries every
+    // member.
+    let requests: Vec<(Path, Option<usize>, Vec<FetchWithVariables>)> =
+        match &flatten.batch_operation {
+            Some(operation) => {
+                let fetches = flatten
+                    .members
+                    .iter()
+                    .zip(&operation.members)
+                    .flat_map(|(member, batch_member)| {
+                        let paths = member.paths.iter().map(response_path).collect();
+                        with_variables(member, paths, Some(batch_member.clone()))
+                    })
+                    .collect();
+                vec![(parent_path.clone(), None, fetches)]
+            }
+            None => flatten
+                .members
+                .iter()
+                .enumerate()
+                .flat_map(|(index, member)| {
+                    member
+                        .paths
+                        .iter()
+                        .map(move |path| (index, member, response_path(path)))
+                })
+                .map(|(index, member, path)| {
+                    let fetches = with_variables(member, vec![path.clone()], None);
+                    (path, Some(index), fetches)
+                })
+                .collect(),
+        };
+    let mut responses: stream::FuturesUnordered<_> = requests
+        .into_iter()
+        .map(|(path, member, fetches)| {
+            let sent = !fetches.is_empty();
+            // The span must be `info` as we need to pick this up in apollo tracing.
+            let span = tracing::info_span!(
+                FLATTEN_SPAN_NAME,
+                "graphql.path" = %path,
+                "otel.kind" = "INTERNAL"
+            );
+            send_fetches(parameters, fetches)
+                .instrument(span)
+                .map(move |response| (member, sent, response))
+        })
+        .collect();
+    let mut value = Value::default();
+    let mut errors = Vec::new();
+    let mut deferred = DeferredResults::new(flatten);
+    while let Some((member, sent, (fetched, fetch_errors))) = responses.next().await {
+        if sent {
+            deferred.add(member, &fetched, &fetch_errors, parameters.schema);
+        }
+        value.type_aware_deep_merge(fetched, parameters.schema);
+        errors.extend(fetch_errors);
+    }
+    deferred.report(parameters, parent_path, &value, &errors);
+    (value, errors)
+}
+
+/// What each fetch a deferred block waits on returned. A deferred block takes only the first
+/// result it is sent for a fetch, so a fetch sent once per path reports after all its paths.
+struct DeferredResults<'a> {
+    flatten: &'a FlattenNode,
+    by_member: Vec<Option<(Value, Vec<Error>)>>,
+    batch_sent: bool,
+}
+
+impl<'a> DeferredResults<'a> {
+    fn new(flatten: &'a FlattenNode) -> Self {
+        Self {
+            flatten,
+            by_member: vec![None; flatten.members.len()],
+            batch_sent: false,
+        }
+    }
+
+    fn add(&mut self, member: Option<usize>, value: &Value, errors: &[Error], schema: &Schema) {
+        let Some(index) = member else {
+            self.batch_sent = true;
+            return;
+        };
+        if self.flatten.members[index].fetch.id.is_none() {
+            return;
+        }
+        let (merged, merged_errors) = self.by_member[index].get_or_insert_default();
+        merged.type_aware_deep_merge(value.clone(), schema);
+        merged_errors.extend_from_slice(errors);
+    }
+
+    fn report(
+        &self,
+        parameters: &ExecutionParameters<'_>,
+        path: &Path,
+        value: &Value,
+        errors: &[Error],
+    ) {
+        for (member, own) in self.flatten.members.iter().zip(&self.by_member) {
+            let Some(id) = &member.fetch.id else {
+                continue;
+            };
+            let (value, errors) = match own {
+                Some((own_value, own_errors)) => (own_value, own_errors.as_slice()),
+                None if self.batch_sent => (value, errors),
+                None => continue,
+            };
+            FetchNode::deferred_fetches(path, id, parameters.deferred_fetches, value, errors);
+        }
+    }
+}
+
+async fn send_fetches(
+    parameters: &ExecutionParameters<'_>,
+    fetches: Vec<FetchWithVariables>,
+) -> (Value, Vec<Error>) {
+    let Some(first) = fetches.first() else {
+        return (Value::Object(Object::default()), Vec::new());
+    };
+    let service_name = first.fetch_node.service_name.clone();
+    // Where an error from the fetch service itself is reported.
+    let error_path = first.paths.first().cloned().unwrap_or_default();
+    let request = fetch::Request::Fetch(FetchRequest {
+        context: parameters.context.clone(),
+        supergraph_request: parameters.supergraph_request.clone(),
+        fetches,
+        is_deferred: parameters.is_deferred,
+    });
+    // The fetch service reports failed subgraph requests itself, so an error here comes from the
+    // service.
+    let (value, errors) = parameters
+        .service
+        .clone()
+        .oneshot(request)
+        .await
+        .map_to_graphql_error(service_name.to_string(), &error_path)
+        .unwrap_or_else(|error| (Value::default(), vec![error]));
+    (value, errors)
+}
+
+impl FetchWithVariables {
+    fn at_paths(
+        parameters: &ExecutionParameters<'_>,
+        parent_value: &Value,
+        fetch: &FetchNode,
+        paths: Vec<Path>,
+        batch_member: Option<Arc<BatchMember>>,
+    ) -> Vec<FetchWithVariables> {
+        if parameters
+            .context
+            .extensions()
+            .with_lock(|lock| lock.get::<CanceledRequest>().is_some())
+        {
+            return Vec::new();
+        }
+        let mut variables: Option<Variables> = None;
+        let mut sent_paths = Vec::with_capacity(paths.len());
+        let mut entity_ranges = Vec::with_capacity(paths.len());
+        for path in paths {
+            let Some(path_variables) = Variables::new(
+                fetch.kind.requires(),
+                &fetch.variable_usages,
+                parent_value,
+                &path,
+                parameters.supergraph_request,
+                parameters.query,
+                parameters.schema.as_ref(),
+                fetch.kind.input_rewrites(),
+                fetch.kind.context_rewrites(),
+            ) else {
+                continue;
+            };
+            let variables = match &mut variables {
+                Some(variables) => {
+                    variables.append_representations(path_variables);
+                    variables
+                }
+                None => variables.insert(path_variables),
+            };
+            let end = variables.inverted_paths.len();
+            let start = entity_ranges
+                .last()
+                .map_or(0, |range: &Range<usize>| range.end);
+            entity_ranges.push(start..end);
+            sent_paths.push(path);
+        }
+        let Some(variables) = variables else {
+            return Vec::new();
+        };
+        vec![FetchWithVariables {
+            fetch_node: fetch.clone(),
+            variables,
+            paths: sent_paths,
+            entity_ranges,
+            batch_member,
+        }]
     }
 }

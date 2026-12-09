@@ -252,14 +252,17 @@ use crate::compat::coerce_executable_values_for_comparison;
 use crate::correctness::CheckerOptions;
 use crate::correctness::PlanInputs;
 use crate::query_plan::DeferredDependency;
+use crate::query_plan::EntitySelection;
 use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::FetchNode;
+use crate::query_plan::ParallelNode;
 use crate::query_plan::PlanNode;
 use crate::query_plan::QueryPlan;
 use crate::query_plan::TopLevelPlanNode;
 use crate::query_plan::requires_selection;
 use crate::schema::ValidFederationSchema;
 use crate::schema::position::INTROSPECTION_TYPENAME_FIELD_NAME;
+use crate::utils::field_selections;
 
 //==================================================================================================
 // Walking the plan
@@ -596,7 +599,6 @@ fn condition_variables(plan: &QueryPlan) -> IndexSet<Name> {
             PlanNode::Fetch(fetch) => entry_variables(fetch, out),
             PlanNode::Sequence(sequence) => sequence.nodes.iter().for_each(|n| walk(n, out)),
             PlanNode::Parallel(parallel) => parallel.nodes.iter().for_each(|n| walk(n, out)),
-            PlanNode::Flatten(flatten) => walk(&flatten.node, out),
             PlanNode::Defer(defer) => {
                 defer.primary.node.iter().for_each(|n| walk(n, out));
                 defer
@@ -627,7 +629,6 @@ fn condition_variables(plan: &QueryPlan) -> IndexSet<Name> {
         Some(TopLevelPlanNode::Parallel(node)) => {
             node.nodes.iter().for_each(|n| walk(n, &mut out));
         }
-        Some(TopLevelPlanNode::Flatten(node)) => walk(&node.node, &mut out),
         Some(TopLevelPlanNode::Defer(node)) => {
             node.primary.node.iter().for_each(|n| walk(n, &mut out));
             node.deferred
@@ -726,13 +727,27 @@ impl<'a> Checker<'a> {
                 Ok(walked)
             }
             PlanNode::Flatten(flatten) => {
+                let Some((flatten_path, fetch)) = flatten.single() else {
+                    // Fetches sent together never read what each other fetch, so they select
+                    // what they would run in parallel, each at its paths.
+                    let nodes = flatten.batched_fetches();
+                    return self.walk_node(
+                        &PlanNode::Parallel(ParallelNode {
+                            nodes,
+                            node_id: flatten.node_id,
+                        }),
+                        reached,
+                        available,
+                        readable,
+                    );
+                };
                 if self.options.check_empty_flatten_path_type_condition {
-                    check_path_reaches_a_type(&flatten.path)?;
+                    check_path_reaches_a_type(flatten_path)?;
                 }
                 let mut path = reached.path.to_vec();
-                path.extend(flatten.path.iter().cloned());
+                path.extend(flatten_path.iter().cloned());
                 self.walk_node(
-                    &flatten.node,
+                    &PlanNode::Fetch(Box::new(fetch.clone())),
                     Reached {
                         path: &path,
                         ..reached
@@ -1264,7 +1279,7 @@ const ENTITIES_FIELD_NAME: &str = "_entities";
 fn entity_body(fetch: &FetchNode, body: &[Selection]) -> Result<Vec<Selection>, ComparisonError> {
     match body {
         [Selection::Field(field)] if field.name == ENTITIES_FIELD_NAME => {
-            Ok(field.selection_set.selections.clone())
+            Ok(field_selections(field).to_vec())
         }
         _ => Err(ComparisonError::new(format!(
             "fetch to {}: an entity fetch must select exactly one root field, `{ENTITIES_FIELD_NAME}`",
@@ -2045,8 +2060,7 @@ fn typename_inspected_paths(
 ///
 /// This is the model's `requiresWellFormed`: every entry is a type-conditioned inline fragment.
 fn require_types(fetch: &FetchNode) -> Result<Vec<&Name>, ComparisonError> {
-    fetch
-        .requires
+    requires(fetch)
         .iter()
         .map(|require_item| match require_item {
             requires_selection::Selection::InlineFragment(fragment) => {
@@ -2236,14 +2250,11 @@ fn without_unfetched_introspection(
                 // A field opens a new response level, so `__typename` below it is fetched like
                 // any other field and only `__schema` and `__type` keep being dropped.
                 let mut copy = (**field).clone();
-                copy.selection_set.selections = without_unfetched_introspection(
-                    &field.selection_set.selections,
-                    fragments,
-                    false,
-                );
-                if !field.selection_set.selections.is_empty()
-                    && copy.selection_set.selections.is_empty()
-                {
+                if let Some(selection_set) = &mut copy.selection_set {
+                    selection_set.selections =
+                        without_unfetched_introspection(field_selections(field), fragments, false);
+                }
+                if !field_selections(field).is_empty() && field_selections(&copy).is_empty() {
                     // Everything under it was introspection, which no fetch carries.
                     return None;
                 }
@@ -2492,12 +2503,12 @@ fn collect_variable_usages(selections: &[Selection], used: &mut IndexSet<Name>) 
             Selection::Field(field) => (
                 Some(&field.arguments),
                 &field.directives,
-                &field.selection_set.selections,
+                field_selections(field),
             ),
             Selection::InlineFragment(fragment) => (
                 None,
                 &fragment.directives,
-                &fragment.selection_set.selections,
+                fragment.selection_set.selections.as_slice(),
             ),
             // Spreads are inlined before a fetch's selections join the buffer.
             Selection::FragmentSpread(_) => continue,

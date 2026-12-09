@@ -4,6 +4,7 @@ use apollo_compiler::executable::Field;
 use apollo_compiler::executable::Operation;
 use apollo_compiler::executable::Selection;
 use apollo_compiler::schema::Value;
+use apollo_federation::utils::field_selections;
 use serde_json::Number;
 use serde_json_bytes::ByteString;
 use serde_json_bytes::Map;
@@ -102,7 +103,7 @@ pub(super) fn get_entity_fields<'a>(
 
     let mut typename_requested = false;
 
-    for selection in root_field.selection_set.selections.iter() {
+    for selection in field_selections(root_field) {
         match selection {
             Selection::Field(f) => {
                 if f.name == "__typename" {

@@ -38,12 +38,14 @@ use crate::query_plan::DeferredDeferBlock;
 use crate::query_plan::DeferredDependency;
 use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::FetchDataRewrite;
+use crate::query_plan::NodeId;
 use crate::query_plan::PlanNode;
 use crate::query_plan::PrimaryDeferBlock;
 use crate::query_plan::QueryPlanCost;
 use crate::query_plan::conditions::ConditionKind;
 use crate::query_plan::conditions::Conditions;
 use crate::query_plan::conditions::remove_conditions_from_selection_set;
+use crate::query_plan::fetch_dependency_graph::FetchIdGenerator;
 use crate::query_plan::fetch_dependency_graph::compute_input_rewrites_on_key_fetch;
 use crate::query_plan::fetch_dependency_graph::operation_for_entities_fetch;
 use crate::query_plan::fetch_dependency_graph::operation_for_query_fetch;
@@ -70,6 +72,8 @@ pub(crate) struct PlanBuildContext<'a> {
     /// Numbers fetch nodes referenced by deferred blocks' `depends`; spans
     /// the whole plan so per-field mutation planning cannot collide ids.
     pub(crate) fetch_id_counter: u64,
+    /// Draws the id of each node in the plan, from ids shared by the whole plan.
+    pub(crate) fetch_id_generator: Arc<FetchIdGenerator>,
     /// When true, generated subgraph operations skip document validation
     /// and selection-set validation (valid by construction).
     pub(crate) skip_validation: bool,
@@ -92,7 +96,9 @@ fn stamp_fetch_id(plan_node: &mut PlanNode, id: u64) {
             fetch.id = Some(id);
         }
         PlanNode::Flatten(flatten) => {
-            stamp_fetch_id(&mut flatten.node, id);
+            for member in &mut flatten.members {
+                member.fetch.id = Some(id);
+            }
         }
         PlanNode::Condition(condition) => {
             if let Some(node) = condition.if_clause.as_deref_mut() {
@@ -153,23 +159,25 @@ fn push_into_parallel(nodes: &mut Vec<PlanNode>, plan_node: PlanNode) {
 }
 
 /// None for no nodes, the node itself for one, a SequenceNode otherwise.
-fn reduce_sequence(mut nodes: Vec<PlanNode>) -> Option<PlanNode> {
+fn reduce_sequence(mut nodes: Vec<PlanNode>, ids: &FetchIdGenerator) -> Option<PlanNode> {
     match nodes.len() {
         0 => None,
         1 => nodes.pop(),
         _ => Some(PlanNode::Sequence(crate::query_plan::SequenceNode {
             nodes,
+            node_id: NodeId(ids.next_id()),
         })),
     }
 }
 
 /// None for no nodes, the node itself for one, a ParallelNode otherwise.
-fn reduce_parallel(mut nodes: Vec<PlanNode>) -> Option<PlanNode> {
+fn reduce_parallel(mut nodes: Vec<PlanNode>, ids: &FetchIdGenerator) -> Option<PlanNode> {
     match nodes.len() {
         0 => None,
         1 => nodes.pop(),
         _ => Some(PlanNode::Parallel(crate::query_plan::ParallelNode {
             nodes,
+            node_id: NodeId(ids.next_id()),
         })),
     }
 }
@@ -317,6 +325,7 @@ impl FetchGraph {
                 node: primary_plan.map(Box::new),
             },
             deferred: deferred_blocks,
+            node_id: NodeId(ctx.fetch_id_generator.next_id()),
         });
 
         Ok((Some(defer_node), total_cost))
@@ -467,6 +476,7 @@ impl FetchGraph {
                         node: inner_plan.map(Box::new),
                     },
                     deferred: inner_deferred,
+                    node_id: NodeId(ctx.fetch_id_generator.next_id()),
                 });
                 Some(Box::new(nested_defer))
             } else if nodes.is_empty() {
@@ -519,7 +529,7 @@ impl FetchGraph {
                 push_into_parallel(&mut parallel, plan_node);
             }
         }
-        Ok(reduce_parallel(parallel))
+        Ok(reduce_parallel(parallel, &ctx.fetch_id_generator))
     }
 
     /// Run a connected part's wavefront (its lowest-level fetches), each
@@ -552,19 +562,19 @@ impl FetchGraph {
             if let Some(plan_node) = self.plan_by_level(ctx, branch, levels, scope, cost)? {
                 push_into_sequence(&mut sequence, plan_node);
             }
-            if let Some(plan_node) = reduce_sequence(sequence) {
+            if let Some(plan_node) = reduce_sequence(sequence, &ctx.fetch_id_generator) {
                 push_into_parallel(&mut parallel, plan_node);
             }
         }
 
         let mut sequence = Vec::new();
-        if let Some(plan_node) = reduce_parallel(parallel) {
+        if let Some(plan_node) = reduce_parallel(parallel, &ctx.fetch_id_generator) {
             push_into_sequence(&mut sequence, plan_node);
         }
         if let Some(plan_node) = self.plan_by_level(ctx, &after, levels, scope, cost)? {
             push_into_sequence(&mut sequence, plan_node);
         }
-        Ok(reduce_sequence(sequence))
+        Ok(reduce_sequence(sequence, &ctx.fetch_id_generator))
     }
 
     /// Assign each fetch after the wavefront to the branch of the one
@@ -724,13 +734,13 @@ impl FetchGraph {
         let node_cost = FETCH_COST + selection_cost;
 
         // Group-level @skip/@include: when every selection is gated by the
-        // same variable conditions, hoist them out of the operation and
+        // shared variable conditions, hoist them out of the operation and
         // gate the fetch itself (ConditionNodes below). Execution can then
         // skip the fetch entirely. Unlike the reference planner, no
         // handled-conditions set is threaded through: descendants are
         // sequenced after their parent rather than nested inside its
         // ConditionNode, so every node self-gates.
-        let group_conditions = selection_set.conditions()?;
+        let group_conditions = common_selection_conditions(&selection_set)?;
         if let Conditions::Boolean(false) = group_conditions {
             return Ok(None);
         }
@@ -815,11 +825,31 @@ impl FetchGraph {
             .map(|ss| trim_requires(&ss))
             .unwrap_or_default();
 
+        let kind = if is_entity {
+            crate::query_plan::FetchKind::Entities(crate::query_plan::EntitySelection {
+                requires,
+                input_rewrites: Arc::new(input_rewrites),
+                context_rewrites: node
+                    .context_rewrites
+                    .iter()
+                    .cloned()
+                    .map(|r| Arc::new(r.into()))
+                    .collect(),
+            })
+        } else if node.context_rewrites.is_empty() {
+            crate::query_plan::FetchKind::Root
+        } else {
+            return Err(FederationError::internal(format!(
+                "root fetch to {} reads context values, which only entity fetches can",
+                node.subgraph,
+            )));
+        };
+
         // 7. Construct FetchNode. Connector fetches carry the connector's
         // synthetic service name, the same name expansion would have given
         // its virtual subgraph, because the router dispatches fetches to
         // connectors by service name.
-        let fetch_node = PlanNode::Fetch(Box::new(crate::query_plan::FetchNode {
+        let fetch = crate::query_plan::FetchNode {
             subgraph_name: match &node.connector {
                 Some(c) => Arc::from(c.id.synthetic_name()),
                 None => node.subgraph.clone(),
@@ -832,29 +862,24 @@ impl FetchGraph {
             },
             id: None,
             variable_usages,
-            requires,
+            kind,
             operation_document: SerializableDocument::from_parsed(operation_document),
             operation_name: op_name,
             operation_kind: node_root_kind.into(),
-            input_rewrites: Arc::new(input_rewrites),
             output_rewrites,
-            context_rewrites: node
-                .context_rewrites
-                .iter()
-                .cloned()
-                .map(|r| Arc::new(r.into()))
-                .collect(),
-        }));
+            node_id: NodeId(ctx.fetch_id_generator.next_id()),
+        };
 
         // 8. Wrap entity/root-hop fetches in FlattenNode.
         let mut plan_node = match &node.kind {
             FetchGroupKind::Entity { merge_at } | FetchGroupKind::RootHop { merge_at, .. } => {
-                PlanNode::Flatten(crate::query_plan::FlattenNode {
-                    path: merge_at.clone(),
-                    node: Box::new(fetch_node),
-                })
+                PlanNode::Flatten(crate::query_plan::FlattenNode::at_path(
+                    merge_at.clone(),
+                    fetch,
+                    NodeId(ctx.fetch_id_generator.next_id()),
+                ))
             }
-            FetchGroupKind::Root { .. } => fetch_node,
+            FetchGroupKind::Root { .. } => PlanNode::Fetch(Box::new(fetch)),
         };
 
         // 9. Gate the fetch on its hoisted group conditions.
@@ -868,6 +893,7 @@ impl FetchGraph {
                     condition_variable: name.clone(),
                     if_clause,
                     else_clause,
+                    node_id: NodeId(ctx.fetch_id_generator.next_id()),
                 }));
             }
         }
@@ -954,7 +980,12 @@ impl FetchGraph {
             IndexMap::default();
         let mut rewrites: Vec<Arc<FetchDataRewrite>> = Vec::new();
 
-        for edge in self.graph.edges_directed(node_idx, Direction::Incoming) {
+        let mut edges: Vec<_> = self
+            .graph
+            .edges_directed(node_idx, Direction::Incoming)
+            .collect();
+        edges.reverse();
+        for edge in edges {
             for input in &edge.weight().inputs {
                 let input_type: CompositeTypeDefinitionPosition = ctx
                     .supergraph_schema
@@ -1023,7 +1054,14 @@ impl FetchGraph {
             type_position: parent_type.clone(),
             selections: Arc::new(merged_selections),
         };
-        Ok((result, rewrites))
+        // An input split between parents carries its rewrites on each part.
+        let mut unique_rewrites: Vec<Arc<FetchDataRewrite>> = Vec::with_capacity(rewrites.len());
+        for rewrite in rewrites {
+            if !unique_rewrites.contains(&rewrite) {
+                unique_rewrites.push(rewrite);
+            }
+        }
+        Ok((result, unique_rewrites))
     }
 
     /// Filter the operation's variable definitions to those actually
@@ -1069,6 +1107,26 @@ impl FetchGraph {
         variable_usages.sort();
         (variable_definitions, variable_usages)
     }
+}
+
+fn common_selection_conditions(
+    selection_set: &SelectionSet,
+) -> Result<Conditions, FederationError> {
+    let mut common = Conditions::never();
+    for selection in selection_set.selections.values() {
+        let conditions = match selection {
+            Selection::Field(field) => Conditions::from_directives(&field.field.directives)?,
+            Selection::InlineFragment(fragment) => {
+                Conditions::from_directives(&fragment.inline_fragment.directives)?
+                    .merge(common_selection_conditions(&fragment.selection_set)?)
+            }
+        };
+        common = common.common_factors_with(conditions);
+        if common == Conditions::always() {
+            break;
+        }
+    }
+    Ok(common)
 }
 
 /// `selection_set` without the condition-only fragments (no type condition,
@@ -1213,7 +1271,11 @@ fn trim_requires(selection_set: &executable::SelectionSet) -> Vec<requires_selec
                 requires_selection::Field {
                     alias: field.alias.clone(),
                     name: field.name.clone(),
-                    selections: trim_requires(&field.selection_set),
+                    selections: field
+                        .selection_set
+                        .as_ref()
+                        .map(trim_requires)
+                        .unwrap_or_default(),
                 },
             )),
             executable::Selection::InlineFragment(inline) => Some(
@@ -1324,6 +1386,7 @@ mod tests {
             operation_compression: &mut compression,
             operation_counter: 0,
             fetch_id_counter: 0,
+            fetch_id_generator: Arc::new(FetchIdGenerator::new()),
             skip_validation: false,
         };
 
@@ -1383,6 +1446,7 @@ mod tests {
             operation_compression: &mut compression,
             operation_counter: 0,
             fetch_id_counter: 0,
+            fetch_id_generator: Arc::new(FetchIdGenerator::new()),
             skip_validation: false,
         };
         assert!(
@@ -1453,6 +1517,7 @@ mod tests {
             operation_compression: &mut compression,
             operation_counter: 0,
             fetch_id_counter: 0,
+            fetch_id_generator: Arc::new(FetchIdGenerator::new()),
             skip_validation: false,
         };
 
@@ -1475,16 +1540,14 @@ mod tests {
         let PlanNode::Flatten(flatten) = &seq.nodes[1] else {
             panic!("expected Flatten(entity fetch) second");
         };
-        let PlanNode::Fetch(entity_fetch) = flatten.node.as_ref() else {
-            panic!("expected entity Fetch inside Flatten");
-        };
+        let (_, entity_fetch) = flatten.single().expect("one entity fetch at one path");
         assert_eq!(
             entity_fetch.operation_kind,
             executable::OperationType::Query,
             "entity fetches target the subgraph Query root even under a mutation",
         );
         assert!(
-            !entity_fetch.requires.is_empty(),
+            matches!(entity_fetch.kind, crate::query_plan::FetchKind::Entities(_)),
             "entity fetch carries the key representation requires",
         );
     }
@@ -1511,6 +1574,7 @@ mod tests {
             operation_compression: compression,
             operation_counter: 0,
             fetch_id_counter: 0,
+            fetch_id_generator: Arc::new(FetchIdGenerator::new()),
             skip_validation: false,
         }
     }
