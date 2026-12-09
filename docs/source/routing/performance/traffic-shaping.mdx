@@ -13,9 +13,9 @@ By default, the `traffic_shaping` plugin is enabled with [preset values](#preset
 ```yaml title="router.yaml"
 traffic_shaping:
   router: # Rules applied to requests from clients to the router
-    global_rate_limit: # Accept a maximum of 10 requests per 5 secs. Excess requests must be rejected.
+    global_rate_limit: # A burst of 10 requests, refilling one slot every 500 ms.
       capacity: 10
-      interval: 5s # Must not be greater than 18_446_744_073_709_551_615 milliseconds and not less than 0 milliseconds
+      interval: 5s
     timeout: 50s # If a request to the router takes more than 50secs then cancel the request (30 sec by default)
     concurrency_limit: 100 # The router is limited to processing 100 concurrent requests. Excess requests must be rejected.
   all:
@@ -25,9 +25,9 @@ traffic_shaping:
     products:
       deduplicate_query: false # Disable query deduplication for the products subgraph.
       compression: gzip # Enable gzip compression only for the products subgraph.
-      global_rate_limit: # Accept a maximum of 10 requests per 5 secs from the router. Excess requests must be rejected.
+      global_rate_limit: # A separate burst allowance for products.
         capacity: 10
-        interval: 5s # Must not be greater than 18_446_744_073_709_551_615 milliseconds and not less than 0 milliseconds
+        interval: 5s
       timeout: 50s # If a request to the subgraph 'products' takes more than 50secs then cancel the request (30 sec by default)
       http2: enable # Configures HTTP/2 usage. Can be 'enable', 'disable' (default) or 'http2only'
 ```
@@ -38,6 +38,7 @@ The preset values of `traffic_shaping` that's enabled by default:
 
 - `timeout: 30s` for all timeouts
 - `http2: disable`
+- Rate limits and the router concurrency limit are opt-in.
 
 ## Client side traffic shaping
 
@@ -48,14 +49,18 @@ The router can apply rate limiting on client requests, as follows:
 ```yaml title="router.yaml"
 traffic_shaping:
   router: # Rules applied to requests from clients to the router
-    global_rate_limit: # Accept a maximum of 10 requests per 5 secs. Excess requests must be rejected.
+    global_rate_limit:
       capacity: 10
-      interval: 5s # Must not be greater than 18_446_744_073_709_551_615 milliseconds and not less than 0 milliseconds
+      interval: 5s
 ```
 
-This rate limiting applies to all requests, there is no filtering per IP or other criteria.
+All client connections share one token bucket. The bucket starts full and can accept a burst of up to `capacity` requests. Each accepted request uses one slot. The bucket refills one slot every `interval / capacity`, rounded up to the next whole nanosecond, until it reaches `capacity` again. In this example, after a burst of 10 requests, another request can use a refilled slot after 500 ms. The sustained refill rate is at most 10 requests per 5 seconds.
 
-If the router-level rate limit is hit, Apollo Router returns a [HTTP 503 status code](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/503) to indicate that the service is unavailable.
+When the bucket has no available slots, the router returns HTTP 503 with the GraphQL error code `REQUEST_RATE_LIMITED`.
+
+The same bounds apply to every `global_rate_limit`. Set `capacity` to a whole number from 1 through 4,294,967,295. Set `interval` to a positive duration of at least one nanosecond per slot. The maximum is `capacity × floor(9,223,372,036,854,775,807 / capacity)` nanoseconds, which leaves room for the rounded refill period in the limiter's clock. The router reports any invalid value at its configuration key.
+
+A successful configuration or schema reload starts new traffic with full buckets and fresh concurrency permits. In-flight requests finish on their original pipeline. If a configuration reload fails validation, the current pipeline keeps serving with its existing allowance.
 
 ### Timeouts
 
@@ -127,11 +132,7 @@ traffic_shaping:
     concurrency_limit: 100 # The router is limited to processing 100 concurrent requests. Excess requests must be rejected.
 ```
 
-<Note>
-
-This is not a concurrency limit on connections, but a limit on the number of active requests being processed by the router at any one time.
-
-</Note>
+The router acquires a permit for each request before it checks the rate limit. A request that arrives when all permits are in use returns HTTP 503 with `REQUEST_CONCURRENCY_LIMITED` and uses no rate quota. The permit covers pipeline readiness and the initial response. A streaming response releases its permit when the initial response is ready.
 
 ### Compression
 
@@ -207,15 +208,22 @@ traffic_shaping:
 
 ### Rate limiting
 
-Subgraph request rate limiting uses the same configuration as client rate limiting, and is calculated per subgraph, not per backend host.
+Each subgraph has its own bucket, including subgraphs that share a backend host. A subgraph's `global_rate_limit` replaces the entire `all.global_rate_limit` rule for that subgraph. A subgraph that omits the setting gets its own bucket using the default rule.
 
 ```yaml title="router.yaml"
 traffic_shaping:
   all:
-    global_rate_limit: # Accept a maximum of 10 requests per 5 secs. Excess requests must be rejected.
+    global_rate_limit:
       capacity: 10
-      interval: 5s # Must not be greater than 18_446_744_073_709_551_615 milliseconds and not less than 0 milliseconds
+      interval: 5s
+  subgraphs:
+    products:
+      global_rate_limit:
+        capacity: 20
+        interval: 5s
 ```
+
+An exhausted bucket ends the fetch with `REQUEST_RATE_LIMITED`. The operation can return partial data from other fetches. Configure subgraph error inclusion to expose the code to clients.
 
 ### Variable deduplication
 
@@ -283,8 +291,28 @@ Traffic shaping always executes these steps in the same order, to ensure a consi
 
 - preparing the subgraph request
 - variable deduplication
+- rate limiting
 - query deduplication
 - timeout
-- rate limiting
 - compression
 - sending the request to the subgraph
+
+## Connector source rate limiting
+
+Set `connector.all.global_rate_limit` to give each connector source its own bucket. To override the entire rule for a source, use a single `<subgraph>.<source>` key under `connector.sources`. A source that omits the setting inherits the default rule with its own quota.
+
+```yaml title="router.yaml"
+traffic_shaping:
+  connector:
+    all:
+      global_rate_limit:
+        capacity: 10
+        interval: 5s
+    sources:
+      "connectors.jsonPlaceholder":
+        global_rate_limit:
+          capacity: 20
+          interval: 5s
+```
+
+The source rate check runs before the connector's per-operation `max_requests` check. An exhausted bucket ends the fetch with `REQUEST_RATE_LIMITED` at the affected GraphQL field.

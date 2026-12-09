@@ -107,6 +107,23 @@ fn serve<Req, Res>(
     });
 }
 
+async fn call_after_rate_refill<Response>(
+    call: impl AsyncFn() -> Result<Response, BoxError>,
+    rate_limited: impl Fn(&Response) -> bool,
+) -> Result<Response, BoxError> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut retry = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            retry.tick().await;
+            let response = call().await?;
+            if !rate_limited(&response) {
+                return Ok(response);
+            }
+        }
+    })
+    .await?
+}
+
 /// The placed service stack for subgraph `products`, built by the pipeline's own stage builders
 /// with `plugins` configured. The mock beneath every plugin hook stands in for the subgraph, and
 /// `answer` answers what it receives.
@@ -1025,13 +1042,13 @@ async fn a_429_from_the_subgraph_is_a_failure() {
 /// never reaches the circuit and is recorded as neither a failure nor a success. Between two
 /// failures, a shed request must not reset the count of consecutive failures, as a success would,
 /// or open the circuit on its own, as a failure would.
-#[tokio::test(start_paused = true)]
-async fn a_request_the_rate_limit_sheds_is_not_recorded() {
+#[tokio::test]
+async fn a_request_the_rate_limit_sheds_is_not_recorded() -> Result<(), BoxError> {
     let target = Target::answering(StatusCode::INTERNAL_SERVER_ERROR);
     let service = placed_subgraph(
         serde_json::json!({ "all": { "consecutive_failures": 2, "open_duration": "1h" } }),
         serde_json::json!({
-            "all": { "global_rate_limit": { "capacity": 1, "interval": "10s" } }
+            "all": { "global_rate_limit": { "capacity": 1, "interval": "2s" } }
         }),
         target.subgraph(Duration::ZERO),
     )
@@ -1041,22 +1058,24 @@ async fn a_request_the_rate_limit_sheds_is_not_recorded() {
             .clone()
             .oneshot(subgraph::Request::fake_builder().build())
     };
+    let rate_limited = |response: &subgraph::Response| {
+        subgraph_error_code(response).as_deref() == Some("REQUEST_RATE_LIMITED")
+    };
 
-    let response = call().await.expect("the subgraph answered");
+    let response = call().await?;
     assert_eq!(
         response.response.status(),
         StatusCode::INTERNAL_SERVER_ERROR
     );
 
-    let response = call().await.expect("the rate limit answered");
+    let response = call().await?;
     assert_eq!(
         subgraph_error_code(&response).as_deref(),
         Some("REQUEST_RATE_LIMITED"),
         "a failure counted for the shed request would have opened the circuit"
     );
 
-    tokio::time::advance(Duration::from_secs(10)).await;
-    let response = call().await.expect("the subgraph answered");
+    let response = call_after_rate_refill(call, rate_limited).await?;
     assert_eq!(
         response.response.status(),
         StatusCode::INTERNAL_SERVER_ERROR
@@ -1065,24 +1084,24 @@ async fn a_request_the_rate_limit_sheds_is_not_recorded() {
 
     // The two failures were consecutive, so the circuit is open: a success recorded for the shed
     // request in between would have kept it closed.
-    tokio::time::advance(Duration::from_secs(10)).await;
-    let response = call().await.expect("the circuit answered");
+    let response = call_after_rate_refill(call, rate_limited).await?;
     assert_eq!(
         subgraph_error_code(&response).as_deref(),
         Some(Error::CircuitBreakerOpen.code())
     );
     assert_eq!(target.calls(), 2);
+    Ok(())
 }
 
 /// A request shed while the circuit waits for its recovery probe is not the probe: it neither
 /// reopens the circuit nor closes it, so the next admitted request still probes the subgraph.
 #[tokio::test(start_paused = true)]
-async fn a_request_the_rate_limit_sheds_does_not_take_the_recovery_probe() {
+async fn a_request_the_rate_limit_sheds_does_not_take_the_recovery_probe() -> Result<(), BoxError> {
     let target = Target::answering(StatusCode::INTERNAL_SERVER_ERROR);
     let service = placed_subgraph(
         serde_json::json!({ "all": { "consecutive_failures": 1, "open_duration": "10s" } }),
         serde_json::json!({
-            "all": { "global_rate_limit": { "capacity": 1, "interval": "15s" } }
+            "all": { "global_rate_limit": { "capacity": 1, "interval": "2s" } }
         }),
         target.subgraph(Duration::ZERO),
     )
@@ -1093,24 +1112,30 @@ async fn a_request_the_rate_limit_sheds_does_not_take_the_recovery_probe() {
             .oneshot(subgraph::Request::fake_builder().build())
     };
 
-    // Fails, and opens the circuit for ten seconds.
-    call().await.expect("the subgraph answered");
+    let response = call().await?;
+    assert_eq!(
+        response.response.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
 
-    // The circuit is ready for a probe, but the rate limit is still spent until fifteen seconds.
+    // Advancing Tokio makes the circuit ready for a probe while QoS's real-clock bucket is spent.
     tokio::time::advance(Duration::from_secs(11)).await;
-    let response = call().await.expect("the rate limit answered");
+    let response = call().await?;
     assert_eq!(
         subgraph_error_code(&response).as_deref(),
         Some("REQUEST_RATE_LIMITED")
     );
 
-    // Had the shed request counted as a failed probe, the circuit would be open again until
-    // twenty-one seconds.
+    // Refilling the quota within five seconds still leaves a failed probe's circuit open.
     target.set(StatusCode::OK);
-    tokio::time::advance(Duration::from_secs(5)).await;
-    let response = call().await.expect("the probe was answered");
+    tokio::time::resume();
+    let response = call_after_rate_refill(call, |response| {
+        subgraph_error_code(response).as_deref() == Some("REQUEST_RATE_LIMITED")
+    })
+    .await?;
     assert_eq!(response.response.status(), StatusCode::OK);
     assert_eq!(target.calls(), 2, "the probe reached the subgraph");
+    Ok(())
 }
 
 /// Deduplication sits above the circuit, so identical requests in flight together are one call to
@@ -2556,39 +2581,42 @@ async fn a_connector_request_over_max_requests_does_not_take_the_recovery_probe(
 }
 
 /// The connector counterpart of [`a_request_the_rate_limit_sheds_is_not_recorded`].
-#[tokio::test(start_paused = true)]
-async fn a_connector_request_the_rate_limit_sheds_is_not_recorded() {
+#[tokio::test]
+async fn a_connector_request_the_rate_limit_sheds_is_not_recorded() -> Result<(), BoxError> {
     let target = Target::answering(StatusCode::BAD_GATEWAY);
     let service = placed_source(
         serde_json::json!({
             "connector": { "all": { "consecutive_failures": 2, "open_duration": "1h" } }
         }),
         serde_json::json!({
-            "connector": { "all": { "global_rate_limit": { "capacity": 1, "interval": "10s" } } }
+            "connector": { "all": { "global_rate_limit": { "capacity": 1, "interval": "2s" } } }
         }),
         target.source(),
     )
     .await;
     let call = || service.clone().oneshot(connector_request());
+    let rate_limited = |response: &ConnectorResponse| {
+        matches!(
+            response.transport_outcome,
+            TransportOutcome::Error(Error::RateLimited)
+        )
+    };
 
-    call().await.expect("the source answered");
-    let response = call().await.expect("the rate limit answered");
-    assert!(matches!(
-        response.transport_outcome,
-        TransportOutcome::Error(Error::RateLimited)
-    ));
+    call().await?;
+    assert_eq!(target.calls(), 1);
+    assert!(rate_limited(&call().await?));
 
-    tokio::time::advance(Duration::from_secs(10)).await;
-    call().await.expect("the source answered");
+    call_after_rate_refill(call, rate_limited).await?;
     assert_eq!(target.calls(), 2);
 
-    tokio::time::advance(Duration::from_secs(10)).await;
-    let response = call().await.expect("the circuit answered");
+    let response = call_after_rate_refill(call, rate_limited).await?;
     assert_eq!(
         connector_error_code(&response),
         Some(Error::CircuitBreakerOpen.code()),
         "the two failures should have been consecutive"
     );
+    assert_eq!(target.calls(), 2);
+    Ok(())
 }
 
 /// Each connector source has a circuit of its own, including two sources of the same subgraph.

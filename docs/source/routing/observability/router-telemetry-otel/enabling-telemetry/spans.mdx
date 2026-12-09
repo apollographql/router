@@ -259,6 +259,13 @@ telemetry:
             default: "none"
 ```
 
+## Rate limit spans
+
+`apollo.qos.rate_limit` records a request that passes through a configured [traffic-shaping rate limit](/graphos/routing/performance/traffic-shaping#rate-limiting). The span follows the router's tracing and sampling configuration.
+
+- `apollo.qos.rate_limit.name` identifies the bucket as `router`, `subgraph:<name>`, or `connector:<subgraph>.<source>`.
+- `apollo.qos.rate_limit.exceeded` is `true` when the bucket refused the request.
+
 ## Spans configuration reference
 
 | Option                                | Values                                                                    | Default                        | Description                              |

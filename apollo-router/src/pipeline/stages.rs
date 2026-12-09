@@ -246,21 +246,18 @@ pub(crate) fn build_subgraph_service(
         .apply_plugin_layer(plugins, Telemetry::instrument_subgraph_layer)
         .apply_plugin_layer(plugins, Telemetry::subgraph_ftv1_layer)
         // Traffic shaping runs outside every plugin hook and inside telemetry, which records
-        // what it rejects. The `admission` module in traffic shaping explains the order of this
-        // buffer and the three layers after it. The buffer is placed even without shaping
-        // configuration: the rate limit can't be cloned, and the telemetry layers need a
-        // service they can clone. The timeout answers its own errors, so it doesn't depend on
-        // the layers above it.
+        // what it rejects. The buffer polls downstream readiness unconstrained before load
+        // shedding. The timeout answers its own errors below admission.
         .buffered()
-        // The rate limit can't be cloned, so neither box beneath this buffer needs `Clone`; the
-        // buffer is what makes the stack cloneable again.
         .layer(box_layer())
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_error_response_layer(name)
         })
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| t.load_shed_layer(&target))
-        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| t.rate_limit_layer(&target))
-        .layer(box_layer())
+        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
+            t.subgraph_rate_limit_layer(name)
+        })
+        .layer(box_clone_layer())
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_deduplication_layer(name)
         })
@@ -340,12 +337,12 @@ pub(crate) fn build_connector_request_services(
                     t.load_shed_layer(&target)
                 })
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-                    t.rate_limit_layer(&target)
+                    t.connector_source_rate_limit_layer(&source)
                 })
+                .layer(box_clone_layer())
                 // The operation's `max_requests` is admission too: a request over it is never sent,
                 // so no plugin hook sees it.
                 .layer(RequestLimitLayer)
-                .layer(box_layer())
                 .apply_plugin_layer(plugins, |c: &CircuitBreaker| {
                     c.connector_source_circuit_layer(&source)
                 })

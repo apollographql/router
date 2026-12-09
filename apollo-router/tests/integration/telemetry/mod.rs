@@ -11,7 +11,7 @@ mod datadog;
 mod events;
 mod logging;
 mod metrics;
-mod otlp;
+pub(super) mod otlp;
 mod propagation;
 mod verifier;
 
