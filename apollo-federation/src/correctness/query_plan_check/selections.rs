@@ -163,11 +163,10 @@ fn narrow_with(
         match selection {
             Selection::Field(field) => {
                 let mut copy = (**field).clone();
-                copy.selection_set.selections = narrow_with(
-                    supergraph_types,
-                    subgraph_types,
-                    &field.selection_set.selections,
-                );
+                if let Some(selection_set) = &mut copy.selection_set {
+                    selection_set.selections =
+                        narrow_with(supergraph_types, subgraph_types, field_selections(field));
+                }
                 out.push(Selection::Field(Node::new(copy)));
             }
             Selection::InlineFragment(fragment) => {
@@ -339,8 +338,10 @@ fn collapse_under(enclosing: Option<&Name>, selections: Vec<Selection>) -> Vec<S
         match selection {
             Selection::Field(field) => {
                 let mut copy = (*field).clone();
-                copy.selection_set.selections =
-                    collapse_under(None, std::mem::take(&mut copy.selection_set.selections));
+                if let Some(selection_set) = &mut copy.selection_set {
+                    selection_set.selections =
+                        collapse_under(None, std::mem::take(&mut selection_set.selections));
+                }
                 out.push(Selection::Field(Node::new(copy)));
             }
             Selection::InlineFragment(fragment) => {
@@ -673,7 +674,7 @@ fn reaches_object_under_key(
                                 definition.ty.inner_named_type(),
                                 lists,
                                 path,
-                                &field.selection_set.selections,
+                                field_selections(field),
                             )
                     })
         }
@@ -1196,7 +1197,7 @@ fn sibling_subselections(name: &Name, selections: &[Selection]) -> Vec<Selection
             Selection::Field(field)
                 if field.response_name() == name && field.directives.is_empty() =>
             {
-                field.selection_set.selections.clone()
+                field_selections(field).to_vec()
             }
             _ => Vec::new(),
         })
@@ -1210,7 +1211,7 @@ fn same_name_subselections(name: &Name, selections: &[Selection]) -> Vec<Selecti
         .iter()
         .flat_map(|selection| match selection {
             Selection::Field(field) if field.response_name() == name => {
-                field.selection_set.selections.clone()
+                field_selections(field).to_vec()
             }
             Selection::Field(_) | Selection::FragmentSpread(_) => Vec::new(),
             Selection::InlineFragment(fragment) => {
@@ -1309,17 +1310,19 @@ fn rename_output_under(
                 } else {
                     let child_type = position_type
                         .and_then(|type_name| field_output_type(schema, type_name, &field.name));
-                    copy.selection_set.selections = rename_output_at(
-                        schema,
-                        &[],
-                        child_type.as_ref(),
-                        &[],
-                        &sibling_subselections(name, level),
-                        &same_name_subselections(name, merged),
-                        path,
-                        new_key,
-                        &field.selection_set.selections,
-                    );
+                    if let Some(selection_set) = &mut copy.selection_set {
+                        selection_set.selections = rename_output_at(
+                            schema,
+                            &[],
+                            child_type.as_ref(),
+                            &[],
+                            &sibling_subselections(name, level),
+                            &same_name_subselections(name, merged),
+                            path,
+                            new_key,
+                            field_selections(field),
+                        );
+                    }
                 }
                 renamed_selections.extend(
                     output_rename(schema, type_filter, position_type, guards, level, merged)

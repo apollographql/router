@@ -2389,11 +2389,10 @@ impl FormattingTypenames<'_> {
                     let output_type = field_output_type(self.schema, lookup_type, &field.name)
                         .unwrap_or_else(|| lookup_type.clone());
                     let mut copy = (**field).clone();
-                    copy.selection_set.selections = self.selections(
-                        &output_type,
-                        &output_type,
-                        &field.selection_set.selections,
-                    );
+                    if let Some(selection_set) = &mut copy.selection_set {
+                        selection_set.selections =
+                            self.selections(&output_type, &output_type, field_selections(field));
+                    }
                     Selection::Field(Node::new(copy))
                 }
                 Selection::InlineFragment(fragment) => {

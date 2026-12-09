@@ -28,6 +28,7 @@ use crate::query_plan::QueryPlan;
 use crate::query_plan::requires_selection;
 use crate::schema::ValidFederationSchema;
 use crate::schema::position::INTROSPECTION_TYPENAME_FIELD_NAME;
+use crate::utils::field_selections;
 
 /// What every reserved response name starts with (`interfaceTypenamePrefix`).
 const INTERFACE_TYPENAME_PREFIX: &str = "__interfaceTypename_";
@@ -111,13 +112,15 @@ fn map_selections(
                     Some(Selection::Field(Node::new(copy)))
                 } else {
                     map_selections(
-                        &field.selection_set.selections,
-                        &field.selection_set.ty,
+                        field_selections(field),
+                        field.ty().inner_named_type(),
                         realias,
                     )
                     .map(|below| {
                         let mut copy = (**field).clone();
-                        copy.selection_set.selections = below;
+                        if let Some(selection_set) = &mut copy.selection_set {
+                            selection_set.selections = below;
+                        }
                         Selection::Field(Node::new(copy))
                     })
                 }
@@ -225,7 +228,7 @@ fn response_names(
             match selection {
                 Selection::Field(field) => {
                     visit(field.response_name())?;
-                    walk(&field.selection_set.selections, visit)?;
+                    walk(field_selections(field), visit)?;
                 }
                 Selection::InlineFragment(fragment) => {
                     walk(&fragment.selection_set.selections, visit)?

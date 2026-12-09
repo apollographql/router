@@ -26,6 +26,7 @@ use crate::query_plan::FetchNode;
 use crate::query_plan::QueryPlan;
 use crate::query_plan::requires_selection;
 use crate::schema::ValidFederationSchema;
+use crate::utils::field_selections;
 
 //==================================================================================================
 // Writing plans
@@ -840,7 +841,7 @@ fn typename_equals_filters_the_descent() {
         else {
             unreachable!("the operation selects `feed`")
         };
-        feed.selection_set.selections.clone()
+        field_selections(feed).to_vec()
     };
     let rewrite = serde_json::from_str::<FetchDataRewrite>(&renamer(
         &[typename_equals("Book"), key("a"), key("b")],
@@ -1070,10 +1071,7 @@ fn entry_conditions_are_nested_one_fragment_each() {
     else {
         unreachable!("the operation selects `t`")
     };
-    assert_eq!(
-        as_sent[0].to_string(),
-        t.selection_set.selections[0].to_string()
-    );
+    assert_eq!(as_sent[0].to_string(), field_selections(t)[0].to_string());
 }
 
 // The router's plan for `handles_multiple_conditions_on_abstract_types`: the entry's keys, and the

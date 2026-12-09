@@ -1327,7 +1327,7 @@ fn selection_set_syntactically_includes<'s>(
             .copied()
             .chain(left.iter().copied().filter(|selection| {
                 matches!(selection, Selection::Field(field)
-                    if field.selection_set.selections.is_empty() && field.directives.is_empty())
+                    if field_selections(field).is_empty() && field.directives.is_empty())
             }))
             .collect();
         right.iter().all(|right_selection| {

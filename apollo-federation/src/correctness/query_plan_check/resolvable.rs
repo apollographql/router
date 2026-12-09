@@ -35,6 +35,7 @@ use super::ComparisonError;
 use super::representation::SchemaTypeLookup;
 use super::subgraph::Subgraph;
 use crate::schema::ValidFederationSchema;
+use crate::utils::field_selections;
 
 /// One selection of a `@provides` window: a field-set selection with its arguments left out, since
 /// they do not bear on whether a field can be resolved. Without them windows can be compared, so
@@ -59,7 +60,7 @@ fn window_of(selections: &[Selection]) -> ProvidesWindow {
         .filter_map(|selection| match selection {
             Selection::Field(field) => Some(ProvidesSelection::Field(
                 field.name.clone(),
-                window_of(&field.selection_set.selections),
+                window_of(field_selections(field)),
             )),
             Selection::InlineFragment(fragment) => Some(ProvidesSelection::InlineFragment(
                 fragment.type_condition.clone(),
@@ -260,7 +261,7 @@ impl Walk<'_> {
                         }
                     }
                     let below: Vec<ResolutionState> = below.into_iter().collect();
-                    self.selections_resolvable(&below, &field.selection_set.selections)?
+                    self.selections_resolvable(&below, field_selections(field))?
                 }
                 Selection::InlineFragment(fragment) => {
                     let admitted = fragment

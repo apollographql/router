@@ -20,6 +20,7 @@ use super::Fixture;
 use crate::query_plan::FetchNode;
 use crate::query_plan::QueryPlan;
 use crate::query_plan::requires_selection;
+use crate::utils::field_selections;
 
 /// `one` serves `t: T` with its key, `a`, `e` and `u { left right }`; `two` resolves a `T` by `id`,
 /// and its `b`, `d` and `both` require `a`, `e` and `u { left right }`; `projection` resolves a `T`
@@ -244,14 +245,8 @@ fn copied_rewrites_checked(rewrites: &[String]) -> (Result<(), String>, bool) {
     };
     let entity = name!("T");
     let subgraph = Subgraph::new(&fixture.subgraphs["projection"]).expect("a federation subgraph");
-    let requires = requires_of_selections(
-        schema,
-        &subgraph,
-        &entity,
-        &entity,
-        &t.selection_set.selections,
-    )
-    .expect("well-formed @requires");
+    let requires = requires_of_selections(schema, &subgraph, &entity, &entity, field_selections(t))
+        .expect("well-formed @requires");
     let idempotent = subgraph.keys(&entity).unwrap().iter().all(|key| {
         let demand = entity_fetch_requirement(schema, &entity, &key.fields, &requires)
             .expect("the key applies to `T`");

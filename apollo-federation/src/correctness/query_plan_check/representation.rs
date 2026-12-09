@@ -57,6 +57,7 @@ use crate::query_plan::FetchDataRewrite;
 use crate::query_plan::FetchNode;
 use crate::query_plan::requires_selection;
 use crate::schema::ValidFederationSchema;
+use crate::utils::field_selections;
 
 //==================================================================================================
 // An entry's conditions
@@ -217,22 +218,24 @@ fn kept_by(fields: &[&apollo_compiler::executable::Field], source: &[Selection])
                 if at_key.is_empty() {
                     continue;
                 }
-                let below = &field.selection_set.selections;
+                let below = field_selections(field);
                 let mut kept = if at_key
                     .iter()
-                    .any(|entry| entry.selection_set.selections.is_empty())
+                    .any(|entry| field_selections(entry).is_empty())
                 {
-                    below.clone()
+                    below.to_vec()
                 } else {
                     Vec::new()
                 };
                 let entry_below: Vec<Selection> = at_key
                     .iter()
-                    .flat_map(|entry| entry.selection_set.selections.iter().cloned())
+                    .flat_map(|entry| field_selections(entry).iter().cloned())
                     .collect();
                 kept.extend(selected_by_one_pass(below, &entry_below));
                 let mut copy = (**field).clone();
-                copy.selection_set.selections = kept;
+                if let Some(selection_set) = &mut copy.selection_set {
+                    selection_set.selections = kept;
+                }
                 out.push(Selection::Field(Node::new(copy)));
             }
             Selection::InlineFragment(fragment) => out.extend(wrap_non_empty(
@@ -468,7 +471,9 @@ fn field_under_key(
 ) -> Selection {
     let mut copy = field.clone();
     copy.alias = (*key != copy.name).then(|| key.clone());
-    copy.selection_set.selections = selections;
+    if let Some(selection_set) = &mut copy.selection_set {
+        selection_set.selections = selections;
+    }
     Selection::Field(Node::new(copy))
 }
 
@@ -481,10 +486,8 @@ fn invert_selections(renamings: &[KeyRenaming], source: &[Selection]) -> Vec<Sel
         .filter_map(|selection| match selection {
             Selection::Field(field) => {
                 let key = read_key(renamings, field.response_name());
-                let below = invert_selections(
-                    &renamings_below(renamings, &key),
-                    &field.selection_set.selections,
-                );
+                let below =
+                    invert_selections(&renamings_below(renamings, &key), field_selections(field));
                 Some(field_under_key(field, &key, below))
             }
             Selection::InlineFragment(fragment) => {
@@ -519,8 +522,8 @@ fn taken_back_by(fields: &[ReadField<'_>], source: &[Selection]) -> Vec<Selectio
                     .iter()
                     .filter(|read| read.sent == *source_field.response_name())
                 {
-                    let source_below = &source_field.selection_set.selections;
-                    let entry_below = &read.field.selection_set.selections;
+                    let source_below = field_selections(source_field);
+                    let entry_below = field_selections(read.field);
                     let below = if entry_below.is_empty() {
                         invert_selections(&read.below, source_below)
                     } else {
@@ -1235,7 +1238,7 @@ impl HeldSelections {
     fn selections(&self) -> &[Selection] {
         match self {
             HeldSelections::Buffer(selections) => selections,
-            HeldSelections::BelowField(field) => &field.selection_set.selections,
+            HeldSelections::BelowField(field) => field_selections(field),
         }
     }
 }
@@ -1518,7 +1521,7 @@ impl ReadableKeyIndex {
                             return Err(format!("`{key}` is not read on {object_type}"));
                         }
                     }
-                    if !field.selection_set.selections.is_empty() {
+                    if !field_selections(field).is_empty() {
                         let written_below = returned.written_below(written, key, Some(types));
                         let returned_children: Vec<Name> = type_lookup
                             .child_types(types, &field.name)
@@ -1541,7 +1544,7 @@ impl ReadableKeyIndex {
                             found.position_below,
                             &returned_children,
                             &extended,
-                            &field.selection_set.selections,
+                            field_selections(field),
                         )
                         .map_err(|reason| format!("in `{key}`: {reason}"))?;
                     }

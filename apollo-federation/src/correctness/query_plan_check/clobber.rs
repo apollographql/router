@@ -26,6 +26,7 @@ use super::representation::SchemaTypeLookup;
 use crate::correctness::query_compare::conditions::BooleanCondition;
 use crate::correctness::query_compare::conditions::canonical_boolean_condition;
 use crate::correctness::query_compare::conditions::literals_for_directives;
+use crate::utils::field_selections;
 
 /// Selections read at one position, with the object types and the condition they are read under.
 struct Group<'s> {
@@ -230,7 +231,7 @@ fn check_level(
             let children: Vec<Group<'_>> = reaching
                 .iter()
                 .map(|&index| &occurrences[index])
-                .filter(|occurrence| !occurrence.field.selection_set.selections.is_empty())
+                .filter(|occurrence| !field_selections(occurrence.field).is_empty())
                 .map(|occurrence| {
                     let mut types: Vec<Name> = Vec::new();
                     for parent_type in parent_types {
@@ -244,7 +245,7 @@ fn check_level(
                         }
                     }
                     Group {
-                        selections: &occurrence.field.selection_set.selections,
+                        selections: field_selections(occurrence.field),
                         types,
                         condition: occurrence.condition.clone(),
                     }

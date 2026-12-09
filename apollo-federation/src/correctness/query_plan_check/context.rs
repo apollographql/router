@@ -1151,7 +1151,7 @@ fn collect_context_uses(
                             uses.push(found);
                         }
                     }
-                    if !field.selection_set.selections.is_empty()
+                    if !field_selections(field).is_empty()
                         && let Some(child_type) =
                             field_output_type(schema, object_type, &field.name)
                     {
@@ -1163,13 +1163,7 @@ fn collect_context_uses(
                     }
                 }
                 if !below.is_empty() {
-                    collect_context_uses(
-                        subgraph,
-                        schema,
-                        &below,
-                        &field.selection_set.selections,
-                        uses,
-                    )?;
+                    collect_context_uses(subgraph, schema, &below, field_selections(field), uses)?;
                 }
             }
             Selection::InlineFragment(fragment) => {
@@ -1263,7 +1257,7 @@ fn parse_declared_selection(selection: &str) -> Result<Vec<DeclaredSelection>, S
             .filter_map(|selection| match selection {
                 ast::Selection::Field(field) => Some(DeclaredSelection::Field(
                     field.name.clone(),
-                    convert(&field.selection_set),
+                    convert(field.selection_set.as_deref().unwrap_or_default()),
                 )),
                 ast::Selection::InlineFragment(fragment) => {
                     Some(DeclaredSelection::InlineFragment(

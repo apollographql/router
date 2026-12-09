@@ -51,6 +51,7 @@ use crate::query_plan::QueryPlan;
 use crate::query_plan::TopLevelPlanNode;
 use crate::schema::ValidFederationSchema;
 use crate::schema::position::ObjectTypeDefinitionPosition;
+use crate::utils::field_selections;
 
 /// A key path with, at each level, the object types the object holding the key can be; `None`
 /// where they are not narrowed. Where a fetch writes, the types it can be writing each key at;
@@ -517,7 +518,7 @@ impl FetchCollecting<'_> {
                         object_types,
                     ))
                     .or_default()
-                    .push(&field.selection_set.selections),
+                    .push(field_selections(field)),
                 Selection::InlineFragment(fragment) => {
                     let key = (object_types, fragment.type_condition.clone());
                     let at = match self.narrowed.get_index_of(&key) {
@@ -699,7 +700,7 @@ fn requires_types(supergraph_types: &SchemaTypeLookup<'_>, fetch: &FetchNode) ->
 fn entities_selections(body: &[Selection]) -> Vec<Selection> {
     match body {
         [Selection::Field(field)] if field.name == ENTITIES_FIELD_NAME => {
-            field.selection_set.selections.clone()
+            field_selections(field).to_vec()
         }
         _ => Vec::new(),
     }

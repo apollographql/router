@@ -20,6 +20,7 @@ use crate::query_plan::TopLevelPlanNode;
 use crate::schema::ValidFederationSchema;
 use crate::schema::position::FieldDefinitionPosition;
 use crate::schema::position::ObjectFieldDefinitionPosition;
+use crate::utils::field_selections;
 
 /// `shop`, which marks `Vendor.name`, `Vendor.code` and `Gizmo.label` external and opens windows
 /// under `topProducts`, `featured`, `spotlight` and `Product.vendor`; `catalog`, the same schema with nothing
@@ -638,7 +639,7 @@ fn a_type_condition_is_narrowed_to_its_subgraph() {
         narrow_type_conditions(
             &fixture.supergraph_schema,
             &fixture.subgraphs[subgraph],
-            &item.selection_set.selections,
+            field_selections(item),
         )
         .iter()
         .map(|selection| selection.serialize().no_indent().to_string())
