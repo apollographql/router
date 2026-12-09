@@ -3694,3 +3694,52 @@ async fn a_context_member_without_a_shared_operation_goes_out_per_value() {
     contexts.sort_by_key(ToString::to_string);
     assert_eq!(contexts, [serde_json::json!("1"), serde_json::json!("4")]);
 }
+
+/// A fetch alone at one path keeps its own operation unless it reads context, whose groups of
+/// entities share one.
+#[test]
+fn only_a_lone_fetch_that_reads_context_prepares_a_shared_operation() {
+    use apollo_federation::schema::ValidFederationSchema;
+
+    let schema = apollo_compiler::Schema::parse_and_validate(
+        "scalar _Any
+         type Item { pages(first: Int): Int }
+         type Query { _entities(representations: [_Any!]!): [Item]! stock: Int }",
+        "schema.graphql",
+    )
+    .expect("valid schema");
+    let schemas = [(
+        "inventory".to_string(),
+        super::HashedSubgraphSchema::new(
+            ValidFederationSchema::new(schema).expect("valid federation schema"),
+        ),
+    )]
+    .into_iter()
+    .collect();
+    let prepared = |member: serde_json::Value| {
+        let mut plan: PlanNode = serde_json::from_value(serde_json::json!({
+            "kind": "Flatten",
+            "members": [member],
+        }))
+        .expect("a valid plan");
+        plan.init_parsed_operations_and_hash_subqueries(&schemas)
+            .expect("valid operations");
+        let PlanNode::Flatten(flatten) = plan else {
+            panic!("a flatten");
+        };
+        flatten.batch_operation.is_some()
+    };
+
+    let operation = "query($representations: [_Any!]!, $ctx: Int) { _entities(representations: $representations) { ... on Item { pages(first: $ctx) } } }";
+    let lone = inventory_member(serde_json::json!([["books", "@", "item"]]), operation, &[]);
+    let mut reads_context = lone.clone();
+    reads_context["fetch"]["fetchKind"]["contextRewrites"] = serde_json::json!([
+        { "kind": "KeyRenamer", "path": ["..", "item", "id"], "renameKeyTo": "ctx" }
+    ]);
+
+    assert!(!prepared(lone), "a lone fetch keeps its own operation");
+    assert!(
+        prepared(reads_context),
+        "a fetch that reads context shares one"
+    );
+}

@@ -665,9 +665,16 @@ async fn execute_flatten(
                     // Without a shared operation, each group of entities that read the same
                     // context values goes out on its own with the fetch's own operation.
                     let fetches = with_variables(member, vec![path.clone()], None);
-                    fetches
+                    // A path with nothing to fetch still merges an empty object, as it would
+                    // with a shared operation.
+                    let requests: Vec<Vec<FetchWithVariables>> = if fetches.is_empty() {
+                        vec![Vec::new()]
+                    } else {
+                        fetches.into_iter().map(|fetch| vec![fetch]).collect()
+                    };
+                    requests
                         .into_iter()
-                        .map(move |fetch| (path.clone(), Some(index), vec![fetch]))
+                        .map(move |fetches| (path.clone(), Some(index), fetches))
                 })
                 .collect(),
         };
