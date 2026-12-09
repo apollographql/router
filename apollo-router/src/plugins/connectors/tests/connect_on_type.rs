@@ -1218,8 +1218,8 @@ async fn a_connector_flatten_with_several_members_sends_each_alone() {
         serde_json::to_value(&response.data).expect("JSON data"),
         json!({
             "users": [
-                { "id": 1, "name": "Leanne Graham", "username": "Bret" },
-                { "id": 2, "name": "Ervin Howell", "username": "Antonette" },
+                { "id": "1", "name": "Leanne Graham", "username": "Bret" },
+                { "id": "2", "name": "Ervin Howell", "username": "Antonette" },
             ]
         })
     );
