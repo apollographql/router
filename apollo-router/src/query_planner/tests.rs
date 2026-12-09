@@ -3648,3 +3648,49 @@ async fn a_lone_fetch_reports_its_path_on_the_flatten_span() {
     );
     assert_eq!(*paths.lock().expect("paths"), ["/nested"]);
 }
+
+/// A fetch that reads context still goes out once per context value when its flatten has no
+/// shared operation.
+#[tokio::test]
+async fn a_context_member_without_a_shared_operation_goes_out_per_value() {
+    let mut books = inventory_member(
+        serde_json::json!([["books", "@", "item"]]),
+        "query Shelf__inventory__2($representations: [_Any!]!, $ctx: Int) { _entities(representations: $representations) { ... on Item { pages(first: $ctx) } } }",
+        &[],
+    );
+    books["fetch"]["fetchKind"]["contextRewrites"] = serde_json::json!([
+        { "kind": "KeyRenamer", "path": ["..", "item", "id"], "renameKeyTo": "ctx" }
+    ]);
+    // A deferred block waiting on a member keeps the flatten from sharing one operation.
+    let mut films = item_member(serde_json::json!([["films", "@", "item"]]), "minutes");
+    films["fetch"]["id"] = serde_json::json!("1");
+    let plan = serde_json::json!({
+        "kind": "Sequence",
+        "nodes": [
+            catalog_fetch("{ books { item { __typename id } } films { item { __typename id } } }"),
+            { "kind": "Flatten", "members": [books, films] },
+        ],
+    });
+
+    let (response, requests) = run_batch_plan(
+        plan,
+        "{ books { item { pages } } films { item { minutes } } }",
+        answer_inventory,
+    )
+    .await;
+
+    assert_eq!(response.errors, Vec::new(), "{response:?}");
+    assert_eq!(
+        serde_json::to_value(&response.data).expect("JSON"),
+        serde_json::json!({
+            "books": [{ "item": { "pages": 10 } }, { "item": { "pages": 10 } }],
+            "films": [{ "item": { "minutes": 90 } }],
+        })
+    );
+    let mut contexts: Vec<_> = requests
+        .iter()
+        .filter_map(|request| request["variables"].get("ctx").cloned())
+        .collect();
+    contexts.sort_by_key(ToString::to_string);
+    assert_eq!(contexts, [serde_json::json!("1"), serde_json::json!("4")]);
+}

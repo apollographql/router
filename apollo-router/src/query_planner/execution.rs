@@ -661,9 +661,13 @@ async fn execute_flatten(
                         .iter()
                         .map(move |path| (index, member, response_path(path)))
                 })
-                .map(|(index, member, path)| {
+                .flat_map(|(index, member, path)| {
+                    // Without a shared operation, each group of entities that read the same
+                    // context values goes out on its own with the fetch's own operation.
                     let fetches = with_variables(member, vec![path.clone()], None);
-                    (path, Some(index), fetches)
+                    fetches
+                        .into_iter()
+                        .map(move |fetch| (path.clone(), Some(index), vec![fetch]))
                 })
                 .collect(),
         };
