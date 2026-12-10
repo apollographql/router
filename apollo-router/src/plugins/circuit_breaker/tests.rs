@@ -107,23 +107,6 @@ fn serve<Req, Res>(
     });
 }
 
-async fn call_after_rate_refill<Response>(
-    call: impl AsyncFn() -> Result<Response, BoxError>,
-    rate_limited: impl Fn(&Response) -> bool,
-) -> Result<Response, BoxError> {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut retry = tokio::time::interval(Duration::from_millis(50));
-        loop {
-            retry.tick().await;
-            let response = call().await?;
-            if !rate_limited(&response) {
-                return Ok(response);
-            }
-        }
-    })
-    .await?
-}
-
 /// The placed service stack for subgraph `products`, built by the pipeline's own stage builders
 /// with `plugins` configured. The mock beneath every plugin hook stands in for the subgraph, and
 /// `answer` answers what it receives.
@@ -831,6 +814,124 @@ async fn a_subgraph_circuit_opens_after_consecutive_failures_and_recovers_on_a_p
     assert_eq!(calls.load(Ordering::SeqCst), 4);
 }
 
+/// `mode: measure` counts what an enforcing circuit would have rejected but forwards every request.
+#[tokio::test(start_paused = true)]
+async fn a_measuring_circuit_forwards_every_request_to_the_subgraph() {
+    let plugin = harness(
+        r#"
+        circuit_breaker:
+          all:
+            mode: measure
+            consecutive_failures: 2
+        "#,
+    )
+    .await;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service = protected_subgraph(&plugin, "products", {
+        let calls = calls.clone();
+        move |req: subgraph::Request| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move { Ok(subgraph_response(StatusCode::INTERNAL_SERVER_ERROR, &req)) }
+        }
+    });
+
+    // Past the two failures that would open an enforcing circuit, every request still gets the
+    // subgraph's own answer.
+    for _ in 0..5 {
+        let response = service
+            .call(subgraph::Request::fake_builder().build())
+            .await
+            .expect("the subgraph answered");
+        assert_eq!(
+            response.response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(response.response.body().errors.is_empty());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+}
+
+/// After the probe closes the circuit, a ramp admits only its share of requests until its step
+/// has run, and those it holds back get the same rejection as an open circuit.
+#[tokio::test(start_paused = true)]
+async fn a_ramp_holds_back_requests_after_the_circuit_closes() {
+    let plugin = harness(
+        r#"
+        circuit_breaker:
+          all:
+            consecutive_failures: 2
+            open_duration: 10s
+            recovery:
+              ramp:
+                steps: [0.5, 1.0]
+                step_duration: 30s
+        "#,
+    )
+    .await;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let status = Arc::new(std::sync::Mutex::new(StatusCode::INTERNAL_SERVER_ERROR));
+    let service = protected_subgraph(&plugin, "products", {
+        let calls = calls.clone();
+        let status = status.clone();
+        move |req: subgraph::Request| {
+            let calls = calls.clone();
+            let status = status.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let status = *status.lock().expect("not poisoned");
+                Ok(subgraph_response(status, &req))
+            }
+        }
+    });
+    // Whether the circuit answered the request itself, as the rejection it gives.
+    let rejected = |response: &subgraph::Response| {
+        response.response.status() == StatusCode::SERVICE_UNAVAILABLE
+            && response.response.body().errors[0].extensions["code"]
+                == Error::CircuitBreakerOpen.code()
+    };
+
+    for _ in 0..2 {
+        service
+            .call(subgraph::Request::fake_builder().build())
+            .await
+            .expect("the subgraph answered");
+    }
+    *status.lock().expect("not poisoned") = StatusCode::OK;
+    tokio::time::advance(Duration::from_secs(11)).await;
+
+    // The probe closes the circuit and starts the ramp, so the next requests are held back in
+    // the ramp's share: half of them reach the subgraph.
+    let before = calls.load(Ordering::SeqCst);
+    let mut held_back = 0;
+    for _ in 0..10 {
+        let response = service
+            .call(subgraph::Request::fake_builder().build())
+            .await
+            .expect("the circuit or the subgraph answered");
+        if rejected(&response) {
+            held_back += 1;
+        }
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst) - before,
+        10 - held_back,
+        "a request the ramp holds back must not reach the subgraph"
+    );
+    assert_eq!(held_back, 5, "a 50% step holds back half of 10 requests");
+
+    // Once the step has run, the ramp is over and every request goes through.
+    tokio::time::advance(Duration::from_secs(31)).await;
+    for _ in 0..10 {
+        let response = service
+            .call(subgraph::Request::fake_builder().build())
+            .await
+            .expect("the subgraph answered");
+        assert_eq!(response.response.status(), StatusCode::OK);
+    }
+}
+
 #[tokio::test]
 async fn a_subgraph_error_counts_against_the_circuit() {
     let plugin = harness(
@@ -1042,7 +1143,7 @@ async fn a_429_from_the_subgraph_is_a_failure() {
 /// never reaches the circuit and is recorded as neither a failure nor a success. Between two
 /// failures, a shed request must not reset the count of consecutive failures, as a success would,
 /// or open the circuit on its own, as a failure would.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_request_the_rate_limit_sheds_is_not_recorded() -> Result<(), BoxError> {
     let target = Target::answering(StatusCode::INTERNAL_SERVER_ERROR);
     let service = placed_subgraph(
@@ -1058,9 +1159,6 @@ async fn a_request_the_rate_limit_sheds_is_not_recorded() -> Result<(), BoxError
             .clone()
             .oneshot(subgraph::Request::fake_builder().build())
     };
-    let rate_limited = |response: &subgraph::Response| {
-        subgraph_error_code(response).as_deref() == Some("REQUEST_RATE_LIMITED")
-    };
 
     let response = call().await?;
     assert_eq!(
@@ -1075,7 +1173,8 @@ async fn a_request_the_rate_limit_sheds_is_not_recorded() -> Result<(), BoxError
         "a failure counted for the shed request would have opened the circuit"
     );
 
-    let response = call_after_rate_refill(call, rate_limited).await?;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let response = call().await?;
     assert_eq!(
         response.response.status(),
         StatusCode::INTERNAL_SERVER_ERROR
@@ -1084,7 +1183,8 @@ async fn a_request_the_rate_limit_sheds_is_not_recorded() -> Result<(), BoxError
 
     // The two failures were consecutive, so the circuit is open: a success recorded for the shed
     // request in between would have kept it closed.
-    let response = call_after_rate_refill(call, rate_limited).await?;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let response = call().await?;
     assert_eq!(
         subgraph_error_code(&response).as_deref(),
         Some(Error::CircuitBreakerOpen.code())
@@ -1101,7 +1201,7 @@ async fn a_request_the_rate_limit_sheds_does_not_take_the_recovery_probe() -> Re
     let service = placed_subgraph(
         serde_json::json!({ "all": { "consecutive_failures": 1, "open_duration": "10s" } }),
         serde_json::json!({
-            "all": { "global_rate_limit": { "capacity": 1, "interval": "2s" } }
+            "all": { "global_rate_limit": { "capacity": 1, "interval": "20s" } }
         }),
         target.subgraph(Duration::ZERO),
     )
@@ -1118,7 +1218,7 @@ async fn a_request_the_rate_limit_sheds_does_not_take_the_recovery_probe() -> Re
         StatusCode::INTERNAL_SERVER_ERROR
     );
 
-    // Advancing Tokio makes the circuit ready for a probe while QoS's real-clock bucket is spent.
+    // At 11s the circuit is ready for a probe, but the bucket stays empty until 20s.
     tokio::time::advance(Duration::from_secs(11)).await;
     let response = call().await?;
     assert_eq!(
@@ -1126,13 +1226,10 @@ async fn a_request_the_rate_limit_sheds_does_not_take_the_recovery_probe() -> Re
         Some("REQUEST_RATE_LIMITED")
     );
 
-    // Refilling the quota within five seconds still leaves a failed probe's circuit open.
+    // Once the bucket refills, the next admitted request is the probe.
     target.set(StatusCode::OK);
-    tokio::time::resume();
-    let response = call_after_rate_refill(call, |response| {
-        subgraph_error_code(response).as_deref() == Some("REQUEST_RATE_LIMITED")
-    })
-    .await?;
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let response = call().await?;
     assert_eq!(response.response.status(), StatusCode::OK);
     assert_eq!(target.calls(), 2, "the probe reached the subgraph");
     Ok(())
@@ -2581,7 +2678,7 @@ async fn a_connector_request_over_max_requests_does_not_take_the_recovery_probe(
 }
 
 /// The connector counterpart of [`a_request_the_rate_limit_sheds_is_not_recorded`].
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_connector_request_the_rate_limit_sheds_is_not_recorded() -> Result<(), BoxError> {
     let target = Target::answering(StatusCode::BAD_GATEWAY);
     let service = placed_source(
@@ -2595,21 +2692,20 @@ async fn a_connector_request_the_rate_limit_sheds_is_not_recorded() -> Result<()
     )
     .await;
     let call = || service.clone().oneshot(connector_request());
-    let rate_limited = |response: &ConnectorResponse| {
-        matches!(
-            response.transport_outcome,
-            TransportOutcome::Error(Error::RateLimited)
-        )
-    };
 
     call().await?;
     assert_eq!(target.calls(), 1);
-    assert!(rate_limited(&call().await?));
+    assert!(matches!(
+        call().await?.transport_outcome,
+        TransportOutcome::Error(Error::RateLimited)
+    ));
 
-    call_after_rate_refill(call, rate_limited).await?;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    call().await?;
     assert_eq!(target.calls(), 2);
 
-    let response = call_after_rate_refill(call, rate_limited).await?;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let response = call().await?;
     assert_eq!(
         connector_error_code(&response),
         Some(Error::CircuitBreakerOpen.code()),
@@ -3386,18 +3482,21 @@ async fn a_subgraph_circuit_records_the_requests_it_accepts_and_rejects() {
             "apollo.qos.circuit_breaker.requests",
             1,
             "apollo.qos.circuit_breaker.name" = "products",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
             "apollo.qos.circuit_breaker.status" = "accepted"
         );
         assert_counter!(
             "apollo.qos.circuit_breaker.requests",
             1,
             "apollo.qos.circuit_breaker.name" = "products",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
             "apollo.qos.circuit_breaker.status" = "rejected"
         );
         assert_counter!(
             "apollo.qos.circuit_breaker.transitions",
             1,
             "apollo.qos.circuit_breaker.name" = "products",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
             "apollo.qos.circuit_breaker.transition.from" = "closed",
             "apollo.qos.circuit_breaker.transition.to" = "open"
         );
@@ -3440,18 +3539,21 @@ async fn a_connector_circuit_records_the_requests_it_accepts_and_rejects() {
             "apollo.qos.circuit_breaker.requests",
             1,
             "apollo.qos.circuit_breaker.name" = "products.api",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
             "apollo.qos.circuit_breaker.status" = "accepted"
         );
         assert_counter!(
             "apollo.qos.circuit_breaker.requests",
             1,
             "apollo.qos.circuit_breaker.name" = "products.api",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
             "apollo.qos.circuit_breaker.status" = "rejected"
         );
         assert_counter!(
             "apollo.qos.circuit_breaker.transitions",
             1,
             "apollo.qos.circuit_breaker.name" = "products.api",
+            "apollo.qos.circuit_breaker.mode" = "enforce",
             "apollo.qos.circuit_breaker.transition.from" = "closed",
             "apollo.qos.circuit_breaker.transition.to" = "open"
         );

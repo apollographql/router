@@ -5,6 +5,7 @@ circuit_breaker:
     min_requests: 10
     open_duration: 30s
     consecutive_failures: 5
+    mode: enforce # the default, so `opt.mode.measure` stays false
   subgraphs:
     products:
       consecutive_failures: 3

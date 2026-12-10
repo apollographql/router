@@ -1,0 +1,19 @@
+# The options apollo-qos added after the first circuit breaker release can be set in any block: `all`,
+# a named subgraph, `connector.all`, or a named connector source. Here each is set in a different
+# one, so `apollo.router.config.circuit_breaker` must report each as used wherever it appears.
+circuit_breaker:
+  all:
+    max_sample_age: 60s
+  subgraphs:
+    products:
+      mode: measure
+      recovery:
+        trials: 10
+  connector:
+    sources:
+      products.api:
+        recovery:
+          failure_rate_threshold: 0.2
+          ramp:
+            steps: [0.5, 1.0]
+            step_duration: 30s

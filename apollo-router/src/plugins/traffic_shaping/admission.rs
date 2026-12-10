@@ -292,39 +292,24 @@ pub(crate) async fn assert_gradual_refill(
 ) -> Result<(), BoxError> {
     use std::time::Duration;
 
-    use tokio::time::Instant;
-    use tokio::time::timeout_at;
+    // The tested quota is two calls per four seconds, so one slot refills every two seconds.
+    // Callers pause Tokio time, which apollo-qos reads, so `advance` moves the bucket exactly.
+    assert!(admit().await?, "first burst slot");
+    assert!(admit().await?, "second burst slot");
+    assert!(!admit().await?, "initial burst exhausted");
 
-    // The tested quota is two calls per four seconds. QoS uses a real monotonic clock.
-    let start = Instant::now();
-    let initial_deadline = start + Duration::from_secs(1);
-    timeout_at(initial_deadline, async {
-        assert!(admit().await?, "first burst slot");
-        assert!(admit().await?, "second burst slot");
-        assert!(!admit().await?, "initial burst exhausted");
-        Ok::<_, BoxError>(())
-    })
-    .await??;
-    assert!(Instant::now() < initial_deadline);
-
-    let mut retry =
-        tokio::time::interval_at(start + Duration::from_secs(2), Duration::from_millis(20));
-    let deadline = start + Duration::from_secs(4);
-    timeout_at(deadline, async {
-        loop {
-            retry.tick().await;
-            if admit().await? {
-                break;
-            }
-        }
-        assert!(!admit().await?, "only one slot refilled");
-        Ok::<_, BoxError>(())
-    })
-    .await??;
+    tokio::time::advance(Duration::from_secs(1)).await;
     assert!(
-        Instant::now() < deadline,
-        "sample passed the configured interval"
+        !admit().await?,
+        "a slot must not refill before interval / capacity"
     );
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(
+        admit().await?,
+        "one slot refilled after interval / capacity"
+    );
+    assert!(!admit().await?, "only one slot refilled");
     Ok(())
 }
 

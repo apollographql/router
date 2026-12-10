@@ -58,7 +58,7 @@ All client connections share one token bucket. The bucket starts full and can ac
 
 When the bucket has no available slots, the router returns HTTP 503 with the GraphQL error code `REQUEST_RATE_LIMITED`.
 
-The same bounds apply to every `global_rate_limit`. Set `capacity` to a whole number from 1 through 4,294,967,295. Set `interval` to a positive duration of at least one nanosecond per slot. The maximum is `capacity × floor(9,223,372,036,854,775,807 / capacity)` nanoseconds, which leaves room for the rounded refill period in the limiter's clock. The router reports any invalid value at its configuration key.
+The same bounds apply to every `global_rate_limit`. Set `capacity` to a whole number from 1 through 4,294,967,295. Set `interval` to a positive duration of at least one nanosecond per slot. The longest `interval` is about 292 years, and the validation error for a longer one gives the exact maximum for your `capacity`. The router reports any invalid value at its configuration key.
 
 A successful configuration or schema reload starts new traffic with full buckets and fresh concurrency permits. In-flight requests finish on their original pipeline. If a configuration reload fails validation, the current pipeline keeps serving with its existing allowance.
 

@@ -10,7 +10,7 @@ The router tracks the outcome of every request it makes to each subgraph and eac
 
 - **Closed**: requests flow through normally. This is the starting state.
 - **Open**: the target has been failing, so requests are rejected immediately without reaching it.
-- **Half-open**: the circuit has been open long enough to try again, so a single _probe_ request is let through. If the probe succeeds the circuit closes; if it fails the circuit opens again.
+- **Half-open**: the circuit has been open long enough to try again, so it lets _trial_ requests through: a single _probe_ request by default, or several with [`recovery.trials`](#options). If the trials succeed the circuit closes; if enough of them fail it opens again.
 
 ## Configuration
 
@@ -99,7 +99,7 @@ Minimum number of requests in the window before the failure rate is evaluated. P
       </td>
       <td>
 
-How long the circuit stays open before letting a single probe request through. If the probe is still running after this duration, the next request reopens the circuit and the probe's result is ignored. A traffic shaping `timeout` shorter than this duration ends a slow probe as a failure.
+How long the circuit stays open before it lets trial requests through to test recovery: a single probe request unless you set `recovery.trials`. A trial still running this long after it was sent counts as a failure. Must be greater than zero. A traffic shaping `timeout` shorter than this duration ends a slow trial as a failure.
 
       </td>
       <td>`30s`</td>
@@ -117,8 +117,114 @@ Number of consecutive failures that open the circuit immediately, regardless of 
       </td>
       <td>`5`</td>
     </tr>
+    <tr>
+      <td>
+
+`max_sample_age`
+
+      </td>
+      <td>
+
+How old an outcome can be and still count towards opening the circuit. Older outcomes stop counting towards the failure rate, `min_requests`, and `consecutive_failures`, which suits a target the router calls only a few times an hour. With it set, only `consecutive_failures` can open the circuit when fewer than `min_requests` requests arrive within this time, so keep `min_requests` no higher than the calls you expect in that time. Must be at least `1ms` and at most `24h`. Setting it uses about 4 MB more memory at the largest `window_size`.
+
+      </td>
+      <td>Not set: an outcome counts until `window_size` newer ones replace it</td>
+    </tr>
+    <tr>
+      <td>
+
+`mode`
+
+      </td>
+      <td>
+
+`enforce` or `measure`. A circuit in `measure` mode opens, recovers, and ramps at the same moments as an enforcing one, but forwards every request. It counts the requests an enforcing circuit would have turned away, so you can try thresholds on live traffic before the circuit sheds any of it. See [Try a circuit in measure mode](#try-a-circuit-in-measure-mode).
+
+      </td>
+      <td>`enforce`</td>
+    </tr>
+    <tr>
+      <td>
+
+`recovery.trials`
+
+      </td>
+      <td>
+
+How many trial requests a recovering circuit lets through at once after `open_duration`. Other requests are rejected while every trial slot is in use. With the default, a single request decides whether the target has recovered. Must be at least `1` and at most `1000000`.
+
+      </td>
+      <td>`1`</td>
+    </tr>
+    <tr>
+      <td>
+
+`recovery.failure_rate_threshold`
+
+      </td>
+      <td>
+
+Fraction of trial requests that must fail for a recovering circuit to open again. With `recovery.trials: 10` and `0.2`, two failed trials reopen the circuit and nine successful ones close it. Has no effect with a single trial. Must be greater than `0.0` and at most the circuit's `failure_rate_threshold`.
+
+      </td>
+      <td>The circuit's `failure_rate_threshold`</td>
+    </tr>
+    <tr>
+      <td>
+
+`recovery.ramp`
+
+      </td>
+      <td>
+
+Lets traffic back in a step at a time once the circuit's `open_duration` has passed, instead of all at once. Set `steps`, the share of requests admitted at each step, and `step_duration`, how long each step lasts. Each step must be greater than `0.0` and at most `1.0`, each must be greater than the one before, and the last must be `1.0`. `step_duration` must be greater than zero. See [Ramp traffic back up](#ramp-traffic-back-up).
+
+      </td>
+      <td>Not set: a recovered circuit admits every request</td>
+    </tr>
   </tbody>
 </table>
+
+### Test recovery with several requests
+
+By default a single probe request decides whether a target has recovered. For a target that serves many requests a second, set `recovery.trials` to judge recovery on more of them. The circuit reopens as soon as enough trials fail to reach the threshold, and closes as soon as enough succeed that the rest can no longer reach it, without waiting for every trial to finish:
+
+```yaml title="router.yaml"
+circuit_breaker:
+  all:
+    failure_rate_threshold: 0.5
+    recovery:
+      trials: 10 # 5 failed trials reopen the circuit; 6 successful ones close it
+```
+
+Set `recovery.failure_rate_threshold` to ask more of a recovering target than of a healthy one.
+
+### Ramp traffic back up
+
+Closing the circuit sends full load back to a target that has only just recovered. A `recovery.ramp` admits a growing share of requests instead:
+
+```yaml title="router.yaml"
+circuit_breaker:
+  all:
+    recovery:
+      ramp:
+        steps: [0.05, 0.15, 0.25, 0.40, 0.55, 0.70, 0.85, 1.0]
+        step_duration: 30s # 5% of requests for 30s, then 15%, and every request after 210s
+```
+
+The ramp starts with the first request after `open_duration` and carries on after the circuit closes, until it reaches its last step. The shares are exact: at `0.05`, the circuit admits one request in every 20. If the circuit opens again, the ramp starts over from its first step.
+
+### Try a circuit in measure mode
+
+Set `mode: measure` to see what a circuit would do before it turns any traffic away:
+
+```yaml title="router.yaml"
+circuit_breaker:
+  all:
+    mode: measure
+```
+
+The circuit still opens, recovers, and ramps when an enforcing circuit would, but every request reaches the target. The requests it would have turned away count in `apollo.qos.circuit_breaker.requests` as `rejected`, and the ones its ramp would have held back count as `throttled`, both with `apollo.qos.circuit_breaker.mode` set to `measure`. Those requests don't count towards opening or closing the circuit.
 
 ### Configure subgraphs and connector sources
 
@@ -217,16 +323,18 @@ Each circuit reports itself under the `apollo.qos.circuit_breaker.name` attribut
 | Instrument | Description |
 | --- | --- |
 | `apollo.qos.circuit_breaker.state` | Whether the circuit is in the state named by `apollo.qos.circuit_breaker.state`: `1` for the state it is in, `0` for the other two. A circuit reports all three of `closed`, `half_open`, and `open` from its first export, so summing by state always gives the complete picture. |
-| `apollo.qos.circuit_breaker.requests` | Counter of requests, with `apollo.qos.circuit_breaker.status` set to `accepted`, `rejected`, or `probe`. |
+| `apollo.qos.circuit_breaker.requests` | Counter of requests, with `apollo.qos.circuit_breaker.status` set to `accepted`, `rejected`, `throttled` (held back by a `recovery.ramp`), or `probe`. |
 | `apollo.qos.circuit_breaker.transitions` | Counter of state changes, with `apollo.qos.circuit_breaker.transition.from` and `apollo.qos.circuit_breaker.transition.to`. |
 
-Every request through a circuit also opens an `apollo.qos.circuit_breaker` span carrying the circuit's name and the state it was in. A state change adds an `apollo.qos.circuit_breaker.transition` event to the span, with the same `from` and `to` attributes as the counter.
+All three also carry `apollo.qos.circuit_breaker.mode`, `enforce` or `measure`. In `measure` mode, requests counted as `rejected` or `throttled` were still forwarded, so filter alerts on requests actually turned away to `mode=enforce`, and alerts on `state=open` too, so a measuring circuit doesn't page anyone.
+
+Every request through a circuit also opens an `apollo.qos.circuit_breaker` span carrying the circuit's name, the state it was in, and its mode. A state change adds an `apollo.qos.circuit_breaker.transition` event to the span, with the same `from` and `to` attributes as the counter.
 
 Requests turned away by admission never reach the circuit, so they don't appear in these instruments. The router's own traffic shaping and connector telemetry records them.
 
 ## What clients see
 
-While a circuit is open, the affected fetch fails immediately without the router making a request. Coprocessors, rhai scripts, native plugins, and the response cache don't run for a rejected fetch, so a response the cache holds isn't served while the circuit is open. Connector entity fetches are the exception; see [Cached connector entities](#cached-connector-entities). The traffic shaping rate limit still applies first, so a request it turns away gets its own error instead. The router adds an error to the GraphQL response with the extension code `REQUEST_CIRCUIT_BREAKER_OPEN`:
+While a circuit is open, the affected fetch fails immediately without the router making a request. Coprocessors, rhai scripts, native plugins, and the response cache don't run for a rejected fetch, so a response the cache holds isn't served while the circuit is open. Connector entity fetches are the exception; see [Cached connector entities](#cached-connector-entities). The traffic shaping rate limit still applies first, so a request it turns away gets its own error instead. The router adds an error to the GraphQL response with the extension code `REQUEST_CIRCUIT_BREAKER_OPEN`. A request that a `recovery.ramp` holds back, or that arrives while every `recovery.trials` slot is in use, gets the same error, even when the circuit has closed:
 
 ```json
 {

@@ -2,7 +2,7 @@
 //!
 //! Each test builds the real stack with the stage builders, through [`stage_stack`], which puts a
 //! [`tower_test::mock`] beneath traffic shaping, so the tests see what the target actually
-//! receives. Timeout tests pause Tokio's clock. Rate refill uses QoS's real monotonic clock.
+//! receives. Timeout and rate refill tests pause Tokio's clock, which apollo-qos reads too.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -116,7 +116,7 @@ async fn subgraph_without_shaping_config_is_not_shaped() {
     assert!(response.response.body().errors.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rate_limited_request_never_reaches_the_subgraph() -> Result<(), BoxError> {
     let (mut service, mut handle) = subgraph_service(serde_json::json!({
         "all": { "global_rate_limit": { "capacity": 2, "interval": "4s" } }
@@ -381,7 +381,7 @@ async fn source_without_shaping_config_is_not_shaped() {
     assert!(result.is_ok());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rate_limited_request_never_reaches_the_source() -> Result<(), BoxError> {
     let (service, mut handle) = source_services(serde_json::json!({
         "connector": { "all": { "global_rate_limit": { "capacity": 2, "interval": "4s" } } }

@@ -338,7 +338,19 @@ impl InstrumentData {
             opt.connector.all,
             "$[?(@.connector.all)]",
             opt.connector.sources,
-            "$[?(@.connector.sources)]"
+            "$[?(@.connector.sources)]",
+            // The options below can be set in any of the four blocks above, so each looks for
+            // its key anywhere under `circuit_breaker`. Each reports only that some block sets it.
+            opt.mode.measure,
+            "$[?(@..mode == 'measure')]",
+            opt.max_sample_age,
+            "$[?(@..max_sample_age)]",
+            opt.recovery.trials,
+            "$[?(@..recovery.trials)]",
+            opt.recovery.failure_rate_threshold,
+            "$[?(@..recovery.failure_rate_threshold)]",
+            opt.recovery.ramp,
+            "$[?(@..recovery.ramp)]"
         );
 
         populate_config_instrument!(

@@ -322,7 +322,7 @@ struct RateLimitConf {
 enum RateLimitConfigError {
     #[error("capacity must be at most {}", u32::MAX)]
     Capacity,
-    #[error("interval must be positive")]
+    #[error("interval must be greater than zero")]
     ZeroInterval,
     #[error("interval must be at least {minimum}ns for this capacity")]
     ShortInterval { minimum: u64 },
@@ -335,7 +335,10 @@ impl RateLimitConf {
         let limit =
             NonZeroU32::try_from(self.capacity).map_err(|_| RateLimitConfigError::Capacity)?;
         let capacity = u64::from(limit.get());
-        // Governor adds the rounded burst horizon to its clock reading.
+        // apollo-qos rejects a refill time (`period × limit`) over i64::MAX (u64::MAX / 2) ns and
+        // panics when it builds a layer from such a config. `period` is `interval / capacity`
+        // rounded up, so capping the interval at i64::MAX rounded down to a multiple of
+        // `capacity` keeps `period × limit` within that bound.
         let maximum = (u64::MAX / 2 / capacity) * capacity;
         let interval = u64::try_from(self.interval.as_nanos())
             .ok()
@@ -1172,7 +1175,7 @@ mod test {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn it_rate_limit_router_requests() -> Result<(), BoxError> {
         let config = serde_json::json!({
             "router": { "global_rate_limit": { "capacity": 2, "interval": "4s" } }
@@ -1608,7 +1611,7 @@ mod test {
                 "capacity",
                 "capacity must be at most 4294967295",
             ),
-            (1, "0s", "interval", "interval must be positive"),
+            (1, "0s", "interval", "interval must be greater than zero"),
             (2, "1ns", "interval", "interval must be at least 2ns"),
             (
                 1,
@@ -1695,6 +1698,42 @@ mod test {
                 if message.contains(&format!("concurrency_limit must be at most {max}"))
                     && message.contains("[3:24]")
         ));
+        Ok(())
+    }
+
+    /// The router's longest `interval` must be exactly the longest refill time apollo-qos accepts:
+    /// a shorter maximum rejects usable configs, a longer one panics when the layer is built.
+    #[test]
+    fn rate_interval_maximum_is_the_longest_apollo_qos_accepts() -> Result<(), BoxError> {
+        for capacity in [1, 2, 3, 10, 1_000_000, u64::from(u32::MAX)] {
+            let conf = |interval: Duration| -> Result<_, BoxError> {
+                Ok(RateLimitConf {
+                    capacity: NonZeroU64::try_from(capacity)?,
+                    interval: interval.into(),
+                })
+            };
+            let Err(RateLimitConfigError::LongInterval { maximum }) =
+                conf(Duration::MAX)?.qos_config()
+            else {
+                return Err("an interval of Duration::MAX must be too long".into());
+            };
+
+            let accepted = conf(Duration::from_nanos(maximum))?.qos_config()?;
+            assert!(
+                apollo_configuration::validate(accepted).is_ok(),
+                "apollo-qos rejects the router's maximum interval for capacity {capacity}"
+            );
+
+            // The next interval the router would round up to one more nanosecond of period.
+            let rejected = RateLimitConfig {
+                limit: NonZeroU32::try_from(u32::try_from(capacity)?)?,
+                period: Duration::from_nanos(maximum / capacity + 1).into(),
+            };
+            assert!(
+                apollo_configuration::validate(rejected).is_err(),
+                "apollo-qos accepts a longer interval than the router's maximum for capacity {capacity}"
+            );
+        }
         Ok(())
     }
 
