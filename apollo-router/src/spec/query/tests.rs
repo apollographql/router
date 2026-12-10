@@ -1638,6 +1638,74 @@ fn reformat_response_expected_id() {
 }
 
 #[test]
+fn reformat_response_id_numbers() {
+    // Parsed from a string because `json!` cannot hold integers beyond u64.
+    let response: serde_json_bytes::Value = serde_json::from_str(
+        r#"{
+            "negative": -5,
+            "max_u64": 18446744073709551615,
+            "below_2_53": 9007199254740991.0,
+            "at_2_53": 9007199254740993.0,
+            "beyond_u64": 123456789012345678901234567890,
+            "huge": 1e300,
+            "negative_zero": -0.0,
+            "mixed": [1, "s", true, -5]
+        }"#,
+    )
+    .expect("parse response");
+    FormatTest::builder()
+        .schema(
+            r#"
+            type Query {
+                negative: ID
+                max_u64: ID
+                below_2_53: ID
+                at_2_53: ID
+                beyond_u64: ID
+                huge: ID
+                negative_zero: ID
+                mixed: [ID]
+            }
+            "#,
+        )
+        .query("{ negative max_u64 below_2_53 at_2_53 beyond_u64 huge negative_zero mixed }")
+        .response(response)
+        .expected(json!({
+            "negative": "-5",
+            "max_u64": "18446744073709551615",
+            "below_2_53": "9007199254740991",
+            "at_2_53": null,
+            "beyond_u64": null,
+            "huge": null,
+            "negative_zero": "0",
+            "mixed": ["1", "s", null, "-5"],
+        }))
+        .expected_errors(json!([
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["at_2_53"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["beyond_u64"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["huge"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["mixed", 2],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+        ]))
+        .test();
+}
+
+#[test]
 fn reformat_response_coercion_propagation_into_list() {
     FormatTest::builder()
         .schema(
