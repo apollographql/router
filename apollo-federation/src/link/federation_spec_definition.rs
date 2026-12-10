@@ -44,6 +44,7 @@ use crate::schema::type_and_directive_specification::TypeAndDirectiveSpecificati
 
 pub(crate) const FEDERATION_ANY_TYPE_NAME_IN_SPEC: Name = name!("_Any");
 pub(crate) const FEDERATION_CACHE_TAG_DIRECTIVE_NAME_IN_SPEC: Name = name!("cacheTag");
+pub(crate) const FEDERATION_CONTACT_DIRECTIVE_NAME_IN_SPEC: Name = name!("contact");
 pub(crate) const FEDERATION_ENTITY_TYPE_NAME_IN_SPEC: Name = name!("_Entity");
 pub(crate) const FEDERATION_SERVICE_TYPE_NAME_IN_SPEC: Name = name!("_Service");
 pub(crate) const FEDERATION_KEY_DIRECTIVE_NAME_IN_SPEC: Name = name!("key");
@@ -74,6 +75,8 @@ pub(crate) const FEDERATION_TYPE_ARGUMENT_NAME: Name = name!("type");
 pub(crate) const FEDERATION_GRAPH_ARGUMENT_NAME: Name = name!("graph");
 pub(crate) const FEDERATION_NAME_ARGUMENT_NAME: Name = name!("name");
 pub(crate) const FEDERATION_FIELD_ARGUMENT_NAME: Name = name!("field");
+pub(crate) const FEDERATION_URL_ARGUMENT_NAME: Name = name!("url");
+pub(crate) const FEDERATION_DESCRIPTION_ARGUMENT_NAME: Name = name!("description");
 
 pub(crate) const FEDERATION_OPERATION_TYPES: [Name; 3] = [
     FEDERATION_ANY_TYPE_NAME_IN_SPEC,
@@ -963,6 +966,45 @@ impl FederationSpecDefinition {
             }),
         )
     }
+
+    /// `directive @contact(name: String!, url: String, description: String) on SCHEMA`
+    ///
+    /// Subgraph ownership metadata for GraphOS. Without composition options it never reaches the
+    /// supergraph.
+    fn contact_directive_specification() -> DirectiveSpecification {
+        DirectiveSpecification::new(
+            FEDERATION_CONTACT_DIRECTIVE_NAME_IN_SPEC,
+            &[
+                DirectiveArgumentSpecification {
+                    base_spec: ArgumentSpecification {
+                        name: FEDERATION_NAME_ARGUMENT_NAME,
+                        get_type: |_, _| Ok(ty!(String!)),
+                        default_value: None,
+                    },
+                    composition_strategy: None,
+                },
+                DirectiveArgumentSpecification {
+                    base_spec: ArgumentSpecification {
+                        name: FEDERATION_URL_ARGUMENT_NAME,
+                        get_type: |_, _| Ok(ty!(String)),
+                        default_value: None,
+                    },
+                    composition_strategy: None,
+                },
+                DirectiveArgumentSpecification {
+                    base_spec: ArgumentSpecification {
+                        name: FEDERATION_DESCRIPTION_ARGUMENT_NAME,
+                        get_type: |_, _| Ok(ty!(String)),
+                        default_value: None,
+                    },
+                    composition_strategy: None,
+                },
+            ],
+            false,
+            &[DirectiveLocation::Schema],
+            None,
+        )
+    }
 }
 
 fn field_set_type(schema: &FederationSchema) -> Result<Type, FederationError> {
@@ -1056,6 +1098,13 @@ impl SpecDefinition for FederationSpecDefinition {
             minor: 12,
         }) {
             specs.push(Box::new(Self::cache_tag_directive_specification()));
+        }
+
+        if self.version().satisfies(&Version {
+            major: 2,
+            minor: 16,
+        }) {
+            specs.push(Box::new(Self::contact_directive_specification()));
         }
 
         specs

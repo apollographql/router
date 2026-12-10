@@ -13,7 +13,7 @@ expression: query_plan
   "inputRewrites": null,
   "outputRewrites": null,
   "contextRewrites": null,
-  "schemaAwareHash": "d8731b4882cd56d60a6b810fad39cc5d08cdafc6e59d4a63a21f24b0d37ef4d9",
+  "schemaAwareHash": "fb7318dccc73955abf1d43b8496876d8bd37f0bc6fbb38acc716296b5b8f7b2d",
   "authorization": {
     "is_authenticated": false,
     "scopes": [],

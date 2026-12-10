@@ -79,7 +79,7 @@ expression: response
               "inputRewrites": null,
               "outputRewrites": null,
               "contextRewrites": null,
-              "schemaAwareHash": "6e6617f8d32d15eceef7369d98392dd0892ca13ce3b66791f6d5f320c805cb49",
+              "schemaAwareHash": "f5af4f333f912f352a36a3c5d15b6fee19a97afb14fc47f933d282cc51b8ef2d",
               "authorization": {
                 "is_authenticated": false,
                 "scopes": [],
@@ -137,7 +137,7 @@ expression: response
                 "inputRewrites": null,
                 "outputRewrites": null,
                 "contextRewrites": null,
-                "schemaAwareHash": "8876a022945f8dd6cbadaa54b8389fbae54c3a23c80f55d5a256c5443187b5fd",
+                "schemaAwareHash": "e18e8e0d82b14f2f42c9aca90fe5aa0784b470104a0e5c737562f643efd553ff",
                 "authorization": {
                   "is_authenticated": false,
                   "scopes": [],

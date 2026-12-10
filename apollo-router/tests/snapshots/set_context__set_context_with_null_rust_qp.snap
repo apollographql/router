@@ -29,7 +29,7 @@ expression: response
               "inputRewrites": null,
               "outputRewrites": null,
               "contextRewrites": null,
-              "schemaAwareHash": "f9138bfa5cb7b2b7f473b552776a21090aa1502b6b1b404c44a543b168830cb5",
+              "schemaAwareHash": "186dc2a8209f77988724c6e25741a7095281ade2b2759adbcc9529e5bb41d5eb",
               "authorization": {
                 "is_authenticated": false,
                 "scopes": [],
@@ -81,7 +81,7 @@ expression: response
                     "renameKeyTo": "contextualArgument_1_0"
                   }
                 ],
-                "schemaAwareHash": "d50708c55835c0bee1ac3ccdfd5efa4ac3b799baaaf6fe3c403990869497c3d0",
+                "schemaAwareHash": "8aaa84c0c85ad0adfec7831db5b1155e18db15b7160f7356c6d41fbf7a543e30",
                 "authorization": {
                   "is_authenticated": false,
                   "scopes": [],

@@ -48,7 +48,7 @@ expression: response
               "operationKind": "query",
               "operationName": "Query_fetch_failure__Subgraph1__0",
               "outputRewrites": null,
-              "schemaAwareHash": "3995d0a5fba840ea2c2917c25b1be1a0d36bd3f882d5ba15e7f951b2acd8bc2e",
+              "schemaAwareHash": "2287fc5e0819b19df9c58d1a3e0717524a973e31fbd6238e9c0b5044245021f4",
               "serviceName": "Subgraph1",
               "variableUsages": []
             },
@@ -97,7 +97,7 @@ expression: response
                         "typeCondition": "U"
                       }
                     ],
-                    "schemaAwareHash": "13f32799da848fd7c60fa33258de5af192c1af9444df26e4732a72af1d667d08",
+                    "schemaAwareHash": "33944cccf870994c4b63756cb0b32363eddaef1c76b512b23936cf8ff87615d0",
                     "serviceName": "Subgraph1",
                     "variableUsages": [
                       "contextualArgument_1_0"
@@ -140,7 +140,7 @@ expression: response
                         "typeCondition": "U"
                       }
                     ],
-                    "schemaAwareHash": "bdab4f1ebabb925bda9558d5efc88d50692f61ad225c9cd7a6fd3158dab1a6bb",
+                    "schemaAwareHash": "4ba6a0663018920db338b8fc31b151bd1ffca09f06bcbe30cb6dc78e35d09f43",
                     "serviceName": "Subgraph2",
                     "variableUsages": []
                   },
