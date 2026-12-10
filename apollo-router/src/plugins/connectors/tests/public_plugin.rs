@@ -114,7 +114,7 @@ async fn public_unstable_plugin_wraps_connector_request_service() {
     assert_eq!(
         response,
         serde_json::json!({
-            "data": { "me": { "id": 1, "name": "Leanne Graham", "username": "Bret" } }
+            "data": { "me": { "id": "1", "name": "Leanne Graham", "username": "Bret" } }
         })
     );
 
@@ -375,7 +375,7 @@ async fn public_unstable_plugin_can_wrap_a_connector_response_with_data() {
     assert_eq!(
         response,
         serde_json::json!({
-            "data": { "me": { "id": 1, "name": "Rewritten By Plugin", "username": "Bret" } }
+            "data": { "me": { "id": "1", "name": "Rewritten By Plugin", "username": "Bret" } }
         })
     );
 
