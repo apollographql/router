@@ -266,14 +266,7 @@ impl FetchService {
             .build();
         subgraph_request.query_hash = fetch_node.schema_aware_hash.clone();
         subgraph_request.authorization = fetch_node.authorization.clone();
-<<<<<<< HEAD
-=======
-        // Renamed at the boundary: the walker carries `is_deferred` as a property
-        // of the fetch; on the subgraph request it's `is_deferred_fetch` to make
-        // clear that it describes *this* fetch (not a query-level flag).
-        subgraph_request.is_deferred_fetch = is_deferred;
         subgraph_request.is_aliased_entities_fetch = variables.contextual_arguments.is_some();
->>>>>>> 974f0de (QP execution: fix entity fetches with per-entity `@fromContext` values (backport #9071) (#10788))
         Box::pin(async move {
             Ok(fetch_node
                 .subgraph_fetch(
