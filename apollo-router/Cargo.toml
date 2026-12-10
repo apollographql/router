@@ -320,6 +320,7 @@ fred = { version = "10.1.0", features = [
     "i-cluster",
     "tcp-user-timeouts",
     "replicas",
+    "monitor",
 ] }
 futures-test = "0.3.30"
 insta.workspace = true

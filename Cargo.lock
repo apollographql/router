@@ -2978,6 +2978,7 @@ dependencies = [
  "futures",
  "glob-match",
  "log",
+ "nom 7.1.3",
  "parking_lot 0.12.5",
  "rand 0.8.5",
  "redis-protocol",
