@@ -82,6 +82,13 @@ pub struct Request {
 
     /// unique id for this request
     pub(crate) id: SubgraphRequestId,
+
+    /// Whether the subgraph operation was rewritten into one aliased `_entities_<i>` copy per
+    /// entity, each with its own `$representations_<i>` variable, because the entities in this
+    /// fetch have different `@fromContext` values. Populated by the fetch service. Plugins that
+    /// rely on the plain `_entities` / `representations` request and response shape (such as
+    /// entity caching) must skip such requests.
+    pub(crate) is_aliased_entities_fetch: bool,
 }
 
 #[buildstructor::buildstructor]
@@ -115,6 +122,7 @@ impl Request {
             authorization: Default::default(),
             executable_document,
             id: SubgraphRequestId::new(),
+            is_aliased_entities_fetch: false,
         }
     }
 
@@ -223,6 +231,7 @@ impl Clone for Request {
             authorization: self.authorization.clone(),
             executable_document: self.executable_document.clone(),
             id: self.id.clone(),
+            is_aliased_entities_fetch: self.is_aliased_entities_fetch,
         }
     }
 }
