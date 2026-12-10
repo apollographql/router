@@ -79,7 +79,7 @@ To see the same wait per request in your traces, enable the [`receive_body` span
 Keep in mind:
 
 - The measurement is taken at the point where the router waits for body data. Besides the time the client and the network take to deliver the body, it can include time the router's async runtime takes to resume reading once data is available. Under CPU pressure, part of the value can come from the router itself. The `receive_body` span reports that part separately, as the `apollo.router.request.body.scheduling_delay_ns` attribute.
-- The value is recorded only once the body is fully received. Requests whose body is never read, such as `GET` requests, or that end before the body is fully received, aren't recorded.
+- The value is recorded only once the body is fully received. Requests whose body is empty or never read, such as `GET` requests, or that end before the body is fully received, aren't recorded.
 - For [file uploads](/graphos/routing/operations/file-upload), the body is streamed to subgraphs as it arrives, so the value covers the whole time the upload is forwarded.
 
 You can attach custom attributes using [router selectors](/router/configuration/telemetry/instrumentation/selectors#router).

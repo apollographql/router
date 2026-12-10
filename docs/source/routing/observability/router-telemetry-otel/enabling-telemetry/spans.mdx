@@ -150,7 +150,7 @@ The span has the following attributes:
 - `http.request.body.size`: the number of body bytes received.
 - `apollo.router.request.body.scheduling_delay_ns`: the part of the span's duration where body data was already available but the router's async runtime hadn't resumed reading it yet. A high value points to CPU pressure on the router rather than a slow client. A low value doesn't rule out CPU pressure: time spent before the router's HTTP server hands the data to the body is counted as waiting on data.
 
-The span isn't created for requests whose body is never read, such as `GET` requests. The [`apollo.router.request.body.receive.duration` metric](/router/configuration/telemetry/instrumentation/standard-instruments#request-body-receive-duration-metric) records the same duration as a histogram.
+The span isn't created for requests whose body is empty or never read, such as `GET` requests. The [`apollo.router.request.body.receive.duration` metric](/router/configuration/telemetry/instrumentation/standard-instruments#request-body-receive-duration-metric) records the same duration as a histogram.
 
 ## Span status
 

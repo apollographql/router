@@ -321,6 +321,34 @@ async fn receive_body_span_is_opt_in() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn nothing_recorded_for_an_empty_body() {
+    // Like a `GET` request read by a `RouterRequest` coprocessor stage: the body is read, but it
+    // ends right away, and it doesn't report that in advance.
+    let spans = SpanTree::default();
+    let subscriber = tracing_subscriber::registry().with(spans.clone());
+
+    async {
+        let telemetry = telemetry(CONFIG_WITH_SPAN_AND_METRIC).await;
+        let mut service = with_router_layer(&telemetry, body_reading_service());
+
+        service
+            .ready()
+            .await
+            .unwrap()
+            .call(request_with_body(futures::stream::empty()))
+            .await
+            .unwrap();
+
+        assert!(histogram_sum_and_count(REQUEST_BODY_RECEIVE_DURATION_METRIC).is_none());
+    }
+    .with_subscriber(subscriber)
+    .with_metrics()
+    .await;
+
+    assert!(spans.spans_named(RECEIVE_BODY_SPAN_NAME).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn nothing_recorded_when_no_stage_reads_the_body() {
     async {
         let telemetry = telemetry(CONFIG_WITH_SPAN_AND_METRIC).await;

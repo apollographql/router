@@ -215,18 +215,9 @@ where
         }
 
         let now = Instant::now();
-        if this.state.first_poll.is_none() {
+        let first_poll = this.state.first_poll.is_none();
+        if first_poll {
             this.state.first_poll = Some(now);
-            if let Some(parent) = this.span_parent.take() {
-                this.state.span = Some(tracing::info_span!(
-                    parent: &parent,
-                    RECEIVE_BODY_SPAN_NAME,
-                    "otel.kind" = "INTERNAL",
-                    "http.request.body.size" = tracing::field::Empty,
-                    "apollo.router.request.body.scheduling_delay_ns" = tracing::field::Empty,
-                    "otel.status_code" = tracing::field::Empty,
-                ));
-            }
         }
         if let Some(woken_at) = this.wake_recorder.take_wake() {
             this.state.scheduling_delay += now.saturating_duration_since(woken_at);
@@ -238,6 +229,30 @@ where
         let waker = waker_ref(this.wake_recorder);
         let mut recording_cx = Context::from_waker(&waker);
         let poll = this.inner.as_mut().poll_frame(&mut recording_cx);
+
+        if first_poll {
+            // A body that ends on its first read, such as a `GET` request's, had nothing to wait
+            // for, so neither the duration nor the span is recorded. `is_end_stream` can't tell
+            // this in advance: request bodies reach the pipeline wrapped in a `BodyStream`, which
+            // doesn't forward it. A `RouterRequest` coprocessor stage reads every body, so without
+            // this every `GET` request would record a zero-length wait.
+            if matches!(poll, Poll::Ready(None)) {
+                this.state.done = true;
+                return poll;
+            }
+            // Created after the first read, so the span isn't created for such bodies. That read
+            // doesn't wait, so the span still starts when the wait does.
+            if let Some(parent) = this.span_parent.take() {
+                this.state.span = Some(tracing::info_span!(
+                    parent: &parent,
+                    RECEIVE_BODY_SPAN_NAME,
+                    "otel.kind" = "INTERNAL",
+                    "http.request.body.size" = tracing::field::Empty,
+                    "apollo.router.request.body.scheduling_delay_ns" = tracing::field::Empty,
+                    "otel.status_code" = tracing::field::Empty,
+                ));
+            }
+        }
 
         match &poll {
             Poll::Ready(Some(Ok(frame))) => {
@@ -326,6 +341,35 @@ mod tests {
         let receive = timing.get().expect("body was fully received");
         assert_eq!(receive.bytes, 5);
         assert!(receive.duration < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn no_measurement_for_an_empty_body() {
+        let timing = RequestBodyReceiveTiming::default();
+        let body = wrap(router::body::empty(), timing.clone(), None);
+
+        let bytes = router::body::into_bytes(body).await.unwrap();
+
+        assert!(bytes.is_empty());
+        assert!(
+            timing.get().is_none(),
+            "an empty body, such as a GET request's, has nothing to wait for"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_measurement_for_an_empty_body_that_does_not_report_its_end() {
+        // Request bodies reach the pipeline wrapped in a `BodyStream`, which doesn't forward
+        // `is_end_stream`, so an empty body is only known to be empty once it is read.
+        let inner = router::Body::new(http_body_util::BodyStream::new(router::body::empty()));
+        assert!(!inner.is_end_stream());
+        let timing = RequestBodyReceiveTiming::default();
+        let body = wrap(inner, timing.clone(), None);
+
+        let bytes = router::body::into_bytes(body).await.unwrap();
+
+        assert!(bytes.is_empty());
+        assert!(timing.get().is_none());
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 ### Measure the time spent receiving request bodies ([PR #PULL_NUMBER](https://github.com/apollographql/router/pull/PULL_NUMBER))
 
-The router span and `apollo.router.overhead` start as soon as the request headers arrive, but the request body is streamed and read later by the first stage that needs it, such as a `RouterRequest` coprocessor stage, a Rhai script, or GraphQL request parsing. When a client sends its body slowly, the router waits for it, and that wait was reported as router overhead with no way to tell it apart from router processing. The existing debug-level `receive_body` span didn't help either: it was only created for bodies sent without a `Content-Length` that no earlier stage had read, so it never appeared with a `RouterRequest` coprocessor.
+The router span and `apollo.router.overhead` start as soon as the request headers arrive, but the request body is streamed and read later by the first stage that needs it, such as a `RouterRequest` coprocessor stage, a Rhai script, or GraphQL request parsing. When a client sends its body slowly, the router waits for it, and that wait was reported as router overhead with no way to tell it apart from router processing. The existing debug-level `receive_body` span didn't help either: it was only created when no earlier stage had read the body, so it never appeared with a `RouterRequest` coprocessor.
 
 The router now measures this wait whichever stage reads the body first:
 
