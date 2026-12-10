@@ -24,14 +24,9 @@ use tower::BoxError;
 use tower::ServiceExt;
 use tracing_futures::Instrument;
 
-<<<<<<< HEAD
 use super::connect::BoxService;
 use super::new_service::ServiceFactory;
-=======
-use super::connect::BoxCloneService;
 use crate::json_ext::Object;
-use crate::layers::unconstrained_buffer::UnconstrainedBuffer;
->>>>>>> 57a534a (fix(connectors): Coerce variables before building `$args` (#10984))
 use crate::plugins::connectors::handle_responses::aggregate_responses;
 use crate::plugins::connectors::make_requests::make_requests;
 use crate::plugins::connectors::tracing::CONNECTOR_TYPE_HTTP;
@@ -140,22 +135,13 @@ impl tower::Service<ConnectRequest> for ConnectorService {
     }
 
     fn call(&mut self, request: ConnectRequest) -> Self::Future {
-<<<<<<< HEAD
         let connector = self
             .connectors_by_service_name
             .get(&request.service_name)
             .cloned();
 
-        let connector_request_service_factory = self.connector_request_service_factory.clone();
-=======
-        let connector = self.connector.clone();
         let subgraph_schemas = self.subgraph_schemas.clone();
-        let fresh_connector_request_service = self.connector_request_service.clone();
-        let connector_request_service = std::mem::replace(
-            &mut self.connector_request_service,
-            fresh_connector_request_service,
-        );
->>>>>>> 57a534a (fix(connectors): Coerce variables before building `$args` (#10984))
+        let connector_request_service_factory = self.connector_request_service_factory.clone();
 
         Box::pin(async move {
             let Some(connector) = connector else {
@@ -200,20 +186,14 @@ impl tower::Service<ConnectRequest> for ConnectorService {
                 span.record("apollo.connector.source.name", source_name.as_str());
             }
 
-<<<<<<< HEAD
-            execute(&connector_request_service_factory, request, connector)
-                .instrument(span)
-                .await
-=======
             execute(
-                connector_request_service,
+                &connector_request_service_factory,
                 request,
                 connector,
                 subgraph_schemas,
             )
             .instrument(span)
             .await
->>>>>>> 57a534a (fix(connectors): Coerce variables before building `$args` (#10984))
         })
     }
 }
@@ -274,13 +254,8 @@ fn remove_unknown_input_fields(
 }
 
 async fn execute(
-<<<<<<< HEAD
     connector_request_service_factory: &ConnectorRequestServiceFactory,
-    request: ConnectRequest,
-=======
-    connector_request_service: ConnectorRequestBoxService,
     mut request: ConnectRequest,
->>>>>>> 57a534a (fix(connectors): Coerce variables before building `$args` (#10984))
     connector: Connector,
     subgraph_schemas: Arc<SubgraphSchemas>,
 ) -> Result<ConnectResponse, BoxError> {
@@ -289,7 +264,7 @@ async fn execute(
         .get(request.service_name.as_ref())
         .ok_or("no schema found for connector service")?;
     let variables = std::mem::take(&mut request.variables.variables);
-    request.variables.variables = coerce_variables(&request.operation, variables, schema.schema())?;
+    request.variables.variables = coerce_variables(&request.operation, variables, &schema.schema)?;
     let connector = Arc::new(connector);
     let source_name = connector.source_config_key();
     let debug = &context
@@ -297,7 +272,7 @@ async fn execute(
         .with_lock(|lock| lock.get::<Arc<Mutex<ConnectorContext>>>().cloned());
 
     let tasks = make_requests(
-        schema.schema(),
+        &schema.schema,
         &request.operation,
         &request.variables,
         request.keys.as_ref(),
@@ -354,7 +329,7 @@ impl ConnectorServiceFactory {
     ) -> Self {
         let base = ConnectorService {
             _schema: schema.clone(),
-            _subgraph_schemas: subgraph_schemas,
+            subgraph_schemas,
             _subscription_config: subscription_config,
             connectors_by_service_name: connectors_by_service_name.clone(),
             connector_request_service_factory,

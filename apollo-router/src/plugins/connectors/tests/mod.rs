@@ -1288,6 +1288,7 @@ async fn test_id_variable_above_i64() {
             .clone(),
         None,
         |_| {},
+        None,
     )
     .await;
 
@@ -1333,6 +1334,7 @@ async fn test_unknown_input_field_in_measure_mode() {
         .clone(),
         Some(json!({ "supergraph": { "strict_variable_validation": "measure" } })),
         |_| {},
+        None,
     )
     .await;
 
@@ -1413,6 +1415,7 @@ async fn test_variables_are_coerced() {
                 .clone(),
             None,
             |_| {},
+            None,
         )
         .await;
 
@@ -1472,6 +1475,7 @@ async fn test_absent_variables_in_literals() {
             Default::default(),
             None,
             |_| {},
+            None,
         )
         .await;
 
@@ -1548,6 +1552,7 @@ async fn test_input_field_defaults_in_literals() {
                 .clone(),
             None,
             |_| {},
+            None,
         )
         .await;
 
