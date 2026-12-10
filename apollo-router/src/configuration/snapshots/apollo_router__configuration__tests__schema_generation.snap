@@ -4202,6 +4202,13 @@ expression: "&schema"
       },
       "type": "object"
     },
+    "ExtendedRequestBodyReceiveAttributesWithRouterSelector": {
+      "additionalProperties": {
+        "$ref": "#/$defs/RouterSelector"
+      },
+      "description": "Empty attributes struct for request body receive duration - no standard attributes, only custom selectors",
+      "type": "object"
+    },
     "ExtendedRouterAttributesWithConditionalRouterSelector": {
       "additionalProperties": {
         "$ref": "#/$defs/ConditionalRouterSelector"
@@ -4824,6 +4831,10 @@ expression: "&schema"
         "apollo.router.overhead": {
           "$ref": "#/$defs/StandardInstrumentExtendedRouterOverheadAttributesWithRouterSelector",
           "description": "Histogram of router overhead (time not spent in subgraph requests). The default unit is\nseconds, but this can be changed with selectors"
+        },
+        "apollo.router.request.body.receive.duration": {
+          "$ref": "#/$defs/StandardInstrumentExtendedRequestBodyReceiveAttributesWithRouterSelector",
+          "description": "Histogram of the time the router waited to receive the request body, from the first read\nof the body until its last byte was received. This time is also part of\n`apollo.router.overhead`."
         },
         "http.server.active_requests": {
           "$ref": "#/$defs/StandardInstrumentActiveRequestsAttributes",
@@ -8646,6 +8657,20 @@ expression: "&schema"
         },
         {
           "additionalProperties": false,
+          "description": "Time the router waited to receive the request body, from the first read of the body until\nits last byte was received. Only available once the body was fully received.",
+          "properties": {
+            "request_body_receive_duration": {
+              "description": "Extract request body receive duration in seconds",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "request_body_receive_duration"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Total request duration from when the request was received",
           "properties": {
             "request_duration": {
@@ -8779,6 +8804,11 @@ expression: "&schema"
         "attributes": {
           "$ref": "#/$defs/ExtendedRouterAttributesWithConditionalRouterSelector",
           "description": "Custom attributes that are attached to the router span."
+        },
+        "receive_body": {
+          "default": false,
+          "description": "Create a `receive_body` span, child of the router span, covering the time the router waits\nfor the client to finish sending the request body. It starts when the body is first read,\nwhichever stage reads it (coprocessor, Rhai, plugins, or GraphQL request parsing), and ends\nwhen its last byte is received.",
+          "type": "boolean"
         }
       },
       "type": "object"
@@ -9192,6 +9222,28 @@ expression: "&schema"
           "properties": {
             "attributes": {
               "$ref": "#/$defs/ExtendedGraphQLAttributesWithGraphQLSelector"
+            }
+          },
+          "required": [
+            "attributes"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "StandardInstrumentExtendedRequestBodyReceiveAttributesWithRouterSelector": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "attributes": {
+              "$ref": "#/$defs/ExtendedRequestBodyReceiveAttributesWithRouterSelector"
             }
           },
           "required": [

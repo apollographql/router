@@ -35,6 +35,7 @@ use crate::plugins::telemetry::config_new::Selectors;
 use crate::plugins::telemetry::config_new::instruments::CustomHistogramInner;
 use crate::plugins::telemetry::config_new::instruments::Instrumented;
 use crate::plugins::telemetry::config_new::instruments::StaticInstrument;
+use crate::plugins::telemetry::config_new::request_body_receive;
 use crate::plugins::telemetry::config_new::router::events::RouterEvents;
 use crate::plugins::telemetry::config_new::router::instruments::ResponseBodySizeRecording;
 use crate::plugins::telemetry::config_new::router::instruments::RouterInstruments;
@@ -186,6 +187,7 @@ where
         let static_router_instruments = self.static_router_instruments.clone();
 
         let spans = &self.config.instrumentation.spans;
+        let receive_body_span = spans.router.receive_body;
         let router_attributes = &spans.router.attributes.attributes;
 
         let client_name_key = router_attributes
@@ -528,6 +530,26 @@ where
                     }
                 },
             )
+            .map_request(move |mut request: router::Request| {
+                // Time how long the request body takes to arrive. Wrapping it here, in front of
+                // the plugins and of the stages that read the body, covers whichever reads it
+                // first. This runs while the router span is entered, so it is the parent of the
+                // `receive_body` span.
+                // The wrapper is installed even when the metric and the span are off, because the
+                // `request_body_receive_duration` selector can be used anywhere in the telemetry
+                // config (custom instruments, span attributes, events, conditions). Its cost is
+                // one allocation per request and a clock read per body frame.
+                let timing = request_body_receive::RequestBodyReceiveTiming::default();
+                request
+                    .context
+                    .extensions()
+                    .with_lock(|lock| lock.insert(timing.clone()));
+                let span_parent = receive_body_span.then(Span::current);
+                request.router_request = request
+                    .router_request
+                    .map(|body| request_body_receive::wrap(body, timing, span_parent));
+                request
+            })
             .service(service)
             .boxed_clone()
     }

@@ -16,6 +16,7 @@ use crate::plugins::telemetry::config_new::ToOtelValue;
 use crate::plugins::telemetry::config_new::get_baggage;
 use crate::plugins::telemetry::config_new::instruments::InstrumentValue;
 use crate::plugins::telemetry::config_new::instruments::Standard;
+use crate::plugins::telemetry::config_new::request_body_receive::RequestBodyReceiveTiming;
 use crate::plugins::telemetry::config_new::router::events::RouterResponseBodyExtensionType;
 use crate::plugins::telemetry::config_new::router_overhead::RouterOverheadTracker;
 use crate::plugins::telemetry::config_new::selectors::ActiveSubgraphRequests;
@@ -174,6 +175,13 @@ pub(crate) enum RouterSelector {
         /// Extract router overhead duration in seconds
         #[config(required)]
         router_overhead: bool,
+    },
+    /// Time the router waited to receive the request body, from the first read of the body until
+    /// its last byte was received. Only available once the body was fully received.
+    RequestBodyReceiveDuration {
+        /// Extract request body receive duration in seconds
+        #[config(required)]
+        request_body_receive_duration: bool,
     },
     /// Total request duration from when the request was received
     RequestDuration {
@@ -437,6 +445,14 @@ impl Selector for RouterSelector {
                     let result = tracker.calculate_overhead();
                     opentelemetry::Value::F64(result.overhead.as_secs_f64())
                 }),
+            RouterSelector::RequestBodyReceiveDuration {
+                request_body_receive_duration,
+            } if *request_body_receive_duration => response
+                .context
+                .extensions()
+                .with_lock(|ext| ext.get::<RequestBodyReceiveTiming>().cloned())
+                .and_then(|timing| timing.get())
+                .map(|receive| opentelemetry::Value::F64(receive.duration.as_secs_f64())),
             RouterSelector::RequestDuration {
                 request_duration: unit,
             } => response
@@ -605,6 +621,7 @@ impl Selector for RouterSelector {
                     | RouterSelector::ResponseStatus { .. }
                     | RouterSelector::ResponseSizeHint { .. }
                     | RouterSelector::RouterOverhead { .. }
+                    | RouterSelector::RequestBodyReceiveDuration { .. }
                     | RouterSelector::ActiveSubgraphRequests { .. }
                     | RouterSelector::RequestDuration { .. }
                     | RouterSelector::OnGraphQLError { .. }

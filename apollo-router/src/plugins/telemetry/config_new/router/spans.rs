@@ -10,6 +10,12 @@ use crate::plugins::telemetry::otlp::TelemetryDataKind;
 pub(crate) struct RouterSpans {
     /// Custom attributes that are attached to the router span.
     pub(crate) attributes: Extendable<RouterAttributes, Conditional<RouterSelector>>,
+
+    /// Create a `receive_body` span, child of the router span, covering the time the router waits
+    /// for the client to finish sending the request body. It starts when the body is first read,
+    /// whichever stage reads it (coprocessor, Rhai, plugins, or GraphQL request parsing), and ends
+    /// when its last byte is received.
+    pub(crate) receive_body: bool,
 }
 
 impl DefaultForLevel for RouterSpans {
