@@ -14,4 +14,4 @@ extend schema
 
 The directive is defined as `directive @contact(name: String!, url: String, description: String) on SCHEMA`. It is subgraph metadata only and is not included in the composed supergraph. Subgraphs that already define `@contact` keep working, whether they import it or not, as long as an imported definition matches.
 
-By [@dariuszkuc](https://github.com/dariuszkuc) in https://github.com/apollographql/router/pull/TBD
+By [@dariuszkuc](https://github.com/dariuszkuc) in https://github.com/apollographql/router/pull/11042
