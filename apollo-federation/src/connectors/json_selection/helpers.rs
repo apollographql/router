@@ -7,11 +7,9 @@ use shape::Shape;
 use shape::ShapeCase;
 
 use super::ParseResult;
-use super::ShapeContext;
 use super::is_identifier;
 use super::location::Span;
 use super::location::WithRange;
-use crate::connectors::ConnectSpec;
 
 // This macro is handy for tests, but it absolutely should never be used with
 // dynamic input at runtime, since it panics if the selection string fails to
@@ -175,21 +173,9 @@ pub(crate) fn json_merge(a: Option<&JSON>, b: Option<&JSON>) -> (Option<JSON>, V
 /// Replaces `None` (no value) in `shape`, or in its union members, with `Null`.
 ///
 /// At runtime, `->map` and array literals like `[$.a, $.b]` put `null` in the
-/// output array wherever an element produced no value, so their element
-/// shapes can be `Null` but never `None`.
-///
-/// This changes the result shape of expressions that were already valid, so it
-/// only applies from `connect/v0.5`.
-pub(crate) fn missing_as_null(context: &ShapeContext, shape: Shape) -> Shape {
-    if context.spec() < ConnectSpec::V0_5 {
-        return shape;
-    }
-    missing_element_as_null(&shape)
-}
-
-/// Like [`missing_as_null`], in every version, for shape logic that needs to
-/// know what an array element will be at runtime without changing any result
-/// shape.
+/// output array wherever an element produced no value. Shape logic that needs
+/// to know what such an element will be at runtime uses this, without changing
+/// any result shape.
 pub(crate) fn missing_element_as_null(shape: &Shape) -> Shape {
     let locations = shape.locations().cloned();
     match shape.case() {

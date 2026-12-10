@@ -439,7 +439,6 @@ fn spec_from_version(version: &str) -> Option<ConnectSpec> {
         (0, 2) => Some(ConnectSpec::V0_2),
         (0, 3) => Some(ConnectSpec::V0_3),
         (0, 4) => Some(ConnectSpec::V0_4),
-        (0, 5) => Some(ConnectSpec::V0_5),
         _ => None,
     }
 }
@@ -1662,7 +1661,6 @@ mod tests {
         assert_eq!(spec_from_version("0.2"), Some(ConnectSpec::V0_2));
         assert_eq!(spec_from_version("0.3"), Some(ConnectSpec::V0_3));
         assert_eq!(spec_from_version("0.4"), Some(ConnectSpec::V0_4));
-        assert_eq!(spec_from_version("0.5"), Some(ConnectSpec::V0_5));
     }
 
     /// The mapping must stay in step with [`ConnectSpec`]. If a variant
@@ -1698,8 +1696,8 @@ mod tests {
         );
         // Trailing path or query text after the version is ignored.
         assert_eq!(
-            connect_version_from_link_url("https://specs.apollo.dev/connect/v0.5/").as_deref(),
-            Some("0.5")
+            connect_version_from_link_url("https://specs.apollo.dev/connect/v0.4/").as_deref(),
+            Some("0.4")
         );
     }
 
@@ -1722,10 +1720,10 @@ mod tests {
 
     #[test]
     fn newer_known_spec_is_detected_not_defaulted() {
-        let sdl = schema_linking("https://specs.apollo.dev/connect/v0.5");
+        let sdl = schema_linking("https://specs.apollo.dev/connect/v0.4");
         assert!(matches!(
             detect(&sdl),
-            DetectedSpec::Known(ConnectSpec::V0_5)
+            DetectedSpec::Known(ConnectSpec::V0_4)
         ));
     }
 
@@ -1759,7 +1757,6 @@ mod tests {
         );
 
         report.detected_specs.push(ConnectSpec::V0_4);
-        report.detected_specs.push(ConnectSpec::V0_5);
         assert!(report.all_at_or_past_target());
 
         report.detected_specs.push(ConnectSpec::V0_3);

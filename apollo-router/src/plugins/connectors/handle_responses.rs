@@ -627,7 +627,7 @@ mod tests {
         };
 
         let connector = Connector {
-            spec: ConnectSpec::V0_5,
+            spec: ConnectSpec::V0_4,
             schema_subtypes_map: Default::default(),
             id: ConnectId::new(
                 "subgraph_name".into(),
@@ -885,7 +885,7 @@ mod tests {
         };
 
         let connector = Connector {
-            spec: ConnectSpec::V0_5,
+            spec: ConnectSpec::V0_4,
             schema_subtypes_map: Default::default(),
             id: ConnectId::new(
                 "subgraph_name".into(),
@@ -1192,7 +1192,7 @@ mod tests {
         };
 
         let connector = Connector {
-            spec: ConnectSpec::V0_5,
+            spec: ConnectSpec::V0_4,
             schema_subtypes_map: Default::default(),
             id: ConnectId::new(
                 "subgraph_name".into(),

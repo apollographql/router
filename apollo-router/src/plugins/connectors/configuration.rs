@@ -71,9 +71,11 @@ pub(crate) struct ConnectorsConfig {
     #[deprecated(note = "Connect spec v0.4 no longer requires this flag.")]
     pub(crate) preview_connect_v0_4: Option<bool>,
 
-    /// Feature gate for Connect spec v0.5. Set to `true` to enable using
-    /// the v0.5 spec during the preview phase.
+    /// Feature gate for Connect spec v0.5. Previously required to opt into the
+    /// v0.5 spec during its preview phase; now a no-op, since connect/v0.5 is
+    /// only supported by router 3.x.
     #[serde(default)]
+    #[deprecated(note = "Connect spec v0.5 is only supported by router 3.x.")]
     pub(crate) preview_connect_v0_5: Option<bool>,
 }
 

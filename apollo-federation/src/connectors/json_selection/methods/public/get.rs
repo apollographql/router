@@ -16,8 +16,6 @@ use crate::connectors::json_selection::lit_expr::LitExpr;
 use crate::connectors::json_selection::location::Ranged;
 use crate::connectors::json_selection::location::WithRange;
 use crate::connectors::json_selection::methods::common::could_satisfy;
-use crate::connectors::json_selection::methods::common::may_be_missing;
-use crate::connectors::json_selection::methods::common::or_missing;
 use crate::connectors::json_selection::methods::common::present_arg;
 use crate::impl_arrow_method;
 
@@ -354,13 +352,9 @@ fn get_shape(
 
     let index_shape =
         index_literal.compute_output_shape(context, input_shape.clone(), dollar_shape);
-    let maybe_missing = may_be_missing(&index_shape);
-    let Some(index_shape) = present_arg(context, &index_shape) else {
-        // The method produces no value when its index argument has none.
-        return Shape::none();
-    };
+    let index_shape = present_arg(&index_shape);
 
-    let result = if Shape::string([]).accepts(&input_shape) {
+    if Shape::string([]).accepts(&input_shape) {
         handle_string_shape(method_name, &input_shape, &index_shape, context.source_id())
     } else if Shape::tuple([], []).accepts(&input_shape) {
         handle_array_shape(method_name, &input_shape, &index_shape, context.source_id())
@@ -377,8 +371,7 @@ fn get_shape(
             .as_str(),
             method_name.shape_location(context.source_id()),
         )
-    };
-    or_missing(context, result, maybe_missing)
+    }
 }
 
 fn handle_string_shape(
@@ -804,7 +797,6 @@ mod tests {
     #[case::v0_2(ConnectSpec::V0_2)]
     #[case::v0_3(ConnectSpec::V0_3)]
     #[case::v0_4(ConnectSpec::V0_4)]
-    #[case::v0_5(ConnectSpec::V0_5)]
     fn get_should_return_none_when_argument_evaluates_to_none(#[case] spec: ConnectSpec) {
         assert_eq!(
             selection!("$.arr->get($.missing)", spec).apply_to(&json!({

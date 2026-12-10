@@ -5,7 +5,6 @@ use apollo_compiler::collections::IndexMap;
 use apollo_compiler::collections::IndexSet;
 use apollo_compiler::executable::Selection;
 use apollo_compiler::executable::SelectionSet;
-use apollo_compiler::schema::Type;
 use encoding_rs::Encoding;
 use encoding_rs::UTF_8;
 use http::HeaderMap;
@@ -21,7 +20,6 @@ use serde_json_bytes::Value;
 
 use crate::connectors::ApplyToError;
 use crate::connectors::ApplyToErrorKind;
-use crate::connectors::ConnectSpec;
 use crate::connectors::Connector;
 use crate::connectors::JSONSelection;
 use crate::connectors::ProblemLocation;
@@ -128,116 +126,9 @@ pub fn handle_raw_response(
         warnings,
     );
     if success {
-        let response = map_response(connector, data, key, inputs, warnings);
-        check_response_shape(connector, response)
+        map_response(connector, data, key, inputs, warnings)
     } else {
         map_error(connector, data, parts, key, inputs, warnings)
-    }
-}
-
-/// The error code used for [`check_response_shape`] errors, distinguishing a
-/// response-shape violation from an ordinary fetch failure (`CONNECTORS_FETCH`).
-const RESPONSE_SHAPE_ERROR_CODE: &str = "CONNECTORS_RESPONSE_SHAPE";
-
-/// Returns an error when the mapped response value doesn't match the shape
-/// the schema declares for this field: arrayness (`[T]` vs `T`) or
-/// non-null (`T!` receiving `null`). Without this check, a shape mismatch is
-/// silently nullified by the GraphQL runtime, and a `null` for a non-null
-/// field is only reported via the `extensions.valueCompletion` side channel
-/// rather than a top-level error — both making the underlying bug nearly
-/// impossible to diagnose. This provides an actionable error instead.
-///
-/// `output_type` is `None` for type-level connectors (e.g. `BatchEntity`,
-/// which always returns an array by design and has its own validation in
-/// `add_to_data`), since they have no field definition to derive shape from;
-/// the check is skipped in that case.
-///
-/// Only runs for connect/v0.5+ connectors: this changes visible behavior (a
-/// case that used to return null now returns an error), so v0.4-and-earlier
-/// connectors are unaffected when they upgrade.
-fn check_response_shape(connector: &Connector, response: MappedResponse) -> MappedResponse {
-    let MappedResponse::Data {
-        data,
-        key,
-        problems,
-        declared_errors,
-    } = response
-    else {
-        return response;
-    };
-
-    if connector.spec < ConnectSpec::V0_5 {
-        return MappedResponse::Data {
-            data,
-            key,
-            problems,
-            declared_errors,
-        };
-    }
-
-    let is_array = matches!(data, Value::Array(_));
-    let is_null = matches!(data, Value::Null);
-    let output_is_list = connector.output_type.as_ref().map(Type::is_list);
-    let output_is_non_null = connector.output_type.as_ref().map(Type::is_non_null);
-
-    let message = if is_null {
-        (output_is_non_null == Some(true)).then(|| {
-            "Response was null. The schema declares this field non-nullable, \
-             but the connector returned no data."
-                .to_string()
-        })
-    } else if output_is_list == Some(true) && !is_array {
-        Some(
-            "Response was not a list. The schema expects a list for this field, \
-             but the connector returned a single object. \
-             Check that the API returns an array."
-                .to_string(),
-        )
-    } else if output_is_list == Some(false) && is_array {
-        Some(
-            "Response was a list. The schema expects a single object for this field, \
-             but the connector returned an array."
-                .to_string(),
-        )
-    } else {
-        None
-    };
-
-    if let Some(message) = message {
-        let mut error = RuntimeError::new(message, &key).with_code(RESPONSE_SHAPE_ERROR_CODE);
-        error.subgraph_name = Some(connector.id.subgraph_name.clone());
-        error.coordinate = Some(connector.id.coordinate());
-
-        // The field is failing, so its declared errors cannot travel with it:
-        // they were written to accompany data that is not being returned, and
-        // `MappedResponse::Error` reports the one error that explains the
-        // failure. They are still true statements about the response body
-        // though, and a mapping author debugging a shape violation wants to
-        // see them, so they are demoted to problems rather than dropped.
-        let mut problems = problems;
-        problems.extend(declared_errors.into_iter().map(|declared| Problem {
-            message: format!(
-                "Declared error not reported to the client because the response \
-                 failed its shape check: {}",
-                declared.message
-            ),
-            path: declared.path,
-            count: 1,
-            location: ProblemLocation::Selection,
-        }));
-
-        MappedResponse::Error {
-            error,
-            key,
-            problems,
-        }
-    } else {
-        MappedResponse::Data {
-            data,
-            key,
-            problems,
-            declared_errors,
-        }
     }
 }
 
@@ -547,7 +438,7 @@ pub(super) fn map_response(
     //
     // Deliberately not gated on a spec version. No mapping method is: method
     // availability is decided by `ArrowMethod::is_public`, and every method's
-    // *behavior* is version-invariant — the rstest cases across V0_2..V0_5 in
+    // *behavior* is version-invariant — the rstest cases across V0_2..V0_4 in
     // the methods directory exist to assert exactly that. Gating this would
     // make `->withError` mean two different things depending on a
     // connector's `@link` URL, for a method that has never shipped and so has
@@ -1072,7 +963,6 @@ mod tests {
     use apollo_compiler::ExecutableDocument;
     use apollo_compiler::Schema;
     use apollo_compiler::collections::IndexMap;
-    use apollo_compiler::schema::Type;
     use http::HeaderMap;
     use http::HeaderValue;
     use http::StatusCode;
@@ -1135,7 +1025,7 @@ mod tests {
         #[case] expected_warning: bool,
     ) {
         let data = json!({"ok": true, "ko": false, "items": ["b"], "empty": [], "none": null});
-        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4, ConnectSpec::V0_5] {
+        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4] {
             let selection = JSONSelection::parse_with_spec(selection, spec).unwrap();
             let (success, problems) = is_success(
                 Some(&selection),
@@ -1267,10 +1157,7 @@ mod tests {
         );
     }
 
-    fn make_connector(
-        output_type: Option<Type>,
-        spec: ConnectSpec,
-    ) -> crate::connectors::models::Connector {
+    fn make_connector(spec: ConnectSpec) -> crate::connectors::models::Connector {
         use apollo_compiler::name;
 
         use crate::connectors::ConnectId;
@@ -1299,16 +1186,8 @@ mod tests {
             response_variable_keys: Default::default(),
             batch_settings: None,
             error_settings: ConnectorErrorsSettings::default(),
-            output_type,
+            output_type: None,
             label: "test".into(),
-        }
-    }
-
-    fn root_field_key(name: &str) -> ResponseKey {
-        ResponseKey::RootField {
-            name: name.to_string(),
-            inputs: RequestInputs::default(),
-            selection: Arc::new(JSONSelection::parse("$").unwrap()),
         }
     }
 
@@ -1332,7 +1211,7 @@ mod tests {
     /// nothing carried it any further.
     #[test]
     fn a_declared_error_reaches_the_response_beside_its_resolved_field() {
-        let connector = make_connector(None, ConnectSpec::V0_5);
+        let connector = make_connector(ConnectSpec::V0_4);
         let key = root_field_key_with_selection(
             "account",
             r#"balance: amount ?? $("<missing>")->withError({
@@ -1390,7 +1269,7 @@ mod tests {
     /// not what stops reaching the debugger.
     #[test]
     fn a_declared_error_reaches_the_debugger_as_well_as_the_client() {
-        let connector = make_connector(None, ConnectSpec::V0_5);
+        let connector = make_connector(ConnectSpec::V0_4);
         let key = root_field_key_with_selection(
             "account",
             r#"balance: amount ?? $("<missing>")->withError("Field 'amount' was not found")"#,
@@ -1461,7 +1340,7 @@ mod tests {
         ];
 
         for (selection, data, expected_path) in cases {
-            let connector = make_connector(None, ConnectSpec::V0_5);
+            let connector = make_connector(ConnectSpec::V0_4);
             let key = root_field_key_with_selection("account", selection);
             let mut mapped = map_response(&connector, data, key, IndexMap::default(), Vec::new());
             let errors = mapped.take_declared_errors();
@@ -1480,7 +1359,7 @@ mod tests {
     /// element. A coarse path that resolves beats a precise one that lies.
     #[test]
     fn a_declared_error_under_filter_does_not_claim_an_element_index() {
-        let connector = make_connector(None, ConnectSpec::V0_5);
+        let connector = make_connector(ConnectSpec::V0_4);
         let key = root_field_key_with_selection(
             "account",
             r#"rows: items->filter(@.keep->withError("checking"))"#,
@@ -1508,7 +1387,7 @@ mod tests {
     /// the split actually splits.
     #[test]
     fn a_mapping_diagnostic_stays_out_of_the_response_errors() {
-        let connector = make_connector(None, ConnectSpec::V0_5);
+        let connector = make_connector(ConnectSpec::V0_4);
         let key = root_field_key_with_selection("account", "balance: nope");
 
         let mut mapped = map_response(
@@ -1535,7 +1414,7 @@ mod tests {
 
     /// `->withError` behaves the same at every spec version, like every other
     /// mapping method. Nothing about a method's behavior is version-dependent —
-    /// the rstest cases spanning V0_2..V0_5 throughout the methods directory
+    /// the rstest cases spanning V0_2..V0_4 throughout the methods directory
     /// exist to assert that — so this is written the same way, to catch anyone
     /// reintroducing a gate here.
     #[rstest::rstest]
@@ -1543,9 +1422,8 @@ mod tests {
     #[case::v0_2(ConnectSpec::V0_2)]
     #[case::v0_3(ConnectSpec::V0_3)]
     #[case::v0_4(ConnectSpec::V0_4)]
-    #[case::v0_5(ConnectSpec::V0_5)]
     fn a_declared_error_reaches_the_response_at_every_spec_version(#[case] spec: ConnectSpec) {
-        let connector = make_connector(None, spec);
+        let connector = make_connector(spec);
         let key = root_field_key_with_selection(
             "account",
             r#"balance: amount ?? $("<missing>")->withError("Field 'amount' was not found")"#,
@@ -1577,7 +1455,7 @@ mod tests {
     /// a large API response therefore contributes one error per row.
     #[test]
     fn the_mapping_layer_does_not_truncate_declared_errors() {
-        let connector = make_connector(None, ConnectSpec::V0_5);
+        let connector = make_connector(ConnectSpec::V0_4);
         let key =
             root_field_key_with_selection("rows", r#"$.rows->map(@.code->withError("bad code"))"#);
 
@@ -1615,7 +1493,7 @@ mod tests {
     /// would erase exactly the per-element detail this asserts.
     #[test]
     fn declared_errors_from_a_list_are_not_collapsed_by_message() {
-        let connector = make_connector(None, ConnectSpec::V0_5);
+        let connector = make_connector(ConnectSpec::V0_4);
         let key =
             root_field_key_with_selection("rows", r#"$.rows->map(@.code->withError("bad code"))"#);
 
@@ -1650,174 +1528,5 @@ mod tests {
             selection_paths,
             vec![Some(json!("rows.0.code")), Some(json!("rows.1.code"))],
         );
-    }
-
-    // CNN-564: when schema declares a list field but API returns a single object,
-    // check_response_shape must return an error instead of silently passing through
-    // the wrong-shaped data (which the router would null without explanation).
-    #[test]
-    fn list_field_with_object_response_produces_error() {
-        let connector = make_connector(Some(apollo_compiler::ty!([Post])), ConnectSpec::V0_5);
-        let key = root_field_key("posts");
-        let response = MappedResponse::Data {
-            data: json!({"id": 1, "title": "First"}),
-            key,
-            problems: vec![],
-            declared_errors: vec![],
-        };
-
-        let result = super::check_response_shape(&connector, response);
-
-        let MappedResponse::Error { error, .. } = result else {
-            panic!("expected Error variant, got Data");
-        };
-        assert!(
-            error.message.contains("not a list"),
-            "error message should explain the mismatch, got: {:?}",
-            error.message
-        );
-        assert_eq!(error.code(), "CONNECTORS_RESPONSE_SHAPE");
-    }
-
-    // CNN-564: when schema declares a single-object field but API returns an array,
-    // check_response_shape must return an error.
-    #[test]
-    fn non_list_field_with_array_response_produces_error() {
-        let connector = make_connector(Some(apollo_compiler::ty!(Post)), ConnectSpec::V0_5);
-        let key = root_field_key("post");
-        let response = MappedResponse::Data {
-            data: json!([{"id": 1}, {"id": 2}]),
-            key,
-            problems: vec![],
-            declared_errors: vec![],
-        };
-
-        let result = super::check_response_shape(&connector, response);
-
-        let MappedResponse::Error { error, .. } = result else {
-            panic!("expected Error variant, got Data");
-        };
-        assert!(
-            error.message.contains("a list"),
-            "error message should explain the mismatch, got: {:?}",
-            error.message
-        );
-        assert_eq!(error.code(), "CONNECTORS_RESPONSE_SHAPE");
-    }
-
-    // CNN-564: when schema declares a nullable list field and API returns null,
-    // do NOT emit a shape-mismatch error (null is a valid/separate failure mode).
-    #[test]
-    fn nullable_list_field_with_null_response_passes_through() {
-        let connector = make_connector(Some(apollo_compiler::ty!([Post])), ConnectSpec::V0_5);
-        let key = root_field_key("posts");
-        let response = MappedResponse::Data {
-            data: Value::Null,
-            key,
-            problems: vec![],
-            declared_errors: vec![],
-        };
-
-        let result = super::check_response_shape(&connector, response);
-
-        assert!(
-            matches!(result, MappedResponse::Data { .. }),
-            "null data should pass through without a shape-mismatch error"
-        );
-    }
-
-    // CNN-564: when the field's arrayness is unknown (e.g. type-level
-    // connectors with no field definition), skip the check entirely rather
-    // than treating `None` as `false` and false-positiving on arrayness.
-    #[test]
-    fn unknown_arrayness_skips_check() {
-        let connector = make_connector(None, ConnectSpec::V0_5);
-        let key = root_field_key("posts");
-        let response = MappedResponse::Data {
-            data: json!([{"id": 1}, {"id": 2}]),
-            key,
-            problems: vec![],
-            declared_errors: vec![],
-        };
-
-        let result = super::check_response_shape(&connector, response);
-
-        assert!(
-            matches!(result, MappedResponse::Data { .. }),
-            "unknown arrayness should not produce a shape-mismatch error"
-        );
-    }
-
-    // CNN-564: when schema declares a non-null field and the API returns
-    // null, emit an actionable error instead of relying on the generic
-    // null-bubbling machinery, which by default only surfaces via
-    // `extensions.valueCompletion` rather than a top-level error.
-    #[test]
-    fn non_null_field_with_null_response_produces_error() {
-        let connector = make_connector(Some(apollo_compiler::ty!([Post]!)), ConnectSpec::V0_5);
-        let key = root_field_key("posts");
-        let response = MappedResponse::Data {
-            data: Value::Null,
-            key,
-            problems: vec![],
-            declared_errors: vec![],
-        };
-
-        let result = super::check_response_shape(&connector, response);
-
-        let MappedResponse::Error { error, .. } = result else {
-            panic!("expected Error variant, got Data");
-        };
-        assert!(
-            error.message.contains("non-nullable"),
-            "error message should explain the non-null violation, got: {:?}",
-            error.message
-        );
-        assert_eq!(error.code(), "CONNECTORS_RESPONSE_SHAPE");
-    }
-
-    // CNN-564: this check is a visible behavior change (null -> error), so it
-    // must only run for connect/v0.5+; earlier connectors are unaffected when
-    // they upgrade.
-    #[test]
-    fn pre_v0_5_connectors_are_unaffected() {
-        let connector = make_connector(Some(apollo_compiler::ty!([Post]!)), ConnectSpec::V0_4);
-        let key = root_field_key("posts");
-        let response = MappedResponse::Data {
-            data: json!({"id": 1, "title": "First"}),
-            key,
-            problems: vec![],
-            declared_errors: vec![],
-        };
-
-        let result = super::check_response_shape(&connector, response);
-
-        assert!(
-            matches!(result, MappedResponse::Data { .. }),
-            "v0.4 and earlier connectors must not be affected by this check"
-        );
-    }
-
-    // CNN-564: when the response is already an Error, check_response_shape must
-    // leave it untouched (don't double-error).
-    #[test]
-    fn error_response_is_unchanged_by_list_check() {
-        use crate::connectors::runtime::errors::RuntimeError;
-
-        let connector = make_connector(Some(apollo_compiler::ty!([Post])), ConnectSpec::V0_5);
-        let key = root_field_key("posts");
-        let error = RuntimeError::new("original error", &key);
-        let response = MappedResponse::Error {
-            error,
-            key,
-            problems: vec![],
-        };
-
-        let result = super::check_response_shape(&connector, response);
-
-        let MappedResponse::Error { error, .. } = result else {
-            panic!("expected Error variant");
-        };
-        assert_eq!(error.message, "original error");
     }
 }

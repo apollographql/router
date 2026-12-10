@@ -3128,7 +3128,8 @@ expression: "&schema"
         },
         "preview_connect_v0_5": {
           "default": null,
-          "description": "Feature gate for Connect spec v0.5. Set to `true` to enable using\nthe v0.5 spec during the preview phase.",
+          "deprecated": true,
+          "description": "Feature gate for Connect spec v0.5. Previously required to opt into the\nv0.5 spec during its preview phase; now a no-op, since connect/v0.5 is\nonly supported by router 3.x.",
           "type": [
             "boolean",
             "null"

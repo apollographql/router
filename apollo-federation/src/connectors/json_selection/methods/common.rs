@@ -4,7 +4,6 @@ use shape::Shape;
 use shape::ShapeCase;
 
 use crate::connectors::ApplyToError;
-use crate::connectors::json_selection::ShapeContext;
 use crate::connectors::json_selection::helpers::missing_element_as_null;
 use crate::connectors::json_selection::immutable::InputPath;
 use crate::connectors::json_selection::location::Ranged;
@@ -126,12 +125,11 @@ pub(crate) fn could_satisfy(contract: &Shape, shape: &Shape) -> bool {
 ///
 /// At runtime, most `->` methods stop and produce no value, without an error,
 /// when one of their arguments produces no value. Shape logic mirrors that by
-/// checking only the present part of an argument shape, and adding `None` to
-/// the result shape (see [`or_missing`]) when the argument may be missing.
+/// checking only the present part of an argument shape.
 ///
-/// Related helpers: [`present_arg`] is this for an argument, keeping result
-/// shapes unchanged before `connect/v0.5`, and [`compared_element`] is this for
-/// an array element compared by `->in` or `->contains`, also skipping `null`.
+/// Related helpers: [`present_arg`] is this for an argument, and
+/// [`compared_element`] is this for an array element compared by `->in` or
+/// `->contains`, also skipping `null`.
 pub(crate) fn present_part(shape: &Shape) -> Option<Shape> {
     match shape.case() {
         ShapeCase::None => None,
@@ -149,9 +147,7 @@ pub(crate) fn present_part(shape: &Shape) -> Option<Shape> {
 /// At runtime these methods compare with `==` and never report an error for
 /// an element of another type, so the same-type check only catches likely
 /// mistakes. An element with no value is skipped, and a `null` element simply
-/// doesn't match. From `connect/v0.5`, an array literal element with no value
-/// has the shape `null` (see `missing_as_null`), so skipping `null` also keeps
-/// those elements accepted there.
+/// doesn't match.
 pub(crate) fn compared_element(shape: &Shape) -> Option<Shape> {
     present_part(shape).filter(|shape| !shape.is_null())
 }
@@ -159,15 +155,10 @@ pub(crate) fn compared_element(shape: &Shape) -> Option<Shape> {
 /// Like [`present_part`], for the argument of a method that produces no value
 /// when that argument has none.
 ///
-/// From `connect/v0.5`, an argument that is always missing gives `None`, and
-/// the method should return `Shape::none()`. Before that, the method's result
-/// shape must stay what it was, so an always-missing argument is treated as
-/// `Unknown` instead. That way the call is accepted without changing its
-/// result shape.
-pub(crate) fn present_arg(context: &ShapeContext, shape: &Shape) -> Option<Shape> {
-    present_part(shape).or_else(|| {
-        (context.spec() < ConnectSpec::V0_5).then(|| Shape::unknown(shape.locations().cloned()))
-    })
+/// An argument that is always missing is treated as `Unknown`, so the call is
+/// accepted without changing the method's result shape.
+pub(crate) fn present_arg(shape: &Shape) -> Shape {
+    present_part(shape).unwrap_or_else(|| Shape::unknown(shape.locations().cloned()))
 }
 
 /// Carries the errors anywhere in `arg_shapes` over to `result`, for the
@@ -242,29 +233,6 @@ fn collect_errors(shape: &Shape, errors: &mut Vec<Shape>) {
             collect_errors(rest, errors);
         }
         _ => {}
-    }
-}
-
-/// Returns true if `shape` is `None` or a union that includes `None`.
-pub(crate) fn may_be_missing(shape: &Shape) -> bool {
-    match shape.case() {
-        ShapeCase::None => true,
-        ShapeCase::One(members) => members.iter().any(Shape::is_none),
-        _ => false,
-    }
-}
-
-/// Adds `None` to `result` if `maybe_missing`, for methods that produce no
-/// value when an argument may be missing.
-///
-/// This changes the result shape of expressions that were already valid, which
-/// can make them fail where an exact shape is expected (like a `Bool` for
-/// `isSuccess`), so it only applies from `connect/v0.5`.
-pub(crate) fn or_missing(context: &ShapeContext, result: Shape, maybe_missing: bool) -> Shape {
-    if maybe_missing && context.spec() >= ConnectSpec::V0_5 {
-        Shape::one([result, Shape::none()], [])
-    } else {
-        result
     }
 }
 
@@ -678,7 +646,7 @@ mod tests {
     #[case::and_nested(r#"$(true)->and($(true)->and($(1)->gt("x")))"#, 1)]
     #[case::and_repeated_arg(r#"$(true)->and($(1)->gt("x"), $(1)->gt("x"))"#, 1)]
     fn test_argument_errors_are_not_duplicated(#[case] selection: &str, #[case] chain: usize) {
-        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4, ConnectSpec::V0_5] {
+        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4] {
             let shape = crate::selection!(selection, spec).shape();
             let (messages, inner) = unwrap_errors(shape.clone());
             let mut inner_errors = vec![];

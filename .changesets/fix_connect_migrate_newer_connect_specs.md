@@ -2,9 +2,8 @@
 
 `connect-migrate analyze` recognized `connect/v0.1` through `connect/v0.4` and quietly treated anything else as `connect/v0.3`. A subgraph linking `connect/v0.5` was therefore diffed as if its selections had been written against the v0.3 grammar, and the manifest reported `safe-after-rewrites` with deterministic `$.` fortifications to apply. Those edits would have changed the behavior of a schema that needed no migration at all, and the manifest closed by telling the user to move its `@link` back to `connect/v0.4`.
 
-Three changes:
+Two changes:
 
-- `connect/v0.5` is recognized. It shares v0.4's selection grammar, so a v0.5 schema diffs clean and is reported as already at the target.
 - A schema linking a `connect` version the binary does not know is no longer analyzed against a guessed baseline. It is skipped and listed under a new `## Heads up — schemas not analyzed` section, counted by a `schemas-skipped:` header field. The manifest says plainly that its verdict does not cover those schemas.
 - Manifests for a project already on `connect/v0.4` or newer carry `already-at-target: true` and drop the advice to update the `@link`, which for a newer schema was advice to downgrade.
 

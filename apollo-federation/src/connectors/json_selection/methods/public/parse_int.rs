@@ -11,8 +11,6 @@ use crate::connectors::json_selection::immutable::InputPath;
 use crate::connectors::json_selection::location::Ranged;
 use crate::connectors::json_selection::location::WithRange;
 use crate::connectors::json_selection::methods::common::could_satisfy;
-use crate::connectors::json_selection::methods::common::may_be_missing;
-use crate::connectors::json_selection::methods::common::or_missing;
 use crate::connectors::json_selection::methods::common::present_arg;
 use crate::impl_arrow_method;
 
@@ -216,14 +214,9 @@ fn parse_int_shape(
     }
 
     // If we have a base argument, validate its shape
-    let mut maybe_missing = false;
     if let Some(first_arg) = method_args.and_then(|args| args.args.first()) {
         let arg_shape = first_arg.compute_output_shape(context, input_shape, dollar_shape);
-        maybe_missing = may_be_missing(&arg_shape);
-        let Some(arg_shape) = present_arg(context, &arg_shape) else {
-            // The method produces no value when its base argument has none.
-            return Shape::none();
-        };
+        let arg_shape = present_arg(&arg_shape);
 
         if !could_satisfy(&Shape::int([]), &arg_shape) {
             return Shape::error_with_partial(
@@ -238,11 +231,7 @@ fn parse_int_shape(
         }
     }
 
-    or_missing(
-        context,
-        Shape::int(method_name.shape_location(context.source_id())),
-        maybe_missing,
-    )
+    Shape::int(method_name.shape_location(context.source_id()))
 }
 
 #[cfg(test)]
@@ -759,7 +748,6 @@ mod method_tests {
     #[case::v0_2(ConnectSpec::V0_2)]
     #[case::v0_3(ConnectSpec::V0_3)]
     #[case::v0_4(ConnectSpec::V0_4)]
-    #[case::v0_5(ConnectSpec::V0_5)]
     fn parse_int_should_return_none_when_argument_evaluates_to_none(#[case] spec: ConnectSpec) {
         assert_eq!(
             selection!("$.a->parseInt($.missing)", spec).apply_to(&json!({
