@@ -32,6 +32,8 @@ use crate::schema::position::CompositeTypeDefinitionPosition;
 use crate::schema::position::InterfaceTypeDefinitionPosition;
 use crate::schema::position::ObjectFieldDefinitionPosition;
 use crate::schema::position::ObjectOrInterfaceTypeDefinitionPosition;
+use crate::schema::position::ObjectTypeDefinitionPosition;
+use crate::schema::position::TypeDefinitionPosition;
 use crate::schema::validators::from_context::parse_context;
 use crate::subgraph::typestate::Subgraph;
 use crate::subgraph::typestate::Validated;
@@ -365,15 +367,19 @@ impl ArgumentValueIssue {
             _ => None,
         };
         match self {
-            ArgumentValueIssue::UndefinedArgument => other_field
-                .resolved()
-                .filter(|definition| definition.argument_by_name(argument_name).is_none())
-                .map(|definition| subgraph.node_locations(definition)),
-            ArgumentValueIssue::MissingRequiredArgument => other_field
-                .resolved()
-                .and_then(|definition| definition.argument_by_name(argument_name))
-                .filter(|argument| argument.is_required())
-                .map(|argument| subgraph.node_locations(argument)),
+            ArgumentValueIssue::UndefinedArgument => node_locations(
+                subgraph,
+                other_field
+                    .resolved()
+                    .filter(|definition| definition.argument_by_name(argument_name).is_none()),
+            ),
+            ArgumentValueIssue::MissingRequiredArgument => node_locations(
+                subgraph,
+                other_field
+                    .resolved()
+                    .filter_map(|definition| definition.argument_by_name(argument_name))
+                    .filter(|argument| argument.is_required()),
+            ),
             ArgumentValueIssue::UndefinedInputField {
                 type_name,
                 field_name,
@@ -396,15 +402,22 @@ impl ArgumentValueIssue {
                 .filter(|field| field.is_required())
                 .map(|field| subgraph.node_locations(field)),
             ArgumentValueIssue::Null { owner, list_depth } => {
-                let definition = match owner {
-                    ValueOwner::Argument => other_field.argument(argument_name),
+                let definitions = match owner {
+                    ValueOwner::Argument => other_field.arguments(argument_name).collect(),
                     ValueOwner::InputField {
                         type_name,
                         field_name,
-                    } => input_object(type_name).and_then(|ty| ty.fields.get(field_name)),
-                }?;
-                is_non_null_at_depth(&definition.ty, *list_depth)
-                    .then(|| subgraph.node_locations(definition))
+                    } => input_object(type_name)
+                        .and_then(|ty| ty.fields.get(field_name))
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                };
+                node_locations(
+                    subgraph,
+                    definitions
+                        .into_iter()
+                        .filter(|definition| is_non_null_at_depth(&definition.ty, *list_depth)),
+                )
             }
         }
     }
@@ -473,6 +486,17 @@ impl ArgumentValueIssue {
             }
         }
     }
+}
+
+/// The locations of `nodes`, or `None` when there are none.
+fn node_locations<'a, T: 'a>(
+    subgraph: &Subgraph<Validated>,
+    nodes: impl Iterator<Item = &'a Node<T>>,
+) -> Option<Locations> {
+    let locations = nodes
+        .flat_map(|node| subgraph.node_locations(node))
+        .collect::<Locations>();
+    (!locations.is_empty()).then_some(locations)
 }
 
 fn is_non_null_at_depth(ty: &Type, list_depth: usize) -> bool {
@@ -638,12 +662,18 @@ fn collect_argument_value_errors(
             .iter()
             .filter(|other_subgraph| other_subgraph.name != subgraph.name)
             .map(|other_subgraph| {
-                OtherField::new(other_subgraph, subgraphs, type_name, &field.name)
+                OtherField::new(
+                    supergraph_schema,
+                    other_subgraph,
+                    subgraphs,
+                    type_name,
+                    &field.name,
+                )
             })
             .collect::<Vec<_>>();
         let omitted_required_arguments = other_fields
             .iter()
-            .filter_map(OtherField::resolved)
+            .flat_map(OtherField::resolved)
             .flat_map(|definition| &definition.arguments)
             .filter(|argument| argument.is_required())
             .map(|argument| &argument.name);
@@ -709,7 +739,7 @@ fn incompatible_subgraphs<'a>(
 ) -> Vec<(&'a str, Locations)> {
     other_fields
         .iter()
-        .filter(|other_field| other_field.resolves == resolving)
+        .filter(|other_field| other_field.resolves() == resolving)
         .filter_map(|other_field| {
             issue
                 .locations_in(other_field, argument_name)
@@ -729,10 +759,11 @@ fn argument_issues(
     other_fields: &[OtherField],
 ) -> IndexSet<ArgumentValueIssue> {
     let mut issues = IndexSet::default();
-    for other_field in other_fields {
-        let Some(definition) = other_field.resolved() else {
-            continue;
-        };
+    for (other_field, definition) in other_fields.iter().flat_map(|other_field| {
+        other_field
+            .resolved()
+            .map(move |definition| (other_field, definition))
+    }) {
         match (definition.argument_by_name(argument_name), value) {
             (None, Some(_)) => {
                 issues.insert(ArgumentValueIssue::UndefinedArgument);
@@ -776,52 +807,99 @@ fn argument_issues(
 /// A field of a `@requires` or `@fromContext` selection as another subgraph defines it.
 struct OtherField<'a> {
     subgraph: &'a Subgraph<Validated>,
-    definition: Option<&'a Node<FieldDefinition>>,
-    /// Whether the query planner can fetch the field from this subgraph, and so send it the
-    /// argument values.
-    resolves: bool,
+    /// The definitions of the field in this subgraph that the query planner can fetch, and so
+    /// send the argument values to.
+    resolved: Vec<&'a Node<FieldDefinition>>,
+    /// The definitions of the field in this subgraph that it does not resolve.
+    unresolved: Vec<&'a Node<FieldDefinition>>,
 }
 
 impl<'a> OtherField<'a> {
     fn new(
+        supergraph_schema: &FederationSchema,
         subgraph: &'a Subgraph<Validated>,
         subgraphs: &[Subgraph<Validated>],
         type_name: &Name,
         field_name: &Name,
     ) -> Self {
-        let field_pos = subgraph
-            .schema()
-            .get_type(type_name)
-            .ok()
-            .and_then(|type_pos| ObjectOrInterfaceTypeDefinitionPosition::try_from(type_pos).ok())
-            .map(|type_pos| type_pos.field(field_name.clone()));
-        let definition = field_pos
-            .as_ref()
-            .and_then(|field_pos| field_pos.try_get(subgraph.schema().schema()));
-        let is_external = field_pos.is_some_and(|field_pos| {
-            subgraph
-                .metadata()
-                .external_metadata()
-                .is_external(&field_pos.into())
-        });
-        let resolves = definition.is_some()
-            && !is_external
-            && !is_overridden(subgraph, subgraphs, type_name, field_name);
-        Self {
+        let mut other_field = Self {
             subgraph,
-            definition,
-            resolves,
+            resolved: Vec::new(),
+            unresolved: Vec::new(),
+        };
+        for object_type in resolving_object_types(supergraph_schema, subgraph, type_name) {
+            let field_pos = object_type.field(field_name.clone());
+            let Some(definition) = field_pos.try_get(subgraph.schema().schema()) else {
+                continue;
+            };
+            let resolves = !subgraph
+                .metadata()
+                .is_field_fully_external(&field_pos.into())
+                && !is_overridden(subgraph, subgraphs, &object_type.type_name, field_name);
+            if resolves {
+                other_field.resolved.push(definition);
+            } else {
+                other_field.unresolved.push(definition);
+            }
         }
+        other_field
     }
 
-    fn argument(&self, argument_name: &Name) -> Option<&'a Node<InputValueDefinition>> {
-        self.definition?.argument_by_name(argument_name)
+    fn resolves(&self) -> bool {
+        !self.resolved.is_empty()
     }
 
-    /// The field's definition if this subgraph resolves it.
-    fn resolved(&self) -> Option<&'a Node<FieldDefinition>> {
-        self.definition.filter(|_| self.resolves)
+    fn resolved(&self) -> impl Iterator<Item = &'a Node<FieldDefinition>> {
+        self.resolved.iter().copied()
     }
+
+    /// The argument's definitions in the subgraph's resolving fields, or in its unresolved fields
+    /// when it resolves none of them.
+    fn arguments(
+        &self,
+        argument_name: &Name,
+    ) -> impl Iterator<Item = &'a Node<InputValueDefinition>> {
+        let definitions = if self.resolves() {
+            &self.resolved
+        } else {
+            &self.unresolved
+        };
+        definitions
+            .iter()
+            .filter_map(|definition| definition.argument_by_name(argument_name))
+    }
+}
+
+/// The object types in `subgraph` whose fields the query planner fetches for a field of
+/// `type_name`. For an interface these are its implementations in the supergraph, since the
+/// subgraph's interface may not declare the field and its objects may not implement the
+/// interface there. An `@interfaceObject` stands in for the implementations, so it is used
+/// instead.
+fn resolving_object_types(
+    supergraph_schema: &FederationSchema,
+    subgraph: &Subgraph<Validated>,
+    type_name: &Name,
+) -> Vec<ObjectTypeDefinitionPosition> {
+    let schema = subgraph.schema();
+    if let Ok(TypeDefinitionPosition::Object(object_type)) = schema.get_type(type_name) {
+        return vec![object_type];
+    }
+    let Ok(TypeDefinitionPosition::Interface(interface_type)) =
+        supergraph_schema.get_type(type_name)
+    else {
+        return Vec::new();
+    };
+    supergraph_schema
+        .possible_runtime_types(interface_type.into())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|object_type| {
+            matches!(
+                schema.get_type(&object_type.type_name),
+                Ok(TypeDefinitionPosition::Object(_))
+            )
+        })
+        .collect()
 }
 
 /// Whether another subgraph takes the field from `subgraph` with an `@override` that has no

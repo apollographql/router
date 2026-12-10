@@ -129,7 +129,9 @@ field the literal omits, or does not accept a `null` the literal passes.
 
 Composition now reports `REQUIRES_INVALID_FIELDS` and names the subgraphs that
 cannot accept the value. Subgraphs where the field is `@external` are not
-checked, since the planner never sends the value there.
+checked, since the planner never sends the value there. A field on an
+interface is checked on the subgraphs' types that implement the interface in
+the supergraph, since those are the fields the planner fetches.
 
 Literal arguments in a `@fromContext` selection, such as
 `$context { prop(filter: { secret: 1 }) }`, are fetched the same way and had
