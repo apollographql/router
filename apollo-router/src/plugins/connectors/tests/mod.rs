@@ -1260,7 +1260,6 @@ async fn test_id_argument_above_int32() {
 }
 
 #[tokio::test]
-#[ignore = "apollo-compiler coerces only i64 `ID` values"]
 async fn test_id_variable_above_i64() {
     let schema = MUTATION_SCHEMA.replace("createUser(name: String!)", "createUser(name: ID!)");
     let mock_server = MockServer::start().await;
@@ -1371,6 +1370,18 @@ async fn test_variables_are_coerced() {
             serde_json_bytes::json!({ "name": null }),
             serde_json::json!(null),
         ),
+        (
+            "[ID] = 4",
+            "mutation($name: [ID]) { createUser(name: $name) { success } }",
+            serde_json_bytes::json!({}),
+            serde_json::json!([4]),
+        ),
+        (
+            "[ID] = 4",
+            "mutation { createUser { success } }",
+            serde_json_bytes::json!({}),
+            serde_json::json!([4]),
+        ),
     ] {
         let schema = MUTATION_SCHEMA.replace(
             "createUser(name: String!)",
@@ -1446,6 +1457,82 @@ async fn test_absent_variables_in_literals() {
             &mock_server.uri(),
             query,
             Default::default(),
+            None,
+            |_| {},
+        )
+        .await;
+
+        assert_eq!(
+            response,
+            serde_json::json!({ "data": { "createUser": { "success": true } } }),
+            "{query}"
+        );
+        req_asserts::matches(
+            &mock_server
+                .received_requests()
+                .await
+                .expect("mock server should record requests"),
+            vec![
+                Matcher::new()
+                    .method("POST")
+                    .body(serde_json::json!({ "username": expected_username }))
+                    .path("/user"),
+            ],
+        );
+    }
+}
+
+/// Input object literals get the same coercion as variables: a field that is left out, or whose
+/// variable was omitted, takes the input field's default.
+#[tokio::test]
+async fn test_input_field_defaults_in_literals() {
+    for (query, variables, expected_username) in [
+        (
+            "mutation($first: String) { createUser(name: { first: $first, last: \"L\" }) { success } }",
+            serde_json_bytes::json!({}),
+            serde_json::json!({ "last": "L", "first": "F", "ids": [4] }),
+        ),
+        (
+            "mutation { createUser(name: { last: \"L\" }) { success } }",
+            serde_json_bytes::json!({}),
+            serde_json::json!({ "last": "L", "first": "F", "ids": [4] }),
+        ),
+        (
+            "mutation($first: String) { createUser(name: { first: $first, ids: 5 }) { success } }",
+            serde_json_bytes::json!({ "first": null }),
+            serde_json::json!({ "first": null, "ids": [5] }),
+        ),
+        (
+            "mutation { createUser(name: [{ last: \"L\" }]) { success } }",
+            serde_json_bytes::json!({}),
+            serde_json::json!([{ "last": "L", "first": "F", "ids": [4] }]),
+        ),
+    ] {
+        let argument_type = if query.contains("name: [") {
+            "[UserInput]"
+        } else {
+            "UserInput"
+        };
+        let schema = MUTATION_SCHEMA
+            .replace(
+                "createUser(name: String!)",
+                &format!("createUser(name: {argument_type})"),
+            )
+            .replace(
+                "type CreateUserPayload",
+                "input UserInput\n  @join__type(graph: CONNECTORS)\n{\n  first: String = \"F\"\n  last: String\n  ids: [ID] = 4\n}\n\ntype CreateUserPayload",
+            );
+        let mock_server = MockServer::start().await;
+        mock_api::create_user().mount(&mock_server).await;
+
+        let response = execute(
+            &schema,
+            &mock_server.uri(),
+            query,
+            variables
+                .as_object()
+                .expect("variables should be an object")
+                .clone(),
             None,
             |_| {},
         )

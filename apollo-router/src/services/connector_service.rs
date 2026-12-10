@@ -6,6 +6,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::task::Poll;
 
+use apollo_compiler::ExecutableDocument;
 use apollo_compiler::ast::Type;
 use apollo_compiler::request::coerce_variable_values;
 use apollo_compiler::schema::ExtendedType;
@@ -203,15 +204,14 @@ impl tower::Service<ConnectRequest> for ConnectorService {
 /// yet wrapped in one and variable defaults are not applied. A subgraph would coerce them before
 /// resolving the operation, and connectors resolve it in the router.
 fn coerce_variables(
-    request: &ConnectRequest,
+    document: &ExecutableDocument,
+    mut variables: Object,
     schema: &Valid<apollo_compiler::Schema>,
 ) -> Result<Object, BoxError> {
-    let operation = request
-        .operation
+    let operation = document
         .operations
         .get(None)
         .map_err(|_| "connector operation not found")?;
-    let mut variables = request.variables.variables.clone();
     for definition in &operation.variables {
         if let Some(value) = variables.get_mut(definition.name.as_str()) {
             remove_unknown_input_fields(schema, &definition.ty, value);
@@ -265,13 +265,15 @@ async fn execute(
     let schema = subgraph_schemas
         .get(request.service_name.as_ref())
         .ok_or("no schema found for connector service")?;
-    request.variables.variables = coerce_variables(&request, schema.schema())?;
+    let variables = std::mem::take(&mut request.variables.variables);
+    request.variables.variables = coerce_variables(&request.operation, variables, schema.schema())?;
     let connector = Arc::new(connector);
     let debug = &context
         .extensions()
         .with_lock(|lock| lock.get::<Arc<Mutex<ConnectorContext>>>().cloned());
 
     let tasks = make_requests(
+        schema.schema(),
         &request.operation,
         &request.variables,
         request.keys.as_ref(),

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use apollo_compiler::ExecutableDocument;
+use apollo_compiler::Schema;
 use apollo_compiler::executable::FieldSet;
 use apollo_compiler::executable::Selection;
 use apollo_compiler::validation::Valid;
@@ -24,7 +25,9 @@ const REPRESENTATIONS_VAR: &str = "representations";
 const ENTITIES: &str = "_entities";
 const TYPENAME: &str = "__typename";
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn make_requests(
+    schema: &Schema,
     operation: &Valid<ExecutableDocument>,
     variables: &Variables,
     keys: Option<&Valid<FieldSet>>,
@@ -35,15 +38,15 @@ pub(crate) fn make_requests(
 ) -> Result<Vec<Request>, MakeRequestError> {
     let request_params = match connector.entity_resolver {
         Some(EntityResolver::Explicit) | Some(EntityResolver::TypeSingle) => {
-            entities_from_request(connector.clone(), operation, variables)
+            entities_from_request(connector.clone(), schema, operation, variables)
         }
         Some(EntityResolver::Implicit) => {
-            entities_with_fields_from_request(connector.clone(), operation, variables)
+            entities_with_fields_from_request(connector.clone(), schema, operation, variables)
         }
         Some(EntityResolver::TypeBatch) => {
             batch_entities_from_request(connector.clone(), operation, variables, keys)
         }
-        None => root_fields(connector.clone(), operation, variables),
+        None => root_fields(connector.clone(), schema, operation, variables),
     }?;
 
     request_params_to_requests(
@@ -144,6 +147,7 @@ pub(crate) enum MakeRequestError {
 /// ```
 fn root_fields(
     connector: Arc<Connector>,
+    schema: &Schema,
     operation: &Valid<ExecutableDocument>,
     variables: &Variables,
 ) -> Result<Vec<ResponseKey>, MakeRequestError> {
@@ -165,7 +169,7 @@ fn root_fields(
                     .unwrap_or_else(|| &field.name)
                     .to_string();
 
-                let args = graphql_utils::field_arguments_map(field, &variables.variables)
+                let args = graphql_utils::field_arguments_map(schema, field, &variables.variables)
                     .map_err(|err| {
                         InvalidArguments(format!("cannot get inputs from field arguments: {err}"))
                     })?;
@@ -221,13 +225,14 @@ fn root_fields(
 /// Returns a list of request inputs and the response key (index in the array).
 fn entities_from_request(
     connector: Arc<Connector>,
+    schema: &Schema,
     operation: &Valid<ExecutableDocument>,
     variables: &Variables,
 ) -> Result<Vec<ResponseKey>, MakeRequestError> {
     use MakeRequestError::*;
 
     let Some(representations) = variables.variables.get(REPRESENTATIONS_VAR) else {
-        return root_fields(connector, operation, variables);
+        return root_fields(connector, schema, operation, variables);
     };
 
     let op = operation
@@ -305,6 +310,7 @@ fn entities_from_request(
 /// name/alias of field) for each.
 fn entities_with_fields_from_request(
     connector: Arc<Connector>,
+    schema: &Schema,
     operation: &Valid<ExecutableDocument>,
     variables: &Variables,
 ) -> Result<Vec<ResponseKey>, MakeRequestError> {
@@ -411,7 +417,7 @@ fn entities_with_fields_from_request(
             ));
 
             representations.iter().map(move |(i, representation)| {
-                let args = graphql_utils::field_arguments_map(field, &variables.variables)
+                let args = graphql_utils::field_arguments_map(schema, field, &variables.variables)
                     .map_err(|err| {
                         InvalidArguments(format!("cannot get inputs from field arguments: {err}"))
                     })?;
@@ -620,7 +626,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &operation, &variables), @r###"
+        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &schema, &operation, &variables), @r###"
         Ok(
             [
                 RootField {
@@ -693,7 +699,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &operation, &variables), @r###"
+        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &schema, &operation, &variables), @r###"
         Ok(
             [
                 RootField {
@@ -781,7 +787,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &operation, &variables), @r###"
+        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &schema, &operation, &variables), @r###"
         Ok(
             [
                 RootField {
@@ -891,7 +897,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &operation, &variables), @r###"
+        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &schema, &operation, &variables), @r###"
         Ok(
             [
                 RootField {
@@ -976,7 +982,7 @@ mod tests {
         };
 
         // Only `Int` is limited to 32 bits, which validation already enforces.
-        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &operation, &create_test_variables(serde_json_bytes::json!({}))), @r#"
+        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &schema, &operation, &create_test_variables(serde_json_bytes::json!({}))), @r#"
         Ok(
             [
                 RootField {
@@ -1081,7 +1087,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::entities_from_request(Arc::new(connector), &operation, &variables).unwrap(), @r###"
+        assert_debug_snapshot!(super::entities_from_request(Arc::new(connector), &subgraph_schema, &operation, &variables).unwrap(), @r###"
         [
             Entity {
                 index: 0,
@@ -1194,7 +1200,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::entities_from_request(Arc::new(connector), &operation, &variables).unwrap(), @r###"
+        assert_debug_snapshot!(super::entities_from_request(Arc::new(connector), &subgraph_schema, &operation, &variables).unwrap(), @r###"
         [
             Entity {
                 index: 0,
@@ -1288,7 +1294,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::entities_from_request(Arc::new(connector), &operation, &variables).unwrap(), @r###"
+        assert_debug_snapshot!(super::entities_from_request(Arc::new(connector), &schema, &operation, &variables).unwrap(), @r###"
         [
             RootField {
                 name: "a",
@@ -1404,7 +1410,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::entities_with_fields_from_request(Arc::new(connector), &operation, &variables).unwrap(), @r###"
+        assert_debug_snapshot!(super::entities_with_fields_from_request(Arc::new(connector), &subgraph_schema, &operation, &variables).unwrap(), @r###"
         [
             EntityField {
                 index: 0,
@@ -1555,7 +1561,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::entities_with_fields_from_request(Arc::new(connector), &operation, &variables).unwrap(), @r###"
+        assert_debug_snapshot!(super::entities_with_fields_from_request(Arc::new(connector), &subgraph_schema, &operation, &variables).unwrap(), @r###"
         [
             EntityField {
                 index: 0,
@@ -1703,7 +1709,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::entities_with_fields_from_request(Arc::new(connector), &operation, &variables).unwrap(), @r###"
+        assert_debug_snapshot!(super::entities_with_fields_from_request(Arc::new(connector), &subgraph_schema, &operation, &variables).unwrap(), @r###"
         [
             EntityField {
                 index: 0,
@@ -2128,7 +2134,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::entities_from_request(Arc::new(connector), &operation, &variables).unwrap(), @r###"
+        assert_debug_snapshot!(super::entities_from_request(Arc::new(connector), &subgraph_schema, &operation, &variables).unwrap(), @r###"
         [
             Entity {
                 index: 0,
@@ -2199,6 +2205,7 @@ mod tests {
         };
 
         let requests: Vec<_> = super::make_requests(
+            &schema,
             &operation,
             &variables,
             None,
@@ -2308,7 +2315,7 @@ mod tests {
             label: "test".into(),
         };
 
-        let keys = super::root_fields(Arc::new(conn), &operation, &variables).unwrap();
+        let keys = super::root_fields(Arc::new(conn), &schema, &operation, &variables).unwrap();
         assert_eq!(keys.len(), 1);
         let key = keys.into_iter().next().unwrap();
 
