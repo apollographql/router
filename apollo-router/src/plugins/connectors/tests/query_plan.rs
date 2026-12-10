@@ -97,7 +97,7 @@ async fn basic_batch() {
                   "inputRewrites": null,
                   "outputRewrites": null,
                   "contextRewrites": null,
-                  "schemaAwareHash": "a007fe6b64151f22eec7a890ced1f46247b4ba204152f6f8124c78d15e88a43f",
+                  "schemaAwareHash": "9e8f9027e0b12c59f705baa8a4db84d471dc659b65134d80636917c75dd8c82b",
                   "authorization": {
                     "is_authenticated": false,
                     "scopes": [],
@@ -137,7 +137,7 @@ async fn basic_batch() {
                     "inputRewrites": null,
                     "outputRewrites": null,
                     "contextRewrites": null,
-                    "schemaAwareHash": "41f36eae15604daa2f7adaf6756099d7f7f24d33476948720df7c18eabf57a16",
+                    "schemaAwareHash": "3f0e3c40fc010220e469ad823f5981523e5d4e2944cdc1e148e2e6fb52ba5362",
                     "authorization": {
                       "is_authenticated": false,
                       "scopes": [],

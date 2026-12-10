@@ -2438,3 +2438,106 @@ mod authentication_validations {
         );
     }
 }
+
+mod contact_tests {
+    use super::*;
+
+    #[test]
+    fn imports_contact_from_federation_v2_16() {
+        let doc = r#"
+            extend schema
+                @link(url: "https://specs.apollo.dev/federation/v2.16", import: ["@contact"])
+                @contact(
+                    name: "Accounts Team"
+                    url: "https://myteam.slack.com/archives/teams-chat-room-url"
+                    description: "send urgent issues to [#oncall](https://yourteam.slack.com/archives/oncall)"
+                )
+
+            type Query {
+                x: Int
+            }
+        "#;
+        let sdl = build_and_validate(doc).schema_string();
+        assert!(
+            sdl.contains(
+                "directive @contact(name: String!, url: String, description: String) on SCHEMA\n"
+            ),
+            "expected the @contact definition in:\n{sdl}"
+        );
+    }
+
+    #[test]
+    fn errors_on_importing_contact_before_v2_16() {
+        let doc = r#"
+            extend schema
+                @link(url: "https://specs.apollo.dev/federation/v2.15", import: ["@contact"])
+
+            type Query {
+                x: Int
+            }
+        "#;
+        assert_errors!(
+            build_for_errors_with_option(doc, BuildOption::AsIs),
+            [(
+                "INVALID_LINK_DIRECTIVE_USAGE",
+                r#"[S] Cannot import unknown element "@contact". Did you mean "@context" or "@cost"?"#,
+            )]
+        );
+    }
+
+    // Subgraphs that used `@contact` before it was a federation directive had to define it
+    // themselves, and should keep working once they import it.
+    #[test]
+    fn allows_imported_contact_with_matching_definition() {
+        let doc = r#"
+            extend schema
+                @link(url: "https://specs.apollo.dev/federation/v2.16", import: ["@contact"])
+                @contact(name: "Accounts Team")
+
+            directive @contact(name: String!, url: String, description: String) on SCHEMA
+
+            type Query {
+                x: Int
+            }
+        "#;
+        let _ = build_and_validate(doc);
+    }
+
+    #[test]
+    fn errors_on_contact_with_wrong_locations() {
+        let doc = r#"
+            extend schema
+                @link(url: "https://specs.apollo.dev/federation/v2.16", import: ["@contact"])
+
+            directive @contact(name: String!, url: String, description: String) on SCHEMA | OBJECT
+
+            type Query {
+                x: Int
+            }
+        "#;
+        assert_errors!(
+            build_for_errors_with_option(doc, BuildOption::AsIs),
+            [(
+                "DIRECTIVE_DEFINITION_INVALID",
+                r#"[S] Invalid definition for directive "@contact": "@contact" should have locations SCHEMA, but found (non-subset) SCHEMA, OBJECT"#,
+            )]
+        );
+    }
+
+    // Without the import, `@contact` stays the subgraph's own directive, as it was before v2.16.
+    #[test]
+    fn keeps_custom_contact_definition_when_not_imported() {
+        let doc = r#"
+            extend schema
+                @link(url: "https://specs.apollo.dev/federation/v2.16", import: ["@key"])
+                @contact(name: "Accounts Team", tier: 1)
+
+            directive @contact(name: String!, tier: Int) on SCHEMA
+
+            type Query {
+                x: Int
+            }
+        "#;
+        let _ = build_and_validate(doc);
+    }
+}

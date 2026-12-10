@@ -141,7 +141,7 @@ expression: response
               "inputRewrites": null,
               "outputRewrites": null,
               "contextRewrites": null,
-              "schemaAwareHash": "25fec52646ec7d36ab963d7d82509e105bedcbac2c15c819752ce106dcfb9d8a",
+              "schemaAwareHash": "4a47b43671f76ecdd8e8b15d1ee0ad41498cb061f6238a6775be6ddc0c83ef24",
               "authorization": {
                 "is_authenticated": false,
                 "scopes": [],
@@ -203,7 +203,7 @@ expression: response
                     "inputRewrites": null,
                     "outputRewrites": null,
                     "contextRewrites": null,
-                    "schemaAwareHash": "62abe51930c664713402d9a4caabf7c3d3788ca9d9fb347bc2cdb9d56cdc2f39",
+                    "schemaAwareHash": "7a2992b17302991fee37e354eba0a36c797232ed2c19d9c6e11a81611b48ca65",
                     "authorization": {
                       "is_authenticated": false,
                       "scopes": [],
@@ -263,7 +263,7 @@ expression: response
                     "inputRewrites": null,
                     "outputRewrites": null,
                     "contextRewrites": null,
-                    "schemaAwareHash": "a28945c90d961c8aeee7457d7cf91b0cee4c08057a5d98d1b9c6a84907c47a4e",
+                    "schemaAwareHash": "e49e04380172fed7b82a2c0487618707d3b50427b9ce9340ecae3429f1cc1411",
                     "authorization": {
                       "is_authenticated": false,
                       "scopes": [],

@@ -32,7 +32,7 @@ expression: response
               "operationKind": "query",
               "operationName": "Query_type_mismatch__Subgraph1__0",
               "outputRewrites": null,
-              "schemaAwareHash": "61434c2d034d1c56868ed07b4ca0ba75730e1fff62d537faf2b3d00d058a8b1e",
+              "schemaAwareHash": "e77f0a310030aa55fb33087ad9341cd6661470e97062ab6c2459caec62341a9e",
               "serviceName": "Subgraph1",
               "variableUsages": []
             },
@@ -78,7 +78,7 @@ expression: response
                     "typeCondition": "U"
                   }
                 ],
-                "schemaAwareHash": "a236657d9c394ee9970be305492780f56330ee2213546f71c40d533d66e2666e",
+                "schemaAwareHash": "d6d579b0e8a8d3758cf946a73bb348762df70e1f9f51c1675404c490dd62c0bd",
                 "serviceName": "Subgraph1",
                 "variableUsages": [
                   "contextualArgument_1_0"
