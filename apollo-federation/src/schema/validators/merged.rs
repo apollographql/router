@@ -637,7 +637,9 @@ fn collect_argument_value_errors(
         let other_fields = subgraphs
             .iter()
             .filter(|other_subgraph| other_subgraph.name != subgraph.name)
-            .map(|other_subgraph| OtherField::new(other_subgraph, type_name, &field.name))
+            .map(|other_subgraph| {
+                OtherField::new(other_subgraph, subgraphs, type_name, &field.name)
+            })
             .collect::<Vec<_>>();
         let omitted_required_arguments = other_fields
             .iter()
@@ -666,13 +668,20 @@ fn collect_argument_value_errors(
                 &other_fields,
             );
             for issue in issues {
+                // Blame the subgraphs the value is sent to. Only when none of them rejects it
+                // did the supergraph alone reject it, and then the subgraphs whose input types
+                // dropped the field or value are named instead.
+                let mut incompatible =
+                    incompatible_subgraphs(&issue, &other_fields, argument_name, true);
+                if incompatible.is_empty() {
+                    incompatible =
+                        incompatible_subgraphs(&issue, &other_fields, argument_name, false);
+                }
                 let mut locations = Locations::new();
                 let mut incompatible_subgraph_names = Vec::new();
-                for other_field in &other_fields {
-                    if let Some(other_locations) = issue.locations_in(other_field, argument_name) {
-                        locations.extend(other_locations);
-                        incompatible_subgraph_names.push(other_field.subgraph.name.to_string());
-                    }
+                for (subgraph_name, other_locations) in incompatible {
+                    locations.extend(other_locations);
+                    incompatible_subgraph_names.push(subgraph_name);
                 }
                 // No subgraph explains the issue, so leave it to the supergraph check.
                 if incompatible_subgraph_names.is_empty() {
@@ -688,6 +697,25 @@ fn collect_argument_value_errors(
             }
         }
     }
+}
+
+/// The subgraphs whose definitions cause `issue`, among those that resolve the field or those
+/// that do not, with the locations of those definitions.
+fn incompatible_subgraphs<'a>(
+    issue: &ArgumentValueIssue,
+    other_fields: &[OtherField<'a>],
+    argument_name: &Name,
+    resolving: bool,
+) -> Vec<(&'a str, Locations)> {
+    other_fields
+        .iter()
+        .filter(|other_field| other_field.resolves == resolving)
+        .filter_map(|other_field| {
+            issue
+                .locations_in(other_field, argument_name)
+                .map(|locations| (other_field.subgraph.name.as_str(), locations))
+        })
+        .collect()
 }
 
 /// The issues with an argument in the subgraphs resolving the field and in the supergraph.
@@ -749,11 +777,18 @@ fn argument_issues(
 struct OtherField<'a> {
     subgraph: &'a Subgraph<Validated>,
     definition: Option<&'a Node<FieldDefinition>>,
-    is_external: bool,
+    /// Whether the query planner can fetch the field from this subgraph, and so send it the
+    /// argument values.
+    resolves: bool,
 }
 
 impl<'a> OtherField<'a> {
-    fn new(subgraph: &'a Subgraph<Validated>, type_name: &Name, field_name: &Name) -> Self {
+    fn new(
+        subgraph: &'a Subgraph<Validated>,
+        subgraphs: &[Subgraph<Validated>],
+        type_name: &Name,
+        field_name: &Name,
+    ) -> Self {
         let field_pos = subgraph
             .schema()
             .get_type(type_name)
@@ -769,10 +804,13 @@ impl<'a> OtherField<'a> {
                 .external_metadata()
                 .is_external(&field_pos.into())
         });
+        let resolves = definition.is_some()
+            && !is_external
+            && !is_overridden(subgraph, subgraphs, type_name, field_name);
         Self {
             subgraph,
             definition,
-            is_external,
+            resolves,
         }
     }
 
@@ -780,11 +818,36 @@ impl<'a> OtherField<'a> {
         self.definition?.argument_by_name(argument_name)
     }
 
-    /// The field's definition if this subgraph resolves it. The query planner never sends an
-    /// argument to a subgraph where the field is external.
+    /// The field's definition if this subgraph resolves it.
     fn resolved(&self) -> Option<&'a Node<FieldDefinition>> {
-        self.definition.filter(|_| !self.is_external)
+        self.definition.filter(|_| self.resolves)
     }
+}
+
+/// Whether another subgraph takes the field from `subgraph` with an `@override` that has no
+/// `label`. The supergraph then never serves the field from `subgraph`. A labelled override can
+/// still route requests to either subgraph, so it does not count.
+fn is_overridden(
+    subgraph: &Subgraph<Validated>,
+    subgraphs: &[Subgraph<Validated>],
+    type_name: &Name,
+    field_name: &Name,
+) -> bool {
+    subgraphs.iter().any(|other| {
+        let Some(override_name) = other.override_directive_name() else {
+            return false;
+        };
+        let Ok(field) = other.schema().schema().type_field(type_name, field_name) else {
+            return false;
+        };
+        field.directives.get_all(&override_name).any(|directive| {
+            directive
+                .specified_argument_by_name("from")
+                .and_then(|from| from.as_str())
+                == Some(subgraph.name.as_str())
+                && directive.specified_argument_by_name("label").is_none()
+        })
+    })
 }
 
 fn collect_fields<'a>(selection_set: &'a SelectionSet, out: &mut Vec<(&'a Name, &'a Field)>) {
