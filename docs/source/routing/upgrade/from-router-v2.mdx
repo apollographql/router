@@ -555,6 +555,26 @@ We recommend not mutating global variables in Rhai scripts in general.
 **Upgrade step**:
 - Use [closure syntax](/graphos/routing/customization/rhai#curried-vs-non-curried-callback-functions) to register plugin hooks.
 
+### `ID` values are serialized as strings
+
+The GraphQL specification requires `ID` values to be serialized as strings. In Router 2.x, the router passed `ID` values through unchanged, so a subgraph or connector that returned a number for an `ID` field produced a number in the client response, and invalid values such as booleans or objects reached the client as well.
+
+In Router 3.0, an integer `ID` value becomes a string: `1` and `1.0` both become `"1"`. Any other value is replaced with `null`, the same way the router handles invalid `Int`, `Float`, `String` and `Boolean` values. This includes numbers written as floats at or above 2<sup>53</sup>, because their digits may have been rounded when the router parsed the response. On a non-null field, the null propagates to the nearest nullable parent. By default, the router adds no error to the response when it replaces a value.
+
+The response data that Rust plugins, Rhai scripts and coprocessors see at the execution, supergraph and router response stages contains the string values, and so does the supergraph `response_data` telemetry selector. Subgraph-level hooks and the `subgraph_response_data` selector still see the values the subgraph returned.
+
+A custom scalar named `Id` used to be validated like an `ID`. It is now passed through unchanged, like any other custom scalar.
+
+**Upgrade step**:
+
+- Update clients that read `ID` values as numbers, for example ones returned by a connector that maps a numeric REST field to an `ID`.
+- While upgrading, enable result coercion errors so that each replaced value adds a `RESPONSE_VALIDATION_FAILED` error to the response:
+
+```yaml title="router.yaml"
+supergraph:
+  enable_result_coercion_errors: true
+```
+
 ## New capabilities
 
 The following lists new capabilities in router v3.x that we recommend you adopt. These capabilities don't introduce breaking changes.
