@@ -101,10 +101,8 @@ fn recalled_keys_by_type(
                 Err(_) => errors.push(SingleFederationError::KeyInvalidFields {
                     application: format!("@key(fields: \"{key}\")"),
                     message: format!(
-                        "the key implied by a @lookup field is not a valid field set on \
-                         \"{concrete_type}\" in this source schema; declare the key fields on \
-                         \"{concrete_type}\" (as @external if another source schema resolves \
-                         them)"
+                        "the key implied by a @lookup field is not a valid key of \"{concrete_type}\" \
+                         in this source schema; its fields must be plain values of the entity"
                     ),
                     target_type: concrete_type,
                 }),

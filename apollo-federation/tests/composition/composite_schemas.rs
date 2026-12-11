@@ -2186,6 +2186,115 @@ mod key_resolvability {
     }
 
     #[test]
+    fn nullable_lookup_argument_is_part_of_the_key() {
+        // The specification maps every lookup argument to a field, so a nullable argument is
+        // part of the key and the declared key without it is no longer recalled.
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { product(id: ID!, categoryId: Int): Product @lookup }
+            type Product @key(fields: "id") { id: ID! categoryId: Int }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "id", resolvable: false)"#,
+                r#"@join__type(graph: A, key: "id categoryId")"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn lookups_nested_under_a_field_and_internal_lookups_recall_keys() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query {
+              lookups: Lookups
+              productBySku(sku: ID!): Product @lookup @internal
+            }
+            type Lookups { productById(id: ID!): Product @lookup }
+            type Product @key(fields: "id") @key(fields: "sku") { id: ID! sku: ID! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "id")"#,
+                r#"@join__type(graph: A, key: "sku")"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn lookup_returning_a_union_recalls_a_key_of_every_member() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { item(id: ID!): Item @lookup }
+            union Item = Book | Movie
+            type Book { id: ID! }
+            type Movie { id: ID! }
+            "#,
+        )])
+        .expect("composes");
+        for member in ["Book", "Movie"] {
+            assert_eq!(
+                join_types(&supergraph, member),
+                [r#"@join__type(graph: A, key: "id")"#]
+            );
+        }
+    }
+
+    #[test]
+    fn keys_of_a_federation_2_subgraph_are_left_alone() {
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                type Product @key(fields: "id") { id: ID! name: String }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                extend schema @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@key"])
+                type Query { top: Product }
+                type Product @key(fields: "id") { id: ID! price: Int }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "id")"#,
+                r#"@join__type(graph: B, key: "id")"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn implied_key_that_is_not_a_valid_key_is_an_error() {
+        // `id` cannot be selected without its required argument. A source schema cannot declare
+        // the field `@external`, so the message must not suggest it.
+        let sources = [(
+            "a",
+            r#"
+            type Query { product(id: ID!): Product @lookup }
+            type Product { id(version: Int!): ID! }
+            "#,
+        )];
+        assert_error_codes(&sources, &["KEY_INVALID_FIELDS"]);
+        let (_, message) = errors(&sources).remove(0);
+        assert!(!message.contains("@external"), "{message}");
+    }
+
+    #[test]
     fn interface_key_is_recalled_by_a_lookup_of_an_interface_it_implements() {
         let supergraph = compose_sources(&[(
             "a",
