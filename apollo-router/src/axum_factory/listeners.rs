@@ -1343,14 +1343,7 @@ mod tests {
     ) {
         async move {
             let (server, _) = init_with_config(
-                crate::pipeline::from_supergraph_mock(
-                    tower_test::mock::pair::<
-                        crate::services::supergraph::Request,
-                        crate::services::supergraph::Response,
-                    >()
-                    .0,
-                )
-                .await,
+                router::service::empty().await,
                 Arc::new(Configuration::fake_builder().build().unwrap()),
                 MultiMap::new(),
             )
@@ -1390,14 +1383,7 @@ mod tests {
     async fn it_does_not_count_http2_connections_the_client_closes_with_an_error() {
         async {
             let (server, _) = init_with_config(
-                crate::pipeline::from_supergraph_mock(
-                    tower_test::mock::pair::<
-                        crate::services::supergraph::Request,
-                        crate::services::supergraph::Response,
-                    >()
-                    .0,
-                )
-                .await,
+                router::service::empty().await,
                 Arc::new(Configuration::fake_builder().build().unwrap()),
                 MultiMap::new(),
             )
@@ -1429,24 +1415,16 @@ mod tests {
                 .context(req.context)
                 .build()
         })
-        .boxed_clone();
+        .boxed();
         let mut web_endpoints = MultiMap::new();
         web_endpoints.insert(
             conf.supergraph.listen.clone(),
             Endpoint::from_router_service("/custom".to_string(), endpoint),
         );
-        let (supergraph_mock, _) = tower_test::mock::pair::<
-            crate::services::supergraph::Request,
-            crate::services::supergraph::Response,
-        >();
-        init_with_config(
-            crate::pipeline::from_supergraph_mock(supergraph_mock).await,
-            conf,
-            web_endpoints,
-        )
-        .await
-        .unwrap()
-        .0
+        init_with_config(router::service::empty().await, conf, web_endpoints)
+            .await
+            .unwrap()
+            .0
     }
 
     /// Opens a raw h2c connection and has the router serve `GET /custom` on stream 1, so a
