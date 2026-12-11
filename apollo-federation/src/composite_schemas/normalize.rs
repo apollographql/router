@@ -38,10 +38,10 @@ pub(crate) fn derive_key_resolvability(
     schema: &ValidFederationSchema,
     names: &CompositeNames,
 ) -> Result<IndexMap<Name, ast::DirectiveList>, FederationError> {
-    let keys_by_type = recalled_keys_by_type(schema, names)?;
+    let lookup_keys = recalled_keys_by_type(schema, names)?;
     let mut rewritten = IndexMap::default();
     for (type_name, ty) in &schema.schema().types {
-        let Some(recalled) = recalled_keys(schema.schema(), type_name, ty, &keys_by_type) else {
+        let Some(recalled) = recalled_keys(schema.schema(), type_name, ty, &lookup_keys) else {
             continue;
         };
         if let Some(directives) = rewrite_keys(schema, type_name, ty, &recalled, names)? {
@@ -67,31 +67,58 @@ pub(crate) fn apply_rewritten_keys(
     }
 }
 
-/// The keys each concrete type is recalled by. Internal lookups count: they are removed from the
-/// merged schema, but still resolve entities.
+/// The keys source schema lookups recall entities by.
+struct RecalledKeys {
+    /// The keys each concrete type is recalled by.
+    by_type: IndexMap<Name, Keys>,
+    /// For each interface a lookup returns, the keys that lookup recalls each implementation by.
+    by_returned_interface: IndexMap<Name, IndexMap<Name, Keys>>,
+}
+
+/// The keys lookups recall entities by. Internal lookups count: they are removed from the merged
+/// schema, but still resolve entities.
 fn recalled_keys_by_type(
     schema: &ValidFederationSchema,
     names: &CompositeNames,
-) -> Result<IndexMap<Name, Keys>, FederationError> {
-    let mut texts: IndexSet<(Name, String)> = IndexSet::default();
+) -> Result<RecalledKeys, FederationError> {
+    let mut texts: IndexSet<(Option<Name>, Name, String)> = IndexSet::default();
     for lookup in collect_lookups(schema.schema(), &names.lookup, &names.is) {
-        texts.extend(
-            lookup
-                .keys(schema.schema())
-                .into_iter()
-                .map(|key| (key.concrete_type, key.key)),
-        );
+        let returned_interface = matches!(
+            schema.schema().types.get(lookup.return_type()),
+            Some(ExtendedType::Interface(_))
+        )
+        .then(|| lookup.return_type().clone());
+        for key in lookup.keys(schema.schema()) {
+            if returned_interface.is_some() {
+                texts.insert((
+                    returned_interface.clone(),
+                    key.concrete_type.clone(),
+                    key.key.clone(),
+                ));
+            }
+            texts.insert((None, key.concrete_type, key.key));
+        }
     }
-    let mut keys_by_type: IndexMap<Name, Keys> = IndexMap::default();
+    let mut recalled = RecalledKeys {
+        by_type: IndexMap::default(),
+        by_returned_interface: IndexMap::default(),
+    };
     let mut errors = Vec::new();
-    for (type_name, text) in texts {
+    for (interface, type_name, text) in texts {
         match parse_field_set(schema, type_name.clone(), &text, true) {
             Ok(key) => {
-                keys_by_type
-                    .entry(type_name)
-                    .or_default()
-                    .insert(Arc::new(key));
+                let keys = match interface {
+                    None => recalled.by_type.entry(type_name).or_default(),
+                    Some(interface) => recalled
+                        .by_returned_interface
+                        .entry(interface)
+                        .or_default()
+                        .entry(type_name)
+                        .or_default(),
+                };
+                keys.insert(Arc::new(key));
             }
+            Err(_) if interface.is_some() => {}
             Err(_) => errors.push(SingleFederationError::KeyInvalidFields {
                 application: format!("@key(fields: \"{text}\")"),
                 message: format!(
@@ -106,27 +133,34 @@ fn recalled_keys_by_type(
     if !errors.is_empty() {
         return Err(MultipleFederationErrors { errors }.into());
     }
-    Ok(keys_by_type)
+    Ok(recalled)
 }
 
 /// The keys `ty` is recalled by, or `None` when it cannot have keys. An interface is recalled by
-/// a key only when every implementation is.
+/// a key only when a lookup returning the interface recalls every implementation by it. Lookups
+/// of the implementations do not count, as a reference through an `@interfaceObject` names the
+/// interface and no such lookup resolves it.
 fn recalled_keys(
     schema: &Schema,
     type_name: &Name,
     ty: &ExtendedType,
-    keys_by_type: &IndexMap<Name, Keys>,
+    recalled: &RecalledKeys,
 ) -> Option<Keys> {
     match ty {
-        ExtendedType::Object(_) => Some(keys_by_type.get(type_name).cloned().unwrap_or_default()),
+        ExtendedType::Object(_) => {
+            Some(recalled.by_type.get(type_name).cloned().unwrap_or_default())
+        }
         ExtendedType::Interface(_) => {
+            let Some(by_implementation) = recalled.by_returned_interface.get(type_name) else {
+                return Some(Keys::default());
+            };
             let mut implementations = possible_types(schema, type_name).into_iter();
             let Some(first) = implementations.next() else {
                 return Some(Keys::default());
             };
-            let mut common = keys_by_type.get(&first).cloned().unwrap_or_default();
+            let mut common = by_implementation.get(&first).cloned().unwrap_or_default();
             for implementation in implementations {
-                let keys = keys_by_type.get(&implementation);
+                let keys = by_implementation.get(&implementation);
                 common.retain(|key| keys.is_some_and(|keys| keys.contains(key)));
             }
             Some(common)

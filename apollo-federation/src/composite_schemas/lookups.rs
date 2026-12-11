@@ -33,6 +33,11 @@ pub(crate) struct LookupKey {
 }
 
 impl Lookup {
+    /// The named return type of the lookup field.
+    pub(crate) fn return_type(&self) -> &Name {
+        &self.return_type
+    }
+
     /// The keys by which this lookup recalls each of its possible concrete types. An argument
     /// whose map has several applicable alternatives (a `@oneOf` input) yields one key per
     /// alternative; several such arguments yield their combinations.
