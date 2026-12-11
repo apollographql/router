@@ -239,7 +239,12 @@ async fn handle_connection<C, E: AsRef<dyn std::error::Error + Send + Sync>>(
         // the connection finished first
         res = &mut connection => {
             if let Err(err) = res {
-                record_connection_error(err.as_ref(), connection_start, &connection_handle.address);
+                record_connection_error(
+                    err.as_ref(),
+                    connection_start,
+                    span_mode,
+                    &connection_handle.address,
+                );
             }
         }
         // the shutdown receiver was triggered first,
@@ -257,7 +262,12 @@ async fn handle_connection<C, E: AsRef<dyn std::error::Error + Send + Sync>>(
 
                 match connection.timeout(connection_shutdown_timeout).await {
                     Ok(Err(err)) => {
-                        record_connection_error(err.as_ref(), connection_start, &connection_handle.address);
+                        record_connection_error(
+                            err.as_ref(),
+                            connection_start,
+                            span_mode,
+                            &connection_handle.address,
+                        );
                     }
                     Ok(Ok(())) => {}
                     Err(_) => tracing::warn!(
@@ -625,10 +635,11 @@ fn emit_connection_rejection_metrics(status_code: u16, start: Instant, span_mode
 fn record_connection_error(
     err: &(dyn std::error::Error + Send + Sync + 'static),
     start: Instant,
+    span_mode: SpanMode,
     address: &ListenAddr,
 ) {
     if let Some(status_code) = classify_hyper_rejection(err) {
-        record_rejected_request(status_code, start);
+        emit_connection_rejection_metrics(status_code, start, span_mode);
     } else if let Some(error_type) = http2_go_away_sent(err).and_then(http2_error_type) {
         use opentelemetry::KeyValue;
 
