@@ -142,6 +142,13 @@ the same problem, and an undefined, omitted required, or `null` non-nullable
 argument failed with an error naming no subgraph. They are now checked against
 each type setting the context and reported as `CONTEXT_SELECTION_INVALID`.
 
+An implementation type can declare a field `@external` so a `@requires` can
+reference it, while an `@interfaceObject` for its interface provides the
+field. Composition dropped the arguments of such a field from the supergraph,
+so a `@requires` passing an argument to it, such as
+`@requires(fields: "name(format: LONG)")`, failed with an internal error even
+when every subgraph accepted the value. The arguments are now kept.
+
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10986>
 
 ### Error on fields provided by multiple `@interfaceObject`s ([PR #10323](https://github.com/apollographql/router/pull/10323))

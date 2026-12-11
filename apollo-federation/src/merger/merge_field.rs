@@ -288,18 +288,6 @@ impl Merger {
 
         self.merge_description(&without_external, dest)?;
         self.record_applied_directives_to_merge(&without_external, dest)?;
-        let arg_names = self.add_arguments_shallow(&without_external, dest)?;
-
-        for arg_name in arg_names {
-            let subgraph_args = map_sources(&without_external, |field| {
-                field
-                    .as_ref()
-                    .map(|f| f.argument_position(arg_name.clone()))
-            });
-            let dest_arg = dest.argument_position(arg_name);
-            self.merge_argument(&subgraph_args, &dest_arg)?;
-        }
-
         // Note that due to @interfaceObject, it's possible that `withoutExternal` is "empty" (has no
         // non-undefined at all) but to still get here. That is, we can have:
         // ```
@@ -339,6 +327,19 @@ impl Merger {
             } else {
                 sources
             };
+
+        // The arguments come from the same definitions as the type. Otherwise a field provided
+        // only through an @interfaceObject has no arguments in the supergraph.
+        let arg_names = self.add_arguments_shallow(sources_for_type_merge, dest)?;
+        for arg_name in arg_names {
+            let subgraph_args = map_sources(sources_for_type_merge, |field| {
+                field
+                    .as_ref()
+                    .map(|f| f.argument_position(arg_name.clone()))
+            });
+            let dest_arg = dest.argument_position(arg_name);
+            self.merge_argument(&subgraph_args, &dest_arg)?;
+        }
 
         let all_types_equal = self.merge_type_reference(sources_for_type_merge, dest, false)?;
 
