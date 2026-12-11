@@ -2186,6 +2186,66 @@ mod key_resolvability {
     }
 
     #[test]
+    fn interface_key_is_recalled_by_a_lookup_of_an_interface_it_implements() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { node(id: ID!): Node @lookup }
+            interface Node @key(fields: "id") { id: ID! }
+            interface Media implements Node @key(fields: "id") { id: ID! }
+            type Book implements Media & Node @key(fields: "id") { id: ID! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Media"),
+            [r#"@join__type(graph: A, key: "id")"#]
+        );
+    }
+
+    #[test]
+    fn key_implied_by_an_interface_lookup_is_added_to_the_interface() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { media(id: ID!): Media @lookup }
+            interface Media { id: ID! }
+            type Book implements Media { id: ID! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Media"),
+            [r#"@join__type(graph: A, key: "id")"#]
+        );
+        assert_eq!(
+            join_types(&supergraph, "Book"),
+            [r#"@join__type(graph: A, key: "id")"#]
+        );
+    }
+
+    #[test]
+    fn key_is_not_added_to_an_interface_that_lacks_its_fields() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { media(id: ID!): Media @lookup }
+            interface Media { name: String }
+            type Book implements Media { id: ID! name: String }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Media"),
+            [r#"@join__type(graph: A)"#]
+        );
+        assert_eq!(
+            join_types(&supergraph, "Book"),
+            [r#"@join__type(graph: A, key: "id")"#]
+        );
+    }
+
+    #[test]
     fn interface_key_is_not_recalled_by_lookups_of_its_implementations() {
         // An `@interfaceObject` reference sends the interface name as `__typename`, which per-type
         // lookups cannot resolve.
