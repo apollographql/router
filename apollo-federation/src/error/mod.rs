@@ -911,6 +911,8 @@ pub enum SingleFederationError {
     #[error("{message}")]
     LookupReturnsList { message: String },
     #[error("{message}")]
+    LookupArgumentHasDefaultValue { message: String },
+    #[error("{message}")]
     LookupKeyMissingForType { message: String },
     #[error("{message}")]
     LookupNotReachable { message: String },
@@ -1257,6 +1259,9 @@ impl SingleFederationError {
                 ErrorCode::LookupMustHaveArguments
             }
             SingleFederationError::LookupReturnsList { .. } => ErrorCode::LookupReturnsList,
+            SingleFederationError::LookupArgumentHasDefaultValue { .. } => {
+                ErrorCode::LookupArgumentHasDefaultValue
+            }
             SingleFederationError::LookupKeyMissingForType { .. } => {
                 ErrorCode::LookupKeyMissingForType
             }
@@ -2636,6 +2641,17 @@ static LOOKUP_RETURNS_LIST: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
     )
 });
 
+static LOOKUP_ARGUMENT_HAS_DEFAULT_VALUE: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
+    ErrorCodeDefinition::new(
+        "LOOKUP_ARGUMENT_HAS_DEFAULT_VALUE".to_owned(),
+        "A `@lookup` argument must not declare a default value.".to_owned(),
+        Some(ErrorCodeMetadata {
+            added_in: "3.0.0",
+            replaces: &[],
+        }),
+    )
+});
+
 static LOOKUP_KEY_MISSING_FOR_TYPE: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
     ErrorCodeDefinition::new(
         "LOOKUP_KEY_MISSING_FOR_TYPE".to_owned(),
@@ -3203,6 +3219,7 @@ pub enum ErrorCode {
     ListSizeInvalidSizedField,
     LookupMustHaveArguments,
     LookupReturnsList,
+    LookupArgumentHasDefaultValue,
     LookupKeyMissingForType,
     LookupNotReachable,
     IsInvalidSyntax,
@@ -3361,6 +3378,7 @@ impl ErrorCode {
             ErrorCode::ContextNameInvalid => &CONTEXT_NAME_INVALID,
             ErrorCode::LookupMustHaveArguments => &LOOKUP_MUST_HAVE_ARGUMENTS,
             ErrorCode::LookupReturnsList => &LOOKUP_RETURNS_LIST,
+            ErrorCode::LookupArgumentHasDefaultValue => &LOOKUP_ARGUMENT_HAS_DEFAULT_VALUE,
             ErrorCode::LookupKeyMissingForType => &LOOKUP_KEY_MISSING_FOR_TYPE,
             ErrorCode::LookupNotReachable => &LOOKUP_NOT_REACHABLE,
             ErrorCode::IsInvalidSyntax => &IS_INVALID_SYNTAX,
