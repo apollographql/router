@@ -1006,7 +1006,11 @@ fn stream_license_from_oci(
             // helper hands out short-lived tokens), and the client caches the first
             // credential it exchanged per registry, so both are rebuilt every poll, as the
             // schema fetch does on every call.
-            let auth = build_auth(&graph_reference, oci_config.apollo_key.as_deref());
+            let auth = build_auth(
+                &graph_reference,
+                oci_config.apollo_key.as_deref(),
+                oci_config.auth,
+            );
             let mut client = Client::new(ClientConfig {
                 protocol: oci_config.client_protocol(),
                 ..Default::default()
