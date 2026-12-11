@@ -1430,15 +1430,23 @@ mod tests {
                     .context(req.context)
                     .build()
             })
-            .boxed();
+            .boxed_clone();
             let mut web_endpoints = MultiMap::new();
             web_endpoints.insert(
                 SocketAddr::from_str("127.0.0.1:0").unwrap().into(),
                 Endpoint::from_router_service("/custom".to_string(), endpoint),
             );
-            let (server, _) = init_with_config(router::service::empty().await, conf, web_endpoints)
-                .await
-                .unwrap();
+            let (supergraph_mock, _) = tower_test::mock::pair::<
+                crate::services::supergraph::Request,
+                crate::services::supergraph::Response,
+            >();
+            let (server, _) = init_with_config(
+                crate::pipeline::from_supergraph_mock(supergraph_mock).await,
+                conf,
+                web_endpoints,
+            )
+            .await
+            .unwrap();
             let addr = server
                 .listen_addresses()
                 .iter()
