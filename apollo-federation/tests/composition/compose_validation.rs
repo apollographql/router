@@ -903,6 +903,56 @@ fn merge_validations_errors_if_required_inaccessible_input_field_missing_in_labe
 }
 
 #[test]
+fn merge_validations_errors_if_subgraph_required_with_null_argument_non_null_only_in_overridden_subgraph()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(arg: Int): Int @external
+          y: Int @requires(fields: "x(arg: null)")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        type T @key(fields: "id") {
+          id: ID!
+          x(arg: Int): Int @override(from: "subgraphC")
+        }
+        "#,
+    };
+
+    // subgraphC never receives the value, but its non-nullable argument makes the supergraph's
+    // argument non-nullable, so it is the subgraph to blame.
+    let subgraph_c = ServiceDefinition {
+        name: "subgraphC",
+        type_defs: r#"
+        type T @key(fields: "id") {
+          id: ID!
+          x(arg: Int!): Int
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b, subgraph_c]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(arg: null)"): cannot provide null for argument "arg" of field "T.x" as argument "arg" is non-nullable in subgraph "subgraphC""#,
+        )],
+    );
+}
+
+#[test]
 fn merge_validations_names_only_resolving_subgraphs_missing_required_input_field() {
     let subgraph_a = ServiceDefinition {
         name: "subgraphA",
