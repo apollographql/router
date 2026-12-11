@@ -95,7 +95,7 @@ async fn basic_batch() {
                   "operationKind": "query",
                   "id": null,
                   "outputRewrites": null,
-                  "schemaAwareHash": "73756baf1bba2f88f737e552e955c338f0175f5fe3a1a9ca955a2209693626bc",
+                  "schemaAwareHash": "0f13dc7446aa4ed18a00dd70d607ab75f7a80e20a6f39ade88598b09007ab173",
                   "authorization": {
                     "is_authenticated": false,
                     "scopes": [],
@@ -142,7 +142,7 @@ async fn basic_batch() {
                         "operationKind": "query",
                         "id": null,
                         "outputRewrites": null,
-                        "schemaAwareHash": "7ed9de2466c9b40962c34afe2eaa61b1b4c9f78373fce1f377a0b0f5849c1e60",
+                        "schemaAwareHash": "9da5d8da4ce5b337a3b260afd567b5d3835b99d298bdfea942d498c68ae37b56",
                         "authorization": {
                           "is_authenticated": false,
                           "scopes": [],

@@ -14,7 +14,7 @@ expression: query_plan
   "operationKind": "query",
   "id": null,
   "outputRewrites": null,
-  "schemaAwareHash": "07a872e228b2d402ba514453b350a456ddc608cd778a70dda1d8c7f1bb4b9fc3",
+  "schemaAwareHash": "de3d7936f088f7d2325712b96c830f957be15bb361edaf59f1ab4eaaeec3d044",
   "authorization": {
     "is_authenticated": false,
     "scopes": [],

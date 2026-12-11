@@ -1325,7 +1325,7 @@ async fn test_unknown_input_field_in_measure_mode() {
 
     assert_eq!(
         response,
-        serde_json::json!({ "data": { "post": { "id": 1 } } })
+        serde_json::json!({ "data": { "post": { "id": "1" } } })
     );
     let requests = mock_server
         .received_requests()

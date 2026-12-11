@@ -30,7 +30,7 @@ expression: query_plan
           "operationKind": "query",
           "id": null,
           "outputRewrites": null,
-          "schemaAwareHash": "ed662628936d2d6ffd84318c1402297a3707163524b7336ed0a31e71fb44a890",
+          "schemaAwareHash": "514f26985700605a3e35bb7ce88b687e8f9c77e5f184cf1de39da379991a17e4",
           "authorization": {
             "is_authenticated": false,
             "scopes": [],
