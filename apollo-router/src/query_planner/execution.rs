@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::ops::Range;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -844,29 +843,31 @@ impl FetchWithVariables {
         variables_by_path: Vec<(Path, Variables)>,
         batch_member: Option<Arc<BatchMember>>,
     ) -> Option<FetchWithVariables> {
-        let mut variables: Option<Variables> = None;
-        let mut paths = Vec::with_capacity(variables_by_path.len());
-        let mut entity_ranges = Vec::with_capacity(variables_by_path.len());
-        for (path, path_variables) in variables_by_path {
-            let variables = match &mut variables {
-                Some(variables) => {
-                    variables.append_representations(path_variables);
-                    variables
-                }
-                None => variables.insert(path_variables),
-            };
-            let end = variables.inverted_paths.len();
-            let start = entity_ranges
-                .last()
-                .map_or(0, |range: &Range<usize>| range.end);
-            entity_ranges.push(start..end);
-            paths.push(path);
+        if let [_] = variables_by_path.as_slice() {
+            let (path, variables) = variables_by_path.into_iter().next()?;
+            return Some(FetchWithVariables {
+                fetch_node: fetch.clone(),
+                variables,
+                paths: vec![path],
+                entity_paths: Vec::new(),
+                batch_member,
+            });
         }
+        let mut paths = Vec::with_capacity(variables_by_path.len());
+        let mut entity_paths = Vec::with_capacity(variables_by_path.len());
+        let mut parts = Vec::with_capacity(variables_by_path.len());
+        for (path, path_variables) in variables_by_path {
+            let reached = path_variables.inverted_paths.iter().flatten();
+            entity_paths.push(reached.cloned().collect());
+            paths.push(path);
+            parts.push(path_variables);
+        }
+        let variables = Variables::sent_together(parts, fetch.kind.is_entities());
         Some(FetchWithVariables {
             fetch_node: fetch.clone(),
             variables: variables?,
             paths,
-            entity_ranges,
+            entity_paths,
             batch_member,
         })
     }
