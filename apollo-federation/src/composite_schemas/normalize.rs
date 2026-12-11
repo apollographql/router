@@ -18,6 +18,7 @@ use apollo_compiler::name;
 use apollo_compiler::schema::ExtendedType;
 
 use super::CompositeNames;
+use super::lookups::LookupKey;
 use super::lookups::collect_lookups;
 use crate::bail;
 use crate::error::FederationError;
@@ -41,7 +42,7 @@ pub(crate) fn derive_key_resolvability(
     let lookup_keys = recalled_keys_by_type(schema, names)?;
     let mut rewritten = IndexMap::default();
     for (type_name, ty) in &schema.schema().types {
-        let Some(recalled) = recalled_keys(schema.schema(), type_name, ty, &lookup_keys) else {
+        let Some(recalled) = recalled_keys(type_name, ty, &lookup_keys) else {
             continue;
         };
         if let Some(directives) = rewrite_keys(schema, type_name, ty, &recalled, names)? {
@@ -68,11 +69,13 @@ pub(crate) fn apply_rewritten_keys(
 }
 
 /// The keys source schema lookups recall entities by.
+#[derive(Default)]
 struct RecalledKeys {
     /// The keys each concrete type is recalled by.
     by_type: IndexMap<Name, Keys>,
-    /// For each interface a lookup returns, the keys that lookup recalls each implementation by.
-    by_returned_interface: IndexMap<Name, IndexMap<Name, Keys>>,
+    /// The keys each interface a lookup returns is recalled by: those that lookup recalls every
+    /// implementation by.
+    by_returned_interface: IndexMap<Name, Keys>,
 }
 
 /// The keys lookups recall entities by. Internal lookups count: they are removed from the merged
@@ -81,53 +84,46 @@ fn recalled_keys_by_type(
     schema: &ValidFederationSchema,
     names: &CompositeNames,
 ) -> Result<RecalledKeys, FederationError> {
-    let mut texts: IndexSet<(Option<Name>, Name, String)> = IndexSet::default();
-    for lookup in collect_lookups(schema.schema(), &names.lookup, &names.is) {
-        let returned_interface = matches!(
-            schema.schema().types.get(lookup.return_type()),
-            Some(ExtendedType::Interface(_))
-        )
-        .then(|| lookup.return_type().clone());
-        for key in lookup.keys(schema.schema()) {
-            if returned_interface.is_some() {
-                texts.insert((
-                    returned_interface.clone(),
-                    key.concrete_type.clone(),
-                    key.key.clone(),
-                ));
-            }
-            texts.insert((None, key.concrete_type, key.key));
-        }
-    }
-    let mut recalled = RecalledKeys {
-        by_type: IndexMap::default(),
-        by_returned_interface: IndexMap::default(),
-    };
+    let mut recalled = RecalledKeys::default();
     let mut errors = Vec::new();
-    for (interface, type_name, text) in texts {
-        match parse_field_set(schema, type_name.clone(), &text, true) {
-            Ok(key) => {
-                let keys = match interface {
-                    None => recalled.by_type.entry(type_name).or_default(),
-                    Some(interface) => recalled
-                        .by_returned_interface
-                        .entry(interface)
+    let mut reported: IndexSet<(Name, String)> = IndexSet::default();
+    for lookup in collect_lookups(schema.schema(), &names.lookup, &names.is) {
+        let mut lookup_keys: IndexMap<Name, Keys> = IndexMap::default();
+        for LookupKey { concrete_type, key } in lookup.keys(schema.schema()) {
+            match parse_field_set(schema, concrete_type.clone(), &key, true) {
+                Ok(parsed) => {
+                    lookup_keys
+                        .entry(concrete_type)
                         .or_default()
-                        .entry(type_name)
-                        .or_default(),
-                };
-                keys.insert(Arc::new(key));
+                        .insert(Arc::new(parsed));
+                }
+                Err(_) if !reported.insert((concrete_type.clone(), key.clone())) => {}
+                Err(_) => errors.push(SingleFederationError::KeyInvalidFields {
+                    application: format!("@key(fields: \"{key}\")"),
+                    message: format!(
+                        "the key implied by a @lookup field is not a valid field set on \
+                         \"{concrete_type}\" in this source schema; declare the key fields on \
+                         \"{concrete_type}\" (as @external if another source schema resolves \
+                         them)"
+                    ),
+                    target_type: concrete_type,
+                }),
             }
-            Err(_) if interface.is_some() => {}
-            Err(_) => errors.push(SingleFederationError::KeyInvalidFields {
-                application: format!("@key(fields: \"{text}\")"),
-                message: format!(
-                    "the key implied by a @lookup field is not a valid field set on \
-                     \"{type_name}\" in this source schema; declare the key fields on \
-                     \"{type_name}\" (as @external if another source schema resolves them)"
-                ),
-                target_type: type_name,
-            }),
+        }
+        let returned = lookup.return_type();
+        if matches!(
+            schema.schema().types.get(returned),
+            Some(ExtendedType::Interface(_))
+        ) {
+            let keys = common_keys(&lookup_keys, possible_types(schema.schema(), returned));
+            recalled
+                .by_returned_interface
+                .entry(returned.clone())
+                .or_default()
+                .extend(keys);
+        }
+        for (type_name, keys) in lookup_keys {
+            recalled.by_type.entry(type_name).or_default().extend(keys);
         }
     }
     if !errors.is_empty() {
@@ -136,42 +132,49 @@ fn recalled_keys_by_type(
     Ok(recalled)
 }
 
+/// The keys every one of `implementations` is recalled by.
+fn common_keys(
+    keys: &IndexMap<Name, Keys>,
+    implementations: impl IntoIterator<Item = Name>,
+) -> Keys {
+    let mut implementations = implementations.into_iter();
+    let Some(first) = implementations.next() else {
+        return Keys::default();
+    };
+    let mut common = keys.get(&first).cloned().unwrap_or_default();
+    for implementation in implementations {
+        let keys = keys.get(&implementation);
+        common.retain(|key| keys.is_some_and(|keys| keys.contains(key)));
+    }
+    common
+}
+
 /// The keys `ty` is recalled by, or `None` when it cannot have keys. An interface is recalled by
-/// a key only when a lookup returning the interface recalls every implementation by it. Lookups
-/// of the implementations do not count, as a reference through an `@interfaceObject` names the
-/// interface and no such lookup resolves it.
-fn recalled_keys(
-    schema: &Schema,
-    type_name: &Name,
-    ty: &ExtendedType,
-    recalled: &RecalledKeys,
-) -> Option<Keys> {
+/// the keys of a lookup that returns it or an interface it implements. Lookups of its
+/// implementations do not count, as a reference through an `@interfaceObject` names the interface
+/// and no such lookup resolves it.
+fn recalled_keys(type_name: &Name, ty: &ExtendedType, recalled: &RecalledKeys) -> Option<Keys> {
     match ty {
         ExtendedType::Object(_) => {
             Some(recalled.by_type.get(type_name).cloned().unwrap_or_default())
         }
-        ExtendedType::Interface(_) => {
-            let Some(by_implementation) = recalled.by_returned_interface.get(type_name) else {
-                return Some(Keys::default());
-            };
-            let mut implementations = possible_types(schema, type_name).into_iter();
-            let Some(first) = implementations.next() else {
-                return Some(Keys::default());
-            };
-            let mut common = by_implementation.get(&first).cloned().unwrap_or_default();
-            for implementation in implementations {
-                let keys = by_implementation.get(&implementation);
-                common.retain(|key| keys.is_some_and(|keys| keys.contains(key)));
-            }
-            Some(common)
-        }
+        ExtendedType::Interface(interface) => Some(
+            recalled
+                .by_returned_interface
+                .iter()
+                .filter(|(returned, _)| {
+                    *returned == type_name || interface.implements_interfaces.contains(*returned)
+                })
+                .flat_map(|(_, keys)| keys.iter().cloned())
+                .collect(),
+        ),
         _ => None,
     }
 }
 
-/// The directives of `ty` with every declared key that is not `recalled` made unresolvable and,
-/// on an object type, every `recalled` key that is not declared added. `None` when nothing
-/// changes.
+/// The directives of `ty` with every declared key that is not `recalled` made unresolvable and
+/// every `recalled` key that is not declared added. A recalled key is not added to an interface
+/// that lacks its fields. `None` when nothing changes.
 fn rewrite_keys(
     schema: &ValidFederationSchema,
     type_name: &Name,
@@ -203,17 +206,21 @@ fn rewrite_keys(
         }
         declared.insert(key);
     }
-    if matches!(ty, ExtendedType::Object(_)) {
-        for key in recalled.iter().filter(|key| !declared.contains(*key)) {
-            directives.push(Node::new(ast::Directive {
-                name: names.key.clone(),
-                arguments: vec![Node::new(ast::Argument {
-                    name: name!("fields"),
-                    value: Node::new(ast::Value::String(FieldSetDisplay(key).to_string())),
-                })],
-            }));
-            changed = true;
+    for key in recalled.iter().filter(|key| !declared.contains(*key)) {
+        let fields = FieldSetDisplay(key).to_string();
+        if matches!(ty, ExtendedType::Interface(_))
+            && parse_field_set(schema, type_name.clone(), &fields, true).is_err()
+        {
+            continue;
         }
+        directives.push(Node::new(ast::Directive {
+            name: names.key.clone(),
+            arguments: vec![Node::new(ast::Argument {
+                name: name!("fields"),
+                value: Node::new(ast::Value::String(fields)),
+            })],
+        }));
+        changed = true;
     }
     Ok(changed.then_some(directives))
 }
