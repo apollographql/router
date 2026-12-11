@@ -525,6 +525,18 @@ impl SourceSchemaValidator<'_> {
                 ),
             });
         }
+        for argument in &field.arguments {
+            if argument.default_value.is_some() {
+                self.error(SingleFederationError::LookupArgumentHasDefaultValue {
+                    message: format!(
+                        "The argument \"{coordinate}({}:)\" of the @lookup field declares a \
+                         default value, but a lookup always receives every argument from the key \
+                         of the entity, so the default is never applied.",
+                        argument.name
+                    ),
+                });
+            }
+        }
         if field.ty.is_non_null() {
             self.hints.push(CompositionHint {
                 definition: HintCode::LookupReturnsNonNullableType.definition(),

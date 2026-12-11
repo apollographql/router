@@ -337,6 +337,46 @@ mod lookup_validation {
     }
 
     #[test]
+    fn lookup_argument_with_a_default_value_is_rejected() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { product(id: ID!, locale: String = "en"): Product @lookup }
+                type Product @key(fields: "id") { id: ID! locale: String }
+                "#,
+            )],
+            &["LOOKUP_ARGUMENT_HAS_DEFAULT_VALUE"],
+        );
+    }
+
+    #[test]
+    fn lookup_argument_with_is_and_a_default_value_is_rejected() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { product(key: String! = "x" @is(field: "sku")): Product @lookup }
+                type Product @key(fields: "sku") { sku: String! }
+                "#,
+            )],
+            &["LOOKUP_ARGUMENT_HAS_DEFAULT_VALUE"],
+        );
+    }
+
+    #[test]
+    fn nullable_lookup_argument_without_a_default_value_is_allowed() {
+        compose_sources(&[(
+            "a",
+            r#"
+            type Query { product(id: ID!, categoryId: Int): Product @lookup }
+            type Product @key(fields: "id categoryId") { id: ID! categoryId: Int }
+            "#,
+        )])
+        .expect("composes");
+    }
+
+    #[test]
     fn lookup_returns_list() {
         assert_error_codes(
             &[(
