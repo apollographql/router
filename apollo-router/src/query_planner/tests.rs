@@ -3192,6 +3192,72 @@ async fn a_batch_goes_out_as_one_request() {
     "###);
 }
 
+/// A member whose paths overlap sends each entity once, and its data and errors land once at
+/// each place it was found.
+#[tokio::test]
+async fn a_member_at_overlapping_paths_sends_each_entity_once() {
+    let plan = serde_json::json!({
+        "kind": "Sequence",
+        "nodes": [
+            catalog_fetch("{ books { item { __typename id } } nested { __typename } }"),
+            {
+                "kind": "Flatten",
+                "members": [
+                    item_member(
+                        serde_json::json!([["books", "@", "item"], ["books", 0, "item"]]),
+                        "pages",
+                    ),
+                    inventory_member(
+                        serde_json::json!([["nested"]]),
+                        "{ stockCount }",
+                        &[],
+                    ),
+                ],
+            },
+        ],
+    });
+
+    let (response, requests) = run_batch_plan(
+        plan,
+        "{ books { item { pages } } nested { stockCount } }",
+        per_request(|_| {
+            serde_json::json!({
+                "data": {
+                    "_entities0": [{ "pages": null }, { "pages": 11 }],
+                    "_r1_stockCount": 7,
+                },
+                "errors": [{ "message": "no pages", "path": ["_entities0", 0, "pages"] }],
+            })
+        }),
+    )
+    .await;
+
+    let representations: Vec<_> = requests
+        .iter()
+        .map(|request| &request["variables"]["representations0"])
+        .collect();
+    assert_eq!(
+        representations,
+        [&serde_json::json!([
+            { "__typename": "Item", "id": "1" },
+            { "__typename": "Item", "id": "4" },
+        ])]
+    );
+    let error_paths: Vec<_> = response
+        .errors
+        .iter()
+        .map(|error| error.path.as_ref().map(ToString::to_string))
+        .collect();
+    assert_eq!(error_paths, [Some("/books/0/item/pages".to_string())]);
+    assert_eq!(
+        serde_json::to_value(&response.data).expect("data serializes"),
+        serde_json::json!({
+            "books": [{ "item": { "pages": null } }, { "item": { "pages": 11 } }],
+            "nested": { "stockCount": 7 },
+        })
+    );
+}
+
 /// Where the client sees each error the subgraph returns for a batch: under its member's
 /// alias at that member's path, and without a path at every path of every member, as each
 /// fetch on its own would have reported it.
