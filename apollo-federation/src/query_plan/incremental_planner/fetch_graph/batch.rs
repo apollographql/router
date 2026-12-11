@@ -26,12 +26,10 @@ pub(crate) struct Batch {
 }
 
 impl FetchGraph {
-    #[cfg(test)]
     pub(crate) fn enable_batching(&mut self) {
         self.batching = true;
     }
 
-    #[cfg(test)]
     pub(crate) fn batch_members(&self, node: NodeIndex) -> Option<&[NodeIndex]> {
         match self.graph[node].batch {
             BatchState::Member(batch) if self.batches[batch].members.len() > 1 => {

@@ -150,6 +150,8 @@ pub(crate) fn build_bulb_plan(
             NodeIndex::end(),
         )),
     };
+    let mut initial = initial;
+    initial.graph.enable_batching();
     run_bulb_and_finalize(
         &search_space,
         parameters,
