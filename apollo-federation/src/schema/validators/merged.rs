@@ -538,7 +538,6 @@ fn validate_requires_argument_values(
     let mut value_errors = IndexMap::default();
     collect_argument_value_errors(
         supergraph_schema,
-        subgraph,
         &field_set.selection_set,
         subgraphs,
         &mut value_errors,
@@ -609,7 +608,6 @@ fn validate_from_context_argument_values(
             };
             collect_argument_value_errors(
                 supergraph_schema,
-                subgraph,
                 &field_set.selection_set,
                 subgraphs,
                 &mut value_errors,
@@ -650,7 +648,6 @@ fn validate_from_context_argument_values(
 /// the supergraph.
 fn collect_argument_value_errors(
     supergraph_schema: &FederationSchema,
-    subgraph: &Subgraph<Validated>,
     selection_set: &SelectionSet,
     subgraphs: &[Subgraph<Validated>],
     out: &mut IndexMap<String, Locations>,
@@ -661,7 +658,6 @@ fn collect_argument_value_errors(
     for (type_name, field) in fields {
         let other_fields = subgraphs
             .iter()
-            .filter(|other_subgraph| other_subgraph.name != subgraph.name)
             .map(|other_subgraph| {
                 OtherField::new(
                     supergraph_schema,
@@ -920,8 +916,9 @@ impl<'a> OtherField<'a> {
 /// The object types in `subgraph` whose fields the query planner fetches for a field of
 /// `type_name`. For an interface these are its implementations in the supergraph, since the
 /// subgraph's interface may not declare the field and its objects may not implement the
-/// interface there. An `@interfaceObject` stands in for the implementations, so it is used
-/// instead, and also for an object type the subgraph does not define.
+/// interface there. For an object type the subgraph does not define, the `@interfaceObject` types
+/// of the interfaces it implements stand in for it. These can be interfaces other than
+/// `type_name`, and one can stand in for several implementations.
 fn resolving_object_types(
     supergraph_schema: &FederationSchema,
     subgraph: &Subgraph<Validated>,
@@ -942,12 +939,14 @@ fn resolving_object_types(
         .possible_runtime_types(interface_type.into())
         .unwrap_or_default()
         .into_iter()
-        .filter(|object_type| {
-            matches!(
-                schema.get_type(&object_type.type_name),
-                Ok(TypeDefinitionPosition::Object(_))
-            )
-        })
+        .flat_map(
+            |object_type| match schema.get_type(&object_type.type_name) {
+                Ok(TypeDefinitionPosition::Object(_)) => vec![object_type],
+                _ => interface_objects_for(supergraph_schema, subgraph, &object_type),
+            },
+        )
+        .collect::<IndexSet<_>>()
+        .into_iter()
         .collect()
 }
 
