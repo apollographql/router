@@ -37,6 +37,7 @@ use crate::schema::position::TypeDefinitionPosition;
 use crate::schema::validators::from_context::parse_context;
 use crate::subgraph::typestate::Subgraph;
 use crate::subgraph::typestate::Validated;
+use crate::utils::human_readable::human_readable_list;
 use crate::utils::human_readable::human_readable_subgraph_names;
 
 // PORT_NOTE: Named `postMergeValidations` in the JS codebase, but adjusted here to follow the
@@ -707,21 +708,19 @@ fn collect_argument_value_errors(
                     incompatible =
                         incompatible_subgraphs(&issue, &other_fields, argument_name, false);
                 }
-                let mut locations = Locations::new();
-                let mut incompatible_subgraph_names = Vec::new();
-                for (subgraph_name, other_locations) in incompatible {
-                    locations.extend(other_locations);
-                    incompatible_subgraph_names.push(subgraph_name);
-                }
                 // No subgraph explains the issue, so leave it to the supergraph check.
-                if incompatible_subgraph_names.is_empty() {
+                if incompatible.is_empty() {
                     continue;
+                }
+                let mut locations = Locations::new();
+                for (_, other_locations) in &incompatible {
+                    locations.extend(other_locations.iter().cloned());
                 }
                 let message = issue.message(
                     type_name,
                     &field.name,
                     argument_name,
-                    &human_readable_subgraph_names(incompatible_subgraph_names.iter()),
+                    &describe_incompatible_subgraphs(&incompatible, type_name, &field.name),
                 );
                 out.entry(message).or_insert(locations);
             }
@@ -729,21 +728,55 @@ fn collect_argument_value_errors(
     }
 }
 
+/// Names the incompatible subgraphs for an error message. A subgraph can lack the field on the
+/// type the selection names and still resolve it through other types, such as the
+/// implementations of an interface, so those are named too to explain why it is blamed.
+fn describe_incompatible_subgraphs(
+    incompatible: &[(&OtherField, Locations)],
+    type_name: &Name,
+    field_name: &Name,
+) -> String {
+    let subgraphs = human_readable_subgraph_names(
+        incompatible
+            .iter()
+            .map(|(other_field, _)| other_field.subgraph.name.as_str()),
+    );
+    let resolving_types = incompatible
+        .iter()
+        .flat_map(|(other_field, _)| other_field.resolving_types_other_than(type_name))
+        .collect::<IndexSet<_>>();
+    if resolving_types.is_empty() {
+        return subgraphs;
+    }
+    let verb = if incompatible.len() == 1 {
+        "resolves"
+    } else {
+        "resolve"
+    };
+    let coordinates = human_readable_list(
+        resolving_types
+            .iter()
+            .map(|object_type| format!("\"{object_type}.{field_name}\"")),
+        Default::default(),
+    );
+    format!("{subgraphs}, which {verb} \"{type_name}.{field_name}\" through {coordinates}")
+}
+
 /// The subgraphs whose definitions cause `issue`, among those that resolve the field or those
 /// that do not, with the locations of those definitions.
-fn incompatible_subgraphs<'a>(
+fn incompatible_subgraphs<'a, 'b>(
     issue: &ArgumentValueIssue,
-    other_fields: &[OtherField<'a>],
+    other_fields: &'b [OtherField<'a>],
     argument_name: &Name,
     resolving: bool,
-) -> Vec<(&'a str, Locations)> {
+) -> Vec<(&'b OtherField<'a>, Locations)> {
     other_fields
         .iter()
         .filter(|other_field| other_field.resolves() == resolving)
         .filter_map(|other_field| {
             issue
                 .locations_in(other_field, argument_name)
-                .map(|locations| (other_field.subgraph.name.as_str(), locations))
+                .map(|locations| (other_field, locations))
         })
         .collect()
 }
@@ -808,8 +841,8 @@ fn argument_issues(
 struct OtherField<'a> {
     subgraph: &'a Subgraph<Validated>,
     /// The definitions of the field in this subgraph that the query planner can fetch, and so
-    /// send the argument values to.
-    resolved: Vec<&'a Node<FieldDefinition>>,
+    /// send the argument values to, with the object types defining them.
+    resolved: Vec<(Name, &'a Node<FieldDefinition>)>,
     /// The definitions of the field in this subgraph that it does not resolve.
     unresolved: Vec<&'a Node<FieldDefinition>>,
 }
@@ -837,7 +870,9 @@ impl<'a> OtherField<'a> {
                 .is_field_fully_external(&field_pos.into())
                 && !is_overridden(subgraph, subgraphs, &object_type.type_name, field_name);
             if resolves {
-                other_field.resolved.push(definition);
+                other_field
+                    .resolved
+                    .push((object_type.type_name, definition));
             } else {
                 other_field.unresolved.push(definition);
             }
@@ -850,7 +885,19 @@ impl<'a> OtherField<'a> {
     }
 
     fn resolved(&self) -> impl Iterator<Item = &'a Node<FieldDefinition>> {
-        self.resolved.iter().copied()
+        self.resolved.iter().map(|(_, definition)| *definition)
+    }
+
+    /// The object types this subgraph resolves the field through, when they are not the type
+    /// the selection names, such as the implementations of an interface.
+    fn resolving_types_other_than<'b>(
+        &'b self,
+        type_name: &'b Name,
+    ) -> impl Iterator<Item = &'b Name> {
+        self.resolved
+            .iter()
+            .map(|(object_type, _)| object_type)
+            .filter(move |object_type| *object_type != type_name)
     }
 
     /// The argument's definitions in the subgraph's resolving fields, or in its unresolved fields
@@ -860,12 +907,12 @@ impl<'a> OtherField<'a> {
         argument_name: &Name,
     ) -> impl Iterator<Item = &'a Node<InputValueDefinition>> {
         let definitions = if self.resolves() {
-            &self.resolved
+            self.resolved().collect()
         } else {
-            &self.unresolved
+            self.unresolved.clone()
         };
         definitions
-            .iter()
+            .into_iter()
             .filter_map(|definition| definition.argument_by_name(argument_name))
     }
 }
@@ -874,7 +921,7 @@ impl<'a> OtherField<'a> {
 /// `type_name`. For an interface these are its implementations in the supergraph, since the
 /// subgraph's interface may not declare the field and its objects may not implement the
 /// interface there. An `@interfaceObject` stands in for the implementations, so it is used
-/// instead.
+/// instead, and also for an object type the subgraph does not define.
 fn resolving_object_types(
     supergraph_schema: &FederationSchema,
     subgraph: &Subgraph<Validated>,
@@ -884,10 +931,12 @@ fn resolving_object_types(
     if let Ok(TypeDefinitionPosition::Object(object_type)) = schema.get_type(type_name) {
         return vec![object_type];
     }
-    let Ok(TypeDefinitionPosition::Interface(interface_type)) =
-        supergraph_schema.get_type(type_name)
-    else {
-        return Vec::new();
+    let interface_type = match supergraph_schema.get_type(type_name) {
+        Ok(TypeDefinitionPosition::Interface(interface_type)) => interface_type,
+        Ok(TypeDefinitionPosition::Object(object_type)) => {
+            return interface_objects_for(supergraph_schema, subgraph, &object_type);
+        }
+        _ => return Vec::new(),
     };
     supergraph_schema
         .possible_runtime_types(interface_type.into())
@@ -899,6 +948,24 @@ fn resolving_object_types(
                 Ok(TypeDefinitionPosition::Object(_))
             )
         })
+        .collect()
+}
+
+/// The `@interfaceObject` types in `subgraph` for the supergraph interfaces `object_type`
+/// implements.
+fn interface_objects_for(
+    supergraph_schema: &FederationSchema,
+    subgraph: &Subgraph<Validated>,
+    object_type: &ObjectTypeDefinitionPosition,
+) -> Vec<ObjectTypeDefinitionPosition> {
+    let Ok(object_type) = object_type.get(supergraph_schema.schema()) else {
+        return Vec::new();
+    };
+    object_type
+        .implements_interfaces
+        .iter()
+        .filter(|interface_name| subgraph.metadata().is_interface_object_type(interface_name))
+        .map(|interface_name| ObjectTypeDefinitionPosition::new((**interface_name).clone()))
         .collect()
 }
 

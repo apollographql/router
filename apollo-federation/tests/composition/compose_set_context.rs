@@ -1716,6 +1716,199 @@ fn accepts_context_selection_with_inaccessible_input_field_defined_in_resolving_
 }
 
 #[test]
+fn accepts_context_selection_with_inaccessible_input_field_missing_in_overridden_subgraph() {
+    let subgraph1 = ServiceDefinition {
+        name: "Subgraph1",
+        type_defs: r#"
+        type Query {
+          t: T!
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        type T @key(fields: "id") @context(name: "context") {
+          id: ID!
+          u: U!
+          prop(filter: Filter): String! @external
+        }
+
+        type U @key(fields: "id") {
+          id: ID!
+          field(a: String @fromContext(field: "$context { prop(filter: { secret: 1 }) }")): Int!
+        }
+        "#,
+    };
+
+    let subgraph2 = ServiceDefinition {
+        name: "Subgraph2",
+        type_defs: r#"
+        input Filter {
+          x: Int
+          secret: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          prop(filter: Filter): String! @override(from: "Subgraph3")
+        }
+        "#,
+    };
+
+    let subgraph3 = ServiceDefinition {
+        name: "Subgraph3",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          prop(filter: Filter): String!
+        }
+        "#,
+    };
+
+    compose_as_fed2_subgraphs(&[subgraph1, subgraph2, subgraph3])
+        .expect("only Subgraph2 resolves T.prop and it defines Filter.secret");
+}
+
+#[test]
+fn errors_if_context_selection_uses_inaccessible_input_field_missing_in_label_overridden_subgraph()
+{
+    let subgraph1 = ServiceDefinition {
+        name: "Subgraph1",
+        type_defs: r#"
+        type Query {
+          t: T!
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        type T @key(fields: "id") @context(name: "context") {
+          id: ID!
+          u: U!
+          prop(filter: Filter): String! @external
+        }
+
+        type U @key(fields: "id") {
+          id: ID!
+          field(a: String @fromContext(field: "$context { prop(filter: { secret: 1 }) }")): Int!
+        }
+        "#,
+    };
+
+    let subgraph2 = ServiceDefinition {
+        name: "Subgraph2",
+        type_defs: r#"
+        input Filter {
+          x: Int
+          secret: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          prop(filter: Filter): String! @override(from: "Subgraph3", label: "percent(50)")
+        }
+        "#,
+    };
+
+    let subgraph3 = ServiceDefinition {
+        name: "Subgraph3",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          prop(filter: Filter): String!
+        }
+        "#,
+    };
+
+    // The labelled override still sends some requests for `T.prop` to Subgraph3.
+    let result = compose_as_fed2_subgraphs(&[subgraph1, subgraph2, subgraph3]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "CONTEXT_SELECTION_INVALID",
+            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.prop" as "Filter.secret" is not defined in subgraph "Subgraph3""#,
+        )],
+    );
+}
+
+#[test]
+fn errors_if_context_selection_on_interface_field_uses_enum_value_not_in_resolving_implementer() {
+    let subgraph1 = ServiceDefinition {
+        name: "Subgraph1",
+        type_defs: r#"
+        type Query {
+          t: T!
+        }
+
+        enum E {
+          V1
+          V2 @inaccessible
+        }
+
+        interface I {
+          f(arg: E): String
+        }
+
+        type T @key(fields: "id") @context(name: "context") {
+          id: ID!
+          u: U!
+          i: I @external
+        }
+
+        type U @key(fields: "id") {
+          id: ID!
+          field(a: String @fromContext(field: "$context { i { f(arg: V2) } }")): Int!
+        }
+        "#,
+    };
+
+    // Subgraph2's interface does not declare `f`, but its implementer resolves it.
+    let subgraph2 = ServiceDefinition {
+        name: "Subgraph2",
+        type_defs: r#"
+        enum E {
+          V1
+        }
+
+        interface I {
+          id: ID!
+        }
+
+        type X implements I {
+          id: ID!
+          f(arg: E): String
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          i: I
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph1, subgraph2]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "CONTEXT_SELECTION_INVALID",
+            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: cannot provide enum value "E.V2" in argument "arg" of field "I.f" as "E.V2" is not defined in subgraph "Subgraph2", which resolves "I.f" through "X.f""#,
+        )],
+    );
+}
+
+#[test]
 fn errors_if_context_selection_uses_argument_not_in_resolving_subgraph() {
     let subgraph1 = ServiceDefinition {
         name: "Subgraph1",
