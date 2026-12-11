@@ -2186,6 +2186,30 @@ mod key_resolvability {
     }
 
     #[test]
+    fn interface_key_is_not_recalled_by_lookups_of_its_implementations() {
+        // An `@interfaceObject` reference sends the interface name as `__typename`, which per-type
+        // lookups cannot resolve.
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { bookById(id: ID!): Book @lookup movieById(id: ID!): Movie @lookup }
+            interface Media @key(fields: "id") { id: ID! }
+            type Book implements Media @key(fields: "id") { id: ID! }
+            type Movie implements Media @key(fields: "id") { id: ID! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Media"),
+            [r#"@join__type(graph: A, key: "id", resolvable: false)"#]
+        );
+        assert_eq!(
+            join_types(&supergraph, "Book"),
+            [r#"@join__type(graph: A, key: "id")"#]
+        );
+    }
+
+    #[test]
     fn every_alternative_of_a_nested_one_of_recalls_a_key() {
         let supergraph = compose_sources(&[(
             "a",
