@@ -376,14 +376,7 @@ telemetry:
   - `network.protocol.version` - The HTTP version of the connection. Always `2`.
   - `server.address` - The address that the router is listening on.
   - `server.port` - The port that the router is listening on if not a unix socket.
-  - `error.type` - The HTTP/2 error code the router sent when it closed the connection:
-    - `ENHANCE_YOUR_CALM`: the client sent more than the router accepts on one connection, such as a header list far over the configured limit, too many CONTINUATION frames or too many stream resets. The router cannot tell these causes apart.
-    - `COMPRESSION_ERROR`: the router could not continue decoding the client's compressed headers.
-    - `PROTOCOL_ERROR`: the client broke an HTTP/2 framing rule.
-    - `FRAME_SIZE_ERROR`: the client sent a frame larger than the router allows.
-    - `FLOW_CONTROL_ERROR`: the client sent more data than its flow-control window allowed.
-    - `INTERNAL_ERROR`, `SETTINGS_TIMEOUT`, `STREAM_CLOSED`, `REFUSED_STREAM`, `CANCEL`, `CONNECT_ERROR`, `INADEQUATE_SECURITY` and `HTTP_1_1_REQUIRED`: the HTTP/2 error code of the same name.
-    - `_OTHER`: any other HTTP/2 error code.
+  - `error.type` - The HTTP/2 error code the router sent when it closed the connection, named as in [RFC 9113 section 7](https://www.rfc-editor.org/rfc/rfc9113#section-7), or `_OTHER` for a code outside that list.
 
 ## Query parsing
 
