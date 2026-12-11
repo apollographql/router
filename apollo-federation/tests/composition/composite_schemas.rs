@@ -2033,3 +2033,391 @@ mod cross_schema_order {
         );
     }
 }
+
+/// The printed supergraph, API schema and extracted subgraph schemas, with the boilerplate
+/// definitions (link, join and federation directive definitions and scalars) left out so the
+/// snapshots show what the test is about.
+fn composition_summary(supergraph: &Supergraph<Satisfiable>) -> String {
+    fn strip(sdl: &str) -> String {
+        let mut out = Vec::new();
+        for block in sdl.split("\n\n") {
+            let first = block.trim_start();
+            let boilerplate = first.starts_with("directive @")
+                || first.starts_with("scalar ")
+                || first.starts_with("enum link__Purpose")
+                || first.starts_with("input join__ContextArgument")
+                || first.starts_with("input join__LookupArgument")
+                || first.starts_with("input join__RequireArgument")
+                || first.starts_with("type _Service");
+            if !boilerplate {
+                out.push(block.trim_end().to_string());
+            }
+        }
+        out.join("\n\n")
+    }
+    let mut summary = String::new();
+    summary.push_str("# Supergraph\n\n");
+    summary.push_str(&strip(&print_sdl(supergraph.schema().schema())));
+    let api = supergraph
+        .to_api_schema(Default::default())
+        .expect("api schema");
+    summary.push_str("\n\n# API schema\n\n");
+    summary.push_str(&strip(&print_sdl(api.schema())));
+    let extracted = super::test_helpers::extract_subgraphs_from_supergraph_result(supergraph)
+        .expect("extracts");
+    for (name, subgraph) in extracted {
+        summary.push_str(&format!("\n\n# Extracted subgraph \"{name}\"\n\n"));
+        summary.push_str(&strip(&print_sdl(subgraph.schema.schema())));
+    }
+    summary
+}
+
+mod composition_output {
+    use super::*;
+
+    #[test]
+    fn keys_are_inferred_from_lookups() {
+        // No `@key` at all: the lookups imply `id` (via `@is`) and `upc`.
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query {
+              productById(productId: ID! @is(field: "id")): Product @lookup
+              productByUpc(upc: String!): Product @lookup
+            }
+            type Product { id: ID! upc: String! name: String }
+            "#,
+        )])
+        .expect("composes");
+        insta::assert_snapshot!(composition_summary(&supergraph));
+    }
+}
+
+/// The `@join__type` applications on `type_name` in the supergraph.
+fn join_types(supergraph: &Supergraph<Satisfiable>, type_name: &str) -> Vec<String> {
+    supergraph
+        .schema()
+        .schema()
+        .types
+        .get(type_name)
+        .expect("type is in the supergraph")
+        .directives()
+        .get_all("join__type")
+        .map(|directive| directive.to_string())
+        .collect()
+}
+
+mod key_resolvability {
+    use super::*;
+
+    #[test]
+    fn declared_key_written_differently_is_recalled() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { product(id: ID!, sku: String!): Product @lookup }
+            type Product @key(fields: "sku id") { id: ID! sku: String! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [r#"@join__type(graph: A, key: "sku id")"#]
+        );
+    }
+
+    #[test]
+    fn declared_key_larger_than_the_lookup_key_is_not_recalled() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { productById(id: ID!): Product @lookup }
+            type Product @key(fields: "id sku") { id: ID! sku: String! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "id sku", resolvable: false)"#,
+                r#"@join__type(graph: A, key: "id")"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn interface_key_is_recalled_when_every_implementation_is() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { node(id: ID!): Node @lookup }
+            interface Node @key(fields: "id") { id: ID! }
+            type Product implements Node @key(fields: "id") { id: ID! }
+            type Review implements Node @key(fields: "id") { id: ID! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Node"),
+            [r#"@join__type(graph: A, key: "id")"#]
+        );
+    }
+
+    #[test]
+    fn interface_key_is_not_recalled_when_an_implementation_is_not() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { productById(id: ID!): Product @lookup nodes: [Node] }
+            interface Node @key(fields: "id") { id: ID! }
+            type Product implements Node @key(fields: "id") { id: ID! }
+            type Review implements Node @key(fields: "id") { id: ID! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Node"),
+            [r#"@join__type(graph: A, key: "id", resolvable: false)"#]
+        );
+        assert_eq!(
+            join_types(&supergraph, "Review"),
+            [r#"@join__type(graph: A, key: "id", resolvable: false)"#]
+        );
+    }
+
+    #[test]
+    fn nullable_lookup_argument_is_part_of_the_key() {
+        // The specification maps every lookup argument to a field, so a nullable argument is
+        // part of the key and the declared key without it is no longer recalled.
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { product(id: ID!, categoryId: Int): Product @lookup }
+            type Product @key(fields: "id") { id: ID! categoryId: Int }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "id", resolvable: false)"#,
+                r#"@join__type(graph: A, key: "id categoryId")"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn lookups_nested_under_a_field_and_internal_lookups_recall_keys() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query {
+              lookups: Lookups
+              productBySku(sku: ID!): Product @lookup @internal
+            }
+            type Lookups { productById(id: ID!): Product @lookup }
+            type Product @key(fields: "id") @key(fields: "sku") { id: ID! sku: ID! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "id")"#,
+                r#"@join__type(graph: A, key: "sku")"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn lookup_returning_a_union_recalls_a_key_of_every_member() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { item(id: ID!): Item @lookup }
+            union Item = Book | Movie
+            type Book { id: ID! }
+            type Movie { id: ID! }
+            "#,
+        )])
+        .expect("composes");
+        for member in ["Book", "Movie"] {
+            assert_eq!(
+                join_types(&supergraph, member),
+                [r#"@join__type(graph: A, key: "id")"#]
+            );
+        }
+    }
+
+    #[test]
+    fn keys_of_a_federation_2_subgraph_are_left_alone() {
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                type Product @key(fields: "id") { id: ID! name: String }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                extend schema @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@key"])
+                type Query { top: Product }
+                type Product @key(fields: "id") { id: ID! price: Int }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "id")"#,
+                r#"@join__type(graph: B, key: "id")"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn implied_key_that_is_not_a_valid_key_is_an_error() {
+        // `id` cannot be selected without its required argument. A source schema cannot declare
+        // the field `@external`, so the message must not suggest it.
+        let sources = [(
+            "a",
+            r#"
+            type Query { product(id: ID!): Product @lookup }
+            type Product { id(version: Int!): ID! }
+            "#,
+        )];
+        assert_error_codes(&sources, &["KEY_INVALID_FIELDS"]);
+        let (_, message) = errors(&sources).remove(0);
+        assert!(!message.contains("@external"), "{message}");
+    }
+
+    #[test]
+    fn interface_key_is_recalled_by_a_lookup_of_an_interface_it_implements() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { node(id: ID!): Node @lookup }
+            interface Node @key(fields: "id") { id: ID! }
+            interface Media implements Node @key(fields: "id") { id: ID! }
+            type Book implements Media & Node @key(fields: "id") { id: ID! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Media"),
+            [r#"@join__type(graph: A, key: "id")"#]
+        );
+    }
+
+    #[test]
+    fn key_implied_by_an_interface_lookup_is_added_to_the_interface() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { media(id: ID!): Media @lookup }
+            interface Media { id: ID! }
+            type Book implements Media { id: ID! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Media"),
+            [r#"@join__type(graph: A, key: "id")"#]
+        );
+        assert_eq!(
+            join_types(&supergraph, "Book"),
+            [r#"@join__type(graph: A, key: "id")"#]
+        );
+    }
+
+    #[test]
+    fn key_is_not_added_to_an_interface_that_lacks_its_fields() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { media(id: ID!): Media @lookup }
+            interface Media { name: String }
+            type Book implements Media { id: ID! name: String }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Media"),
+            [r#"@join__type(graph: A)"#]
+        );
+        assert_eq!(
+            join_types(&supergraph, "Book"),
+            [r#"@join__type(graph: A, key: "id")"#]
+        );
+    }
+
+    #[test]
+    fn interface_key_is_not_recalled_by_lookups_of_its_implementations() {
+        // An `@interfaceObject` reference sends the interface name as `__typename`, which per-type
+        // lookups cannot resolve.
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { bookById(id: ID!): Book @lookup movieById(id: ID!): Movie @lookup }
+            interface Media @key(fields: "id") { id: ID! }
+            type Book implements Media @key(fields: "id") { id: ID! }
+            type Movie implements Media @key(fields: "id") { id: ID! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Media"),
+            [r#"@join__type(graph: A, key: "id", resolvable: false)"#]
+        );
+        assert_eq!(
+            join_types(&supergraph, "Book"),
+            [r#"@join__type(graph: A, key: "id")"#]
+        );
+    }
+
+    #[test]
+    fn every_alternative_of_a_nested_one_of_recalls_a_key() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query {
+              product(key: ProductKey! @is(field: "{ id, alt: { sku } | { upc } }")): Product @lookup
+            }
+            input ProductKey { id: ID! alt: AltKey! }
+            input AltKey @oneOf { sku: String upc: String }
+            type Product @key(fields: "id upc") { id: ID! sku: String upc: String }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "id upc")"#,
+                r#"@join__type(graph: A, key: "id sku")"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_key_is_inferred_from_a_lookup() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query {
+              product(key: ProductKey! @is(field: "{ id, w: dimension.width, h: dimension.height }")): Product @lookup
+            }
+            input ProductKey { id: ID! w: Int! h: Int! }
+            type Product { id: ID! dimension: Dimension! }
+            type Dimension { width: Int! height: Int! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [r#"@join__type(graph: A, key: "id dimension { width height }")"#]
+        );
+    }
+}
