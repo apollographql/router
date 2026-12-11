@@ -4,10 +4,13 @@
 //! fields of every possible type, and by composition ([`selections_for_type`]) to turn a lookup's
 //! arguments into the _stable key_ it recalls the entity by.
 
+use std::cell::RefCell;
+
 use apollo_compiler::Name;
 use apollo_compiler::Node;
 use apollo_compiler::Schema;
 use apollo_compiler::ast;
+use apollo_compiler::collections::IndexMap;
 use apollo_compiler::schema::ExtendedType;
 
 use super::Path;
@@ -46,12 +49,50 @@ pub(crate) fn check_mappable(
     if !matches!(schema.types.get(concrete), Some(ExtendedType::Object(_))) {
         return Err(Unmappable::NotAdmitted);
     }
-    Mappability { schema, concrete }.value(value, concrete, true)
+    Mappability {
+        schema,
+        concrete,
+        every_alternative: false,
+        referenced: RefCell::default(),
+    }
+    .value(value, concrete, true)
+}
+
+/// What a referenced field looks like, which restricts it as part of a _stable key_.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ReferencedField {
+    pub(crate) declares_arguments: bool,
+    /// Whether the unwrapped type of the field is an interface or a union.
+    pub(crate) abstract_type: bool,
+}
+
+/// The fields, as `(type, field)` pairs, that every applicable alternative of `value` references
+/// for the concrete root type `concrete`. Every alternative of a `@oneOf` input is a _stable key_
+/// of its own, so none is skipped.
+pub(crate) fn referenced_fields(
+    value: &SelectedValue,
+    schema: &Schema,
+    concrete: &Name,
+) -> IndexMap<(Name, Name), ReferencedField> {
+    let mappability = Mappability {
+        schema,
+        concrete,
+        every_alternative: true,
+        referenced: RefCell::default(),
+    };
+    // Fields that are not defined are reported by `LOOKUP_KEY_MISSING_FOR_TYPE`.
+    let _ = mappability.value(value, concrete, true);
+    mappability.referenced.into_inner()
 }
 
 struct Mappability<'a> {
     schema: &'a Schema,
     concrete: &'a Name,
+    /// Whether to walk every applicable root alternative instead of stopping at the first one
+    /// that is defined.
+    every_alternative: bool,
+    /// The fields referenced so far.
+    referenced: RefCell<IndexMap<(Name, Name), ReferencedField>>,
 }
 
 impl Mappability<'_> {
@@ -67,8 +108,10 @@ impl Mappability<'_> {
         }
         // Prefer reporting a missing field of an applicable alternative over "nothing applies".
         let mut error = Unmappable::NotAdmitted;
+        let mut mapped = false;
         for entry in &value.alternatives {
             match self.entry(entry, ty, true) {
+                Ok(()) if self.every_alternative => mapped = true,
                 Ok(()) => return Ok(()),
                 Err(missing @ Unmappable::MissingField { .. }) => {
                     if error == Unmappable::NotAdmitted {
@@ -78,7 +121,7 @@ impl Mappability<'_> {
                 Err(Unmappable::NotAdmitted) => {}
             }
         }
-        Err(error)
+        if mapped { Ok(()) } else { Err(error) }
     }
 
     fn entry(
@@ -130,10 +173,23 @@ impl Mappability<'_> {
         type_name: &Name,
         field: &Name,
     ) -> Result<&Node<apollo_compiler::schema::FieldDefinition>, Unmappable> {
-        field_in_schema(self.schema, type_name, field).ok_or_else(|| Unmappable::MissingField {
-            type_name: type_name.clone(),
-            field: field.clone(),
-        })
+        let definition = field_in_schema(self.schema, type_name, field).ok_or_else(|| {
+            Unmappable::MissingField {
+                type_name: type_name.clone(),
+                field: field.clone(),
+            }
+        })?;
+        self.referenced.borrow_mut().insert(
+            (type_name.clone(), field.clone()),
+            ReferencedField {
+                declares_arguments: !definition.arguments.is_empty(),
+                abstract_type: matches!(
+                    self.schema.types.get(definition.ty.inner_named_type()),
+                    Some(ExtendedType::Interface(_) | ExtendedType::Union(_))
+                ),
+            },
+        );
+        Ok(definition)
     }
 
     fn object(
@@ -157,6 +213,9 @@ impl Mappability<'_> {
 }
 
 /// Collects the fields a selection map reads for one concrete root type, as field-set text.
+///
+/// Every method returns one field set per way of reading the value, empty when the value does not
+/// apply to the concrete type.
 struct Collector<'a> {
     schema: &'a Schema,
     concrete: &'a Name,

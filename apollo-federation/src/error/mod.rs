@@ -911,6 +911,8 @@ pub enum SingleFederationError {
     #[error("{message}")]
     LookupReturnsList { message: String },
     #[error("{message}")]
+    LookupArgumentHasDefaultValue { message: String },
+    #[error("{message}")]
     LookupKeyMissingForType { message: String },
     #[error("{message}")]
     LookupNotReachable { message: String },
@@ -922,6 +924,10 @@ pub enum SingleFederationError {
     IsInvalidUsage { message: String },
     #[error("{message}")]
     IsFieldsHasArguments { message: String },
+    #[error("{message}")]
+    IsFieldsSelectInvalidType { message: String },
+    #[error("{message}")]
+    StableKeyFieldHasArguments { message: String },
     #[error("{message}")]
     IsInvalidFields { message: String },
     #[error("{message}")]
@@ -1253,6 +1259,9 @@ impl SingleFederationError {
                 ErrorCode::LookupMustHaveArguments
             }
             SingleFederationError::LookupReturnsList { .. } => ErrorCode::LookupReturnsList,
+            SingleFederationError::LookupArgumentHasDefaultValue { .. } => {
+                ErrorCode::LookupArgumentHasDefaultValue
+            }
             SingleFederationError::LookupKeyMissingForType { .. } => {
                 ErrorCode::LookupKeyMissingForType
             }
@@ -1261,6 +1270,12 @@ impl SingleFederationError {
             SingleFederationError::IsInvalidFieldType { .. } => ErrorCode::IsInvalidFieldType,
             SingleFederationError::IsInvalidUsage { .. } => ErrorCode::IsInvalidUsage,
             SingleFederationError::IsFieldsHasArguments { .. } => ErrorCode::IsFieldsHasArguments,
+            SingleFederationError::IsFieldsSelectInvalidType { .. } => {
+                ErrorCode::IsFieldsSelectInvalidType
+            }
+            SingleFederationError::StableKeyFieldHasArguments { .. } => {
+                ErrorCode::StableKeyFieldHasArguments
+            }
             SingleFederationError::IsInvalidFields { .. } => ErrorCode::IsInvalidFields,
             SingleFederationError::RequireInvalidSyntax { .. } => ErrorCode::RequireInvalidSyntax,
             SingleFederationError::RequireInvalidFieldType { .. } => {
@@ -2626,6 +2641,17 @@ static LOOKUP_RETURNS_LIST: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
     )
 });
 
+static LOOKUP_ARGUMENT_HAS_DEFAULT_VALUE: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
+    ErrorCodeDefinition::new(
+        "LOOKUP_ARGUMENT_HAS_DEFAULT_VALUE".to_owned(),
+        "A `@lookup` argument must not declare a default value.".to_owned(),
+        Some(ErrorCodeMetadata {
+            added_in: "3.0.0",
+            replaces: &[],
+        }),
+    )
+});
+
 static LOOKUP_KEY_MISSING_FOR_TYPE: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
     ErrorCodeDefinition::new(
         "LOOKUP_KEY_MISSING_FOR_TYPE".to_owned(),
@@ -2687,6 +2713,29 @@ static IS_FIELDS_HAS_ARGUMENTS: LazyLock<ErrorCodeDefinition> = LazyLock::new(||
     ErrorCodeDefinition::new(
         "IS_FIELDS_HAS_ARGUMENTS".to_owned(),
         "The selection map of an `@is` directive supplies field arguments.".to_owned(),
+        Some(ErrorCodeMetadata {
+            added_in: "3.0.0",
+            replaces: &[],
+        }),
+    )
+});
+
+static STABLE_KEY_FIELD_HAS_ARGUMENTS: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
+    ErrorCodeDefinition::new(
+        "STABLE_KEY_FIELD_HAS_ARGUMENTS".to_owned(),
+        "A field that is part of a stable key declares arguments in a source schema.".to_owned(),
+        Some(ErrorCodeMetadata {
+            added_in: "3.0.0",
+            replaces: &[],
+        }),
+    )
+});
+
+static IS_FIELDS_SELECT_INVALID_TYPE: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
+    ErrorCodeDefinition::new(
+        "IS_FIELDS_SELECT_INVALID_TYPE".to_owned(),
+        "The selection map of an `@is` directive selects a field of an interface or union type."
+            .to_owned(),
         Some(ErrorCodeMetadata {
             added_in: "3.0.0",
             replaces: &[],
@@ -3170,12 +3219,15 @@ pub enum ErrorCode {
     ListSizeInvalidSizedField,
     LookupMustHaveArguments,
     LookupReturnsList,
+    LookupArgumentHasDefaultValue,
     LookupKeyMissingForType,
     LookupNotReachable,
     IsInvalidSyntax,
     IsInvalidFieldType,
     IsInvalidUsage,
     IsFieldsHasArguments,
+    IsFieldsSelectInvalidType,
+    StableKeyFieldHasArguments,
     IsInvalidFields,
     RequireInvalidSyntax,
     RequireInvalidFieldType,
@@ -3326,12 +3378,15 @@ impl ErrorCode {
             ErrorCode::ContextNameInvalid => &CONTEXT_NAME_INVALID,
             ErrorCode::LookupMustHaveArguments => &LOOKUP_MUST_HAVE_ARGUMENTS,
             ErrorCode::LookupReturnsList => &LOOKUP_RETURNS_LIST,
+            ErrorCode::LookupArgumentHasDefaultValue => &LOOKUP_ARGUMENT_HAS_DEFAULT_VALUE,
             ErrorCode::LookupKeyMissingForType => &LOOKUP_KEY_MISSING_FOR_TYPE,
             ErrorCode::LookupNotReachable => &LOOKUP_NOT_REACHABLE,
             ErrorCode::IsInvalidSyntax => &IS_INVALID_SYNTAX,
             ErrorCode::IsInvalidFieldType => &IS_INVALID_FIELD_TYPE,
             ErrorCode::IsInvalidUsage => &IS_INVALID_USAGE,
             ErrorCode::IsFieldsHasArguments => &IS_FIELDS_HAS_ARGUMENTS,
+            ErrorCode::IsFieldsSelectInvalidType => &IS_FIELDS_SELECT_INVALID_TYPE,
+            ErrorCode::StableKeyFieldHasArguments => &STABLE_KEY_FIELD_HAS_ARGUMENTS,
             ErrorCode::IsInvalidFields => &IS_INVALID_FIELDS,
             ErrorCode::RequireInvalidSyntax => &REQUIRE_INVALID_SYNTAX,
             ErrorCode::RequireInvalidFieldType => &REQUIRE_INVALID_FIELD_TYPE,

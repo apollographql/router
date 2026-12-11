@@ -26,6 +26,7 @@ use crate::schema::field_selection_map::validate::has_arguments;
 use crate::schema::field_selection_map::validate::possible_types;
 use crate::schema::field_selection_map::value::Unmappable;
 use crate::schema::field_selection_map::value::check_mappable;
+use crate::schema::field_selection_map::value::referenced_fields;
 use crate::supergraph::CompositionHint;
 use crate::supergraph::FEDERATION_ENTITIES_FIELD_NAME;
 use crate::supergraph::FEDERATION_ENTITY_TYPE_NAME;
@@ -524,6 +525,18 @@ impl SourceSchemaValidator<'_> {
                 ),
             });
         }
+        for argument in &field.arguments {
+            if argument.default_value.is_some() {
+                self.error(SingleFederationError::LookupArgumentHasDefaultValue {
+                    message: format!(
+                        "The argument \"{coordinate}({}:)\" of the @lookup field declares a \
+                         default value, but a lookup always receives every argument from the key \
+                         of the entity, so the default is never applied.",
+                        argument.name
+                    ),
+                });
+            }
+        }
         if field.ty.is_non_null() {
             self.hints.push(CompositionHint {
                 definition: HintCode::LookupReturnsNonNullableType.definition(),
@@ -605,6 +618,53 @@ impl SourceSchemaValidator<'_> {
                     ),
                 });
             }
+            self.validate_key_fields(&coordinate, map, &concrete_types);
+        }
+    }
+
+    /// A lookup argument is a stable key, so the fields it maps to are restricted like the fields
+    /// of a `@key`. That holds for an implicit mapping (the field named like the argument) as
+    /// well.
+    /// - `IS_FIELDS_HAS_ARGUMENTS`: a field must not declare arguments, not even optional ones.
+    /// - `IS_FIELDS_SELECT_INVALID_TYPE`: a field must not be of an interface or union type.
+    fn validate_key_fields(
+        &mut self,
+        coordinate: &ArgumentCoordinate<'_>,
+        map: &SelectedValue,
+        concrete_types: &IndexSet<Name>,
+    ) {
+        let mut with_arguments: IndexSet<(Name, Name)> = IndexSet::default();
+        let mut abstract_typed: IndexSet<(Name, Name)> = IndexSet::default();
+        for concrete in concrete_types {
+            for (field, referenced) in referenced_fields(map, self.schema, concrete) {
+                if referenced.declares_arguments {
+                    with_arguments.insert(field.clone());
+                }
+                if referenced.abstract_type {
+                    abstract_typed.insert(field);
+                }
+            }
+        }
+        // A map that supplies arguments is already reported as such.
+        if !with_arguments.is_empty() && !has_arguments(map) {
+            self.error(SingleFederationError::IsFieldsHasArguments {
+                message: format!(
+                    "The argument \"{coordinate}\" of the @lookup field maps to {}, which \
+                     declares arguments; a field that is part of a stable key must not declare \
+                     any arguments.",
+                    quoted(&with_arguments)
+                ),
+            });
+        }
+        if !abstract_typed.is_empty() {
+            self.error(SingleFederationError::IsFieldsSelectInvalidType {
+                message: format!(
+                    "The argument \"{coordinate}\" of the @lookup field maps to {}, which is of \
+                     an interface or union type; a field that is part of a stable key must not \
+                     be.",
+                    quoted(&abstract_typed)
+                ),
+            });
         }
     }
 
@@ -791,4 +851,13 @@ impl SourceSchemaValidator<'_> {
             }
         }
     }
+}
+
+/// `"Type.field"` for each of the fields, comma separated.
+fn quoted(fields: &IndexSet<(Name, Name)>) -> String {
+    fields
+        .iter()
+        .map(|(type_name, field)| format!("\"{type_name}.{field}\""))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
