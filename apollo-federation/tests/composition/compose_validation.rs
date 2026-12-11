@@ -1614,6 +1614,86 @@ fn merge_validations_errors_if_subgraph_required_with_enum_value_not_in_interfac
     );
 }
 
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_enum_value_not_in_interface_object_for_other_interface()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        interface I {
+          id: ID!
+        }
+
+        interface J @key(fields: "id") {
+          id: ID!
+        }
+
+        type X implements I & J @key(fields: "id") {
+          id: ID!
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          i: I
+        }
+        "#,
+    };
+
+    // subgraphB resolves `I.f` on `X` through its `@interfaceObject` for `J`, not `I`.
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        enum E {
+          V1
+        }
+
+        type J @key(fields: "id") @interfaceObject {
+          id: ID!
+          f(arg: E): Int
+        }
+        "#,
+    };
+
+    let subgraph_c = ServiceDefinition {
+        name: "subgraphC",
+        type_defs: r#"
+        enum E {
+          V1
+          V2 @inaccessible
+        }
+
+        interface I {
+          id: ID!
+          f(arg: E): Int
+        }
+
+        type X implements I @key(fields: "id") {
+          id: ID!
+          f(arg: E): Int @external
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          i: I @external
+          y: Int @requires(fields: "i { f(arg: V2) }")
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b, subgraph_c]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphC] On field "T.y", for @requires(fields: "i { f(arg: V2) }"): cannot provide enum value "E.V2" in argument "arg" of field "I.f" as "E.V2" is not defined in subgraph "subgraphB", which resolves "I.f" through "J.f""#,
+        )],
+    );
+}
+
 // =============================================================================
 // POST-MERGE VALIDATIONS - Tests for validation after the merge phase
 // =============================================================================

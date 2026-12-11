@@ -1556,6 +1556,57 @@ fn errors_if_context_selection_uses_inaccessible_input_field_not_in_resolving_su
 }
 
 #[test]
+fn errors_if_context_selection_uses_inaccessible_input_field_not_in_declaring_subgraph() {
+    // Subgraph1 resolves `T.prop` itself, so the literal is sent to it.
+    let subgraph1 = ServiceDefinition {
+        name: "Subgraph1",
+        type_defs: r#"
+        type Query {
+          t: T!
+        }
+
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") @context(name: "context") {
+          id: ID!
+          u: U!
+          prop(filter: Filter): String!
+        }
+
+        type U @key(fields: "id") {
+          id: ID!
+          field(a: String @fromContext(field: "$context { prop(filter: { secret: 1 }) }")): Int!
+        }
+        "#,
+    };
+
+    let subgraph2 = ServiceDefinition {
+        name: "Subgraph2",
+        type_defs: r#"
+        type Query {
+          q(f: Filter): Int
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph1, subgraph2]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "CONTEXT_SELECTION_INVALID",
+            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.prop" as "Filter.secret" is not defined in subgraph "Subgraph1""#,
+        )],
+    );
+}
+
+#[test]
 fn errors_if_context_selection_uses_input_field_not_in_resolving_subgraph() {
     let subgraph1 = ServiceDefinition {
         name: "Subgraph1",
