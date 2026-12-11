@@ -2540,6 +2540,114 @@ mod stable_key_arguments {
     }
 
     #[test]
+    fn is_through_an_interface_field_is_rejected() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { productByOwner(owner: ID! @is(field: "owner.id")): Product @lookup }
+                type Product { id: ID! owner: Owner }
+                interface Owner { id: ID! }
+                type User implements Owner { id: ID! }
+                "#,
+            )],
+            &["IS_FIELDS_SELECT_INVALID_TYPE"],
+        );
+    }
+
+    #[test]
+    fn is_through_a_union_field_with_a_type_condition_is_rejected() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query {
+                  reviewByIsbn(key: ReviewKey! @is(field: "{ isbn: media<Book>.isbn }")): Review @lookup
+                }
+                input ReviewKey @oneOf { isbn: String }
+                type Review { id: ID! media: Media }
+                union Media = Book | Movie
+                type Book { isbn: String! }
+                type Movie { upc: String! }
+                "#,
+            )],
+            &["IS_FIELDS_SELECT_INVALID_TYPE"],
+        );
+    }
+
+    #[test]
+    fn is_through_a_list_of_an_interface_field_is_rejected() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { productByOwners(owners: [ID!]! @is(field: "owners[id]")): Product @lookup }
+                type Product { id: ID! owners: [Owner!]! }
+                interface Owner { id: ID! }
+                type User implements Owner { id: ID! }
+                "#,
+            )],
+            &["IS_FIELDS_SELECT_INVALID_TYPE"],
+        );
+    }
+
+    #[test]
+    fn is_through_an_object_field_is_allowed() {
+        compose_sources(&[(
+            "a",
+            r#"
+            type Query { productByOwner(owner: ID! @is(field: "owner.id")): Product @lookup }
+            type Product { id: ID! owner: User }
+            type User { id: ID! }
+            "#,
+        )])
+        .expect("composes");
+    }
+
+    #[test]
+    fn is_with_a_type_condition_on_the_return_type_is_allowed() {
+        compose_sources(&[(
+            "a",
+            r#"
+            type Query {
+              mediaByKey(key: MediaKey! @is(field: "{ isbn: <Book>.isbn } | { upc: <Movie>.upc }")): Media @lookup
+            }
+            input MediaKey @oneOf { isbn: String upc: String }
+            interface Media { id: ID! }
+            type Book implements Media { id: ID! isbn: String! }
+            type Movie implements Media { id: ID! upc: String! }
+            "#,
+        )])
+        .expect("composes");
+    }
+
+    #[test]
+    fn require_through_an_interface_field_is_allowed() {
+        compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  delivery(ownerId: ID! @require(field: "owner.id")): String
+                }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { product(id: ID!): Product @lookup }
+                type Product @key(fields: "id") { id: ID! owner: Owner }
+                interface Owner { id: ID! }
+                type User implements Owner { id: ID! }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
     fn list_field_can_be_a_key() {
         let supergraph = compose_sources(&[(
             "a",

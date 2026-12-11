@@ -58,14 +58,22 @@ pub(crate) fn check_mappable(
     .value(value, concrete, true)
 }
 
+/// What a referenced field looks like, which restricts it as part of a _stable key_.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ReferencedField {
+    pub(crate) declares_arguments: bool,
+    /// Whether the unwrapped type of the field is an interface or a union.
+    pub(crate) abstract_type: bool,
+}
+
 /// The fields, as `(type, field)` pairs, that every applicable alternative of `value` references
-/// for the concrete root type `concrete`, each with whether it declares arguments. Every
-/// alternative of a `@oneOf` input is a _stable key_ of its own, so none is skipped.
+/// for the concrete root type `concrete`. Every alternative of a `@oneOf` input is a _stable key_
+/// of its own, so none is skipped.
 pub(crate) fn referenced_fields(
     value: &SelectedValue,
     schema: &Schema,
     concrete: &Name,
-) -> IndexMap<(Name, Name), bool> {
+) -> IndexMap<(Name, Name), ReferencedField> {
     let mappability = Mappability {
         schema,
         concrete,
@@ -83,8 +91,8 @@ struct Mappability<'a> {
     /// Whether to walk every applicable root alternative instead of stopping at the first one
     /// that is defined.
     every_alternative: bool,
-    /// The fields referenced so far, each with whether it declares arguments.
-    referenced: RefCell<IndexMap<(Name, Name), bool>>,
+    /// The fields referenced so far.
+    referenced: RefCell<IndexMap<(Name, Name), ReferencedField>>,
 }
 
 impl Mappability<'_> {
@@ -173,7 +181,13 @@ impl Mappability<'_> {
         })?;
         self.referenced.borrow_mut().insert(
             (type_name.clone(), field.clone()),
-            !definition.arguments.is_empty(),
+            ReferencedField {
+                declares_arguments: !definition.arguments.is_empty(),
+                abstract_type: matches!(
+                    self.schema.types.get(definition.ty.inner_named_type()),
+                    Some(ExtendedType::Interface(_) | ExtendedType::Union(_))
+                ),
+            },
         );
         Ok(definition)
     }

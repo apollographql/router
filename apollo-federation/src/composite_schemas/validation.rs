@@ -606,41 +606,54 @@ impl SourceSchemaValidator<'_> {
                     ),
                 });
             }
-            // A map that supplies arguments is already reported as such.
-            if !has_arguments(map) {
-                self.validate_key_fields_have_no_arguments(&coordinate, map, &concrete_types);
-            }
+            self.validate_key_fields(&coordinate, map, &concrete_types);
         }
     }
 
-    /// `IS_FIELDS_HAS_ARGUMENTS`: a lookup argument is a stable key, so the fields it maps to must
-    /// not declare arguments, not even optional ones. That holds for an implicit mapping (the
-    /// field named like the argument) as well.
-    fn validate_key_fields_have_no_arguments(
+    /// A lookup argument is a stable key, so the fields it maps to are restricted like the fields
+    /// of a `@key`. That holds for an implicit mapping (the field named like the argument) as
+    /// well.
+    /// - `IS_FIELDS_HAS_ARGUMENTS`: a field must not declare arguments, not even optional ones.
+    /// - `IS_FIELDS_SELECT_INVALID_TYPE`: a field must not be of an interface or union type.
+    fn validate_key_fields(
         &mut self,
         coordinate: &ArgumentCoordinate<'_>,
         map: &SelectedValue,
         concrete_types: &IndexSet<Name>,
     ) {
-        let fields: IndexSet<(Name, Name)> = concrete_types
-            .iter()
-            .flat_map(|concrete| referenced_fields(map, self.schema, concrete))
-            .filter_map(|(field, declares_arguments)| declares_arguments.then_some(field))
-            .collect();
-        if fields.is_empty() {
-            return;
+        let mut with_arguments: IndexSet<(Name, Name)> = IndexSet::default();
+        let mut abstract_typed: IndexSet<(Name, Name)> = IndexSet::default();
+        for concrete in concrete_types {
+            for (field, referenced) in referenced_fields(map, self.schema, concrete) {
+                if referenced.declares_arguments {
+                    with_arguments.insert(field.clone());
+                }
+                if referenced.abstract_type {
+                    abstract_typed.insert(field);
+                }
+            }
         }
-        let fields: Vec<String> = fields
-            .iter()
-            .map(|(type_name, field)| format!("\"{type_name}.{field}\""))
-            .collect();
-        self.error(SingleFederationError::IsFieldsHasArguments {
-            message: format!(
-                "The argument \"{coordinate}\" of the @lookup field maps to {}, which declares \
-                 arguments; a field that is part of a stable key must not declare any arguments.",
-                fields.join(", ")
-            ),
-        });
+        // A map that supplies arguments is already reported as such.
+        if !with_arguments.is_empty() && !has_arguments(map) {
+            self.error(SingleFederationError::IsFieldsHasArguments {
+                message: format!(
+                    "The argument \"{coordinate}\" of the @lookup field maps to {}, which \
+                     declares arguments; a field that is part of a stable key must not declare \
+                     any arguments.",
+                    quoted(&with_arguments)
+                ),
+            });
+        }
+        if !abstract_typed.is_empty() {
+            self.error(SingleFederationError::IsFieldsSelectInvalidType {
+                message: format!(
+                    "The argument \"{coordinate}\" of the @lookup field maps to {}, which is of \
+                     an interface or union type; a field that is part of a stable key must not \
+                     be.",
+                    quoted(&abstract_typed)
+                ),
+            });
+        }
     }
 
     /// `REQUIRE_INCONSISTENT_ON_IMPLEMENTATION`: an argument carries `@require` on an interface
@@ -826,4 +839,13 @@ impl SourceSchemaValidator<'_> {
             }
         }
     }
+}
+
+/// `"Type.field"` for each of the fields, comma separated.
+fn quoted(fields: &IndexSet<(Name, Name)>) -> String {
+    fields
+        .iter()
+        .map(|(type_name, field)| format!("\"{type_name}.{field}\""))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
