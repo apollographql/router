@@ -737,6 +737,25 @@ impl BulbSearchSpace for FieldRoutingSearchSpace {
     fn lower_bound(&self, candidate: &PlanState) -> QueryPlanCost {
         with_penalties(candidate, candidate.graph.cost_lower_bound())
     }
+
+    fn probe_lower_bound(
+        &self,
+        candidate: &mut PlanState,
+        decision: &Arc<PendingSelection>,
+        choice: &RoutingChoice,
+        checkpoint: &PlanCheckpoint,
+    ) -> QueryPlanCost {
+        let effort = candidate.effort;
+        let forced_backtracks = candidate.forced_backtracks;
+        let aliases = candidate.condition_alias_ids.len();
+        self.apply(candidate, decision, choice);
+        let bound = self.lower_bound(candidate);
+        self.rollback(candidate, checkpoint.clone());
+        candidate.effort = effort;
+        candidate.forced_backtracks = forced_backtracks;
+        candidate.condition_alias_ids.truncate(aliases);
+        bound
+    }
 }
 
 fn with_penalties(candidate: &PlanState, base: QueryPlanCost) -> QueryPlanCost {
