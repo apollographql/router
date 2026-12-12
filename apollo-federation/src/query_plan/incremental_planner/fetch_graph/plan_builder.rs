@@ -1740,7 +1740,6 @@ mod tests {
     fn a_delayed_batch_costs_at_least_its_structural_requests() {
         let (supergraph_schema, qg) = setup();
         let mut graph = FetchGraph::new();
-        graph.enable_batching();
         let s1: Arc<str> = Arc::from("S1");
         let s2: Arc<str> = Arc::from("S2");
         let s1_schema = qg.schema_by_source(&s1).unwrap().clone();
