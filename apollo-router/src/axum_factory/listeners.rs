@@ -1407,6 +1407,82 @@ mod tests {
         .await;
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn it_reports_the_bound_port_for_extra_listeners_on_port_0() {
+        async {
+            // With the main listener on a Unix socket, the extra endpoint gets a TCP listener of
+            // its own.
+            let temp_dir = tempfile::tempdir().unwrap();
+            let conf = Arc::new(
+                Configuration::fake_builder()
+                    .supergraph(
+                        Supergraph::fake_builder()
+                            .listen(ListenAddr::UnixSocket(temp_dir.path().join("sock")))
+                            .build(),
+                    )
+                    .build()
+                    .unwrap(),
+            );
+            let endpoint = service_fn(|req: router::Request| async move {
+                router::Response::http_response_builder()
+                    .response(http::Response::builder().body(body::empty())?)
+                    .context(req.context)
+                    .build()
+            })
+            .boxed_clone();
+            let mut web_endpoints = MultiMap::new();
+            web_endpoints.insert(
+                SocketAddr::from_str("127.0.0.1:0").unwrap().into(),
+                Endpoint::from_router_service("/custom".to_string(), endpoint),
+            );
+            let (supergraph_mock, _) = tower_test::mock::pair::<
+                crate::services::supergraph::Request,
+                crate::services::supergraph::Response,
+            >();
+            let (server, _) = init_with_config(
+                crate::pipeline::from_supergraph_mock(supergraph_mock).await,
+                conf,
+                web_endpoints,
+            )
+            .await
+            .unwrap();
+            let addr = server
+                .listen_addresses()
+                .iter()
+                .find(|addr| addr.ip_and_port().is_some())
+                .unwrap()
+                .clone();
+            let (_, port) = addr.ip_and_port().unwrap();
+            assert_ne!(port, 0);
+
+            send_raw_h2c(&addr, &continuation_flood(1)).await;
+            server.shutdown().await.unwrap();
+
+            assert_counter!(
+                "apollo.router.server.connection.errors",
+                1,
+                "error.type" = "ENHANCE_YOUR_CALM",
+                "network.protocol.name" = "http",
+                "network.protocol.version" = "2",
+                "server.address" = "127.0.0.1",
+                "server.port" = port.to_string()
+            );
+            assert_up_down_counter!(
+                "apollo.router.open_connections",
+                0,
+                "server.address" = "127.0.0.1",
+                "server.port" = port.to_string(),
+                "schema.id" = "dummy",
+                "launch.id" = "",
+                "config.hash" = "dummy",
+                "http.connection.state" = "active"
+            );
+        }
+        .with_metrics()
+        .await;
+    }
+
     /// Starts a server whose only route that answers without a supergraph is `/custom`.
     async fn init_with_custom_endpoint() -> crate::http_server_factory::HttpServerHandle {
         let conf = Arc::new(Configuration::fake_builder().build().unwrap());
