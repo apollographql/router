@@ -55,6 +55,8 @@ use self::expansion::Expansion;
 pub(crate) use self::plugin_configs::ApolloPlugins;
 pub(crate) use self::plugin_configs::ParsedPlugin;
 pub(crate) use self::plugin_configs::UserPlugins;
+use self::registry::Registry;
+use self::registry::ResolvedRegistry;
 pub(crate) use self::schema::generate_config_schema;
 pub(crate) use self::schema::generate_upgrade;
 use self::server::Server;
@@ -82,10 +84,12 @@ pub(crate) mod cooperative_cancellation;
 pub(crate) mod cors;
 pub(crate) mod expansion;
 pub(crate) mod header_masking_config;
+pub(crate) mod legacy_registry;
 pub(crate) mod metrics;
 pub(crate) mod mode;
 mod persisted_queries;
 pub(crate) mod plugin_configs;
+pub(crate) mod registry;
 pub(crate) mod schema;
 pub(crate) mod server;
 pub(crate) mod shared;
@@ -239,6 +243,16 @@ pub struct Configuration {
     #[serde(skip)]
     pub uplink: Option<UplinkConfig>,
 
+    /// Where the router's artifacts (graph, persisted queries, and the derived entitlement) are fetched from.
+    #[serde(default)]
+    pub(crate) registry: Registry,
+
+    /// `registry` in its ready-to-fetch form (see [`Configuration::resolve_registry`]). Not part
+    /// of the configuration file: computed on every configuration instance, so a reload that
+    /// changes the section rebuilds the pollers.
+    #[serde(skip)]
+    pub(crate) resolved_registry: ResolvedRegistry,
+
     // FIXME(@goto-bus-stop): Sticking this on Configuration is a serious hack just to have
     // it available everywhere, it is actually not configuration at all
     #[serde(default, skip_serializing, skip_deserializing)]
@@ -298,6 +312,7 @@ impl Configuration {
         persisted_query: Option<PersistedQueries>,
         operation_limits: Option<limits::Config>,
         uplink: Option<UplinkConfig>,
+        resolved_registry: Option<ResolvedRegistry>,
         experimental_type_conditioned_fetching: Option<bool>,
         experimental_hoist_orphan_errors: Option<SubgraphConfiguration<HoistOrphanErrors>>,
         server: Option<Server>,
@@ -322,6 +337,8 @@ impl Configuration {
             apollo_plugins,
             tls: tls.unwrap_or_default(),
             uplink,
+            registry: Default::default(),
+            resolved_registry: resolved_registry.unwrap_or_default(),
             experimental_type_conditioned_fetching: experimental_type_conditioned_fetching
                 .unwrap_or_default(),
             experimental_hoist_orphan_errors: experimental_hoist_orphan_errors.unwrap_or_default(),
@@ -374,6 +391,8 @@ impl Configuration {
             plugins: Default::default(),
             apollo_plugins: Default::default(),
             uplink: None,
+            registry: Default::default(),
+            resolved_registry: Default::default(),
             // Replaced once the document's subscription section, if any, has been read.
             notify: Self::notify(&ApolloPlugins::default())
                 .expect("without a subscription section there is no config to read"),
@@ -559,6 +578,7 @@ impl Configuration {
         persisted_query: Option<PersistedQueries>,
         operation_limits: Option<limits::Config>,
         uplink: Option<UplinkConfig>,
+        resolved_registry: Option<ResolvedRegistry>,
         experimental_type_conditioned_fetching: Option<bool>,
         server: Option<Server>,
     ) -> Result<Self, ConfigurationError> {
@@ -580,6 +600,8 @@ impl Configuration {
             apq: apq.unwrap_or_default(),
             persisted_queries: persisted_query.unwrap_or_default(),
             uplink,
+            registry: Default::default(),
+            resolved_registry: resolved_registry.unwrap_or_default(),
             experimental_type_conditioned_fetching: experimental_type_conditioned_fetching
                 .unwrap_or_default(),
             experimental_hoist_orphan_errors: Default::default(),
@@ -1740,4 +1762,18 @@ pub(crate) struct HoistOrphanErrors {
     /// Enable hoisting of orphan errors for this subgraph.
     #[serde(default)]
     pub(crate) enabled: bool,
+}
+
+impl Configuration {
+    /// Resolve the `registry` section, filling [`Configuration::resolved_registry`].
+    /// `apollo_key` is the `APOLLO_KEY` the router was started with, the one input the section
+    /// needs that cannot live in `router.yaml`. Called on every configuration instance before it
+    /// is applied; an error means the section is unusable as written.
+    pub(crate) fn resolve_registry(
+        &mut self,
+        apollo_key: Option<&str>,
+    ) -> Result<(), ConfigurationError> {
+        self.resolved_registry = self.registry.resolve(apollo_key)?;
+        Ok(())
+    }
 }
