@@ -206,8 +206,9 @@ pub(crate) struct FetchNode {
     /// When set, this fetch is backed by a connector rather than a GraphQL
     /// subgraph endpoint. Plan builder maps this to `FetchProtocol::Connector`.
     pub(crate) connector: Option<Arc<crate::connectors::Connector>>,
-    /// Pipeline depth: longest incoming dependency chain. Maintained
-    /// incrementally by FetchGraph to avoid per-call toposorts.
+    /// Pipeline depth: at least the longest incoming dependency chain, deeper
+    /// when delayed into a batch. Maintained incrementally by FetchGraph to
+    /// avoid per-call toposorts.
     pub(crate) pipeline_depth: u32,
     pub(crate) batch: BatchState,
 }
@@ -295,12 +296,17 @@ enum FetchGraphOp {
         prev_rewrites: usize,
         prev_variables: usize,
     },
+    /// A batch was created. Undo: pop it.
     CreateBatch,
+    /// A node joined a batch. Undo: pop it from the batch, restore its
+    /// previous state, and charge its request again.
     JoinBatch {
         node_index: NodeIndex,
         batch: usize,
         prev: BatchState,
     },
+    /// A node left a batch. Undo: reinsert it at its position and drop the
+    /// charge its leaving moved to another member.
     LeaveBatch {
         node_index: NodeIndex,
         batch: usize,
