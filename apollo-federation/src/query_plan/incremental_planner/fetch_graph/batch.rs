@@ -29,12 +29,6 @@ pub(crate) struct Batch {
 }
 
 impl FetchGraph {
-    #[cfg(test)]
-    pub(crate) fn enable_batching(&mut self) {
-        self.batching = true;
-    }
-
-    #[cfg(test)]
     pub(crate) fn batch_members(&self, node: NodeIndex) -> Option<&[NodeIndex]> {
         match self.graph[node].batch {
             BatchState::Member(batch) if self.batches[batch].members.len() > 1 => {
@@ -65,7 +59,7 @@ impl FetchGraph {
         kind: &FetchGroupKind,
         has_connector: bool,
     ) -> BatchState {
-        if self.batching && can_batch(kind, has_connector) {
+        if can_batch(kind, has_connector) {
             BatchState::Undecided
         } else {
             BatchState::Solo
@@ -73,9 +67,6 @@ impl FetchGraph {
     }
 
     pub(super) fn batch_before_edge(&mut self, parent: NodeIndex, child: NodeIndex) {
-        if !self.batching {
-            return;
-        }
         if self.graph[parent].defer_ref != self.graph[child].defer_ref {
             self.leave_batch(parent);
         }
@@ -166,9 +157,6 @@ impl FetchGraph {
     }
 
     pub(crate) fn delay_into_batches(&mut self) {
-        if !self.batching {
-            return;
-        }
         let mut by_subgraph: HashMap<(Arc<str>, Option<String>), Vec<NodeIndex>> = HashMap::new();
         let mut candidates = Vec::new();
         for node in self.graph.node_indices() {
@@ -210,18 +198,12 @@ impl FetchGraph {
     }
 
     pub(crate) fn delayed_cost(&self) -> QueryPlanCost {
-        if !self.batching {
-            return self.running_cost;
-        }
         let mut delayed = self.snapshot();
         delayed.delay_into_batches();
         delayed.running_cost
     }
 
     pub(crate) fn cost_lower_bound(&self) -> QueryPlanCost {
-        if !self.batching {
-            return self.running_cost;
-        }
         let mut by_depth: Vec<NodeIndex> = self.graph.node_indices().collect();
         by_depth.sort_by_key(|node| self.graph[*node].pipeline_depth);
         let mut bound = 0.0;
@@ -418,12 +400,6 @@ mod tests {
         })
     }
 
-    fn batching_graph() -> FetchGraph {
-        let mut graph = FetchGraph::new();
-        graph.enable_batching();
-        graph
-    }
-
     fn connector() -> Arc<Connector> {
         Arc::new(Connector {
             id: ConnectId::new(
@@ -486,7 +462,7 @@ mod tests {
 
     #[test]
     fn joining_a_deeper_batch_never_costs_less_than_the_bound() {
-        let mut graph = batching_graph();
+        let mut graph = FetchGraph::new();
         let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
         let review = entity(&mut graph, root, "reviews", vec![]);
         entity(&mut graph, review, "inventory", vec![]);
@@ -505,7 +481,7 @@ mod tests {
 
     #[test]
     fn the_bound_follows_each_subgraph_through_a_shared_child() {
-        let mut graph = batching_graph();
+        let mut graph = FetchGraph::new();
         let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
         let review = entity(&mut graph, root, "reviews", vec![]);
         let stock = entity(&mut graph, root, "inventory", vec![]);
@@ -590,7 +566,7 @@ mod tests {
 
     #[test]
     fn search_keeps_an_option_that_batching_makes_cheaper_later() {
-        let mut graph = batching_graph();
+        let mut graph = FetchGraph::new();
         let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
         let review = entity(&mut graph, root, "reviews", vec![]);
         entity(&mut graph, review, "inventory", vec![]);
@@ -613,7 +589,7 @@ mod tests {
 
     #[test]
     fn search_keeps_each_batch_at_one_depth() {
-        let mut graph = batching_graph();
+        let mut graph = FetchGraph::new();
         let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
         let review = entity(&mut graph, root, "reviews", vec![]);
         let a = entity(&mut graph, review, "inventory", vec![]);
@@ -642,7 +618,7 @@ mod tests {
 
     #[test]
     fn delaying_fills_deeper_batches_without_lengthening_a_chain() {
-        let mut graph = batching_graph();
+        let mut graph = FetchGraph::new();
         let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
         let review = entity(&mut graph, root, "reviews", vec![]);
         let deep = entity(&mut graph, review, "inventory", vec![]);
@@ -662,7 +638,7 @@ mod tests {
 
     #[test]
     fn a_delayed_child_leaves_room_for_its_parent() {
-        let mut graph = batching_graph();
+        let mut graph = FetchGraph::new();
         let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
         let a1 = entity(&mut graph, root, "a", vec![]);
         let b1 = entity(&mut graph, a1, "b", vec![]);
@@ -680,7 +656,7 @@ mod tests {
 
     #[test]
     fn a_fetch_a_deferred_block_waits_on_goes_alone() {
-        let mut graph = batching_graph();
+        let mut graph = FetchGraph::new();
         let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
         let waited_on = entity(&mut graph, root, "inventory", item_path());
         let mate = entity(&mut graph, root, "inventory", vec![]);
@@ -702,7 +678,7 @@ mod tests {
 
     #[test]
     fn merging_after_delay_combines_fetches_at_one_path() {
-        let mut graph = batching_graph();
+        let mut graph = FetchGraph::new();
         let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
         let first = entity(&mut graph, root, "inventory", item_path());
         let second = entity(&mut graph, root, "inventory", item_path());
@@ -722,7 +698,7 @@ mod tests {
 
     #[test]
     fn merging_siblings_never_puts_a_fetch_between_batch_mates() {
-        let mut graph = batching_graph();
+        let mut graph = FetchGraph::new();
         let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
         let product = entity(&mut graph, root, "products", vec![]);
         let a = entity(&mut graph, product, "inventory", item_path());

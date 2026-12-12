@@ -3,6 +3,7 @@
 //! search with checkpoint / undo-log rollback.
 
 pub(crate) mod batch;
+mod batch_plan;
 pub(crate) mod plan_builder;
 pub(crate) mod selection_builder;
 
@@ -409,7 +410,6 @@ pub(crate) struct FetchGraph {
     /// maintained incrementally as nodes and edges are added or rolled back.
     running_cost: QueryPlanCost,
     batches: Vec<Batch>,
-    batching: bool,
 }
 
 impl FetchGraph {
@@ -420,7 +420,6 @@ impl FetchGraph {
             undo_log: Vec::new(),
             running_cost: 0.0,
             batches: Vec::new(),
-            batching: false,
         }
     }
 
@@ -494,9 +493,7 @@ impl FetchGraph {
             }
         }
         #[cfg(debug_assertions)]
-        if self.batching {
-            self.check_batches();
-        }
+        self.check_batches();
     }
 
     /// Add a `FetchNode`, logging for rollback. The node claims its reuse
@@ -713,9 +710,7 @@ impl FetchGraph {
         let parent_depth = self.graph[parent].pipeline_depth;
         self.raise_depth(child, parent_depth + 1);
         #[cfg(debug_assertions)]
-        if self.batching {
-            self.check_batches();
-        }
+        self.check_batches();
         id
     }
 
@@ -1118,7 +1113,7 @@ impl FetchGraph {
     #[allow(clippy::type_complexity)]
     pub(crate) fn merge_sibling_entities(&mut self) {
         // Group by (subgraph, defer scope, condition-stripped merge_at,
-        // connector, and pipeline depth when batching).
+        // connector, and pipeline depth).
         // Nodes from different defer scopes never merge: the survivor keeps
         // one defer_ref, which would move the other scope's data into the
         // wrong block. IndexMap for deterministic processing order: when
@@ -1132,7 +1127,7 @@ impl FetchGraph {
                 Option<String>,
                 Vec<FetchDataPathElement>,
                 Option<String>,
-                Option<u32>,
+                u32,
             ),
             Vec<NodeIndex>,
         > = IndexMap::new();
@@ -1148,7 +1143,7 @@ impl FetchGraph {
                     node.connector
                         .as_ref()
                         .map(|connector| connector.id.synthetic_name()),
-                    self.batching.then_some(node.pipeline_depth),
+                    node.pipeline_depth,
                 );
                 groups.entry(key).or_default().push(node_idx);
             }
@@ -1200,9 +1195,7 @@ impl FetchGraph {
                 }
             }
         }
-        if self.batching {
-            self.running_cost = self.recount_cost();
-        }
+        self.running_cost = self.recount_cost();
     }
 
     /// Bucket a merge set into merge-compatible subsets. Nodes are
@@ -2211,6 +2204,7 @@ mod tests {
         g.add_dependency(root, e2, vec![user_input("id")]);
         g.add_dependency(other, e2, vec![user_input("upc")]);
 
+        g.delay_into_batches();
         g.merge_sibling_entities();
 
         assert_eq!(g.node_count(), 3);
