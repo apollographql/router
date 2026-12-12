@@ -8,20 +8,20 @@ use wiremock::ResponseTemplate;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
 
+use super::OtlpTraceSpec;
 use super::mock_otlp_server;
 use super::mock_otlp_server_delayed;
 use crate::integration::IntegrationTest;
+use crate::integration::ValueExt;
 use crate::integration::common::Query;
 use crate::integration::common::Telemetry;
 use crate::integration::common::graph_os_enabled;
 use crate::integration::telemetry::TraceSpec;
 use crate::integration::telemetry::unique_trace_id;
+use crate::integration::telemetry::verifier::Verifier;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_trace_error() -> Result<(), BoxError> {
-    if !graph_os_enabled() {
-        return Ok(());
-    }
     let mock_server = mock_otlp_server_delayed().await;
     let config = include_str!("../fixtures/otlp_invalid_endpoint.router.yaml");
 
@@ -36,7 +36,30 @@ async fn test_trace_error() -> Result<(), BoxError> {
 
     router.start().await;
     router.assert_started().await;
-    router.assert_metrics_contains(r#"apollo_router_telemetry_batch_processor_errors_total{error="channel full",name="otlp-tracing",otel_scope_name="apollo/router"}"#, None).await;
+    let queue_full_errors = async || -> Result<u64, BoxError> {
+        const COUNTER: &str = r#"apollo_router_telemetry_batch_processor_errors_total{error="channel full",name="otlp-tracing",otel_scope_name="apollo/router"} "#;
+        let metrics = router
+            .get_metrics_response()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        Ok(metrics
+            .lines()
+            .find_map(|line| line.strip_prefix(COUNTER))
+            .map(str::parse)
+            .transpose()?
+            .unwrap_or_default())
+    };
+    let before_traffic = queue_full_errors().await?;
+    for _ in 0..4 {
+        let (_, response) = router.execute_default_query().await;
+        response.error_for_status()?.bytes().await?;
+    }
+    assert!(
+        queue_full_errors().await? > before_traffic,
+        "expected sampled queries to increase the full-queue counter"
+    );
     router.graceful_shutdown().await;
 
     drop(mock_server);
@@ -97,78 +120,62 @@ async fn test_basic() -> Result<(), BoxError> {
     Ok(())
 }
 
-/// SIGTERM must produce a clean exit, not a panic on the way out.
-///
-/// The OTel batch span processor runs its background loop on a `spawn_blocking` thread via
-/// `Handle::block_on` (see `BlockingSafeTokioRuntime`), and that loop only terminates on an
-/// explicit shutdown — a closed message channel is not enough, because its interval ticker keeps
-/// the stream alive. Nothing dropped the last clone of the installed tracer provider, so the
-/// processor was still polling `tokio::time::sleep` when the runtime was torn down, tripping
-/// tokio's `A Tokio 1.x context was found, but it is being shutdown` assert. The panic handler
-/// then turned an otherwise clean SIGTERM into `exit(1)`.
-///
-/// `assert_shutdown` ignores the exit code, which is why the rest of the suite never caught this.
-///
-/// The same shutdown is also what flushes the batch processor, so this covers the other half of
-/// the fix: the fixture's tracing `scheduled_delay` is far enough out that the spans from the
-/// query below cannot be exported on the schedule, only by the flush at exit.
-///
-/// Unix only: `graceful_shutdown` is a SIGTERM, which Windows has no equivalent of - there it
-/// falls back to a hard kill, and a killed process never reports a successful exit status.
+/// SIGTERM must flush buffered spans before stopping the runtime and exit successfully.
+/// The fixture keeps the query below the batch threshold and outside the periodic flush window.
+/// On Unix, `graceful_shutdown` sends SIGTERM and lets the router drain the tracer provider.
 #[cfg(target_family = "unix")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_graceful_shutdown_exits_cleanly() -> Result<(), BoxError> {
-    if !graph_os_enabled() {
-        return Ok(());
-    }
     let mock_server = mock_otlp_server(1..).await;
     let config = include_str!("../fixtures/otlp_shutdown_flush.router.yaml");
-    // Deliberately no `.telemetry(Telemetry::Otlp { .. })`: that would point the *harness's* own
-    // tracer at the same collector on a 10ms schedule, and its exports would satisfy the
-    // post-shutdown assertion below without the router having flushed anything.
+    // Keep the collector exclusive to the router so it only receives router spans.
     let mut router = IntegrationTest::builder()
         .config(config)
         .env_entry("TEST_CONFIG_COLLECTOR_ENDPOINT", mock_server.uri())
+        .env_entry("APOLLO_ROUTER_IO_THREADS", "1")
         .build()
         .await;
 
     router.start().await;
     router.assert_started().await;
-    // Put spans through the batch processor so its background worker is running by the time we
-    // signal, rather than idling before its first tick.
-    router.execute_default_query().await;
-    let exports_before_shutdown = trace_export_count(&mock_server).await;
+    let pending_trace_id = opentelemetry::trace::TraceId::from_hex(&unique_trace_id())?;
+    let (_, response) = router
+        .execute_query(
+            Query::builder()
+                .traced(false)
+                .header(
+                    "traceparent",
+                    format!("00-{pending_trace_id}-b7ad6b7169203331-01"),
+                )
+                .build(),
+        )
+        .await;
+    response.error_for_status()?.bytes().await?;
+    let traces = OtlpTraceSpec {
+        trace_spec: TraceSpec::builder().service("router").build(),
+        mock_server: &mock_server,
+    };
+    assert_eq!(
+        traces.get_trace(pending_trace_id).await?,
+        serde_json::json!([])
+    );
 
     router.graceful_shutdown().await;
 
     router.read_logs();
     router.assert_clean_exit();
     router.assert_log_not_contained("it is being shutdown");
+    router.assert_log_not_contained("Failed to shut down OTel tracer provider cleanly");
     // The router's stdout is forwarded by a background pump task, so the last lines it writes
     // before `exit()` can still be in flight when the process is reaped. Drain for a bounded
-    // window as well, so the check above cannot pass merely because the panic line had not
+    // window as well, so the check above cannot pass merely because an error line had not
     // arrived yet.
-    router.assert_log_not_contains("it is being shutdown").await;
-
-    assert!(
-        trace_export_count(&mock_server).await > exports_before_shutdown,
-        "no spans were exported during shutdown: the spans the batch processor had buffered \
-         when SIGTERM arrived were dropped instead of flushed"
-    );
+    router
+        .assert_log_not_contains("Failed to shut down OTel tracer provider cleanly")
+        .await;
+    traces.find_valid_trace(pending_trace_id).await?;
 
     Ok(())
-}
-
-/// Number of OTLP trace export requests the collector has received so far.
-#[cfg(target_family = "unix")]
-async fn trace_export_count(mock_server: &wiremock::MockServer) -> usize {
-    mock_server
-        .received_requests()
-        .await
-        .expect("mock server records requests")
-        .iter()
-        .filter(|request| request.url.path().ends_with("/traces"))
-        .count()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -204,9 +211,6 @@ async fn test_resources() -> Result<(), BoxError> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_otlp_tracing_reload() -> Result<(), BoxError> {
-    if !graph_os_enabled() {
-        return Ok(());
-    }
     let mock_server = mock_otlp_server(0..).await;
     let config_initial = include_str!("../fixtures/otlp_tracing.router.yaml");
 
@@ -216,33 +220,38 @@ async fn test_otlp_tracing_reload() -> Result<(), BoxError> {
         })
         .config(config_initial)
         .env_entry("TEST_CONFIG_COLLECTOR_ENDPOINT", mock_server.uri())
+        .env_entry("APOLLO_ROUTER_IO_THREADS", "1")
         .build()
         .await;
 
     router.start().await;
     router.assert_started().await;
 
-    // Verify initial resource env=local1
-    TraceSpec::builder()
-        .services(["client", "router", "subgraph"].into())
-        .resource("env", "local1")
-        .build()
-        .validate_otlp_trace(&mut router, &mock_server, Query::default())
-        .await?;
+    let old_traces = OtlpTraceSpec {
+        trace_spec: TraceSpec::builder()
+            .services(["client", "router", "subgraph"].into())
+            .resource("env", "local1")
+            .build(),
+        mock_server: &mock_server,
+    };
+    let (initial_trace_id, response) = router.execute_default_query().await;
+    response.error_for_status()?.bytes().await?;
 
-    // This config will NOT reload tracing as the config did not change
-    router.update_config(config_initial).await;
+    // Exercise an unchanged configuration before switching the tracing resource.
     router.touch_config().await;
     router.assert_reloaded().await;
     router.assert_log_not_contained("OpenTelemetry trace error occurred");
 
-    // Execute query and verify resource is still local1
-    TraceSpec::builder()
-        .services(["client", "router", "subgraph"].into())
-        .resource("env", "local1")
-        .build()
-        .validate_otlp_trace(&mut router, &mock_server, Query::default())
-        .await?;
+    let (pending_trace_id, response) = router.execute_default_query().await;
+    response.error_for_status()?.bytes().await?;
+    let received = old_traces.get_trace(pending_trace_id).await?;
+    assert!(
+        received
+            .select_path("$..resource.attributes..[?(@.key == 'service.name')].value.stringValue")?
+            .iter()
+            .all(|service| service.as_str() != Some("router")),
+        "the router trace {pending_trace_id} must stay buffered until reload"
+    );
 
     // This config will force a reload as it changes the resource env value
     let config_reload = include_str!("../fixtures/otlp_tracing_reload.router.yaml");
@@ -256,6 +265,9 @@ async fn test_otlp_tracing_reload() -> Result<(), BoxError> {
         .build()
         .validate_otlp_trace(&mut router, &mock_server, Query::default())
         .await?;
+    old_traces.find_valid_trace(initial_trace_id).await?;
+    old_traces.find_valid_trace(pending_trace_id).await?;
+    router.assert_log_not_contained("Failed to shut down OTel tracer provider cleanly");
 
     router.graceful_shutdown().await;
     Ok(())
