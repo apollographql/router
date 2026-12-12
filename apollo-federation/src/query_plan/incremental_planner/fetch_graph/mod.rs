@@ -44,6 +44,7 @@ use crate::schema::position::CompositeTypeDefinitionPosition;
 use crate::schema::position::SchemaRootDefinitionKind;
 
 pub(crate) const FETCH_COST: QueryPlanCost = 1000.0;
+pub(crate) const MEMBER_COST: QueryPlanCost = 1.0;
 pub(crate) const PIPELINING_COST: QueryPlanCost = 100.0;
 
 /// Cost multiplier for a fetch at the given pipeline depth: fetches that
@@ -206,8 +207,9 @@ pub(crate) struct FetchNode {
     /// When set, this fetch is backed by a connector rather than a GraphQL
     /// subgraph endpoint. Plan builder maps this to `FetchProtocol::Connector`.
     pub(crate) connector: Option<Arc<crate::connectors::Connector>>,
-    /// Pipeline depth: longest incoming dependency chain. Maintained
-    /// incrementally by FetchGraph to avoid per-call toposorts.
+    /// Pipeline depth: at least the longest incoming dependency chain, deeper
+    /// when delayed into a batch. Maintained incrementally by FetchGraph to
+    /// avoid per-call toposorts.
     pub(crate) pipeline_depth: u32,
     pub(crate) batch: BatchState,
 }
@@ -264,15 +266,11 @@ pub(crate) struct FetchEdgeWeight {
 enum FetchGraphOp {
     /// A node was added. Undo: remove_node (StableDiGraph keeps indices
     /// stable).
-    AddNode {
-        node_index: NodeIndex,
-    },
+    AddNode { node_index: NodeIndex },
     /// A node claimed the reuse slot for its group key. Logged directly
     /// after the claiming node's AddNode, so LIFO undo releases the slot
     /// before removing the node. Undo: remove the entry.
-    RegisterGroup {
-        key: GroupKey,
-    },
+    RegisterGroup { key: GroupKey },
     /// An edge was added. Undo: remove_edge.
     AddEdge(EdgeIndex),
     /// An input was appended to an edge. Undo: pop last input.
@@ -295,12 +293,17 @@ enum FetchGraphOp {
         prev_rewrites: usize,
         prev_variables: usize,
     },
+    /// A batch was created. Undo: pop it.
     CreateBatch,
+    /// A node joined a batch. Undo: pop it from the batch, restore its
+    /// previous state, and charge its request again.
     JoinBatch {
         node_index: NodeIndex,
         batch: usize,
         prev: BatchState,
     },
+    /// A node left a batch. Undo: reinsert it at its position and drop the
+    /// charge its leaving moved to another member.
     LeaveBatch {
         node_index: NodeIndex,
         batch: usize,
@@ -483,14 +486,10 @@ impl FetchGraph {
                     node_index,
                     old_depth,
                 } => {
-                    let charged = self.is_charged(node_index);
-                    let node = &mut self.graph[node_index];
-                    let cur_depth = node.pipeline_depth;
-                    node.pipeline_depth = old_depth;
-                    if charged {
-                        self.running_cost -= FETCH_COST * pipelining_factor(cur_depth);
-                        self.running_cost += FETCH_COST * pipelining_factor(old_depth);
-                    }
+                    let cur_depth = self.graph[node_index].pipeline_depth;
+                    self.graph[node_index].pipeline_depth = old_depth;
+                    self.running_cost -= self.node_cost(node_index, cur_depth);
+                    self.running_cost += self.node_cost(node_index, old_depth);
                 }
             }
         }
@@ -740,10 +739,8 @@ impl FetchGraph {
             let cur = &mut self.graph[n];
             let old_depth = cur.pipeline_depth;
             cur.pipeline_depth = new_depth;
-            if self.is_charged(n) {
-                self.running_cost -= FETCH_COST * pipelining_factor(old_depth);
-                self.running_cost += FETCH_COST * pipelining_factor(new_depth);
-            }
+            self.running_cost -= self.node_cost(n, old_depth);
+            self.running_cost += self.node_cost(n, new_depth);
             self.undo_log.push(FetchGraphOp::DepthChange {
                 node_index: n,
                 old_depth,

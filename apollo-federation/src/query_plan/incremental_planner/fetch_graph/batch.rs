@@ -11,6 +11,7 @@ use super::FETCH_COST;
 use super::FetchGraph;
 use super::FetchGraphOp;
 use super::FetchGroupKind;
+use super::MEMBER_COST;
 use super::QueryPlanCost;
 use super::pipelining_factor;
 use crate::schema::position::SchemaRootDefinitionKind;
@@ -41,6 +42,15 @@ impl FetchGraph {
         }
     }
 
+    pub(super) fn node_cost(&self, node: NodeIndex, depth: u32) -> QueryPlanCost {
+        let cost = if self.is_charged(node) {
+            FETCH_COST
+        } else {
+            MEMBER_COST
+        };
+        cost * pipelining_factor(depth)
+    }
+
     pub(super) fn is_charged(&self, node: NodeIndex) -> bool {
         match self.graph[node].batch {
             BatchState::Member(batch) => self.batches[batch].members.first() == Some(&node),
@@ -64,7 +74,10 @@ impl FetchGraph {
         if !self.batching {
             return;
         }
-        if self.graph[child].batch == BatchState::Undecided {
+        if self.graph[parent].defer_ref != self.graph[child].defer_ref {
+            self.leave_batch(parent);
+        }
+        if self.graph[child].batch == BatchState::Undecided && self.batchable(child) {
             self.raise_depth(child, self.graph[parent].pipeline_depth + 1);
             self.join_batch_at(child, self.graph[child].pipeline_depth);
         }
@@ -100,7 +113,7 @@ impl FetchGraph {
         };
         let prev = self.graph[node].batch;
         if !self.batches[batch].members.is_empty() {
-            self.running_cost -= FETCH_COST * pipelining_factor(depth);
+            self.running_cost -= refund(depth);
         }
         self.batches[batch].members.push(node);
         self.graph[node].batch = BatchState::Member(batch);
@@ -116,7 +129,7 @@ impl FetchGraph {
         debug_assert_eq!(popped, Some(node), "batch joins are undone in LIFO order");
         self.graph[node].batch = prev;
         if !self.batches[batch].members.is_empty() {
-            self.running_cost += FETCH_COST * pipelining_factor(self.graph[node].pipeline_depth);
+            self.running_cost += refund(self.graph[node].pipeline_depth);
         }
     }
 
@@ -131,7 +144,7 @@ impl FetchGraph {
             .expect("a batch member is in its batch");
         members.remove(position);
         if let Some(charged) = charged_after_leaving(members, position, node) {
-            self.running_cost += FETCH_COST * pipelining_factor(self.graph[charged].pipeline_depth);
+            self.running_cost += refund(self.graph[charged].pipeline_depth);
         }
         self.graph[node].batch = BatchState::Solo;
         self.undo_log.push(FetchGraphOp::LeaveBatch {
@@ -144,8 +157,7 @@ impl FetchGraph {
     pub(super) fn undo_leave_batch(&mut self, node: NodeIndex, batch: usize, position: usize) {
         let members = &self.batches[batch].members;
         if let Some(uncharged) = charged_after_leaving(members, position, node) {
-            self.running_cost -=
-                FETCH_COST * pipelining_factor(self.graph[uncharged].pipeline_depth);
+            self.running_cost -= refund(self.graph[uncharged].pipeline_depth);
         }
         self.batches[batch].members.insert(position, node);
         self.graph[node].batch = BatchState::Member(batch);
@@ -192,12 +204,7 @@ impl FetchGraph {
                 self.move_into_batch_of(&unit, target);
             }
         }
-        self.running_cost = self
-            .graph
-            .node_indices()
-            .filter(|node| self.is_charged(*node))
-            .map(|node| FETCH_COST * pipelining_factor(self.graph[node].pipeline_depth))
-            .sum();
+        self.running_cost = self.recount_cost();
     }
 
     pub(crate) fn delayed_cost(&self) -> QueryPlanCost {
@@ -258,8 +265,7 @@ impl FetchGraph {
     pub(super) fn recount_cost(&self) -> f64 {
         self.graph
             .node_indices()
-            .filter(|node| self.is_charged(*node))
-            .map(|node| FETCH_COST * pipelining_factor(self.graph[node].pipeline_depth))
+            .map(|node| self.node_cost(node, self.graph[node].pipeline_depth))
             .sum()
     }
 
@@ -293,6 +299,10 @@ impl FetchGraph {
     pub(super) fn batchable(&self, node: NodeIndex) -> bool {
         let fetch = &self.graph[node];
         can_batch(&fetch.kind, fetch.connector.is_some())
+            && !self
+                .graph
+                .edges_directed(node, Direction::Outgoing)
+                .any(|edge| self.graph[edge.target()].defer_ref != fetch.defer_ref)
     }
 
     fn same_unit(&self, a: NodeIndex, b: NodeIndex) -> bool {
@@ -332,6 +342,10 @@ impl FetchGraph {
             fetch.pipeline_depth = depth;
         }
     }
+}
+
+fn refund(depth: u32) -> QueryPlanCost {
+    (FETCH_COST - MEMBER_COST) * pipelining_factor(depth)
 }
 
 fn charged_after_leaving(
@@ -458,14 +472,14 @@ mod tests {
         entity(&mut graph, review, "inventory", vec![]);
         let lone = entity(&mut graph, root, "inventory", vec![]);
         assert_eq!(graph.cost(), 401_000.0);
-        assert_eq!(graph.delayed_cost(), 301_000.0);
+        assert_eq!(graph.delayed_cost(), 301_200.0);
         assert_eq!(graph.cost_lower_bound(), 301_000.0);
 
         graph.add_dependency(review, lone, vec![]);
-        assert_eq!(graph.cost(), 301_000.0);
+        assert_eq!(graph.cost(), 301_200.0);
 
         entity(&mut graph, lone, "inventory", vec![]);
-        assert_eq!(graph.cost(), 601_000.0);
+        assert_eq!(graph.cost(), 601_200.0);
         assert_eq!(graph.cost_lower_bound(), 601_000.0);
     }
 
@@ -562,7 +576,7 @@ mod tests {
         let (best, _) = bulb_search(&space, initial, BulbConfig::default(), None);
 
         let best = best.expect("finds a complete plan");
-        assert_eq!(best.graph.cost(), 301_000.0);
+        assert_eq!(best.graph.cost(), 301_200.0);
     }
 
     #[test]
@@ -633,7 +647,29 @@ mod tests {
     }
 
     #[test]
-    fn merging_siblings_at_one_depth_keeps_batches_and_cost() {
+    fn a_fetch_a_deferred_block_waits_on_goes_alone() {
+        let mut graph = batching_graph();
+        let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
+        let waited_on = entity(&mut graph, root, "inventory", item_path());
+        let mate = entity(&mut graph, root, "inventory", vec![]);
+        let checkpoint = graph.checkpoint();
+
+        let deferred =
+            graph.add_entity_group_with_defer(&Arc::from("reviews"), vec![], Some("d".into()));
+        graph.add_dependency(waited_on, deferred, vec![]);
+        let late = entity(&mut graph, root, "inventory", vec![]);
+        graph.delay_into_batches();
+
+        assert_eq!(graph.batch_members(mate), Some(&[mate, late][..]));
+        assert_eq!(graph.batch_members(waited_on), None);
+        graph.check_batches();
+
+        graph.rollback(checkpoint);
+        assert_eq!(graph.batch_members(mate), Some(&[waited_on, mate][..]));
+    }
+
+    #[test]
+    fn merging_after_delay_combines_fetches_at_one_path() {
         let mut graph = batching_graph();
         let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
         let first = entity(&mut graph, root, "inventory", item_path());
@@ -644,9 +680,11 @@ mod tests {
         entity(&mut graph, review, "inventory", item_path());
         assert_eq!(graph.batch_members(first), Some(&[first, second][..]));
 
+        graph.delay_into_batches();
         graph.merge_sibling_entities();
 
-        assert_eq!(graph.node_count(), 5);
+        assert_eq!(graph.node_count(), 4);
+        assert_eq!(requests(&graph), 4);
         graph.check_batches();
     }
 
@@ -661,6 +699,7 @@ mod tests {
         let b = entity(&mut graph, before_b, "inventory", vec![]);
         assert_eq!(graph.batch_members(a), Some(&[a, b][..]));
 
+        graph.delay_into_batches();
         graph.merge_sibling_entities();
 
         assert_eq!(graph.batch_members(a), Some(&[a, b][..]));

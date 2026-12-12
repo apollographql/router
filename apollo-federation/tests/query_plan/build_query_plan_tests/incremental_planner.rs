@@ -6358,28 +6358,11 @@ fn inc_requires_aliases_only_colliding_conditions() {
                 __typename
                 id
               }
-              listing: other {
-                __typename
-                id
-              }
             }
           }
         },
-        Flatten {
-          "t.listing" => Fetch(service: "S2") {
-            {
-              ... on Listing {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Listing {
-                name
-              }
-            }
-          },
-          "t.__require_0_listing" => Fetch(service: "S2") {
+        Flatten(path: "t.__require_0_listing") {
+          Fetch(service: "S2") {
             {
               ... on Listing {
                 __typename
@@ -6407,6 +6390,9 @@ fn inc_requires_aliases_only_colliding_conditions() {
             {
               ... on T {
                 price
+                listing: other {
+                  name
+                }
               }
             }
           },
@@ -6436,28 +6422,11 @@ fn inc_requires_aliases_only_colliding_conditions() {
                 __typename
                 id
               }
-              listing: other {
-                __typename
-                id
-              }
             }
           }
         },
-        Flatten {
-          "t.listing" => Fetch(service: "S2") {
-            {
-              ... on Listing {
-                __typename
-                id
-              }
-            } =>
-            {
-              ... on Listing {
-                name
-              }
-            }
-          },
-          "t.__require_0_listing" => Fetch(service: "S2") {
+        Flatten(path: "t.__require_0_listing") {
+          Fetch(service: "S2") {
             {
               ... on Listing {
                 __typename
@@ -6486,6 +6455,9 @@ fn inc_requires_aliases_only_colliding_conditions() {
               ... on T {
                 usd
                 tax
+                listing: other {
+                  name
+                }
               }
             }
           },
