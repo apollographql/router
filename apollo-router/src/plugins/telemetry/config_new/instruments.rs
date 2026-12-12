@@ -31,6 +31,7 @@ use super::graphql::FIELD_LENGTH;
 use super::graphql::GraphQLInstruments;
 use super::graphql::selectors::ListLength;
 use super::http_server::attributes::HttpServerAttributes;
+use super::request_body_receive;
 use super::router::instruments::RouterInstruments;
 use super::router::instruments::RouterInstrumentsConfig;
 use super::router_overhead;
@@ -262,6 +263,17 @@ impl InstrumentsConfig {
             static_instruments.insert(name, instrument);
         }
 
+        if let Some((name, instrument)) =
+            request_body_receive::instruments::create_static_instrument(
+                self.router
+                    .attributes
+                    .request_body_receive_duration
+                    .is_enabled(),
+            )
+        {
+            static_instruments.insert(name, instrument);
+        }
+
         if self.router.attributes.subscriptions_terminated.is_enabled() {
             static_instruments.insert(
                 APOLLO_ROUTER_OPERATIONS_SUBSCRIPTIONS_TERMINATED.to_string(),
@@ -463,6 +475,12 @@ impl InstrumentsConfig {
             &static_instruments,
         );
 
+        let request_body_receive_duration =
+            request_body_receive::instruments::initialize_custom_histogram(
+                &self.router.attributes.request_body_receive_duration,
+                &static_instruments,
+            );
+
         let subscriptions_terminated = self
             .router
             .attributes
@@ -497,6 +515,7 @@ impl InstrumentsConfig {
             http_server_response_body_size,
             http_server_active_requests,
             router_overhead,
+            request_body_receive_duration,
             subscriptions_terminated,
             custom: CustomInstruments::new(&self.router.custom, static_instruments),
         }

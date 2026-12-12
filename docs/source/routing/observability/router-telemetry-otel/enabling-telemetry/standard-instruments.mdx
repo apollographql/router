@@ -58,6 +58,32 @@ telemetry:
 
 You can attach custom attributes using [router selectors](/router/configuration/telemetry/instrumentation/selectors#router).
 
+### Request body receive duration metric
+
+The router starts measuring overhead as soon as it receives the request headers. The request body is streamed and read later, by the first stage that needs it, for example a `RouterRequest` coprocessor stage, a Rhai script, or GraphQL request parsing. If the client sends the body slowly, the router waits for it, and that wait is part of `apollo.router.overhead` and `http.server.request.duration`.
+
+The `apollo.router.request.body.receive.duration` histogram measures that wait on its own, so you can tell a slow client apart from router processing. It's measured from the first read of the body until its last byte is received, whichever stage reads the body first.
+
+Configuration example:
+
+```yaml title="router.yaml"
+telemetry:
+  instrumentation:
+    instruments:
+      router:
+        apollo.router.request.body.receive.duration: true
+```
+
+To see the same wait per request in your traces, enable the [`receive_body` span](/router/configuration/telemetry/instrumentation/spans#receive_body).
+
+Keep in mind:
+
+- The measurement is taken at the point where the router waits for body data. Besides the time the client and the network take to deliver the body, it can include time the router's async runtime takes to resume reading once data is available. Under CPU pressure, part of the value can come from the router itself. The `receive_body` span reports that part separately, as the `apollo.router.request.body.scheduling_delay_ns` attribute.
+- The value is recorded only once the body is fully received. Requests whose body is empty or never read, such as `GET` requests, or that end before the body is fully received, aren't recorded.
+- For [file uploads](/graphos/routing/operations/file-upload), the body is streamed to subgraphs as it arrives, so the value covers the whole time the upload is forwarded.
+
+You can attach custom attributes using [router selectors](/router/configuration/telemetry/instrumentation/selectors#router).
+
 ### Important considerations
 
 - **Version variability**: Router overhead might vary between router versions. For example, a correctness fix or security improvement might result in higher or lower overhead. Always compare overhead measurements within the same router version, using the metric as a trend indicator.
@@ -67,6 +93,8 @@ You can attach custom attributes using [router selectors](/router/configuration/
 - **CPU saturation**: High overhead values often indicate CPU saturation which may be caused by other parts of the system. When the router's CPU resources are exhausted, processing time, and therefore the overhead, increases significantly. Monitor CPU utilization alongside overhead metrics to identify resource constraints.
 
 - **Coprocessor requests**: Coprocessor request time is currently included in the overhead calculation. In a future release, coprocessor time might be excluded, similar to subgraphs and connectors.
+
+- **Request body receive time**: The time the router waits for the client to send the request body is included in the overhead calculation. A slow or congested client can inflate overhead without the router doing more work. Use the [request body receive duration metric](#request-body-receive-duration-metric) to tell the two apart.
 
 ### Common questions
 

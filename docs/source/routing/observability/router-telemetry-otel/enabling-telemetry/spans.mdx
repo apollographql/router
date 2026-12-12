@@ -131,6 +131,27 @@ The attributes that the OpenTelemetry spec defines as `opt-in` must be configure
 
 </Note>
 
+### `receive_body`
+
+The `receive_body` option creates a `receive_body` span, a child of the `router` span, that covers the time the router waits for the client to send the request body. The span starts when the body is first read, whichever stage reads it first (for example a `RouterRequest` coprocessor stage, a Rhai script, or GraphQL request parsing), and ends when the last byte of the body is received.
+
+This time is part of `apollo.router.overhead`. Use this span to see, per request, how much of it was spent waiting on the client.
+
+```yaml title="router.yaml"
+telemetry:
+  instrumentation:
+    spans:
+      router:
+        receive_body: true
+```
+
+The span has the following attributes:
+
+- `http.request.body.size`: the number of body bytes received.
+- `apollo.router.request.body.scheduling_delay_ns`: the part of the span's duration where body data was already available but the router's async runtime hadn't resumed reading it yet. A high value points to CPU pressure on the router rather than a slow client. A low value doesn't rule out CPU pressure: time spent before the router's HTTP server hands the data to the body is counted as waiting on data.
+
+The span isn't created for requests whose body is empty or never read, such as `GET` requests. The [`apollo.router.request.body.receive.duration` metric](/router/configuration/telemetry/instrumentation/standard-instruments#request-body-receive-duration-metric) records the same duration as a histogram.
+
 ## Span status
 
 By default spans are marked in error only if the http status code is different than 200. If you want to mark a span in error for other reason you can override the `otel.status_code` attribute which is responsible to mark a span in error or not.
@@ -267,4 +288,5 @@ telemetry:
 | `attributes`                          | [standard attributes](/router/configuration/telemetry/instrumentation/standard-attributes)\|[selectors](/router/configuration/telemetry/instrumentation/selectors)    |                                | The attributes of the span.              |
 | `condition`                           | [conditions](/router/configuration/telemetry/instrumentation/conditions)                                                |                                | The condition for adding a custom attribute. |
 | `default_attribute_requirement_level` | `required`\|`recommended`                                                 | `required`                     | The default attribute requirement level. |
+| `router.receive_body`                 | `true` \| `false`                                                         | `false`                        | Create a `receive_body` span for the time the router waits for the request body. |
 

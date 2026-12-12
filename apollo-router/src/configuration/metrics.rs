@@ -572,6 +572,17 @@ impl InstrumentData {
         );
 
         populate_config_instrument!(
+            apollo.router.config.request_body_receive,
+            "$.telemetry.instrumentation[?(@.instruments.router['apollo.router.request.body.receive.duration'] == true || @.instruments.router['apollo.router.request.body.receive.duration'].attributes || @.spans.router.receive_body == true || @..request_body_receive_duration == true)]",
+            opt.metric,
+            "$.instruments.router[?(@['apollo.router.request.body.receive.duration'] == true || @['apollo.router.request.body.receive.duration'].attributes)]",
+            opt.span,
+            "$.spans.router[?(@.receive_body == true)]",
+            opt.selector,
+            "$..request_body_receive_duration"
+        );
+
+        populate_config_instrument!(
             apollo.router.config.http2,
             "$.traffic_shaping[?(@.all.http2 == 'enable' || @.all.http2 == 'http2only' || @.subgraphs..http2 == 'enable' || @.subgraphs..http2 == 'http2only')]"
         );
