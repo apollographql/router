@@ -19,7 +19,7 @@ use crate::operation::SelectionSet;
 use crate::query_graph::graph_path::operation::OpPathElement;
 use crate::schema::position::CompositeTypeDefinitionPosition;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub(crate) enum ConditionKind {
     /// A `@skip(if:)` condition.
     Skip,

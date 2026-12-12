@@ -1,6 +1,7 @@
 use apollo_compiler::Name;
 
-use crate::query_plan::ConditionNode;
+use super::plan_builder::BuiltFetch;
+use super::plan_builder::gated;
 use crate::query_plan::FetchNode;
 use crate::query_plan::FlattenMember;
 use crate::query_plan::FlattenNode;
@@ -8,19 +9,13 @@ use crate::query_plan::NodeId;
 use crate::query_plan::PlanNode;
 use crate::query_plan::conditions::ConditionKind;
 use crate::query_plan::fetch_dependency_graph::FetchIdGenerator;
-use crate::query_plan::incremental_planner::fetch_graph::plan_builder::BuiltFetch;
+
+type Gates = Vec<(Name, ConditionKind)>;
 
 pub(crate) fn build_batch(fetches: Vec<BuiltFetch>, ids: &FetchIdGenerator) -> (PlanNode, usize) {
-    let mut batches: Vec<(Vec<Gate>, Vec<FlattenMember>)> = Vec::new();
+    let mut batches: Vec<(Gates, Vec<FlattenMember>)> = Vec::new();
     for built in fetches {
-        let mut gates: Vec<Gate> = built
-            .conditions
-            .into_iter()
-            .map(|(variable, kind)| Gate {
-                variable,
-                value: matches!(kind, ConditionKind::Include),
-            })
-            .collect();
+        let mut gates = built.conditions;
         gates.sort();
         gates.dedup();
         let member = FlattenMember {
@@ -56,7 +51,7 @@ pub(crate) fn build_batch(fetches: Vec<BuiltFetch>, ids: &FetchIdGenerator) -> (
                 members,
                 node_id: NodeId(ids.next_id()),
             };
-            gated(gates, PlanNode::Flatten(flatten), ids)
+            gated(PlanNode::Flatten(flatten), gates.into_iter().rev(), ids)
         })
         .collect();
     let node = match nodes.len() {
@@ -67,29 +62,6 @@ pub(crate) fn build_batch(fetches: Vec<BuiltFetch>, ids: &FetchIdGenerator) -> (
         }),
     };
     (node, requests)
-}
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Gate {
-    variable: Name,
-    value: bool,
-}
-
-fn gated(gates: Vec<Gate>, node: PlanNode, ids: &FetchIdGenerator) -> PlanNode {
-    gates.into_iter().rev().fold(node, |node, gate| {
-        let clause = Some(Box::new(node));
-        let (if_clause, else_clause) = if gate.value {
-            (clause, None)
-        } else {
-            (None, clause)
-        };
-        PlanNode::Condition(Box::new(ConditionNode {
-            condition_variable: gate.variable,
-            if_clause,
-            else_clause,
-            node_id: NodeId(ids.next_id()),
-        }))
-    })
 }
 
 fn same_fetch(left: &FetchNode, right: &FetchNode) -> bool {

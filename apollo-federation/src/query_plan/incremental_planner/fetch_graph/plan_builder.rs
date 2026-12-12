@@ -124,7 +124,7 @@ pub(crate) struct BuiltFetch {
 impl BuiltFetch {
     fn into_plan_node(self, ids: &FetchIdGenerator) -> PlanNode {
         // Wrap entity/root-hop fetches in FlattenNode.
-        let mut plan_node = match self.merge_at {
+        let plan_node = match self.merge_at {
             Some(merge_at) => PlanNode::Flatten(crate::query_plan::FlattenNode::at_path(
                 merge_at,
                 self.fetch,
@@ -133,20 +133,27 @@ impl BuiltFetch {
             None => PlanNode::Fetch(Box::new(self.fetch)),
         };
         // Gate the fetch on its hoisted group conditions.
-        for (name, kind) in self.conditions {
-            let (if_clause, else_clause) = match kind {
-                ConditionKind::Skip => (None, Some(Box::new(plan_node))),
-                ConditionKind::Include => (Some(Box::new(plan_node)), None),
-            };
-            plan_node = PlanNode::Condition(Box::new(crate::query_plan::ConditionNode {
-                condition_variable: name,
-                if_clause,
-                else_clause,
-                node_id: NodeId(ids.next_id()),
-            }));
-        }
-        plan_node
+        gated(plan_node, self.conditions, ids)
     }
+}
+
+pub(super) fn gated(
+    node: PlanNode,
+    conditions: impl IntoIterator<Item = (Name, ConditionKind)>,
+    ids: &FetchIdGenerator,
+) -> PlanNode {
+    conditions.into_iter().fold(node, |node, (name, kind)| {
+        let (if_clause, else_clause) = match kind {
+            ConditionKind::Skip => (None, Some(Box::new(node))),
+            ConditionKind::Include => (Some(Box::new(node)), None),
+        };
+        PlanNode::Condition(Box::new(crate::query_plan::ConditionNode {
+            condition_variable: name,
+            if_clause,
+            else_clause,
+            node_id: NodeId(ids.next_id()),
+        }))
+    })
 }
 
 /// Whether a node with `defer_ref` is planned in the block for `label` or in
@@ -888,7 +895,7 @@ impl FetchGraph {
             0 => {}
             1 => alone.extend(batched.pop().map(|built| built.into_plan_node(&ids))),
             count => {
-                let (node, requests) = crate::query_plan::entity_batch::build_batch(batched, &ids);
+                let (node, requests) = super::batch_plan::build_batch(batched, &ids);
                 *cost -= (count - requests) as QueryPlanCost * FETCH_COST * depth_factor;
                 alone.push(node);
             }

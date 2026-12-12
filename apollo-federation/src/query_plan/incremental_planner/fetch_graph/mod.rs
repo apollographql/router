@@ -3,6 +3,7 @@
 //! search with checkpoint / undo-log rollback.
 
 pub(crate) mod batch;
+mod batch_plan;
 pub(crate) mod plan_builder;
 pub(crate) mod selection_builder;
 
