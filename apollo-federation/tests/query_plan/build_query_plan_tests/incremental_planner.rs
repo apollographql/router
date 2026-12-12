@@ -9278,3 +9278,143 @@ fn inc_batches_fetches_under_the_same_conditions() {
     }
     "###);
 }
+
+#[test]
+fn inc_search_keeps_a_branch_that_gets_cheaper_by_batching() {
+    let planner = planner!(
+        config = incremental_config(),
+        a: r#"
+          type Query {
+            p: P
+            q: Q
+          }
+
+          type P @key(fields: "id") {
+            id: ID!
+          }
+
+          type Q @key(fields: "id") {
+            id: ID!
+          }
+        "#,
+        t: r#"
+          type P @key(fields: "id") {
+            id: ID!
+            r: Int
+          }
+
+          type Q @key(fields: "id") {
+            id: ID!
+            w: Int
+          }
+        "#,
+        s: r#"
+          type P @key(fields: "id") {
+            id: ID!
+            r: Int @external
+            s: Int @requires(fields: "r")
+          }
+
+          type Q @key(fields: "id") {
+            id: ID!
+            w: Int @external
+            v: Int @shareable @requires(fields: "w")
+          }
+        "#,
+        b: r#"
+          type Q @key(fields: "id") {
+            id: ID!
+            v: Int @shareable
+          }
+        "#,
+    );
+    assert_plan!(
+        &planner,
+        r#"
+          {
+            p {
+              s
+            }
+            q {
+              v
+            }
+          }
+        "#,
+        @r###"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "a") {
+          {
+            p {
+              __typename
+              id
+            }
+            q {
+              __typename
+              id
+            }
+          }
+        },
+        Flatten {
+          "q" => Fetch(service: "t") {
+            {
+              ... on Q {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Q {
+                w
+              }
+            }
+          },
+          "p" => Fetch(service: "t") {
+            {
+              ... on P {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on P {
+                r
+              }
+            }
+          },
+        },
+        Flatten {
+          "q" => Fetch(service: "s") {
+            {
+              ... on Q {
+                __typename
+                id
+                w
+              }
+            } =>
+            {
+              ... on Q {
+                v
+              }
+            }
+          },
+          "p" => Fetch(service: "s") {
+            {
+              ... on P {
+                __typename
+                id
+                r
+              }
+            } =>
+            {
+              ... on P {
+                s
+              }
+            }
+          },
+        },
+      },
+    }
+    "###
+    );
+}
