@@ -1,21 +1,23 @@
 //! Axum http server factory. Axum provides routing capability on top of Hyper HTTP.
+use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use axum::Router;
-use axum::response::*;
+use axum::body::Body;
+use axum::response::IntoResponse;
+use axum::response::Response;
 use futures::channel::oneshot;
 use futures::future::join_all;
 use futures::prelude::*;
 use itertools::Itertools;
 use multimap::MultiMap;
-use once_cell::sync::Lazy;
-use regex::Regex;
 #[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
+use tower::Layer;
 use tower::ServiceBuilder;
+use tower::util::BoxCloneService;
 use tower_http::trace::TraceLayer;
 
 use super::ListenAddrAndRouter;
@@ -24,10 +26,11 @@ use super::graphql_route::MethodCheckLayer;
 use super::graphql_route::StripHeadBodyLayer;
 use super::graphql_route::set_content_length;
 use super::listeners::ListenersAndRouters;
-use super::listeners::endpoint_router;
+use super::listeners::endpoint_service;
 use super::listeners::ensure_endpoints_consistency;
 use super::listeners::ensure_listenaddrs_consistency;
 use super::listeners::extra_endpoints;
+use super::routing::RoutingLayer;
 use super::utils::ConnectionRouterService;
 use super::utils::PropagatingMakeSpan;
 use super::utils::connection_router_service;
@@ -46,10 +49,6 @@ use crate::router::ApolloRouterError;
 use crate::router_factory::RouterFactory;
 use crate::services::Plugins;
 use crate::uplink::license_enforcement::LicenseState;
-
-static BARE_WILDCARD_PATH_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^/\{\*[^/]+\}$").expect("this regex to check wildcard paths is valid")
-});
 
 /// A basic http server using Axum.
 /// Uses streaming as primary method of response.
@@ -73,27 +72,24 @@ pub(crate) fn make_axum_router(
 
     ensure_endpoints_consistency(configuration, &endpoints)?;
 
-    let mut main_endpoint = main_endpoint(
-        configuration,
-        pipeline,
-        endpoints
-            .remove(&configuration.supergraph.listen)
-            .unwrap_or_default(),
-        plugins,
-        license,
-    )?;
-    let mut extra_endpoints = extra_endpoints(endpoints, plugins);
-
-    // put any extra endpoint that uses the main ListenAddr into the main router
-    if let Some(routers) = extra_endpoints.remove(&main_endpoint.0) {
-        main_endpoint.1 = routers
-            .into_iter()
-            .fold(main_endpoint.1, |acc, r| acc.merge(r));
-    }
+    let endpoints_on_main_listener = endpoints
+        .remove(&configuration.supergraph.listen)
+        .unwrap_or_default();
+    let endpoints_on_main_listener = endpoints_on_main_listener.into_iter().flat_map(|endpoint| {
+        let paths = endpoint.paths();
+        let service = endpoint_service(endpoint, plugins);
+        paths.into_iter().map(move |path| (path, service.clone()))
+    });
+    let main = ServiceBuilder::new()
+        .layer(RoutingLayer::new(
+            &configuration.supergraph.sanitized_path(),
+            endpoints_on_main_listener,
+        )?)
+        .service(graphql_service(configuration, pipeline, license)?);
 
     Ok(ListenersAndRouters {
-        main: main_endpoint,
-        extra: extra_endpoints,
+        main: ListenAddrAndRouter(configuration.supergraph.listen.clone(), main),
+        extra: extra_endpoints(endpoints, plugins),
     })
 }
 
@@ -285,13 +281,14 @@ impl HttpServerFactory for AxumHttpServerFactory {
     }
 }
 
-fn main_endpoint(
+/// The service that answers requests on `supergraph.path`.
+pub(super) type GraphQLService = BoxCloneService<http::Request<Body>, Response, Infallible>;
+
+fn graphql_service(
     configuration: &Configuration,
     pipeline: ConnectionRouterService,
-    endpoints_on_main_listener: Vec<Endpoint>,
-    plugins: &Plugins,
     license: Arc<LicenseState>,
-) -> Result<ListenAddrAndRouter, ApolloRouterError> {
+) -> Result<GraphQLService, ApolloRouterError> {
     let cors = configuration.cors.clone().into_layer().map_err(|e| {
         ApolloRouterError::ServiceCreationError(format!("CORS configuration error: {e}").into())
     })?;
@@ -305,29 +302,36 @@ fn main_endpoint(
         .gzip(true)
         .deflate(true);
 
-    let main_route = main_router(configuration, pipeline).layer(
-        ServiceBuilder::new()
-            // Telemetry layers MUST be first. This means that they will be hit first during execution of the pipeline
-            // Adding layers before telemetry will cause us to lose metrics and spans.
-            .map_response(metrics_handler)
-            .layer(
-                TraceLayer::new_for_http().make_span_with(PropagatingMakeSpan {
-                    license: license.clone(),
-                }),
-            )
-            // CORS layer must be before any layer that can short-circuit with an error response, else
-            // browser clients will not be able to view the error response body.
-            .layer(cors)
-            .layer(LicenseLayer::new(license))
-            .layer(decompression),
-    );
+    let graphql_route = ServiceBuilder::new()
+        .layer(MethodCheckLayer)
+        .layer(StripHeadBodyLayer)
+        .layer(set_content_length())
+        .layer(HttpToRouterRequestLayer::new(CancellationOptions {
+            early_cancel: configuration.supergraph.early_cancel,
+            log_on_broken_pipe: configuration.supergraph.log_on_broken_pipe,
+        }))
+        .service(pipeline);
+    #[cfg(all(feature = "global-allocator", not(feature = "dhat-heap"), unix))]
+    let graphql_route =
+        crate::services::layers::jemalloc_metrics::JemallocMetricsLayer::new().layer(graphql_route);
 
-    let route = endpoints_on_main_listener
-        .into_iter()
-        .fold(main_route, |acc, r| acc.merge(endpoint_router(r, plugins)));
-
-    let listener = configuration.supergraph.listen.clone();
-    Ok(ListenAddrAndRouter(listener, route))
+    let service = ServiceBuilder::new()
+        // Telemetry layers must stay outermost: a layer above them would lose metrics and spans for the requests it answers.
+        .map_response(metrics_handler)
+        .map_response(IntoResponse::into_response)
+        .layer(
+            TraceLayer::new_for_http().make_span_with(PropagatingMakeSpan {
+                license: license.clone(),
+            }),
+        )
+        // CORS layer must be before any layer that can short-circuit with an error response, else
+        // browser clients will not be able to view the error response body.
+        .layer(cors)
+        .layer(LicenseLayer::new(license))
+        .layer(decompression)
+        .map_request(|request: http::Request<_>| request.map(axum::body::Body::new))
+        .service(graphql_route);
+    Ok(GraphQLService::new(service))
 }
 
 fn metrics_handler<B>(response: http::Response<B>) -> http::Response<B> {
@@ -340,37 +344,6 @@ fn metrics_handler<B>(response: http::Response<B>) -> http::Response<B> {
     response
 }
 
-fn main_router(
-    configuration: &Configuration,
-    pipeline: ConnectionRouterService,
-) -> axum::Router<()> {
-    let graphql_route = ServiceBuilder::new()
-        .layer(MethodCheckLayer)
-        .layer(StripHeadBodyLayer)
-        .layer(set_content_length())
-        .layer(HttpToRouterRequestLayer::new(CancellationOptions {
-            early_cancel: configuration.supergraph.early_cancel,
-            log_on_broken_pipe: configuration.supergraph.log_on_broken_pipe,
-        }))
-        .service(pipeline);
-    let mut router = Router::new().route_service(
-        &configuration.supergraph.sanitized_path(),
-        graphql_route.clone(),
-    );
-
-    if BARE_WILDCARD_PATH_REGEX.is_match(configuration.supergraph.path.as_str()) {
-        router = router.route_service("/", graphql_route);
-    }
-
-    #[cfg(all(feature = "global-allocator", not(feature = "dhat-heap"), unix))]
-    {
-        router =
-            router.layer(crate::services::layers::jemalloc_metrics::JemallocMetricsLayer::new());
-    }
-
-    router
-}
-
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
@@ -379,6 +352,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::services::router;
 
     #[tokio::test]
     async fn metrics_handler_records_the_response_status() {
@@ -405,6 +379,85 @@ mod tests {
                 "apollo.router.operations",
                 1,
                 "http.response.status_code" = 400
+            );
+        }
+        .with_metrics()
+        .await;
+    }
+
+    #[rstest::rstest]
+    #[case::without_endpoints(false)]
+    #[case::with_an_endpoint(true)]
+    #[tokio::test]
+    async fn it_counts_graphql_operations_but_not_unmatched_paths(#[case] with_endpoint: bool) {
+        async move {
+            let configuration = Configuration::fake_builder()
+                .supergraph(
+                    crate::configuration::Supergraph::fake_builder()
+                        .path("/graphql")
+                        .build(),
+                )
+                .build()
+                .unwrap();
+            let (pipeline, mut handle) =
+                tower_test::mock::pair::<router::Request, router::Response>();
+            let driver = tokio::spawn(async move {
+                let (request, respond) = handle.next_request().await.unwrap();
+                respond.send_response(
+                    router::Response::http_response_builder()
+                        .response(
+                            http::Response::builder()
+                                .body(router::body::from_bytes(r#"{"data":{}}"#))
+                                .unwrap(),
+                        )
+                        .context(request.context)
+                        .build()
+                        .unwrap(),
+                );
+            });
+            let mut endpoints = MultiMap::new();
+            if with_endpoint {
+                let (health, _) = tower_test::mock::pair::<router::Request, router::Response>();
+                endpoints.insert(
+                    configuration.supergraph.listen.clone(),
+                    Endpoint::from_router_service("/health".to_string(), health.boxed_clone()),
+                );
+            }
+            let routers = make_axum_router(
+                &configuration,
+                connection_router_service(pipeline.boxed_clone()),
+                endpoints,
+                &Plugins::default(),
+                Arc::new(LicenseState::Unlicensed),
+            )
+            .unwrap();
+            let ListenAddrAndRouter(_, service) = routers.main;
+
+            let response = service
+                .clone()
+                .oneshot(Request::get("/nope").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_counter_not_exists!("apollo.router.operations", u64);
+
+            let response = service
+                .oneshot(
+                    Request::post("/graphql")
+                        .header(http::header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"query":"{ __typename }"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK);
+            crate::plugin::test::await_mock_driver(driver).await;
+            assert_counter!(
+                "apollo.router.operations",
+                1,
+                "http.response.status_code" = 200
             );
         }
         .with_metrics()

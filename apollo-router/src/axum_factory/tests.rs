@@ -2581,6 +2581,115 @@ async fn it_supports_server_restart() {
     );
 }
 
+#[tokio::test]
+async fn it_keeps_the_pipeline_of_a_connection_accepted_before_a_reload() {
+    let (old_pipeline, mut old_handle) =
+        tower_test::mock::pair::<router::Request, router::Response>();
+    let (new_pipeline, mut new_handle) =
+        tower_test::mock::pair::<router::Request, router::Response>();
+    let server_factory = AxumHttpServerFactory::new();
+    let (all_connections_stopped_sender, _) = mpsc::channel::<()>(1);
+
+    let server = server_factory
+        .create(
+            TestRouterFactory {
+                inner: old_pipeline,
+                plugins: Default::default(),
+            },
+            Arc::new(Configuration::fake_builder().build().unwrap()),
+            None,
+            vec![],
+            MultiMap::new(),
+            Arc::new(LicenseState::Unlicensed),
+            all_connections_stopped_sender,
+        )
+        .await
+        .expect("failed to create server");
+    let listen = server.graphql_listen_address().clone().unwrap();
+    let url = listen.to_string();
+
+    let in_flight = tokio::spawn(
+        Client::new()
+            .post(&url)
+            .header(CONTENT_TYPE, APPLICATION_JSON.essence_str())
+            .body(json!({ "query": "query { old }" }).to_string())
+            .send(),
+    );
+    let (request, responder) = old_handle
+        .next_request()
+        .await
+        .expect("the request reaches the pipeline it was accepted with");
+
+    let server = server
+        .restart(
+            &server_factory,
+            TestRouterFactory {
+                inner: new_pipeline,
+                plugins: Default::default(),
+            },
+            // Reloading onto the address the server bound keeps its listener.
+            Arc::new(
+                Configuration::fake_builder()
+                    .supergraph(Supergraph::fake_builder().listen(listen).build())
+                    .build()
+                    .unwrap(),
+            ),
+            MultiMap::new(),
+            Arc::new(LicenseState::Unlicensed),
+        )
+        .await
+        .expect("failed to restart server");
+
+    responder.send_response(
+        router::Response::http_response_builder()
+            .response(
+                http::Response::builder()
+                    .body(router::body::from_bytes(r#"{"data":{"old":true}}"#))
+                    .unwrap(),
+            )
+            .context(request.context)
+            .build()
+            .unwrap(),
+    );
+    let response = in_flight.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.text().await.unwrap(), r#"{"data":{"old":true}}"#);
+
+    let mut after_reload = tokio::spawn(
+        Client::new()
+            .post(&url)
+            .header(CONTENT_TYPE, APPLICATION_JSON.essence_str())
+            .body(json!({ "query": "query { new }" }).to_string())
+            .send(),
+    );
+    tokio::select! {
+        Some(_) = old_handle.next_request() => {
+            panic!("a connection accepted after the reload reached the old pipeline")
+        }
+        response = &mut after_reload => {
+            panic!("the request after the reload reached no pipeline: {response:?}")
+        }
+        Some((request, responder)) = new_handle.next_request() => {
+            responder.send_response(
+                router::Response::http_response_builder()
+                    .response(
+                        http::Response::builder()
+                            .body(router::body::from_bytes(r#"{"data":{"new":true}}"#))
+                            .unwrap(),
+                    )
+                    .context(request.context)
+                    .build()
+                    .unwrap(),
+            );
+        }
+    }
+    let response = after_reload.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.text().await.unwrap(), r#"{"data":{"new":true}}"#);
+
+    server.shutdown().await.unwrap();
+}
+
 /// A counter of how many GraphQL responses have been sent by an Apollo Router
 ///
 /// When `@defer` is used, it should increment multiple times for a single HTTP request.
