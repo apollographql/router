@@ -635,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn merging_siblings_at_one_depth_keeps_batches_and_cost() {
+    fn merging_after_delay_combines_fetches_at_one_path() {
         let mut graph = batching_graph();
         let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
         let first = entity(&mut graph, root, "inventory", item_path());
@@ -646,9 +646,11 @@ mod tests {
         entity(&mut graph, review, "inventory", item_path());
         assert_eq!(graph.batch_members(first), Some(&[first, second][..]));
 
+        graph.delay_into_batches();
         graph.merge_sibling_entities();
 
-        assert_eq!(graph.node_count(), 5);
+        assert_eq!(graph.node_count(), 4);
+        assert_eq!(requests(&graph), 4);
         graph.check_batches();
     }
 
@@ -663,6 +665,7 @@ mod tests {
         let b = entity(&mut graph, before_b, "inventory", vec![]);
         assert_eq!(graph.batch_members(a), Some(&[a, b][..]));
 
+        graph.delay_into_batches();
         graph.merge_sibling_entities();
 
         assert_eq!(graph.batch_members(a), Some(&[a, b][..]));
