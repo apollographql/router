@@ -518,7 +518,20 @@ impl InstrumentData {
             opt.source.override_url,
             "$[?(@.sources..override_url)]",
             opt.source.max_requests_per_operation,
-            "$[?(@.sources..max_requests_per_operation)]"
+            "$[?(@.sources..max_requests_per_operation)]",
+            // Per source, since comparing a `..` query that matches several sources fails
+            opt.source.mcp,
+            "$.sources.*[?(@.mcp)]",
+            opt.source.mcp_sessions,
+            "$.sources.*[?(@.mcp.sessions == 'auto')]",
+            opt.source.mcp_sessions_off,
+            "$.sources.*[?(@.mcp.sessions == 'off')]",
+            opt.source.mcp_identity_headers,
+            "$.sources.*[?(@.mcp.identity_headers)]",
+            opt.source.mcp_max_sessions,
+            "$.sources.*[?(@.mcp.max_sessions)]",
+            opt.source.mcp_idle_timeout,
+            "$.sources.*[?(@.mcp.idle_timeout)]"
         );
 
         populate_config_instrument!(

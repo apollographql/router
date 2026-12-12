@@ -41,6 +41,7 @@ use crate::services::supergraph;
 mod connect_on_type;
 mod content_type;
 mod error_handling;
+mod mcp;
 mod mock_api;
 mod progressive_override;
 mod public_plugin;

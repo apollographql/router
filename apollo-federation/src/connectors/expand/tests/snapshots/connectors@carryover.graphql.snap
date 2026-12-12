@@ -52,6 +52,7 @@ input_file: apollo-federation/src/connectors/expand/tests/schemas/expand/carryov
                 connect_query_params: None,
                 stream: None,
                 subscription: false,
+                mcp: None,
             },
         ),
         selection: JSONSelection {
@@ -462,6 +463,7 @@ input_file: apollo-federation/src/connectors/expand/tests/schemas/expand/carryov
                 connect_query_params: None,
                 stream: None,
                 subscription: false,
+                mcp: None,
             },
         ),
         selection: JSONSelection {
@@ -882,6 +884,7 @@ input_file: apollo-federation/src/connectors/expand/tests/schemas/expand/carryov
                 connect_query_params: None,
                 stream: None,
                 subscription: false,
+                mcp: None,
             },
         ),
         selection: JSONSelection {
