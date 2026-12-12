@@ -44,6 +44,7 @@ use crate::schema::position::CompositeTypeDefinitionPosition;
 use crate::schema::position::SchemaRootDefinitionKind;
 
 pub(crate) const FETCH_COST: QueryPlanCost = 1000.0;
+pub(crate) const MEMBER_COST: QueryPlanCost = 1.0;
 pub(crate) const PIPELINING_COST: QueryPlanCost = 100.0;
 
 /// Cost multiplier for a fetch at the given pipeline depth: fetches that
@@ -489,14 +490,10 @@ impl FetchGraph {
                     node_index,
                     old_depth,
                 } => {
-                    let charged = self.is_charged(node_index);
-                    let node = &mut self.graph[node_index];
-                    let cur_depth = node.pipeline_depth;
-                    node.pipeline_depth = old_depth;
-                    if charged {
-                        self.running_cost -= FETCH_COST * pipelining_factor(cur_depth);
-                        self.running_cost += FETCH_COST * pipelining_factor(old_depth);
-                    }
+                    let cur_depth = self.graph[node_index].pipeline_depth;
+                    self.graph[node_index].pipeline_depth = old_depth;
+                    self.running_cost -= self.node_cost(node_index, cur_depth);
+                    self.running_cost += self.node_cost(node_index, old_depth);
                 }
             }
         }
@@ -746,10 +743,8 @@ impl FetchGraph {
             let cur = &mut self.graph[n];
             let old_depth = cur.pipeline_depth;
             cur.pipeline_depth = new_depth;
-            if self.is_charged(n) {
-                self.running_cost -= FETCH_COST * pipelining_factor(old_depth);
-                self.running_cost += FETCH_COST * pipelining_factor(new_depth);
-            }
+            self.running_cost -= self.node_cost(n, old_depth);
+            self.running_cost += self.node_cost(n, new_depth);
             self.undo_log.push(FetchGraphOp::DepthChange {
                 node_index: n,
                 old_depth,
