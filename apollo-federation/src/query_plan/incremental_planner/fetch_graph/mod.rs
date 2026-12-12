@@ -266,15 +266,11 @@ pub(crate) struct FetchEdgeWeight {
 enum FetchGraphOp {
     /// A node was added. Undo: remove_node (StableDiGraph keeps indices
     /// stable).
-    AddNode {
-        node_index: NodeIndex,
-    },
+    AddNode { node_index: NodeIndex },
     /// A node claimed the reuse slot for its group key. Logged directly
     /// after the claiming node's AddNode, so LIFO undo releases the slot
     /// before removing the node. Undo: remove the entry.
-    RegisterGroup {
-        key: GroupKey,
-    },
+    RegisterGroup { key: GroupKey },
     /// An edge was added. Undo: remove_edge.
     AddEdge(EdgeIndex),
     /// An input was appended to an edge. Undo: pop last input.

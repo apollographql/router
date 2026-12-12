@@ -76,7 +76,10 @@ impl FetchGraph {
         if !self.batching {
             return;
         }
-        if self.graph[child].batch == BatchState::Undecided {
+        if self.graph[parent].defer_ref != self.graph[child].defer_ref {
+            self.leave_batch(parent);
+        }
+        if self.graph[child].batch == BatchState::Undecided && self.batchable(child) {
             self.raise_depth(child, self.graph[parent].pipeline_depth + 1);
             self.join_batch_at(child, self.graph[child].pipeline_depth);
         }
@@ -298,6 +301,10 @@ impl FetchGraph {
     pub(super) fn batchable(&self, node: NodeIndex) -> bool {
         let fetch = &self.graph[node];
         can_batch(&fetch.kind, fetch.connector.is_some())
+            && !self
+                .graph
+                .edges_directed(node, Direction::Outgoing)
+                .any(|edge| self.graph[edge.target()].defer_ref != fetch.defer_ref)
     }
 
     fn same_unit(&self, a: NodeIndex, b: NodeIndex) -> bool {
@@ -639,6 +646,28 @@ mod tests {
         assert!(graph.same_unit(a1, a2));
         assert!(graph.same_unit(b1, b2));
         graph.check_batches();
+    }
+
+    #[test]
+    fn a_fetch_a_deferred_block_waits_on_goes_alone() {
+        let mut graph = batching_graph();
+        let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
+        let waited_on = entity(&mut graph, root, "inventory", item_path());
+        let mate = entity(&mut graph, root, "inventory", vec![]);
+        let checkpoint = graph.checkpoint();
+
+        let deferred =
+            graph.add_entity_group_with_defer(&Arc::from("reviews"), vec![], Some("d".into()));
+        graph.add_dependency(waited_on, deferred, vec![]);
+        let late = entity(&mut graph, root, "inventory", vec![]);
+        graph.delay_into_batches();
+
+        assert_eq!(graph.batch_members(mate), Some(&[mate, late][..]));
+        assert_eq!(graph.batch_members(waited_on), None);
+        graph.check_batches();
+
+        graph.rollback(checkpoint);
+        assert_eq!(graph.batch_members(mate), Some(&[waited_on, mate][..]));
     }
 
     #[test]
