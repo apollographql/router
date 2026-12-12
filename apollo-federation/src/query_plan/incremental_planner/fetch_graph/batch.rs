@@ -225,43 +225,35 @@ impl FetchGraph {
         let mut by_depth: Vec<NodeIndex> = self.graph.node_indices().collect();
         by_depth.sort_by_key(|node| self.graph[*node].pipeline_depth);
         let mut bound = 0.0;
-        let mut groups: Vec<(&Arc<str>, &Option<String>)> = Vec::new();
+        let mut groups: HashMap<(&Arc<str>, &Option<String>), usize> = HashMap::new();
+        let mut costliest: Vec<QueryPlanCost> = Vec::new();
+        let mut chains: Vec<Vec<(usize, QueryPlanCost)>> =
+            vec![Vec::new(); self.graph.node_bound()];
         for &node in &by_depth {
             let fetch = &self.graph[node];
+            let cost = FETCH_COST * pipelining_factor(fetch.pipeline_depth);
+            let mut chain = Vec::new();
+            for edge in self.graph.edges_directed(node, Direction::Incoming) {
+                merge_costliest(&mut chain, &chains[edge.source().index()]);
+            }
             if !self.batchable(node) {
-                bound += FETCH_COST * pipelining_factor(fetch.pipeline_depth);
-            } else if !groups.contains(&(&fetch.subgraph, &fetch.defer_ref)) {
-                groups.push((&fetch.subgraph, &fetch.defer_ref));
+                bound += cost;
+            } else {
+                let next = groups.len();
+                let group = *groups
+                    .entry((&fetch.subgraph, &fetch.defer_ref))
+                    .or_insert(next);
+                if group == costliest.len() {
+                    costliest.push(0.0);
+                }
+                let total = add_to_chain(&mut chain, group, cost);
+                costliest[group] = costliest[group].max(total);
             }
-        }
-        let mut chain_cost = vec![0.0; self.graph.node_bound()];
-        for group in groups {
-            bound += self.costliest_chain(group, &by_depth, &mut chain_cost);
-        }
-        bound
-    }
-
-    fn costliest_chain(
-        &self,
-        group: (&Arc<str>, &Option<String>),
-        by_depth: &[NodeIndex],
-        chain_cost: &mut [QueryPlanCost],
-    ) -> QueryPlanCost {
-        let mut costliest: QueryPlanCost = 0.0;
-        for &node in by_depth {
-            let fetch = &self.graph[node];
-            let mut cost = self
-                .graph
-                .edges_directed(node, Direction::Incoming)
-                .map(|edge| chain_cost[edge.source().index()])
-                .fold(0.0, QueryPlanCost::max);
-            if (&fetch.subgraph, &fetch.defer_ref) == group && self.batchable(node) {
-                cost += FETCH_COST * pipelining_factor(fetch.pipeline_depth);
-            }
-            chain_cost[node.index()] = cost;
-            costliest = costliest.max(cost);
+            chains[node.index()] = chain;
         }
         costliest
+            .into_iter()
+            .fold(bound, |bound, cost| bound + cost)
     }
 
     pub(super) fn recount_cost(&self) -> f64 {
@@ -342,6 +334,32 @@ impl FetchGraph {
             let fetch = &mut self.graph[member];
             fetch.batch = BatchState::Member(batch);
             fetch.pipeline_depth = depth;
+        }
+    }
+}
+
+fn merge_costliest(chain: &mut Vec<(usize, QueryPlanCost)>, other: &[(usize, QueryPlanCost)]) {
+    for &(group, cost) in other {
+        match chain.binary_search_by_key(&group, |(group, _)| *group) {
+            Ok(index) => chain[index].1 = chain[index].1.max(cost),
+            Err(index) => chain.insert(index, (group, cost)),
+        }
+    }
+}
+
+fn add_to_chain(
+    chain: &mut Vec<(usize, QueryPlanCost)>,
+    group: usize,
+    cost: QueryPlanCost,
+) -> QueryPlanCost {
+    match chain.binary_search_by_key(&group, |(group, _)| *group) {
+        Ok(index) => {
+            chain[index].1 += cost;
+            chain[index].1
+        }
+        Err(index) => {
+            chain.insert(index, (group, cost));
+            cost
         }
     }
 }
@@ -483,6 +501,18 @@ mod tests {
         entity(&mut graph, lone, "inventory", vec![]);
         assert_eq!(graph.cost(), 601_200.0);
         assert_eq!(graph.cost_lower_bound(), 601_000.0);
+    }
+
+    #[test]
+    fn the_bound_follows_each_subgraph_through_a_shared_child() {
+        let mut graph = batching_graph();
+        let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
+        let review = entity(&mut graph, root, "reviews", vec![]);
+        let stock = entity(&mut graph, root, "inventory", vec![]);
+        let shared = entity(&mut graph, review, "reviews", vec![]);
+        graph.add_dependency(stock, shared, vec![]);
+        entity(&mut graph, shared, "inventory", vec![]);
+        assert_eq!(graph.cost_lower_bound(), 701_000.0);
     }
 
     struct LateDependency {
