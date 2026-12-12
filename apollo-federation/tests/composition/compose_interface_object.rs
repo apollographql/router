@@ -614,6 +614,72 @@ fn interface_object_field_tag_propagates_to_locally_external_field() {
 }
 
 #[test]
+fn interface_object_field_arguments_kept_on_locally_external_field() {
+    // `Book.name` is only external where `Book` is defined, since subgraph-a provides it through
+    // the `@interfaceObject`. Its arguments must still reach the supergraph, or the `@requires`
+    // argument can not be validated against it.
+    let subgraph_a = r#"
+        extend schema
+            @link(url: "https://specs.apollo.dev/federation/v2.5", import: ["@key", "@interfaceObject"])
+
+        type Query {
+            product: Product
+        }
+
+        enum Format {
+            SHORT
+            LONG
+        }
+
+        type Product @key(fields: "id") @interfaceObject {
+            id: ID!
+            name(format: Format): String
+        }
+    "#;
+
+    let subgraph_b = r#"
+        extend schema
+            @link(url: "https://specs.apollo.dev/federation/v2.5", import: ["@key", "@external", "@requires"])
+
+        type Query {
+            book: Book
+        }
+
+        enum Format {
+            SHORT
+            LONG
+        }
+
+        interface Product @key(fields: "id") {
+            id: ID!
+        }
+
+        type Book implements Product @key(fields: "id") {
+            id: ID!
+            name(format: Format): String @external
+            description: String @requires(fields: "name(format: LONG)")
+        }
+    "#;
+
+    let parsed_a =
+        Subgraph::parse("subgraph-a", "http://example.com", subgraph_a).expect("valid subgraph");
+    let parsed_b =
+        Subgraph::parse("subgraph-b", "http://example.com", subgraph_b).expect("valid subgraph");
+
+    let supergraph = compose(vec![parsed_a, parsed_b]).expect("Expected composition to succeed");
+
+    let name_field = supergraph
+        .schema()
+        .schema()
+        .type_field("Book", "name")
+        .expect("Book.name field should exist");
+    assert_eq!(
+        name_field.to_string(),
+        r#"name(format: Format): String @join__field(graph: SUBGRAPH_B, external: true)"#,
+    );
+}
+
+#[test]
 fn interface_with_non_resolvable_key_does_not_require_all_implementations() {
     // subgraphA defines the interface with a resolvable key and all implementations
     let subgraph_a = ServiceDefinition {
