@@ -726,18 +726,30 @@ impl BulbSearchSpace for FieldRoutingSearchSpace {
     /// (f64::MAX would prune the state entirely and leave the greedy pass
     /// with no completion when all successors have drops).
     fn cost(&self, candidate: &PlanState) -> QueryPlanCost {
-        let base = candidate.graph.cost();
-        // Dropped fields are hard failures (requested data omitted),
-        // penalized so heavily that any complete plan beats them.
-        // Type explosions defer their real fetch cost to child fragments,
-        // so the probe (apply → cost → rollback) sees them as free;
-        // the penalty ranks them above any structural cost but below
-        // drops so BULB treats them as a last resort.
-        let cost =
-            base + candidate.type_explosions as f64 * 5e17 + candidate.dropped_fields as f64 * 1e18;
-        trace!(cost, "candidate cost");
-        cost
+        let base = if candidate.pending.is_empty() {
+            candidate.graph.delayed_cost()
+        } else {
+            candidate.graph.cost()
+        };
+        with_penalties(candidate, base)
     }
+
+    fn lower_bound(&self, candidate: &PlanState) -> QueryPlanCost {
+        with_penalties(candidate, candidate.graph.cost_lower_bound())
+    }
+}
+
+fn with_penalties(candidate: &PlanState, base: QueryPlanCost) -> QueryPlanCost {
+    // Dropped fields are hard failures (requested data omitted),
+    // penalized so heavily that any complete plan beats them.
+    // Type explosions defer their real fetch cost to child fragments,
+    // so the probe (apply → cost → rollback) sees them as free;
+    // the penalty ranks them above any structural cost but below
+    // drops so BULB treats them as a last resort.
+    let cost =
+        base + candidate.type_explosions as f64 * 5e17 + candidate.dropped_fields as f64 * 1e18;
+    trace!(cost, "candidate cost");
+    cost
 }
 
 #[cfg(test)]

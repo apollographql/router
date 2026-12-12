@@ -124,9 +124,16 @@ pub trait BulbSearchSpace {
     /// Create a clone of the candidate.
     fn snapshot(&self, candidate: &Self::Candidate) -> Self::Candidate;
 
-    /// Heuristic cost of a (possibly partial) candidate. This should be
-    /// monotonically non-decreasing as choices are applied.
+    /// Heuristic cost of a (possibly partial) candidate. Ranks options and
+    /// picks the best terminal candidate.
     fn cost(&self, candidate: &Self::Candidate) -> f64;
+
+    /// A cost no complete descendant of the candidate can beat, used to
+    /// prune against the incumbent. The default is right when `cost` never
+    /// decreases as choices are applied.
+    fn lower_bound(&self, candidate: &Self::Candidate) -> f64 {
+        self.cost(candidate)
+    }
 
     /// Whether a terminal candidate satisfies the full request.
     fn is_complete(&self, candidate: &Self::Candidate) -> bool;
@@ -366,11 +373,11 @@ impl<C> BulbProgress<'_, C> {
 struct BulbFrame<D, Ch, Cp> {
     decision: D,
     options: Vec<Ch>,
-    /// (index into `options`, cost) in exploration order.
+    /// (index into `options`, cost, lower bound) in exploration order.
     /// `order[..alt_end]` are alt-slice options whose children get `disc - 1`;
     /// `order[alt_end..]` are best-slice options whose children get the full `disc`.
     /// Within each section, entries are sorted by ascending cost.
-    order: Vec<(usize, f64)>,
+    order: Vec<(usize, f64, f64)>,
     alt_end: usize,
     pos: usize,
     checkpoint: Cp,
@@ -381,7 +388,7 @@ impl<D, Ch, Cp> BulbFrame<D, Ch, Cp> {
     fn new(
         decision: D,
         options: Vec<Ch>,
-        scored: Vec<(usize, f64)>,
+        scored: Vec<(usize, f64, f64)>,
         checkpoint: Cp,
         disc: usize,
         bw: usize,
@@ -421,26 +428,20 @@ impl<D, Ch, Cp> BulbFrame<D, Ch, Cp> {
     }
 
     /// Next option to explore, with the discrepancy budget for its
-    /// children. Options costing at least the incumbent are pruned; each
-    /// section is sorted, so one pruned entry skips the section's rest.
+    /// children. Options that cannot beat the incumbent are pruned. Sections
+    /// are sorted by cost, not by bound, so each entry is checked.
     fn next_option(&mut self, best_cost: f64) -> Option<(usize, usize)> {
         while self.pos < self.order.len() {
-            let (opt_idx, cost) = self.order[self.pos];
-            if cost >= best_cost {
-                if self.pos < self.alt_end {
-                    self.pos = self.alt_end;
-                } else {
-                    break;
-                }
-                continue;
-            }
+            let (opt_idx, _, bound) = self.order[self.pos];
             let child_disc = if self.pos < self.alt_end {
                 self.disc - 1
             } else {
                 self.disc
             };
             self.pos += 1;
-            return Some((opt_idx, child_disc));
+            if bound < best_cost {
+                return Some((opt_idx, child_disc));
+            }
         }
         None
     }
@@ -479,6 +480,12 @@ fn bulb_probe<S: BulbSearchSpace>(
             }
             match advanced {
                 AdvanceResult::Complete => {
+                    debug_assert!(
+                        stack
+                            .iter()
+                            .all(|frame| frame.order[frame.pos - 1].2 <= space.cost(candidate)),
+                        "lower_bound exceeded the cost of a descendant",
+                    );
                     // Only cancellation skips recording. On fuel or time
                     // exhaustion the completion is already reached and the
                     // snapshot is cheap, so keep it.
@@ -560,8 +567,8 @@ fn bulb_probe<S: BulbSearchSpace>(
 }
 
 /// Score all options at a decision point: apply -> cost -> rollback per option.
-/// Returns (option_index, cost) pairs for viable options that survive the
-/// incumbent prune.
+/// Returns (option_index, cost, lower bound) triples for viable options that
+/// survive the incumbent prune.
 fn score_options<S: BulbSearchSpace>(
     space: &S,
     candidate: &mut S::Candidate,
@@ -569,19 +576,20 @@ fn score_options<S: BulbSearchSpace>(
     options: &[S::Choice],
     checkpoint: &S::Checkpoint,
     best_cost: f64,
-) -> Vec<(usize, f64)> {
-    let mut scored: Vec<(usize, f64)> = Vec::with_capacity(options.len());
+) -> Vec<(usize, f64, f64)> {
+    let mut scored: Vec<(usize, f64, f64)> = Vec::with_capacity(options.len());
 
     for (i, choice) in options.iter().enumerate() {
         space.apply(candidate, decision, choice);
         let cost = space.cost(candidate);
+        let bound = space.lower_bound(candidate);
         // Dropping a non-viable option here keeps it out of the alt slice,
         // which is explored first, and out of the beam-width count that
         // decides whether another discrepancy iteration runs.
         if !space.is_viable(candidate) {
             trace!(option_index = i, cost, "scored option, pruned (not viable)");
-        } else if cost < best_cost {
-            scored.push((i, cost));
+        } else if bound < best_cost {
+            scored.push((i, cost, bound));
             trace!(
                 option_index = i,
                 cost,
@@ -591,7 +599,7 @@ fn score_options<S: BulbSearchSpace>(
         } else {
             trace!(
                 option_index = i,
-                cost, best_cost, "scored option, pruned (>= incumbent best)",
+                cost, bound, best_cost, "scored option, pruned (>= incumbent best)",
             );
         }
         space.rollback(candidate, checkpoint.clone());
