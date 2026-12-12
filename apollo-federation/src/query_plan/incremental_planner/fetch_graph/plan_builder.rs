@@ -89,7 +89,10 @@ struct PlanScope<'a> {
     /// Fetch IDs for defer dependency tracking.
     fetch_ids: Option<&'a HashMap<NodeIndex, u64>>,
     units: &'a Units,
+    selections: &'a NodeSelections,
 }
+
+type NodeSelections = HashMap<NodeIndex, (SelectionSet, Conditions)>;
 
 #[derive(Default)]
 struct Units {
@@ -395,12 +398,14 @@ impl FetchGraph {
             }
         }
 
-        let units = self.units(nodes);
+        let selections = self.batch_member_selections(ctx, nodes)?;
+        let units = self.units(nodes, &selections);
         let unit_order = self.unit_order(nodes, &units)?;
         let scope = PlanScope {
             depth,
             fetch_ids,
             units: &units,
+            selections: &selections,
         };
 
         // Levels count only parents inside this subset; parents outside it
@@ -423,15 +428,20 @@ impl FetchGraph {
         Ok((plan, cost))
     }
 
-    fn units(&self, nodes: &[NodeIndex]) -> Units {
+    fn units(&self, nodes: &[NodeIndex], selections: &NodeSelections) -> Units {
+        let gates = |node: &NodeIndex| selections.get(node).map(|(_, conditions)| conditions);
         let in_slice: HashSet<NodeIndex> = nodes.iter().copied().collect();
         let mut unit_of: HashMap<NodeIndex, NodeIndex> = HashMap::with_capacity(nodes.len());
         let mut units = Units::default();
         for &node in nodes {
-            let unit = self
-                .batch_members(node)
-                .and_then(|members| members.iter().copied().find(|m| in_slice.contains(m)))
-                .unwrap_or(node);
+            let unit =
+                self.batch_members(node)
+                    .and_then(|members| {
+                        members.iter().copied().find(|member| {
+                            in_slice.contains(member) && gates(member) == gates(&node)
+                        })
+                    })
+                    .unwrap_or(node);
             unit_of.insert(node, unit);
             units.members.entry(unit).or_default().push(node);
         }
@@ -449,6 +459,73 @@ impl FetchGraph {
             }
         }
         units
+    }
+
+    fn batch_member_selections(
+        &self,
+        ctx: &PlanBuildContext<'_>,
+        nodes: &[NodeIndex],
+    ) -> Result<NodeSelections, FederationError> {
+        let mut selections = NodeSelections::new();
+        for &node in nodes {
+            if self.batch_members(node).is_some() {
+                let (subgraph_schema, parent_type) = self.selection_parent(ctx, node)?;
+                let selection = self.node_selection(node, subgraph_schema, &parent_type)?;
+                selections.insert(node, selection);
+            }
+        }
+        Ok(selections)
+    }
+
+    fn selection_parent<'a>(
+        &self,
+        ctx: &PlanBuildContext<'a>,
+        node_idx: NodeIndex,
+    ) -> Result<(&'a ValidFederationSchema, CompositeTypeDefinitionPosition), FederationError> {
+        let node = &self.graph[node_idx];
+        let subgraph_schema = ctx.query_graph.schema_by_source(&node.subgraph)?;
+
+        // Parent type for the selection set; selections are materialized
+        // against the subgraph schema (add_at_path rebases supergraph
+        // OpPathElements onto it).
+        let parent_type: CompositeTypeDefinitionPosition = match &node.kind {
+            FetchGroupKind::Root { root_type } | FetchGroupKind::RootHop { root_type, .. } => {
+                root_type.clone()
+            }
+            FetchGroupKind::Entity { .. } => subgraph_schema
+                .entity_type()?
+                .ok_or_else(|| {
+                    FederationError::internal(format!(
+                        "Subgraph `{}` has no entities defined",
+                        node.subgraph
+                    ))
+                })?
+                .into(),
+        };
+        Ok((subgraph_schema, parent_type))
+    }
+
+    fn node_selection(
+        &self,
+        node_idx: NodeIndex,
+        subgraph_schema: &ValidFederationSchema,
+        parent_type: &CompositeTypeDefinitionPosition,
+    ) -> Result<(SelectionSet, Conditions), FederationError> {
+        let node = &self.graph[node_idx];
+        let mut selection_set = SelectionSet::empty(subgraph_schema.clone(), parent_type.clone());
+        for entry in node.selection_builder.entries() {
+            let path_vec = entry.path().to_vec();
+            selection_set.add_at_path_for_incremental_planner(&path_vec, entry.selections())?;
+        }
+        // Group-level @skip/@include: when every selection is gated by the
+        // shared variable conditions, hoist them out of the operation and
+        // gate the fetch itself (ConditionNodes below). Execution can then
+        // skip the fetch entirely. Unlike the reference planner, no
+        // handled-conditions set is threaded through: descendants are
+        // sequenced after their parent rather than nested inside its
+        // ConditionNode, so every node self-gates.
+        let group_conditions = common_selection_conditions(&selection_set)?;
+        Ok((selection_set, group_conditions))
     }
 
     fn unit_order(
@@ -840,7 +917,7 @@ impl FetchGraph {
         cost: &mut QueryPlanCost,
     ) -> Result<Option<BuiltFetch>, FederationError> {
         Ok(self
-            .node_to_fetch(ctx, node_idx)?
+            .node_to_fetch(ctx, node_idx, scope.selections.get(&node_idx))?
             .map(|(mut built, node_cost)| {
                 *cost += node_cost * pipelining_factor(depth);
                 // Fetch IDs are used for defer dependency tracking.
@@ -854,6 +931,7 @@ impl FetchGraph {
         &self,
         ctx: &mut PlanBuildContext<'_>,
         node_idx: NodeIndex,
+        prebuilt: Option<&(SelectionSet, Conditions)>,
     ) -> Result<Option<(BuiltFetch, QueryPlanCost)>, FederationError> {
         let node = &self.graph[node_idx];
         let is_entity = matches!(node.kind, FetchGroupKind::Entity { .. });
@@ -865,32 +943,18 @@ impl FetchGraph {
             FetchGroupKind::Root { .. } => ctx.root_kind,
             FetchGroupKind::RootHop { root_kind, .. } => *root_kind,
         };
-        let subgraph_schema = ctx.query_graph.schema_by_source(&node.subgraph)?;
+        let (subgraph_schema, parent_type) = self.selection_parent(ctx, node_idx)?;
 
-        // Parent type for the selection set; selections are materialized
-        // against the subgraph schema (add_at_path rebases supergraph
-        // OpPathElements onto it).
-        let parent_type: CompositeTypeDefinitionPosition = match &node.kind {
-            FetchGroupKind::Root { root_type } | FetchGroupKind::RootHop { root_type, .. } => {
-                root_type.clone()
+        // 1. Materialize selection from the builder, unless grouping batch
+        //    members already did.
+        let materialized;
+        let (selection_set, group_conditions) = match prebuilt {
+            Some((selection_set, conditions)) => (selection_set, conditions),
+            None => {
+                materialized = self.node_selection(node_idx, subgraph_schema, &parent_type)?;
+                (&materialized.0, &materialized.1)
             }
-            FetchGroupKind::Entity { .. } => subgraph_schema
-                .entity_type()?
-                .ok_or_else(|| {
-                    FederationError::internal(format!(
-                        "Subgraph `{}` has no entities defined",
-                        node.subgraph
-                    ))
-                })?
-                .into(),
         };
-
-        // 1. Materialize selection from the builder.
-        let mut selection_set = SelectionSet::empty(subgraph_schema.clone(), parent_type.clone());
-        for entry in node.selection_builder.entries() {
-            let path_vec = entry.path().to_vec();
-            selection_set.add_at_path_for_incremental_planner(&path_vec, entry.selections())?;
-        }
 
         if selection_set.selections.is_empty() {
             return Ok(None);
@@ -899,14 +963,6 @@ impl FetchGraph {
         let selection_cost = selection_set.cost(1.0);
         let node_cost = FETCH_COST + selection_cost;
 
-        // Group-level @skip/@include: when every selection is gated by the
-        // shared variable conditions, hoist them out of the operation and
-        // gate the fetch itself (ConditionNodes below). Execution can then
-        // skip the fetch entirely. Unlike the reference planner, no
-        // handled-conditions set is threaded through: descendants are
-        // sequenced after their parent rather than nested inside its
-        // ConditionNode, so every node self-gates.
-        let group_conditions = common_selection_conditions(&selection_set)?;
         if let Conditions::Boolean(false) = group_conditions {
             return Ok(None);
         }
@@ -914,8 +970,8 @@ impl FetchGraph {
         // 2. Finalize selection: strip conditions, flatten, add __typename
         //    and aliases.
         let (finalized_selection, output_rewrites) = Self::finalize_selection(
-            &selection_set,
-            &group_conditions,
+            selection_set,
+            group_conditions,
             is_entity,
             &parent_type,
             subgraph_schema,
@@ -926,7 +982,7 @@ impl FetchGraph {
         // 3. Materialize entity inputs from incoming edges.
         let (requires_selection, input_rewrites) = if is_entity {
             let (sel, rewrites) =
-                self.materialize_entity_inputs(ctx, node_idx, &parent_type, &group_conditions)?;
+                self.materialize_entity_inputs(ctx, node_idx, &parent_type, group_conditions)?;
             // Without representations the router can fetch nothing; an
             // entity group reachable only through input-less edges is an
             // upstream bug, not a plannable fetch.

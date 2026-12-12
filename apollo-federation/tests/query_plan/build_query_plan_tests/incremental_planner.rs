@@ -9390,3 +9390,121 @@ fn inc_search_keeps_a_branch_that_gets_cheaper_by_batching() {
     "###
     );
 }
+
+#[test]
+fn inc_a_gated_batch_mate_does_not_wait_on_its_mates() {
+    let planner = planner!(
+        config = incremental_config(),
+        a: r#"
+          type Query {
+            t: T
+          }
+
+          type T @key(fields: "id") {
+            id: ID!
+          }
+        "#,
+        b: r#"
+          type T @key(fields: "id") {
+            id: ID!
+            u: U
+          }
+
+          type U @key(fields: "id") {
+            id: ID!
+          }
+        "#,
+        c: r#"
+          type T @key(fields: "id") {
+            id: ID!
+            x: Int
+          }
+
+          type U @key(fields: "id") {
+            id: ID!
+            y: Int
+          }
+        "#,
+    );
+    assert_plan!(
+        &planner,
+        r#"
+          query($c: Boolean!) {
+            t {
+              x @include(if: $c)
+              u {
+                y
+              }
+            }
+          }
+        "#,
+        @r###"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "a") {
+          {
+            t {
+              __typename
+              id
+            }
+          }
+        },
+        Parallel {
+          Sequence {
+            Flatten(path: "t") {
+              Fetch(service: "b") {
+                {
+                  ... on T {
+                    __typename
+                    id
+                  }
+                } =>
+                {
+                  ... on T {
+                    u {
+                      __typename
+                      id
+                    }
+                  }
+                }
+              },
+            },
+            Flatten(path: "t.u") {
+              Fetch(service: "c") {
+                {
+                  ... on U {
+                    __typename
+                    id
+                  }
+                } =>
+                {
+                  ... on U {
+                    y
+                  }
+                }
+              },
+            },
+          },
+          Include(if: $c) {
+            Flatten(path: "t") {
+              Fetch(service: "c") {
+                {
+                  ... on T {
+                    __typename
+                    id
+                  }
+                } =>
+                {
+                  ... on T {
+                    x
+                  }
+                }
+              },
+            },
+          },
+        },
+      },
+    }
+    "###
+    );
+}
