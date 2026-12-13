@@ -21,6 +21,12 @@
 //! assignments are enumerated, over the variables the operation's conditions read, only for a fetch
 //! that selects one.
 
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::hash::DefaultHasher;
+use std::hash::Hash;
+use std::hash::Hasher;
+
 use apollo_compiler::Name;
 use apollo_compiler::Node;
 use apollo_compiler::ast;
@@ -55,11 +61,12 @@ struct Walk<'a> {
     /// Whether the fetch is an entity fetch, whose entity cases are the fields one level below its
     /// root.
     entity_fetch: bool,
-    /// The states a pass has already walked: a level (the fetch's root, the level of its entity
-    /// cases, or below), an object type and the selections there. A field returning an interface
-    /// reaches each of its runtime types with the same selections, so without this a chain of them
-    /// is walked once per path through their types.
-    walked: std::cell::RefCell<IndexSet<(usize, Name, Vec<Selection>)>>,
+    /// The states a pass has already walked. A field returning an interface reaches each of its
+    /// runtime types with the same selections, so without this a chain of them is walked once per
+    /// path through their types.
+    walked: std::cell::RefCell<HashSet<State>>,
+    /// Each walked node's content hash, by node address: see [`Walk::content_hash`].
+    content_hashes: std::cell::RefCell<HashMap<usize, u64>>,
     /// Each field's `@requires` field set, parsed, by object type and field name.
     required: std::cell::RefCell<IndexMap<(Name, Name), Option<Required>>>,
 }
@@ -238,11 +245,16 @@ impl Walk<'_> {
         selections: &[Selection],
     ) -> Result<Option<String>, ComparisonError> {
         // A state walked before found nothing, or the pass would have ended there.
-        if !self
-            .walked
-            .borrow_mut()
-            .insert((level.min(2), object.clone(), selections.to_vec()))
-        {
+        let state = State {
+            level: level.min(2),
+            object: object.clone(),
+            hashes: selections
+                .iter()
+                .map(|selection| self.content_hash(selection))
+                .collect(),
+            selections: selections.to_vec(),
+        };
+        if !self.walked.borrow_mut().insert(state) {
             return Ok(None);
         }
         let mut occurrences = Vec::new();
@@ -293,6 +305,79 @@ impl Walk<'_> {
     }
 }
 
+impl Walk<'_> {
+    /// A hash of a selection's content, built from its own parts and its children's hashes, so
+    /// each node is hashed once rather than the whole tree below every level it is walked at.
+    /// Memoized by node address: every node hashed is the fetch body's, alive for the whole check.
+    fn content_hash(&self, selection: &Selection) -> u64 {
+        let address = match selection {
+            Selection::Field(field) => &**field as *const Field as usize,
+            Selection::InlineFragment(fragment) => &**fragment as *const _ as usize,
+            Selection::FragmentSpread(spread) => &**spread as *const _ as usize,
+        };
+        if let Some(hash) = self.content_hashes.borrow().get(&address) {
+            return *hash;
+        }
+        let mut hasher = DefaultHasher::new();
+        let children = match selection {
+            Selection::Field(field) => {
+                0u8.hash(&mut hasher);
+                field.alias.hash(&mut hasher);
+                field.name.hash(&mut hasher);
+                field.arguments.hash(&mut hasher);
+                field.directives.hash(&mut hasher);
+                &field.selection_set.selections[..]
+            }
+            Selection::InlineFragment(fragment) => {
+                1u8.hash(&mut hasher);
+                fragment.type_condition.hash(&mut hasher);
+                fragment.directives.hash(&mut hasher);
+                &fragment.selection_set.selections[..]
+            }
+            Selection::FragmentSpread(spread) => {
+                2u8.hash(&mut hasher);
+                spread.hash(&mut hasher);
+                &[][..]
+            }
+        };
+        for child in children {
+            self.content_hash(child).hash(&mut hasher);
+        }
+        let hash = hasher.finish();
+        self.content_hashes.borrow_mut().insert(address, hash);
+        hash
+    }
+}
+
+/// A state of a pass: a level (the fetch's root, the level of its entity cases, or below), an
+/// object type and the selections there. Hashed by the selections' content hashes, compared by the
+/// selections themselves, so a hash collision costs a comparison and never skips a walk.
+struct State {
+    level: usize,
+    object: Name,
+    hashes: Vec<u64>,
+    selections: Vec<Selection>,
+}
+
+impl Hash for State {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.level.hash(state);
+        self.object.hash(state);
+        self.hashes.hash(state);
+    }
+}
+
+impl PartialEq for State {
+    fn eq(&self, other: &Self) -> bool {
+        self.level == other.level
+            && self.object == other.object
+            && self.hashes == other.hashes
+            && self.selections == other.selections
+    }
+}
+
+impl Eq for State {}
+
 /// The subselections of every occurrence of a response name: the level below it.
 fn selections_under(occurrences: &[&Node<Field>], response_key: &Name) -> Vec<Selection> {
     occurrences
@@ -320,6 +405,7 @@ pub(super) fn check_fetch_meets_local_requires(
         type_lookup: SchemaTypeLookup::new(subgraph_schema),
         entity_fetch,
         walked: Default::default(),
+        content_hashes: Default::default(),
         required: Default::default(),
     };
     let roots = walk.type_lookup.possible_types(root_type);
