@@ -786,6 +786,7 @@ mod inaccessible_types;
 mod input_renamers;
 mod input_rewrites;
 mod interface_object_typenames;
+mod local_requires;
 mod output_renames;
 mod override_labels;
 mod path_conditions;

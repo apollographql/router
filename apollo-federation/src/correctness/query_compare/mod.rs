@@ -1441,7 +1441,8 @@ fn same_resolver_call(left: &Field, right: &Field) -> bool {
         )
 }
 
-fn same_arguments(left: &[Node<ast::Argument>], right: &[Node<ast::Argument>]) -> bool {
+/// Whether two argument lists are equivalent: the same names, each with the same value.
+pub(crate) fn same_arguments(left: &[Node<ast::Argument>], right: &[Node<ast::Argument>]) -> bool {
     left.len() == right.len()
         && left.iter().all(|left_argument| {
             right.iter().any(|right_argument| {

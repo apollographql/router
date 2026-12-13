@@ -18,14 +18,16 @@
 //!   That question is [`super::query_compare::includes`], itself a port of the model's
 //!   `includesBool`.
 //! - **Soundness** — every fetch is sent to a subgraph that is there and selects only what that
-//!   subgraph resolves; every entity fetch's entries are read as they are sent and read only what
+//!   subgraph resolves, and a `@requires` field outside the top of an entity case only beside its
+//!   required fields; every entity fetch's entries are read as they are sent and read only what
 //!   can be read, every entity case is met, and the `__typename` its flatten path tests and the
 //!   contextual values it reads are already fetched; a fetch with no `requires` reaches its path,
 //!   and finds the `__typename` its path tests. Each is checked where the fetch is reached, while
 //!   the state that reached it is in hand. A fetch whose path does not follow the lists along it
 //!   runs nowhere: it adds nothing and is not checked (`reachesObject`). No fetch site is ever
 //!   collected, and the model's passes over every fetch of the plan (`fetchSubgraphsKnownBool`,
-//!   `fetchesSelectResolvableBool`) are made at each fetch instead, one that runs nowhere included.
+//!   `fetchesSelectResolvableBool`, `fetchesMeetLocalRequiresBool`) are made at each fetch
+//!   instead, one that runs nowhere included.
 //!
 //! Every comparison is made modulo what the plan's fetches return (`returned`): below each field,
 //! nothing is owed at an object type no fetch writing that field at that position can return. The
@@ -170,6 +172,7 @@
 mod clobber;
 mod context;
 mod interface_typenames;
+mod local_requires;
 mod overrides;
 mod representation;
 mod requires;
@@ -210,6 +213,7 @@ use self::interface_typenames::check_interface_typename_keys_unused;
 use self::interface_typenames::entry_interface;
 use self::interface_typenames::mark_interface_typenames;
 use self::interface_typenames::read_interface_typenames;
+use self::local_requires::check_fetch_meets_local_requires;
 use self::overrides::OverriddenFields;
 use self::overrides::overridden_fields_under_labels;
 use self::representation::ReadableKeyIndex;
@@ -1004,8 +1008,9 @@ impl<'a> Checker<'a> {
     ///
     /// A fetch is checked here, while the state that reached it is in hand, so no fetch site is
     /// ever collected. One that runs nowhere is checked only for what the model checks of every
-    /// fetch in passes of their own: its subgraph is there, it selects what it resolves, and a
-    /// root fetch passes no contextual argument.
+    /// fetch in passes of their own: its subgraph is there, it selects what it resolves and a local
+    /// `@requires` field only beside its required fields, and a root fetch passes no contextual
+    /// argument.
     fn walk_fetch(
         &self,
         fetch: &FetchNode,
@@ -1015,7 +1020,7 @@ impl<'a> Checker<'a> {
         readable: &[Selection],
     ) -> Result<Option<Vec<Selection>>, ComparisonError> {
         // Every fetch, root fetches included, is sent to a subgraph that must be there and must
-        // resolve what the fetch selects.
+        // resolve what the fetch selects, a local `@requires` field's inputs included.
         let subgraph_schema = self.subgraph_schema(fetch)?;
         let (root_type, body) = self.fetch_body(fetch, subgraph_schema)?;
         check_fetch_selects_resolvable(
@@ -1050,6 +1055,14 @@ impl<'a> Checker<'a> {
         // implementation, a fetch whose entries cover only some of them resolves nothing for the
         // rest; `interpret_fetch_node` merges every `_entities` fragment regardless.
         let subgraph = Subgraph::new(subgraph_schema)?;
+        check_fetch_meets_local_requires(
+            &fetch.subgraph_name,
+            &subgraph,
+            subgraph_schema,
+            !fetch.requires.is_empty(),
+            &root_type,
+            &body,
+        )?;
         // A Rust-only shortcut, with no counterpart in the Lean model: a subgraph that applies
         // `@fromContext` to no argument declares none for any field, so the walk could only come
         // back empty and every contextual-argument check holds vacuously. Skipping it changes no
