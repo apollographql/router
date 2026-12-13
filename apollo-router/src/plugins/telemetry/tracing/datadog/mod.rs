@@ -39,7 +39,7 @@ use crate::plugins::telemetry::consts::SUBGRAPH_REQUEST_SPAN_NAME;
 use crate::plugins::telemetry::consts::SUBGRAPH_SPAN_NAME;
 use crate::plugins::telemetry::consts::SUPERGRAPH_SPAN_NAME;
 use crate::plugins::telemetry::endpoint::UriEndpoint;
-use crate::plugins::telemetry::metrics::BlockingSafeTokioRuntime;
+use crate::plugins::telemetry::metrics::TelemetryRuntime;
 use crate::plugins::telemetry::reload::tracing::TracingBuilder;
 use crate::plugins::telemetry::reload::tracing::TracingConfigurator;
 use crate::plugins::telemetry::resource::ConfigResource;
@@ -268,7 +268,7 @@ impl TracingConfigurator for Config {
 
         let batch_processor = BatchSpanProcessor::builder(
             named_exporter,
-            BlockingSafeTokioRuntime::new_for_tracing("datadog-tracing"),
+            TelemetryRuntime::new_for_tracing("datadog-tracing"),
         )
         .with_batch_config(self.batch_processor.clone().with_env_overrides()?.into())
         .build()

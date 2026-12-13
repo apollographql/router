@@ -1,4 +1,7 @@
 telemetry:
+  apollo:
+    otlp_tracing_protocol: http
+    otlp_metrics_protocol: http
   exporters:
     tracing:
       response_trace_id:
@@ -13,7 +16,7 @@ telemetry:
         protocol: http
         endpoint: ${env.TEST_CONFIG_COLLECTOR_ENDPOINT}
         batch_processor:
-          scheduled_delay: 10ms
+          scheduled_delay: 10min
           max_export_batch_size: 512
 
   instrumentation:
