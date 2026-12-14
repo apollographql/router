@@ -795,14 +795,53 @@ fn accepts_nested_input_coercion_with_list_and_id() {
 }
 
 #[test]
-fn accepts_cyclic_input_defaults_no_infinite_loop() {
+fn rejects_cyclic_input_defaults() {
     let schema = r#"
         extend schema @link(url: "https://specs.apollo.dev/federation/v2.0")
         input A { b: B = {} }
         input B { a: A = {} }
         type Query { q(a: A = {}): Int }
     "#;
-    build_and_validate(schema);
+
+    let errors = build_for_errors_with_option(schema, BuildOption::AsIs);
+    assert_errors!(
+        errors,
+        [
+            (
+                "INVALID_GRAPHQL",
+                r#"[S] Error: `A` input object has default values that form a cycle
+   ╭─[ S:3:9 ]
+   │
+ 3 │         input A { b: B = {} }
+   │         ──────────┬───────┬──  
+   │                   ╰──────────── input object with cyclical default values
+   │                           │    
+   │                           ╰──── `A.b` uses the default value of `B.a` here
+ 4 │         input B { a: A = {} }
+   │                          ─┬  
+   │                           ╰── `B.a` uses the default value of `A.b` here
+───╯"#,
+            ),
+            (
+                "INVALID_GRAPHQL",
+                r#"[S] Error: `B` input object has default values that form a cycle
+   ╭─[ S:4:9 ]
+   │
+ 4 │         input B { a: A = {} }
+   │         ──────────┬───────┬──  
+   │                   ╰──────────── input object with cyclical default values
+   │                           │    
+   │                           ╰──── `B.a` uses the default value of `A.b` here
+   │
+   ├─[ S:4:9 ]
+   │
+ 3 │         input A { b: B = {} }
+   │                          ─┬  
+   │                           ╰── `A.b` uses the default value of `B.a` here
+───╯"#,
+            ),
+        ]
+    );
 }
 
 #[test]
