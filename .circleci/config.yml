@@ -497,7 +497,9 @@ commands:
       - run:
           name: Delete large files from cache
           command: |
-            find target/debug/build -type f -size +50M -print -delete 2>/dev/null || true
+            # Static libraries here are build script outputs. Cargo won't rerun a build script
+            # it considers fresh, so deleting one breaks every build that restores this cache.
+            find target/debug/build -type f -size +50M ! -name '*.a' -print -delete 2>/dev/null || true
             rm -f target/debug/router*
           when: always
       - when:
