@@ -270,7 +270,7 @@ The ramp starts with the first request after `open_duration` and turns away the 
 
 Two things to know about ramps:
 
-- The response cache runs behind the circuit, so fetches it could answer are refused at the ramp's rate too. With the example schedule, that's about 95% of them at first, for the full 210s.
+- The response cache runs behind the circuit, so fetches it could answer are refused at the ramp's rate too. With the example schedule, that's about 95% of them at first, falling with each step until the ramp ends 210s later.
 - [Batched subgraph fetches](#what-counts-as-a-failure) bypass the circuit, so a ramping subgraph still receives all of its batched traffic.
 
 ## Measure mode

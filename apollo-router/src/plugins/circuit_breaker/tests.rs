@@ -3815,8 +3815,8 @@ async fn a_batched_fetch_during_recovery_takes_no_trial() {
     assert_eq!(calls.load(Ordering::SeqCst), 3, "the trial was still free");
 }
 
-/// After recovery a ramp admits only its step's share of fetches. The rest get the same answer
-/// as an open circuit, though the circuit has closed.
+/// A ramp, which starts with the first fetch after `open_duration`, admits only its step's share
+/// of fetches. The rest get the same answer as an open circuit.
 #[tokio::test(start_paused = true)]
 async fn a_ramp_turns_away_the_share_it_holds_back() {
     let plugin = harness(
