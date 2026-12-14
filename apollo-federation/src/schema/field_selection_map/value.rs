@@ -61,6 +61,8 @@ pub(crate) fn check_mappable(
 /// What a referenced field looks like, which restricts it as part of a _stable key_.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ReferencedField {
+    /// Whether the field declares arguments and is referenced without supplying them somewhere.
+    /// A reference that supplies arguments is reported as such by `IS_FIELDS_HAS_ARGUMENTS`.
     pub(crate) declares_arguments: bool,
     /// Whether the unwrapped type of the field is an interface or a union.
     pub(crate) abstract_type: bool,
@@ -159,7 +161,7 @@ impl Mappability<'_> {
             }
         }
         for segment in &path.segments {
-            let field = self.field(&current, &segment.field)?;
+            let field = self.field(&current, &segment.field, &segment.arguments)?;
             current = segment
                 .type_condition
                 .clone()
@@ -172,6 +174,7 @@ impl Mappability<'_> {
         &self,
         type_name: &Name,
         field: &Name,
+        supplied: &[Node<ast::Argument>],
     ) -> Result<&Node<apollo_compiler::schema::FieldDefinition>, Unmappable> {
         let definition = field_in_schema(self.schema, type_name, field).ok_or_else(|| {
             Unmappable::MissingField {
@@ -179,15 +182,14 @@ impl Mappability<'_> {
                 field: field.clone(),
             }
         })?;
-        self.referenced.borrow_mut().insert(
-            (type_name.clone(), field.clone()),
-            ReferencedField {
-                declares_arguments: !definition.arguments.is_empty(),
-                abstract_type: matches!(
-                    self.schema.types.get(definition.ty.inner_named_type()),
-                    Some(ExtendedType::Interface(_) | ExtendedType::Union(_))
-                ),
-            },
+        let mut referenced = self.referenced.borrow_mut();
+        let entry = referenced
+            .entry((type_name.clone(), field.clone()))
+            .or_default();
+        entry.declares_arguments |= supplied.is_empty() && !definition.arguments.is_empty();
+        entry.abstract_type = matches!(
+            self.schema.types.get(definition.ty.inner_named_type()),
+            Some(ExtendedType::Interface(_) | ExtendedType::Union(_))
         );
         Ok(definition)
     }
@@ -199,7 +201,9 @@ impl Mappability<'_> {
         at_root: bool,
     ) -> Result<(), Unmappable> {
         object.fields.iter().try_for_each(|field| match field {
-            SelectedObjectField::Shorthand(name, _) => self.field(ty, name).map(|_| ()),
+            SelectedObjectField::Shorthand(name, arguments) => {
+                self.field(ty, name, arguments).map(|_| ())
+            }
             SelectedObjectField::Labeled(_, value) => self.value(value, ty, at_root),
         })
     }

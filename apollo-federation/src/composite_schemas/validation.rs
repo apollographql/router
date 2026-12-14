@@ -645,8 +645,7 @@ impl SourceSchemaValidator<'_> {
                 }
             }
         }
-        // A map that supplies arguments is already reported as such.
-        if !with_arguments.is_empty() && !has_arguments(map) {
+        if !with_arguments.is_empty() {
             self.error(SingleFederationError::IsFieldsHasArguments {
                 message: format!(
                     "The argument \"{coordinate}\" of the @lookup field maps to {}, which \

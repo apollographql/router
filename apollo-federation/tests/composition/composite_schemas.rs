@@ -2517,34 +2517,67 @@ mod stable_key_arguments {
         );
     }
 
-    #[test]
-    fn key_field_declaring_arguments_in_another_schema_is_rejected() {
-        assert_error_codes(
-            &[
-                (
-                    "a",
-                    r#"
-                    type Query { productById(id: ID!): Product @lookup }
-                    type Product @key(fields: "id name") { id: ID! name: String }
-                    "#,
-                ),
-                (
-                    "b",
-                    r#"
-                    type Query { topProducts: [Product] }
-                    type Product @key(fields: "id") {
-                      id: ID!
-                      name(format: String = "short"): String
-                    }
-                    "#,
-                ),
-            ],
-            &["STABLE_KEY_FIELD_HAS_ARGUMENTS"],
-        );
+    /// The merged field only keeps arguments every source schema declares, so the executor never
+    /// supplies one to a key field.
+    #[track_caller]
+    fn assert_no_arguments(supergraph: &Supergraph<Satisfiable>, type_name: &str, field: &str) {
+        let field = supergraph
+            .schema()
+            .schema()
+            .type_field(type_name, field)
+            .expect("field is in the supergraph");
+        assert!(field.arguments.is_empty(), "{field}");
     }
 
     #[test]
-    fn lookup_field_declaring_arguments_in_another_schema_is_rejected() {
+    fn key_field_declaring_an_optional_argument_in_another_schema_is_allowed() {
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                type Product @key(fields: "id name") { id: ID! name: String }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { topProducts: [Product] product(id: ID!): Product @lookup }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  name(format: String = "short"): String @shareable
+                }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        assert_no_arguments(&supergraph, "Product", "name");
+    }
+
+    #[test]
+    fn lookup_field_declaring_an_optional_argument_in_another_schema_is_allowed() {
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                type Product { id: ID! sku: ID! @shareable name: String }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { topProducts: [Product] productBySku(sku: ID!): Product @lookup }
+                type Product { sku: ID! @shareable id(scope: String): ID! @shareable price: Float }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        assert_no_arguments(&supergraph, "Product", "id");
+    }
+
+    #[test]
+    fn key_field_declaring_a_required_argument_in_another_schema_is_rejected() {
         assert_error_codes(
             &[
                 (
@@ -2558,11 +2591,38 @@ mod stable_key_arguments {
                     "b",
                     r#"
                     type Query { topProducts: [Product] }
-                    type Product { id(scope: String): ID! price: Float }
+                    type Product { id(scope: String!): ID! price: Float }
                     "#,
                 ),
             ],
-            &["STABLE_KEY_FIELD_HAS_ARGUMENTS"],
+            &["REQUIRED_ARGUMENT_MISSING_IN_SOME_SUBGRAPH"],
+        );
+    }
+
+    #[test]
+    fn is_field_declaring_arguments_is_reported_next_to_a_field_given_arguments() {
+        assert_errors(
+            &[(
+                "a",
+                r#"
+                type Query { product(key: Key! @is(field: "{ a: a(x: 1) b: b }")): Product @lookup }
+                input Key { a: ID! b: ID! }
+                type Product { a(x: Int): ID! b(y: Int): ID! }
+                "#,
+            )],
+            &[
+                (
+                    "IS_FIELDS_HAS_ARGUMENTS",
+                    "[a] The @is directive on \"Query.product(key:)\" selects fields with \
+                     arguments; an @is selection map must consist of plain field paths.",
+                ),
+                (
+                    "IS_FIELDS_HAS_ARGUMENTS",
+                    "[a] The argument \"Query.product(key:)\" of the @lookup field maps to \
+                     \"Product.b\", which declares arguments; a field that is part of a stable \
+                     key must not declare any arguments.",
+                ),
+            ],
         );
     }
 
