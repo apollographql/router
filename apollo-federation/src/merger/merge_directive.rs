@@ -486,6 +486,15 @@ impl Merger {
             subgraph_def.locations.iter().copied().collect(),
         )?;
         dest.set_description(&mut self.merged, subgraph_def.description.clone())?;
+        dest.set_deprecated(
+            &mut self.merged,
+            subgraph_def.directives.get("deprecated").cloned(),
+        )?;
+        for hint in
+            Self::unsupported_directive_definition_directive_hints(subgraph, name, subgraph_def)
+        {
+            self.error_reporter.add_hint(hint);
+        }
 
         let sources: Sources<DirectiveDefinitionPosition> =
             std::iter::once((source_idx, Some(source.clone()))).collect();
@@ -499,6 +508,28 @@ impl Merger {
             self.merge_argument(&sources_arg, &dest_arg)?;
         }
         Ok(())
+    }
+
+    /// Only `@deprecated` is carried onto a merged directive definition, so other directives
+    /// applied to it are reported instead of dropped silently.
+    fn unsupported_directive_definition_directive_hints(
+        subgraph: &Subgraph<Validated>,
+        name: &Name,
+        definition: &Node<DirectiveDefinition>,
+    ) -> Vec<CompositionHint> {
+        definition
+            .directives
+            .iter()
+            .filter(|directive| directive.name != "deprecated")
+            .map(|directive| CompositionHint {
+                definition: HintCode::DirectiveCompositionWarn.definition(),
+                message: format!(
+                    "Directive \"@{}\" applied to the definition of \"@{name}\" in subgraph \"{}\" is not supported and will not be part of the supergraph.",
+                    directive.name, subgraph.name,
+                ),
+                locations: subgraph.node_locations(directive),
+            })
+            .collect()
     }
 
     fn merge_executable_directive_definition(
@@ -589,6 +620,29 @@ impl Merger {
         )?;
 
         self.merge_description(sources, dest)?;
+        // The directive is in every subgraph by now, so the first deprecation found applies.
+        let deprecated = sources.iter().find_map(|(idx, source)| {
+            source
+                .as_ref()?
+                .try_get(self.subgraphs[*idx].schema().schema())?
+                .directives
+                .get("deprecated")
+                .cloned()
+        });
+        dest.set_deprecated(&mut self.merged, deprecated)?;
+        for (idx, source) in sources {
+            let subgraph = &self.subgraphs[*idx];
+            if let Some(def) = source
+                .as_ref()
+                .and_then(|s| s.try_get(subgraph.schema().schema()))
+            {
+                for hint in
+                    Self::unsupported_directive_definition_directive_hints(subgraph, name, def)
+                {
+                    self.error_reporter.add_hint(hint);
+                }
+            }
+        }
         let supergraph_dest = dest.get(self.merged.schema())?;
 
         if inconsistent_repeatable {

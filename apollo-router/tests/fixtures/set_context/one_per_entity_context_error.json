@@ -1,0 +1,79 @@
+{
+  "mocks": [
+    {
+      "request": {
+        "query": "query QueryLL__Subgraph1__0{tList{__typename prop id uList{__typename id}}}",
+        "operationName": "QueryLL__Subgraph1__0"
+      },
+      "response": {
+        "data": {
+          "tList": [
+            {
+              "__typename": "T",
+              "prop": "prop value 1",
+              "id": "1",
+              "uList": [
+                {
+                  "__typename": "U",
+                  "id": "3"
+                }
+              ]
+            },
+            {
+              "__typename": "T",
+              "prop": "prop value 2",
+              "id": "2",
+              "uList": [
+                {
+                  "__typename": "U",
+                  "id": "4"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "query": "query QueryLL__Subgraph1__1($representations0g0: [_Any!]!, $contextualArgument_1_0__0g0: String, $representations0g1: [_Any!]!, $contextualArgument_1_0__0g1: String) { _entities0g0: _entities(representations: $representations0g0) { ... on U { field(a: $contextualArgument_1_0__0g0) } } _entities0g1: _entities(representations: $representations0g1) { ... on U { field(a: $contextualArgument_1_0__0g1) } } }",
+        "operationName": "QueryLL__Subgraph1__1",
+        "variables": {
+          "contextualArgument_1_0__0g0": "prop value 1",
+          "representations0g0": [
+            {
+              "__typename": "U",
+              "id": "3"
+            }
+          ],
+          "contextualArgument_1_0__0g1": "prop value 2",
+          "representations0g1": [
+            {
+              "__typename": "U",
+              "id": "4"
+            }
+          ]
+        }
+      },
+      "response": {
+        "data": {
+          "_entities0g0": [
+            {
+              "field": 1
+            }
+          ],
+          "_entities0g1": [
+            {
+              "field": 2
+            }
+          ]
+        },
+        "errors": [
+          {
+            "message": "the subgraph is unhappy"
+          }
+        ]
+      }
+    }
+  ]
+}

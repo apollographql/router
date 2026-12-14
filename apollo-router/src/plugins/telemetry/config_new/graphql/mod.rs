@@ -189,7 +189,9 @@ impl ResponseVisitor for GraphQLInstrumentsVisitor<'_> {
                 }
             }
             Value::Object(children) => {
-                self.visit_selections(request, variables, &field.selection_set, children);
+                if let Some(selection_set) = &field.selection_set {
+                    self.visit_selections(request, variables, selection_set, children);
+                }
             }
             _ => {}
         }

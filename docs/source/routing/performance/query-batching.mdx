@@ -229,6 +229,7 @@ Metrics in the GraphOS Router for query batching:
 
 mode
 [subgraph]
+[source]
 
 </td>
 <td>
@@ -248,6 +249,7 @@ Counter for the number of received (from client) or dispatched (to subgraph) bat
 
 mode
 [subgraph]
+[source]
 
 </td>
 <td>
@@ -259,7 +261,7 @@ Histogram for the size of received batches.
 </tbody>
 </table>
 
-The `subgraph` attribute is optional. If the attribute isn't present, the metric identifies batches received from clients. If the attribute is present, the metric identifies batches sent to a particular subgraph.
+The `subgraph` attribute is optional. If the attribute isn't present, the metric identifies batches received from clients. If the attribute is present, the metric identifies batches sent to a particular subgraph. Batches sent to a subgraph also have a `source` attribute: `client` for a client's batch, or `query_plan` for fetches of one query plan sent together.
 
 ## Query batch formats
 

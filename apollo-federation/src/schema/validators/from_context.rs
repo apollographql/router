@@ -33,6 +33,7 @@ use crate::schema::validators::DenyFieldsWithDirectiveApplications;
 use crate::schema::validators::SchemaFieldSetValidator;
 use crate::utils::FallibleIterator;
 use crate::utils::iter_into_single_item;
+use crate::utils::selection_set_or_empty;
 
 pub(crate) fn validate_from_context_directives(
     schema: &FederationSchema,
@@ -867,7 +868,7 @@ fn validate_field_value_type_inner(
     for selection in selection_set.selections.iter() {
         if let Selection::Field(field) = selection
             && let Some(nested_type) = validate_field_value_type_inner(
-                &field.selection_set,
+                &selection_set_or_empty(field),
                 schema,
                 from_context_parent,
                 errors,

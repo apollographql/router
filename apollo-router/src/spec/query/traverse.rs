@@ -2,6 +2,7 @@ use apollo_compiler::ExecutableDocument;
 use apollo_compiler::ast;
 use apollo_compiler::executable;
 use apollo_compiler::schema::FieldLookupError;
+use apollo_federation::utils::field_selections;
 use tower::BoxError;
 
 /// Traverse a document with the given visitor.
@@ -108,7 +109,7 @@ pub(crate) fn field(
     selection_set(
         visitor,
         field_def.ty.inner_named_type(),
-        &def.selection_set.selections,
+        field_selections(def),
     )
 }
 

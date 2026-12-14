@@ -558,6 +558,9 @@ impl PlanNode {
                         .fetch
                         .extract_authorization_metadata(schema, directives, key);
                 }
+                // The shared operation copies each fetch, so it is prepared again to carry the
+                // authorization the response cache keys on.
+                flatten.prepare_batch_operation();
             }
             PlanNode::Defer {
                 primary, deferred, ..
@@ -608,7 +611,6 @@ pub(crate) struct FlattenNode {
     /// The operation the members share when they go out together, prepared once their
     /// operations are parsed.
     #[serde(skip)]
-    #[allow(dead_code, reason = "sent once flatten members execute")]
     pub(crate) batch_operation: Option<Arc<BatchOperation>>,
 }
 
@@ -636,8 +638,12 @@ impl FlattenNode {
 
     fn prepare_batch_operation(&mut self) {
         // A fetch alone at one path goes out on its own until the response cache can look up a
-        // batch's fetches.
-        if self.single().is_none() {
+        // batch's fetches. One that reads context still needs a shared operation, so its groups
+        // of entities can go out together.
+        let lone_without_context = self
+            .single()
+            .is_some_and(|(_, fetch)| fetch.kind.context_rewrites().is_none());
+        if !lone_without_context {
             self.batch_operation = BatchOperation::new(&self.members).map(Arc::new);
         }
     }

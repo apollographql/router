@@ -51,6 +51,7 @@ use super::subgraph::Subgraph;
 use crate::query_plan::requires_selection;
 use crate::schema::ValidFederationSchema;
 use crate::schema::position::CompositeTypeDefinitionPosition;
+use crate::utils::field_selections;
 
 //==================================================================================================
 // Checking FetchNode.requires field -- nominal required response names
@@ -524,10 +525,7 @@ pub(super) fn same_keys(left: &[Selection], right: &[Selection]) -> bool {
         match (left, right) {
             (Selection::Field(left), Selection::Field(right)) => {
                 left.response_name() == right.response_name()
-                    && same_keys(
-                        &left.selection_set.selections,
-                        &right.selection_set.selections,
-                    )
+                    && same_keys(field_selections(left), field_selections(right))
             }
             (Selection::InlineFragment(left), Selection::InlineFragment(right)) => same_keys(
                 &left.selection_set.selections,
@@ -551,7 +549,7 @@ pub(super) fn to_requires_field_set(
                 requires_selection::Field {
                     alias: None,
                     name: field.response_name().clone(),
-                    selections: to_requires_field_set(&field.selection_set.selections),
+                    selections: to_requires_field_set(field_selections(field)),
                 },
             )),
             Selection::InlineFragment(fragment) => Some(
@@ -671,7 +669,7 @@ fn check_no_conflicting_demands(
         // in turn.
         let below: Vec<Selection> = here
             .iter()
-            .flat_map(|demand| demand.field.selection_set.selections.iter().cloned())
+            .flat_map(|demand| field_selections(demand.field).iter().cloned())
             .collect();
         if !below.is_empty() {
             let mut deeper = path.to_vec();

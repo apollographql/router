@@ -14,6 +14,8 @@ mod coprocessor;
 #[cfg(feature = "mock_subgraphs_testing")]
 mod demand_control;
 mod docs;
+#[cfg(feature = "mock_subgraphs_testing")]
+mod empty_selection_set;
 // In the CI environment we only install Redis on x86_64 Linux
 mod directives;
 mod file_upload;

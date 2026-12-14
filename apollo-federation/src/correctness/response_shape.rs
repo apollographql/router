@@ -26,6 +26,7 @@ use crate::schema::position::INTROSPECTION_TYPENAME_FIELD_NAME;
 use crate::schema::position::InterfaceTypeDefinitionPosition;
 use crate::schema::position::ObjectTypeDefinitionPosition;
 use crate::utils::FallibleIterator;
+use crate::utils::field_selections;
 
 //==================================================================================================
 // Vec utilities
@@ -636,7 +637,7 @@ fn field_selection_key(field: &Field) -> FieldSelectionKey {
         name: field.name.clone(),
         arguments: normalized_arguments(&field.arguments),
         directives: ast::DirectiveList::default(), // not used for comparison
-        selection_set: SelectionSet::new(field.selection_set.ty.clone()), // not used for comparison
+        selection_set: None,                       // not used for comparison
     }
 }
 
@@ -656,7 +657,7 @@ fn field_display(field: &Field) -> Field {
         name: field.name.clone(),
         arguments: field.arguments.clone(),
         directives: remove_conditions_from_directives(&field.directives),
-        selection_set: SelectionSet::new(field.selection_set.ty.clone()), // not used for display
+        selection_set: None, // not used for display
     }
 }
 
@@ -1021,21 +1022,20 @@ impl ResponseShapeContext {
             return Ok(());
         };
         // Process the field's sub-selection
-        let sub_selection_response_shape: Option<ResponseShape> = if field.selection_set.is_empty()
+        let sub_selection_response_shape: Option<ResponseShape> = if let Some(selection_set) =
+            field.selection_set.as_ref().filter(|s| !s.is_empty())
         {
-            None
-        } else {
             // The field's declared type may not be the most specific type (in case of up-casting).
 
             // internal invariant check
             ensure!(
-                *field.ty().inner_named_type() == field.selection_set.ty,
+                *field.ty().inner_named_type() == selection_set.ty,
                 "internal invariant failure: field's type does not match with its selection set's type"
             );
 
             // A brand new context with the new type condition.
             // - Still inherits the boolean conditions for simplification purposes.
-            let parent_type = field.selection_set.ty.clone();
+            let parent_type = selection_set.ty.clone();
             self.type_condition
                 .field_type_condition(field, &self.schema)?
                 .map(|type_condition| {
@@ -1048,9 +1048,11 @@ impl ResponseShapeContext {
                         current_clause: Clause::default(), // empty
                         skip_introspection: false,         // false by default
                     };
-                    context.process_selection_set(&field.selection_set)
+                    context.process_selection_set(selection_set)
                 })
                 .transpose()?
+        } else {
+            None
         };
         // Record this selection's definition.
         let value = response_shape
@@ -1221,9 +1223,7 @@ pub fn compute_response_shape_for_entity_fetch_operation(
         bail!("Entity fetch is expected to have a field selection named `_entities`")
     }
 
-    field
-        .selection_set
-        .selections
+    field_selections(field)
         .iter()
         .map(|selection| {
             let type_condition = get_fragment_type_condition(&fragment_defs, selection)?;

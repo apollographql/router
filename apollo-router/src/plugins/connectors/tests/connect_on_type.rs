@@ -58,17 +58,17 @@ async fn basic_batch() {
       "data": {
         "users": [
           {
-            "id": 3,
+            "id": "3",
             "name": "Clementine Bauch",
             "username": "Samantha"
           },
           {
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret"
           },
           {
-            "id": 2,
+            "id": "2",
             "name": "Ervin Howell",
             "username": "Antonette"
           }
@@ -136,17 +136,17 @@ async fn basic_batch_query_params() {
       "data": {
         "users": [
           {
-            "id": 3,
+            "id": "3",
             "name": "Clementine Bauch",
             "username": "Samantha"
           },
           {
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret"
           },
           {
-            "id": 2,
+            "id": "2",
             "name": "Ervin Howell",
             "username": "Antonette"
           }
@@ -212,22 +212,22 @@ async fn batch_missing_items() {
       "data": {
         "users": [
           {
-            "id": 3,
+            "id": "3",
             "name": "Clementine Bauch",
             "username": "Samantha"
           },
           {
-            "id": 1,
+            "id": "1",
             "name": null,
             "username": null
           },
           {
-            "id": 2,
+            "id": "2",
             "name": "Ervin Howell",
             "username": "Antonette"
           },
           {
-            "id": 4,
+            "id": "4",
             "name": null,
             "username": null
           }
@@ -305,17 +305,17 @@ async fn connect_on_type() {
       "data": {
         "users": [
           {
-            "id": 3,
+            "id": "3",
             "name": "Clementine Bauch",
             "username": "Samantha"
           },
           {
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret"
           },
           {
-            "id": 2,
+            "id": "2",
             "name": "Ervin Howell",
             "username": "Antonette"
           }
@@ -482,17 +482,17 @@ async fn batch_with_max_size_under_batch_size() {
       "data": {
         "users": [
           {
-            "id": 3,
+            "id": "3",
             "name": "Clementine Bauch",
             "username": "Samantha"
           },
           {
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret"
           },
           {
-            "id": 2,
+            "id": "2",
             "name": "Ervin Howell",
             "username": "Antonette"
           }
@@ -595,37 +595,37 @@ async fn batch_with_max_size_over_batch_size() {
       "data": {
         "users": [
           {
-            "id": 3,
+            "id": "3",
             "name": "Clementine Bauch",
             "username": "Samantha"
           },
           {
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret"
           },
           {
-            "id": 2,
+            "id": "2",
             "name": "Ervin Howell",
             "username": "Antonette"
           },
           {
-            "id": 4,
+            "id": "4",
             "name": "John Doe",
             "username": "jdoe"
           },
           {
-            "id": 5,
+            "id": "5",
             "name": "John Wick",
             "username": "jwick"
           },
           {
-            "id": 6,
+            "id": "6",
             "name": "Jack Reacher",
             "username": "reacher"
           },
           {
-            "id": 7,
+            "id": "7",
             "name": "James Bond",
             "username": "jbond"
           }
@@ -705,27 +705,27 @@ async fn batch_dedupes_repeated_representations() {
       "data": {
         "users": [
           {
-            "id": 3,
+            "id": "3",
             "name": "Clementine Bauch",
             "username": "Samantha"
           },
           {
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret"
           },
           {
-            "id": 3,
+            "id": "3",
             "name": "Clementine Bauch",
             "username": "Samantha"
           },
           {
-            "id": 2,
+            "id": "2",
             "name": "Ervin Howell",
             "username": "Antonette"
           },
           {
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret"
           }
@@ -808,62 +808,62 @@ async fn batch_dedupes_before_max_size_chunking() {
       "data": {
         "users": [
           {
-            "id": 3,
+            "id": "3",
             "name": "Clementine Bauch",
             "username": "Samantha"
           },
           {
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret"
           },
           {
-            "id": 3,
+            "id": "3",
             "name": "Clementine Bauch",
             "username": "Samantha"
           },
           {
-            "id": 2,
+            "id": "2",
             "name": "Ervin Howell",
             "username": "Antonette"
           },
           {
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret"
           },
           {
-            "id": 4,
+            "id": "4",
             "name": "John Doe",
             "username": "jdoe"
           },
           {
-            "id": 5,
+            "id": "5",
             "name": "John Wick",
             "username": "jwick"
           },
           {
-            "id": 4,
+            "id": "4",
             "name": "John Doe",
             "username": "jdoe"
           },
           {
-            "id": 6,
+            "id": "6",
             "name": "Jack Reacher",
             "username": "reacher"
           },
           {
-            "id": 7,
+            "id": "7",
             "name": "James Bond",
             "username": "jbond"
           },
           {
-            "id": 6,
+            "id": "6",
             "name": "Jack Reacher",
             "username": "reacher"
           },
           {
-            "id": 3,
+            "id": "3",
             "name": "Clementine Bauch",
             "username": "Samantha"
           }
@@ -933,17 +933,17 @@ async fn batch_compound_key_keeps_representations_that_share_a_scalar() {
       "data": {
         "users": [
           {
-            "id": 1,
+            "id": "1",
             "region": "A",
             "name": "Alice from A"
           },
           {
-            "id": 1,
+            "id": "1",
             "region": "B",
             "name": "Alice from B"
           },
           {
-            "id": 1,
+            "id": "1",
             "region": "A",
             "name": "Alice from A"
           }
@@ -1012,27 +1012,27 @@ async fn batch_response_matched_by_key_not_position() {
       "data": {
         "users": [
           {
-            "id": 3,
+            "id": "3",
             "name": "Clementine Bauch",
             "username": "Samantha"
           },
           {
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret"
           },
           {
-            "id": 3,
+            "id": "3",
             "name": "Clementine Bauch",
             "username": "Samantha"
           },
           {
-            "id": 2,
+            "id": "2",
             "name": "Ervin Howell",
             "username": "Antonette"
           },
           {
-            "id": 4,
+            "id": "4",
             "name": null,
             "username": null
           }
@@ -1094,22 +1094,22 @@ async fn batch_query_params_request_only_distinct_keys() {
       "data": {
         "users": [
           {
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret"
           },
           {
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret"
           },
           {
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret"
           },
           {
-            "id": 2,
+            "id": "2",
             "name": "Ervin Howell",
             "username": "Antonette"
           }
@@ -1129,4 +1129,106 @@ async fn batch_query_params_request_only_distinct_keys() {
                 .query("ids=1%2C2"),
         ],
     );
+}
+
+/// A plan can put two fetches to one connector in a flatten, and connectors take one fetch per
+/// request, so each goes out on its own.
+#[tokio::test]
+async fn a_connector_flatten_with_several_members_sends_each_alone() {
+    use std::sync::Arc;
+
+    use tower::ServiceExt;
+
+    use crate::query_planner::PlanNode;
+    use crate::query_planner::batch_operation::BatchOperation;
+    use crate::services::execution;
+    use crate::services::supergraph;
+
+    fn add_a_member(node: &mut PlanNode) {
+        match node {
+            PlanNode::Sequence { nodes, .. } | PlanNode::Parallel { nodes, .. } => {
+                nodes.iter_mut().for_each(add_a_member)
+            }
+            PlanNode::Flatten(flatten) => {
+                let member = flatten.members[0].clone();
+                flatten.members.push(member);
+                flatten.batch_operation = BatchOperation::new(&flatten.members).map(Arc::new);
+                assert!(flatten.batch_operation.is_some(), "the members batch");
+            }
+            _ => {}
+        }
+    }
+
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/users"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{ "id": 1 }, { "id": 2 }])))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/users-batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": 1, "name": "Leanne Graham", "username": "Bret" },
+            { "id": 2, "name": "Ervin Howell", "username": "Antonette" },
+        ])))
+        .mount(&mock_server)
+        .await;
+    let config = json!({
+        "include_subgraph_errors": { "all": true },
+        "connectors": {
+            "sources": {
+                "connectors.json": { "override_url": format!("{}/", mock_server.uri()) }
+            }
+        }
+    });
+    let service = crate::TestHarness::builder()
+        .schema(include_str!("../testdata/batch.graphql"))
+        .configuration_json(config)
+        .expect("valid configuration")
+        .execution_hook(|service| {
+            service
+                .map_request(|mut request: execution::Request| {
+                    let mut plan = (*request.query_plan).clone();
+                    let mut root = plan.root.as_deref().expect("a plan").clone();
+                    add_a_member(&mut root);
+                    plan.root = Some(Arc::new(root));
+                    request.query_plan = Arc::new(plan);
+                    request
+                })
+                .boxed_clone()
+        })
+        .with_subgraph_network_requests()
+        .build_supergraph()
+        .await
+        .expect("a router");
+    let request = supergraph::Request::fake_builder()
+        .query("query { users { id name username } }")
+        .build()
+        .expect("a request");
+    let response = service
+        .oneshot(request)
+        .await
+        .expect("a response")
+        .next_response()
+        .await
+        .expect("a response");
+
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        serde_json::to_value(&response.data).expect("JSON data"),
+        json!({
+            "users": [
+                { "id": "1", "name": "Leanne Graham", "username": "Bret" },
+                { "id": "2", "name": "Ervin Howell", "username": "Antonette" },
+            ]
+        })
+    );
+    let batches = mock_server
+        .received_requests()
+        .await
+        .expect("recorded requests")
+        .iter()
+        .filter(|request| request.url.path() == "/users-batch")
+        .count();
+    assert_eq!(batches, 2);
 }

@@ -19,7 +19,9 @@ use crate::schema::subgraph_metadata::SubgraphMetadata;
 use crate::schema::validators::DeniesAliases;
 use crate::schema::validators::DeniesArguments;
 use crate::schema::validators::DeniesDirectiveApplications;
+use crate::schema::validators::DeniesEmptySelectionSets;
 use crate::schema::validators::DenyAliases;
+use crate::schema::validators::DenyEmptySelectionSets;
 use crate::schema::validators::DenyFieldsWithArguments;
 use crate::schema::validators::DenyFieldsWithDirectiveApplications;
 use crate::schema::validators::SchemaFieldSetValidator;
@@ -39,6 +41,7 @@ pub(crate) fn validate_key_directives(
     let fieldset_rules: Vec<Box<dyn SchemaFieldSetValidator<KeyDirective>>> = vec![
         Box::new(DenyUnionAndInterfaceFields::new(schema.schema())),
         Box::new(DenyAliases::new()),
+        Box::new(DenyEmptySelectionSets::new()),
         Box::new(DenyFieldsWithDirectiveApplications::new()),
         Box::new(DenyFieldsWithArguments::new()),
     ];
@@ -153,12 +156,24 @@ impl SchemaFieldSetValidator<KeyDirective<'_>> for DenyUnionAndInterfaceFields<'
                     })
             }
         }
-        self.visit_selection_set(
-            field.ty().inner_named_type(),
-            &field.selection_set,
-            directive,
-            errors,
-        );
+        if let Some(selection_set) = &field.selection_set {
+            self.visit_selection_set(
+                field.ty().inner_named_type(),
+                selection_set,
+                directive,
+                errors,
+            );
+        }
+    }
+}
+
+impl DeniesEmptySelectionSets for KeyDirective<'_> {
+    fn error(&self, message: String) -> SingleFederationError {
+        SingleFederationError::KeyInvalidFields {
+            target_type: self.target.type_name().clone(),
+            application: self.schema_directive.to_string(),
+            message,
+        }
     }
 }
 

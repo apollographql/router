@@ -3392,6 +3392,15 @@ mod tests {
     }
 
     #[test]
+    fn test_internalize_header_map_accepts_non_ascii_values() {
+        let external_form = HashMap::from([("x-name".to_string(), vec!["José 😊".to_string()])]);
+
+        let actual = internalize_header_map(external_form).expect("internalized header map");
+
+        assert_eq!(actual["x-name"].as_bytes(), "José 😊".as_bytes());
+    }
+
+    #[test]
     fn test_handle_graphql_response_validation_enabled() {
         let original = graphql::Response::builder()
             .data(json!({"test": "original"}))

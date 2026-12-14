@@ -1,0 +1,5 @@
+---
+source: apollo-router/src/axum_factory/graphql_route.rs
+expression: yaml
+---
+[]

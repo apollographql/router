@@ -35,6 +35,7 @@ use tower::ServiceBuilder;
 use tower::ServiceExt;
 use tower_service::Service;
 
+use crate::http_ext::header_value_from_str;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginPrivate;
 use crate::plugin::serde::deserialize_header_name;
@@ -712,7 +713,7 @@ impl Insert {
                     .ok()
                     .flatten()
                 {
-                    match HeaderValue::from_str(&val) {
+                    match header_value_from_str(&val) {
                         Ok(header_value) => {
                             headers_mut.insert(&insert_from_context.name, header_value);
                         }
@@ -740,7 +741,7 @@ impl Insert {
                         } else {
                             output.to_string()
                         };
-                        match HeaderValue::from_str(&header_value) {
+                        match header_value_from_str(&header_value) {
                             Ok(header_value) => {
                                 headers_mut.insert(&from_body.name, header_value);
                             }
@@ -1315,6 +1316,28 @@ mod test {
         Ok(())
     }
 
+    #[test]
+    fn test_insert_accepts_non_ascii_values() {
+        let inserts: Vec<Insert> = serde_json::from_value(serde_json::json!([
+            { "name": "x-static", "value": "Panevėžys" },
+            { "name": "x-context", "from_context": "my_key" },
+            { "name": "x-body", "path": "$.operationName" },
+        ]))
+        .expect("non-ASCII static values are accepted in configuration");
+        let context = Context::new();
+        context.insert("my_key", "Одеса".to_string()).unwrap();
+        let body = Some(json!({ "operationName": "Jaén" }));
+
+        let mut headers = HeaderMap::new();
+        for insert in &inserts {
+            insert.process_header_rules(&body, &context, &mut headers);
+        }
+
+        assert_eq!(headers["x-static"].as_bytes(), "Panevėžys".as_bytes());
+        assert_eq!(headers["x-context"].as_bytes(), "Одеса".as_bytes());
+        assert_eq!(headers["x-body"].as_bytes(), "Jaén".as_bytes());
+    }
+
     #[tokio::test]
     async fn test_insert_from_context() -> Result<(), BoxError> {
         let (mock, mut handle) = tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>();
@@ -1546,7 +1569,7 @@ mod test {
             executable_document: None,
             id: SubgraphRequestId(String::new()),
             is_deferred_fetch: false,
-            is_aliased_entities_fetch: false,
+            fetch_batch: None,
         };
 
         let call = tokio::spawn(service.ready().await?.call(req));
@@ -1951,7 +1974,7 @@ mod test {
             executable_document: None,
             id: SubgraphRequestId(String::new()),
             is_deferred_fetch: false,
-            is_aliased_entities_fetch: false,
+            fetch_batch: None,
         };
         HeadersService::<tower_test::mock::Mock<SubgraphRequest, SubgraphResponse>>::modify_subgraph_request(&service.operations, &mut request);
         let headers = request
@@ -2024,7 +2047,7 @@ mod test {
             executable_document: None,
             id: SubgraphRequestId(String::new()),
             is_deferred_fetch: false,
-            is_aliased_entities_fetch: false,
+            fetch_batch: None,
         };
         HeadersService::<tower_test::mock::Mock<SubgraphRequest, SubgraphResponse>>::modify_subgraph_request(&service.operations, &mut request);
         let headers = request
@@ -2107,7 +2130,7 @@ mod test {
             executable_document: None,
             id: SubgraphRequestId(String::new()),
             is_deferred_fetch: false,
-            is_aliased_entities_fetch: false,
+            fetch_batch: None,
         }
     }
 

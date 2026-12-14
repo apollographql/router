@@ -307,14 +307,16 @@ impl DeferContext<'_> {
                         field_type.0.inner_named_type().as_str(),
                         selection_set,
                     )?;
+                    let has_deferred = !nested.deferred.is_empty();
                     collected.deferred.extend(
                         nested
                             .deferred
                             .into_iter()
                             .map(|deferred| deferred.wrap_in_field(name, alias, field_type)),
                     );
-                    // Leave the field out if everything in it is deferred
-                    if !nested.primary.is_empty() {
+                    // Leave the field out only if a deferred payload delivers it. A field whose
+                    // selections were all skipped or empty still resolves to `{}` or null.
+                    if !nested.primary.is_empty() || !has_deferred {
                         collected.primary.push(Selection::Field {
                             name: name.clone(),
                             alias: alias.clone(),

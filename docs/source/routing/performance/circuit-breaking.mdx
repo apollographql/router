@@ -296,6 +296,8 @@ The circuit judges every request the router sends to its target:
 
 Coprocessors, Rhai scripts, native plugins and the response cache run behind the circuit: while it's open they don't run, and an error they raise counts against the target.
 
+Identical requests joined by [query deduplication](./traffic-shaping#query-deduplication) are one call to the target, but each of them is recorded. A failure they share counts once for every request that received it.
+
 Because timeouts count, a traffic shaping timeout shorter than a target's normal response time opens its circuit while the target is healthy.
 
 A subgraph fetch that joins a [subgraph batch](/graphos/routing/performance/query-batching) bypasses the circuit: it's sent while the circuit is open, and its outcome isn't recorded.

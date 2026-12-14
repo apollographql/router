@@ -100,8 +100,29 @@ expression: "response.json::<serde_json::Value>().await.unwrap()"
             {
               "name": "directives",
               "description": "A list of all directives supported by this server.",
-              "args": [],
-              "nonDeprecatedArgs": [],
+              "args": [
+                {
+                  "name": "includeDeprecated",
+                  "description": null,
+                  "type": {
+                    "kind": "NON_NULL",
+                    "name": null,
+                    "ofType": {
+                      "kind": "SCALAR",
+                      "name": "Boolean",
+                      "ofType": null
+                    }
+                  },
+                  "defaultValue": "false",
+                  "isDeprecated": false,
+                  "deprecationReason": null
+                }
+              ],
+              "nonDeprecatedArgs": [
+                {
+                  "name": "includeDeprecated"
+                }
+              ],
               "type": {
                 "kind": "NON_NULL",
                 "name": null,
@@ -1023,6 +1044,36 @@ expression: "response.json::<serde_json::Value>().await.unwrap()"
               },
               "isDeprecated": false,
               "deprecationReason": null
+            },
+            {
+              "name": "isDeprecated",
+              "description": null,
+              "args": [],
+              "nonDeprecatedArgs": [],
+              "type": {
+                "kind": "NON_NULL",
+                "name": null,
+                "ofType": {
+                  "kind": "SCALAR",
+                  "name": "Boolean",
+                  "ofType": null
+                }
+              },
+              "isDeprecated": false,
+              "deprecationReason": null
+            },
+            {
+              "name": "deprecationReason",
+              "description": null,
+              "args": [],
+              "nonDeprecatedArgs": [],
+              "type": {
+                "kind": "SCALAR",
+                "name": "String",
+                "ofType": null
+              },
+              "isDeprecated": false,
+              "deprecationReason": null
             }
           ],
           "nonDeprecatedFields": [
@@ -1040,6 +1091,12 @@ expression: "response.json::<serde_json::Value>().await.unwrap()"
             },
             {
               "name": "isRepeatable"
+            },
+            {
+              "name": "isDeprecated"
+            },
+            {
+              "name": "deprecationReason"
             }
           ],
           "inputFields": null,
@@ -1172,6 +1229,12 @@ expression: "response.json::<serde_json::Value>().await.unwrap()"
               "description": "Location adjacent to an input object field definition.",
               "isDeprecated": false,
               "deprecationReason": null
+            },
+            {
+              "name": "DIRECTIVE_DEFINITION",
+              "description": "Location adjacent to a directive definition.",
+              "isDeprecated": false,
+              "deprecationReason": null
             }
           ],
           "nonDeprecatedEnumValues": [
@@ -1231,6 +1294,9 @@ expression: "response.json::<serde_json::Value>().await.unwrap()"
             },
             {
               "name": "INPUT_FIELD_DEFINITION"
+            },
+            {
+              "name": "DIRECTIVE_DEFINITION"
             }
           ],
           "possibleTypes": null
@@ -1657,7 +1723,8 @@ expression: "response.json::<serde_json::Value>().await.unwrap()"
             "FIELD_DEFINITION",
             "ARGUMENT_DEFINITION",
             "INPUT_FIELD_DEFINITION",
-            "ENUM_VALUE"
+            "ENUM_VALUE",
+            "DIRECTIVE_DEFINITION"
           ],
           "args": [
             {

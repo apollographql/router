@@ -88,7 +88,7 @@ async fn value_from_config() {
     {
       "data": {
         "me": {
-          "id": 1,
+          "id": "1",
           "name": "Leanne Graham",
           "username": "Bret"
         }
@@ -128,12 +128,12 @@ async fn max_requests() {
       "data": {
         "users": [
           {
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret"
           },
           {
-            "id": 2,
+            "id": "2",
             "name": "Ervin Howell",
             "username": null
           }
@@ -197,12 +197,12 @@ async fn source_max_requests() {
       "data": {
         "users": [
           {
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret"
           },
           {
-            "id": 2,
+            "id": "2",
             "name": "Ervin Howell",
             "username": null
           }
@@ -267,13 +267,13 @@ async fn test_root_field_plus_entity() {
         "users": [
           {
             "__typename": "User",
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret"
           },
           {
             "__typename": "User",
-            "id": 2,
+            "id": "2",
             "name": "Ervin Howell",
             "username": "Antonette"
           }
@@ -347,14 +347,14 @@ async fn test_root_field_plus_entity_plus_requires() {
         "users": [
           {
             "__typename": "User",
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret",
             "d": "1-770-736-8031 x56442"
           },
           {
             "__typename": "User",
-            "id": 2,
+            "id": "2",
             "name": "Ervin Howell",
             "username": "Antonette",
             "d": "1-770-736-8031 x56442"
@@ -1190,7 +1190,7 @@ async fn test_mutation() {
         "createUser": {
           "success": true,
           "user": {
-            "id": 3,
+            "id": "3",
             "name": "New User"
           }
         }
@@ -1207,6 +1207,355 @@ async fn test_mutation() {
                 .path("/user"),
         ],
     );
+}
+
+#[tokio::test]
+async fn test_id_argument_above_int32() {
+    let schema = MUTATION_SCHEMA.replace("createUser(name: String!)", "createUser(name: ID!)");
+
+    for (query, variables) in [
+        (
+            "mutation { createUser(name: 3000217077) { success } }",
+            serde_json_bytes::json!({}),
+        ),
+        (
+            "mutation($name: ID!) { createUser(name: $name) { success } }",
+            serde_json_bytes::json!({ "name": 3000217077u64 }),
+        ),
+    ] {
+        let mock_server = MockServer::start().await;
+        mock_api::create_user().mount(&mock_server).await;
+
+        let response = execute(
+            &schema,
+            &mock_server.uri(),
+            query,
+            variables
+                .as_object()
+                .expect("variables should be an object")
+                .clone(),
+            None,
+            |_| {},
+        )
+        .await;
+
+        assert_eq!(
+            response,
+            serde_json::json!({ "data": { "createUser": { "success": true } } }),
+            "{query}"
+        );
+        req_asserts::matches(
+            &mock_server
+                .received_requests()
+                .await
+                .expect("mock server should record requests"),
+            vec![
+                Matcher::new()
+                    .method("POST")
+                    .body(serde_json::json!({ "username": 3000217077u64 }))
+                    .path("/user"),
+            ],
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_id_variable_above_i64() {
+    let schema = MUTATION_SCHEMA.replace("createUser(name: String!)", "createUser(name: ID!)");
+    let mock_server = MockServer::start().await;
+    mock_api::create_user().mount(&mock_server).await;
+
+    let response = execute(
+        &schema,
+        &mock_server.uri(),
+        "mutation($name: ID!) { createUser(name: $name) { success } }",
+        serde_json_bytes::json!({ "name": 9223372036854775808u64 })
+            .as_object()
+            .expect("variables should be an object")
+            .clone(),
+        None,
+        |_| {},
+    )
+    .await;
+
+    assert_eq!(
+        response,
+        serde_json::json!({ "data": { "createUser": { "success": true } } })
+    );
+    req_asserts::matches(
+        &mock_server
+            .received_requests()
+            .await
+            .expect("mock server should record requests"),
+        vec![
+            Matcher::new()
+                .method("POST")
+                .body(serde_json::json!({ "username": 9223372036854775808u64 }))
+                .path("/user"),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn test_unknown_input_field_in_measure_mode() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/posts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": 1 })))
+        .mount(&mock_server)
+        .await;
+
+    let response = execute(
+        include_str!("../testdata/form-encoding.graphql"),
+        &mock_server.uri(),
+        "mutation($input: PostInput!) { post(input: $input) { id } }",
+        serde_json_bytes::json!({ "input": {
+            "int": 1,
+            "unknown": 2,
+            "obj": { "a": 3, "unknown": 4 },
+            "objArr": { "a": 5, "unknown": 6 },
+        } })
+        .as_object()
+        .expect("variables should be an object")
+        .clone(),
+        Some(json!({ "supergraph": { "strict_variable_validation": "measure" } })),
+        |_| {},
+    )
+    .await;
+
+    assert_eq!(
+        response,
+        serde_json::json!({ "data": { "post": { "id": "1" } } })
+    );
+    let requests = mock_server
+        .received_requests()
+        .await
+        .expect("mock server should record requests");
+    assert_eq!(
+        String::from_utf8_lossy(&requests[0].body),
+        "int=1&obj%5Ba%5D=3&objArr%5B0%5D%5Ba%5D=5"
+    );
+}
+
+#[tokio::test]
+async fn test_variables_are_coerced() {
+    for (argument_type, query, variables, expected_username) in [
+        (
+            "[ID]",
+            "mutation($name: [ID]) { createUser(name: $name) { success } }",
+            serde_json_bytes::json!({ "name": 4 }),
+            serde_json::json!([4]),
+        ),
+        (
+            "[ID]",
+            "mutation($name: [ID] = 4) { createUser(name: $name) { success } }",
+            serde_json_bytes::json!({}),
+            serde_json::json!([4]),
+        ),
+        (
+            "ID",
+            "mutation($name: ID = 4) { createUser(name: $name) { success } }",
+            serde_json_bytes::json!({}),
+            serde_json::json!(4),
+        ),
+        (
+            "ID = 4",
+            "mutation($name: ID) { createUser(name: $name) { success } }",
+            serde_json_bytes::json!({}),
+            serde_json::json!(4),
+        ),
+        (
+            "ID = 4",
+            "mutation($name: ID) { createUser(name: $name) { success } }",
+            serde_json_bytes::json!({ "name": null }),
+            serde_json::json!(null),
+        ),
+        (
+            "[ID] = 4",
+            "mutation($name: [ID]) { createUser(name: $name) { success } }",
+            serde_json_bytes::json!({}),
+            serde_json::json!([4]),
+        ),
+        (
+            "[ID] = 4",
+            "mutation { createUser { success } }",
+            serde_json_bytes::json!({}),
+            serde_json::json!([4]),
+        ),
+    ] {
+        let schema = MUTATION_SCHEMA.replace(
+            "createUser(name: String!)",
+            &format!("createUser(name: {argument_type})"),
+        );
+        let mock_server = MockServer::start().await;
+        mock_api::create_user().mount(&mock_server).await;
+
+        let response = execute(
+            &schema,
+            &mock_server.uri(),
+            query,
+            variables
+                .as_object()
+                .expect("variables should be an object")
+                .clone(),
+            None,
+            |_| {},
+        )
+        .await;
+
+        assert_eq!(
+            response,
+            serde_json::json!({ "data": { "createUser": { "success": true } } }),
+            "{query}"
+        );
+        req_asserts::matches(
+            &mock_server
+                .received_requests()
+                .await
+                .expect("mock server should record requests"),
+            vec![
+                Matcher::new()
+                    .method("POST")
+                    .body(serde_json::json!({ "username": expected_username }))
+                    .path("/user"),
+            ],
+        );
+    }
+}
+
+/// After coercion, a variable is absent only when the client omitted it and the operation declares
+/// no default. In an input object literal, an absent variable leaves the field out rather than
+/// sending `null`. In a list literal it still becomes `null`.
+#[tokio::test]
+async fn test_absent_variables_in_literals() {
+    for (argument_type, query, expected_username) in [
+        (
+            "UserInput",
+            "mutation($name: String) { createUser(name: { first: $name, last: \"Last\" }) { success } }",
+            serde_json::json!({ "last": "Last" }),
+        ),
+        (
+            "[String]",
+            "mutation($name: String) { createUser(name: [$name, \"Last\"]) { success } }",
+            serde_json::json!([null, "Last"]),
+        ),
+    ] {
+        let schema = MUTATION_SCHEMA
+            .replace(
+                "createUser(name: String!)",
+                &format!("createUser(name: {argument_type})"),
+            )
+            .replace(
+                "type CreateUserPayload",
+                "input UserInput\n  @join__type(graph: CONNECTORS)\n{\n  first: String\n  last: String\n}\n\ntype CreateUserPayload",
+            );
+        let mock_server = MockServer::start().await;
+        mock_api::create_user().mount(&mock_server).await;
+
+        let response = execute(
+            &schema,
+            &mock_server.uri(),
+            query,
+            Default::default(),
+            None,
+            |_| {},
+        )
+        .await;
+
+        assert_eq!(
+            response,
+            serde_json::json!({ "data": { "createUser": { "success": true } } }),
+            "{query}"
+        );
+        req_asserts::matches(
+            &mock_server
+                .received_requests()
+                .await
+                .expect("mock server should record requests"),
+            vec![
+                Matcher::new()
+                    .method("POST")
+                    .body(serde_json::json!({ "username": expected_username }))
+                    .path("/user"),
+            ],
+        );
+    }
+}
+
+/// Input object literals get the same coercion as variables: a field that is left out, or whose
+/// variable was omitted, takes the input field's default.
+#[tokio::test]
+async fn test_input_field_defaults_in_literals() {
+    for (query, variables, expected_username) in [
+        (
+            "mutation($first: String) { createUser(name: { first: $first, last: \"L\" }) { success } }",
+            serde_json_bytes::json!({}),
+            serde_json::json!({ "last": "L", "first": "F", "ids": [4] }),
+        ),
+        (
+            "mutation { createUser(name: { last: \"L\" }) { success } }",
+            serde_json_bytes::json!({}),
+            serde_json::json!({ "last": "L", "first": "F", "ids": [4] }),
+        ),
+        (
+            "mutation($first: String) { createUser(name: { first: $first, ids: 5 }) { success } }",
+            serde_json_bytes::json!({ "first": null }),
+            serde_json::json!({ "first": null, "ids": [5] }),
+        ),
+        (
+            "mutation { createUser(name: [{ last: \"L\" }]) { success } }",
+            serde_json_bytes::json!({}),
+            serde_json::json!([{ "last": "L", "first": "F", "ids": [4] }]),
+        ),
+    ] {
+        let argument_type = if query.contains("name: [") {
+            "[UserInput]"
+        } else {
+            "UserInput"
+        };
+        let schema = MUTATION_SCHEMA
+            .replace(
+                "createUser(name: String!)",
+                &format!("createUser(name: {argument_type})"),
+            )
+            .replace(
+                "type CreateUserPayload",
+                "input UserInput\n  @join__type(graph: CONNECTORS)\n{\n  first: String = \"F\"\n  last: String\n  ids: [ID] = 4\n}\n\ntype CreateUserPayload",
+            );
+        let mock_server = MockServer::start().await;
+        mock_api::create_user().mount(&mock_server).await;
+
+        let response = execute(
+            &schema,
+            &mock_server.uri(),
+            query,
+            variables
+                .as_object()
+                .expect("variables should be an object")
+                .clone(),
+            None,
+            |_| {},
+        )
+        .await;
+
+        assert_eq!(
+            response,
+            serde_json::json!({ "data": { "createUser": { "success": true } } }),
+            "{query}"
+        );
+        req_asserts::matches(
+            &mock_server
+                .received_requests()
+                .await
+                .expect("mock server should record requests"),
+            vec![
+                Matcher::new()
+                    .method("POST")
+                    .body(serde_json::json!({ "username": expected_username }))
+                    .path("/user"),
+            ],
+        );
+    }
 }
 
 #[tokio::test]
@@ -1361,7 +1710,7 @@ async fn test_nullability() {
     {
       "data": {
         "user": {
-          "id": 1,
+          "id": "1",
           "name": "Leanne Graham",
           "occupation": null,
           "address": null,
@@ -1539,7 +1888,7 @@ async fn test_form_encoding() {
     {
       "data": {
         "post": {
-          "id": 1
+          "id": "1"
         }
       }
     }
@@ -1578,7 +1927,7 @@ async fn test_no_source() {
     {
       "data": {
         "user": {
-          "id": 1,
+          "id": "1",
           "name": "Leanne Graham"
         }
       }
@@ -1756,7 +2105,7 @@ async fn test_interface_object() {
         "itfs": [
           {
             "__typename": "T1",
-            "id": 1,
+            "id": "1",
             "c": 10,
             "d": 20,
             "e": "e1",
@@ -1764,7 +2113,7 @@ async fn test_interface_object() {
           },
           {
             "__typename": "T2",
-            "id": 2,
+            "id": "2",
             "c": 11,
             "d": 21,
             "e": "e2",
@@ -2135,12 +2484,12 @@ mod quickstart_tests {
           "data": {
             "posts": [
               {
-                "id": 1,
+                "id": "1",
                 "body": "quia et suscipit\nsuscipit recusandae consequuntur expedita et cum\nreprehenderit molestiae ut ut quas totam\nnostrum rerum est autem sunt rem eveniet architecto",
                 "title": "sunt aut facere repellat provident occaecati excepturi optio reprehenderit"
               },
               {
-                "id": 2,
+                "id": "2",
                 "body": "est rerum tempore vitae\nsequi sint nihil reprehenderit dolor beatae ea dolores neque\nfugiat blanditiis voluptate porro vel nihil molestiae ut reiciendis\nqui aperiam non debitis possimus qui neque nisi nulla",
                 "title": "qui est esse"
               }
@@ -2168,7 +2517,7 @@ mod quickstart_tests {
         {
           "data": {
             "post": {
-              "id": 1,
+              "id": "1",
               "title": "sunt aut facere repellat provident occaecati excepturi optio reprehenderit",
               "body": "quia et suscipit\nsuscipit recusandae consequuntur expedita et cum\nreprehenderit molestiae ut ut quas totam\nnostrum rerum est autem sunt rem eveniet architecto"
             }
@@ -2199,11 +2548,11 @@ mod quickstart_tests {
         {
           "data": {
             "post": {
-              "id": 1,
+              "id": "1",
               "title": "sunt aut facere repellat provident occaecati excepturi optio reprehenderit",
               "body": "quia et suscipit\nsuscipit recusandae consequuntur expedita et cum\nreprehenderit molestiae ut ut quas totam\nnostrum rerum est autem sunt rem eveniet architecto",
               "author": {
-                "id": 1,
+                "id": "1",
                 "name": "Leanne Graham"
               }
             }
@@ -2237,22 +2586,22 @@ mod quickstart_tests {
         {
           "data": {
             "user": {
-              "id": 1,
+              "id": "1",
               "name": "Leanne Graham",
               "posts": [
                 {
-                  "id": 1,
+                  "id": "1",
                   "title": "sunt aut facere repellat provident occaecati excepturi optio reprehenderit",
                   "author": {
-                    "id": 1,
+                    "id": "1",
                     "name": "Leanne Graham"
                   }
                 },
                 {
-                  "id": 2,
+                  "id": "2",
                   "title": "qui est esse",
                   "author": {
-                    "id": 1,
+                    "id": "1",
                     "name": "Leanne Graham"
                   }
                 }
@@ -2423,13 +2772,13 @@ mod native_connectors {
             "users": [
               {
                 "__typename": "User",
-                "id": 1,
+                "id": "1",
                 "name": "Leanne Graham",
                 "username": "Bret"
               },
               {
                 "__typename": "User",
-                "id": 2,
+                "id": "2",
                 "name": "Ervin Howell",
                 "username": "Antonette"
               }
@@ -2464,13 +2813,13 @@ mod native_connectors {
             "users": [
               {
                 "__typename": "User",
-                "id": 1,
+                "id": "1",
                 "name": "Leanne Graham",
                 "username": "Bret"
               },
               {
                 "__typename": "User",
-                "id": 2,
+                "id": "2",
                 "name": "Ervin Howell",
                 "username": "Antonette"
               }
@@ -2502,14 +2851,14 @@ mod native_connectors {
             "users": [
               {
                 "__typename": "User",
-                "id": 1,
+                "id": "1",
                 "name": "Leanne Graham",
                 "username": "Bret",
                 "d": "1-770-736-8031 x56442"
               },
               {
                 "__typename": "User",
-                "id": 2,
+                "id": "2",
                 "name": "Ervin Howell",
                 "username": "Antonette",
                 "d": "1-770-736-8031 x56442"

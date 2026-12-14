@@ -38,7 +38,6 @@ use crate::axum_factory::Endpoint;
 use crate::axum_factory::connection_handle::ConnectionHandle;
 use crate::axum_factory::connection_handle::listener_attributes;
 use crate::axum_factory::utils::ConnectionInfo;
-use crate::axum_factory::utils::ConnectionRouterService;
 use crate::configuration::Configuration;
 use crate::http_server_factory::Listener;
 use crate::http_server_factory::NetworkStream;
@@ -337,12 +336,9 @@ async fn process_error(io_error: std::io::Error) {
     }
 }
 
-/// Adds the state a single connection needs to the app: its [`ConnectionInfo`], the router
-/// service its requests run through, and the flag recording whether it has seen a request.
 fn with_connection_state<S, ReqBody, ResBody>(
     app: S,
     connection_info: Option<ConnectionInfo>,
-    router_service: Option<ConnectionRouterService>,
     received_first_request: Arc<AtomicBool>,
 ) -> tower::util::BoxCloneService<http::Request<ReqBody>, http::Response<ResBody>, S::Error>
 where
@@ -354,7 +350,6 @@ where
 {
     ServiceBuilder::new()
         .option_layer(connection_info.map(AddExtensionLayer::new))
-        .option_layer(router_service.map(AddExtensionLayer::new))
         .layer_fn(|inner| IdleConnectionChecker::new(received_first_request.clone(), inner))
         .service(app)
         .boxed_clone()
@@ -363,9 +358,6 @@ where
 pub(super) fn serve_router_on_listen_addr(
     router: axum::Router,
     pipeline_handle: Arc<PipelineHandle>,
-    // `None` for listeners that never serve GraphQL requests (eg. health, metrics):
-    // they never read the `ConnectionRouterService` extension.
-    router_service: Option<ConnectionRouterService>,
     address: ListenAddr,
     mut listener: Listener,
     configuration: Arc<Configuration>,
@@ -408,8 +400,6 @@ pub(super) fn serve_router_on_listen_addr(
                                 MAX_FILE_HANDLES_WARN.store(false, Ordering::SeqCst);
                             }
 
-                            let router_service = router_service.clone();
-
                             tokio::task::spawn(async move {
                                 // this sender must be moved into the session to track that it is still running
                                 let _connection_stop_signal = connection_stop_signal;
@@ -443,7 +433,6 @@ pub(super) fn serve_router_on_listen_addr(
                                                 peer_address: stream.peer_addr().ok(),
                                                 server_address: stream.local_addr().ok(),
                                             }),
-                                            router_service,
                                             received_first_request.clone(),
                                         );
 
@@ -466,7 +455,6 @@ pub(super) fn serve_router_on_listen_addr(
                                         let app = with_connection_state(
                                             app,
                                             None,
-                                            router_service,
                                             received_first_request.clone(),
                                         );
                                         let tokio_stream = TokioIo::new(stream);
@@ -502,7 +490,6 @@ pub(super) fn serve_router_on_listen_addr(
                                         let app = with_connection_state(
                                             app,
                                             None,
-                                            router_service,
                                             received_first_request.clone(),
                                         );
 
@@ -1414,6 +1401,82 @@ mod tests {
                 crate::metrics::collect_metrics()
                     .find(CONNECTION_ERRORS)
                     .is_none()
+            );
+        }
+        .with_metrics()
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn it_reports_the_bound_port_for_extra_listeners_on_port_0() {
+        async {
+            // With the main listener on a Unix socket, the extra endpoint gets a TCP listener of
+            // its own.
+            let temp_dir = tempfile::tempdir().unwrap();
+            let conf = Arc::new(
+                Configuration::fake_builder()
+                    .supergraph(
+                        Supergraph::fake_builder()
+                            .listen(ListenAddr::UnixSocket(temp_dir.path().join("sock")))
+                            .build(),
+                    )
+                    .build()
+                    .unwrap(),
+            );
+            let endpoint = service_fn(|req: router::Request| async move {
+                router::Response::http_response_builder()
+                    .response(http::Response::builder().body(body::empty())?)
+                    .context(req.context)
+                    .build()
+            })
+            .boxed_clone();
+            let mut web_endpoints = MultiMap::new();
+            web_endpoints.insert(
+                SocketAddr::from_str("127.0.0.1:0").unwrap().into(),
+                Endpoint::from_router_service("/custom".to_string(), endpoint),
+            );
+            let (supergraph_mock, _) = tower_test::mock::pair::<
+                crate::services::supergraph::Request,
+                crate::services::supergraph::Response,
+            >();
+            let (server, _) = init_with_config(
+                crate::pipeline::from_supergraph_mock(supergraph_mock).await,
+                conf,
+                web_endpoints,
+            )
+            .await
+            .unwrap();
+            let addr = server
+                .listen_addresses()
+                .iter()
+                .find(|addr| addr.ip_and_port().is_some())
+                .unwrap()
+                .clone();
+            let (_, port) = addr.ip_and_port().unwrap();
+            assert_ne!(port, 0);
+
+            send_raw_h2c(&addr, &continuation_flood(1)).await;
+            server.shutdown().await.unwrap();
+
+            assert_counter!(
+                "apollo.router.server.connection.errors",
+                1,
+                "error.type" = "ENHANCE_YOUR_CALM",
+                "network.protocol.name" = "http",
+                "network.protocol.version" = "2",
+                "server.address" = "127.0.0.1",
+                "server.port" = port.to_string()
+            );
+            assert_up_down_counter!(
+                "apollo.router.open_connections",
+                0,
+                "server.address" = "127.0.0.1",
+                "server.port" = port.to_string(),
+                "schema.id" = "dummy",
+                "launch.id" = "",
+                "config.hash" = "dummy",
+                "http.connection.state" = "active"
             );
         }
         .with_metrics()

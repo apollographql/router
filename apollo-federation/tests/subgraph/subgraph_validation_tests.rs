@@ -430,7 +430,7 @@ mod fieldset_based_directives {
             err,
             [(
                 "KEY_INVALID_FIELDS",
-                r#"[S] On type "T", for @key(fields: ":f"): Syntax error: expected at least one Selection in Selection Set"#,
+                r#"[S] On type "T", for @key(fields: ":f"): Syntax error: expected the end of the field set"#,
             )]
         );
     }
@@ -451,10 +451,6 @@ mod fieldset_based_directives {
         assert_errors!(
             err,
             [
-                (
-                    "PROVIDES_INVALID_FIELDS",
-                    r#"[S] On field "Query.t", for @provides(fields: "{{f}}"): Syntax error: expected at least one Selection in Selection Set"#,
-                ),
                 (
                     "PROVIDES_INVALID_FIELDS",
                     r#"[S] On field "Query.t", for @provides(fields: "{{f}}"): Syntax error: expected R_CURLY, got {"#
@@ -486,6 +482,88 @@ mod fieldset_based_directives {
             [(
                 "REQUIRES_INVALID_FIELDS",
                 r#"[S] On field "T.g", for @requires(fields: "f b"): Cannot query field "b" on type "T" (if the field is defined in another subgraph, you need to add it to this subgraph with @external)."#,
+            )]
+        );
+    }
+
+    #[test]
+    fn rejects_empty_subselection_in_key() {
+        let schema_str = r#"
+            type Query {
+                t: T
+            }
+
+            type T @key(fields: "id o {}") {
+                id: ID!
+                o: O
+            }
+
+            type O {
+                id: ID
+            }
+        "#;
+        let err = build_for_errors(schema_str);
+
+        assert_errors!(
+            err,
+            [(
+                "KEY_INVALID_FIELDS",
+                r#"[S] On type "T", for @key(fields: "id o {}"): Syntax error: expected at least one Selection in Selection Set"#,
+            )]
+        );
+    }
+
+    #[test]
+    fn rejects_empty_subselection_in_provides() {
+        let schema_str = r#"
+            type Query {
+                t: T @provides(fields: "o {}")
+            }
+
+            type T @key(fields: "id") {
+                id: ID!
+                o: O @external
+            }
+
+            type O {
+                id: ID
+            }
+        "#;
+        let err = build_for_errors(schema_str);
+
+        assert_errors!(
+            err,
+            [(
+                "PROVIDES_INVALID_FIELDS",
+                r#"[S] On field "Query.t", for @provides(fields: "o {}"): Syntax error: expected at least one Selection in Selection Set"#,
+            )]
+        );
+    }
+
+    #[test]
+    fn rejects_empty_subselection_in_requires() {
+        let schema_str = r#"
+            type Query {
+                t: T
+            }
+
+            type T @key(fields: "id") {
+                id: ID!
+                o: O @external
+                g: Int @requires(fields: "o {}")
+            }
+
+            type O {
+                id: ID
+            }
+        "#;
+        let err = build_for_errors(schema_str);
+
+        assert_errors!(
+            err,
+            [(
+                "REQUIRES_INVALID_FIELDS",
+                r#"[S] On field "T.g", for @requires(fields: "o {}"): Syntax error: expected at least one Selection in Selection Set"#,
             )]
         );
     }
@@ -2741,5 +2819,108 @@ mod field_selection_set {
             "FieldSelectionSet!",
             "",
         );
+    }
+}
+
+mod contact_tests {
+    use super::*;
+
+    #[test]
+    fn imports_contact_from_federation_v2_16() {
+        let doc = r#"
+            extend schema
+                @link(url: "https://specs.apollo.dev/federation/v2.16", import: ["@contact"])
+                @contact(
+                    name: "Accounts Team"
+                    url: "https://myteam.slack.com/archives/teams-chat-room-url"
+                    description: "send urgent issues to [#oncall](https://yourteam.slack.com/archives/oncall)"
+                )
+
+            type Query {
+                x: Int
+            }
+        "#;
+        let sdl = build_and_validate(doc).schema_string();
+        assert!(
+            sdl.contains(
+                "directive @contact(name: String!, url: String, description: String) on SCHEMA\n"
+            ),
+            "expected the @contact definition in:\n{sdl}"
+        );
+    }
+
+    #[test]
+    fn errors_on_importing_contact_before_v2_16() {
+        let doc = r#"
+            extend schema
+                @link(url: "https://specs.apollo.dev/federation/v2.15", import: ["@contact"])
+
+            type Query {
+                x: Int
+            }
+        "#;
+        assert_errors!(
+            build_for_errors_with_option(doc, BuildOption::AsIs),
+            [(
+                "INVALID_LINK_DIRECTIVE_USAGE",
+                r#"[S] Cannot import unknown element "@contact". Did you mean "@context" or "@cost"?"#,
+            )]
+        );
+    }
+
+    // Subgraphs that used `@contact` before it was a federation directive had to define it
+    // themselves, and should keep working once they import it.
+    #[test]
+    fn allows_imported_contact_with_matching_definition() {
+        let doc = r#"
+            extend schema
+                @link(url: "https://specs.apollo.dev/federation/v2.16", import: ["@contact"])
+                @contact(name: "Accounts Team")
+
+            directive @contact(name: String!, url: String, description: String) on SCHEMA
+
+            type Query {
+                x: Int
+            }
+        "#;
+        let _ = build_and_validate(doc);
+    }
+
+    #[test]
+    fn errors_on_contact_with_wrong_locations() {
+        let doc = r#"
+            extend schema
+                @link(url: "https://specs.apollo.dev/federation/v2.16", import: ["@contact"])
+
+            directive @contact(name: String!, url: String, description: String) on SCHEMA | OBJECT
+
+            type Query {
+                x: Int
+            }
+        "#;
+        assert_errors!(
+            build_for_errors_with_option(doc, BuildOption::AsIs),
+            [(
+                "DIRECTIVE_DEFINITION_INVALID",
+                r#"[S] Invalid definition for directive "@contact": "@contact" should have locations SCHEMA, but found (non-subset) SCHEMA, OBJECT"#,
+            )]
+        );
+    }
+
+    // Without the import, `@contact` stays the subgraph's own directive, as it was before v2.16.
+    #[test]
+    fn keeps_custom_contact_definition_when_not_imported() {
+        let doc = r#"
+            extend schema
+                @link(url: "https://specs.apollo.dev/federation/v2.16", import: ["@key"])
+                @contact(name: "Accounts Team", tier: 1)
+
+            directive @contact(name: String!, tier: Int) on SCHEMA
+
+            type Query {
+                x: Int
+            }
+        "#;
+        let _ = build_and_validate(doc);
     }
 }

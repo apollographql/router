@@ -12,6 +12,7 @@ use apollo_compiler::executable::Selection;
 use apollo_compiler::executable::SelectionSet;
 use apollo_compiler::parser::Parser;
 use apollo_compiler::validation::Valid;
+use apollo_federation::utils::field_selections;
 use indexmap::IndexSet;
 use serde_json_bytes::Value as JsonValue;
 use tower::BoxError;
@@ -245,7 +246,7 @@ impl SizedFields {
         let leaf_count = selection_set
             .selections
             .iter()
-            .filter(|s| matches!(s, Selection::Field(f) if f.selection_set.selections.is_empty()))
+            .filter(|s| matches!(s, Selection::Field(f) if field_selections(f).is_empty()))
             .count();
         if leaf_count > 1 {
             return Err(DemandControlError::QueryParseFailure(format!(
@@ -255,9 +256,10 @@ impl SizedFields {
         }
         for s in &selection_set.selections {
             if let Selection::Field(f) = s
-                && !f.selection_set.selections.is_empty()
+                && let Some(selection_set) = &f.selection_set
+                && !selection_set.selections.is_empty()
             {
-                Self::validate_one_leaf_per_path(&f.selection_set, field_set_str)?;
+                Self::validate_one_leaf_per_path(selection_set, field_set_str)?;
             }
         }
         Ok(())
@@ -343,10 +345,13 @@ impl SizedFields {
     fn collect_leaf_names_from_set(selection_set: &SelectionSet, out: &mut IndexSet<String>) {
         for s in &selection_set.selections {
             if let Selection::Field(f) = s {
-                if f.selection_set.selections.is_empty() {
-                    out.insert(f.name.as_str().to_string());
-                } else {
-                    Self::collect_leaf_names_from_set(&f.selection_set, out);
+                match &f.selection_set {
+                    Some(selection_set) if !selection_set.selections.is_empty() => {
+                        Self::collect_leaf_names_from_set(selection_set, out);
+                    }
+                    _ => {
+                        out.insert(f.name.as_str().to_string());
+                    }
                 }
             }
         }
@@ -360,11 +365,12 @@ impl SizedFields {
         for selection_set in selection_sets {
             for s in &selection_set.selections {
                 if let Selection::Field(f) = s
-                    && !f.selection_set.selections.is_empty()
+                    && let Some(selection_set) = &f.selection_set
+                    && !selection_set.selections.is_empty()
                 {
                     map.entry(f.name.as_str().to_string())
                         .or_insert_with(Vec::new)
-                        .push(f.selection_set.clone());
+                        .push(selection_set.clone());
                 }
             }
         }

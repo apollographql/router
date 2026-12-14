@@ -1199,10 +1199,11 @@ async fn a_request_the_rate_limit_sheds_does_not_take_the_recovery_probe() {
     assert_eq!(target.calls(), 2, "the probe reached the subgraph");
 }
 
-/// Deduplication sits above the circuit, so identical requests in flight together are one call to
-/// the subgraph and one sample, and every one of them receives the open circuit's rejection.
+/// Deduplication sits beneath the circuit, below the plugin hooks, so identical requests in flight
+/// together are one call to the subgraph but each is its own sample. A failure they share counts
+/// once for every request that received it.
 #[tokio::test(start_paused = true)]
-async fn requests_joined_by_deduplication_are_one_sample_and_share_the_rejection() {
+async fn requests_joined_by_deduplication_are_separate_samples() {
     let target = Target::answering(StatusCode::INTERNAL_SERVER_ERROR);
     let service = placed_subgraph(
         serde_json::json!({ "all": { "consecutive_failures": 2, "open_duration": "1h" } }),
@@ -1225,20 +1226,14 @@ async fn requests_joined_by_deduplication_are_one_sample_and_share_the_rejection
     }
     assert_eq!(target.calls(), 1, "the two requests were joined");
 
-    // One sample so far, so the circuit is still closed; this failure is the second.
-    call().await.expect("the subgraph answered");
-    assert_eq!(target.calls(), 2);
-
-    let (first, second) = tokio::join!(call(), call());
-    for response in [first, second] {
-        let response = response.expect("the circuit answered");
-        assert_eq!(response.response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            subgraph_error_code(&response).as_deref(),
-            Some(Error::CircuitBreakerOpen.code())
-        );
-    }
-    assert_eq!(target.calls(), 2);
+    // Both joined requests failed, which reaches the two consecutive failures that open it.
+    let response = call().await.expect("the circuit answered");
+    assert_eq!(response.response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        subgraph_error_code(&response).as_deref(),
+        Some(Error::CircuitBreakerOpen.code())
+    );
+    assert_eq!(target.calls(), 1);
 }
 
 /// Plugins are part of fulfilling a fetch, so a coprocessor that fails on the way to the subgraph
@@ -3869,11 +3864,10 @@ async fn a_ramp_turns_away_the_share_it_holds_back() {
     }
 }
 
-/// Deduplication sits above the circuit, so the ramp's share counts calls to the subgraph, not
-/// fetches: a fetch that joins an admitted call spends none of it. A fetch the ramp turns away
-/// finishes at once, so the next fetch for the same query starts a call of its own.
+/// Deduplication sits beneath the circuit, so the ramp's share counts fetches, including those
+/// that could have joined another fetch's call.
 #[tokio::test(start_paused = true)]
-async fn the_ramp_applies_to_calls_not_joined_fetches() {
+async fn the_ramp_decides_each_joined_fetch() {
     let target = Target::answering(StatusCode::INTERNAL_SERVER_ERROR);
     let service = placed_subgraph(
         serde_json::json!({
@@ -3897,7 +3891,6 @@ async fn the_ramp_applies_to_calls_not_joined_fetches() {
     tokio::time::advance(Duration::from_secs(11)).await;
     let trial = call().await.expect("answered");
     assert!(!turned_away(&trial), "the trial closes the circuit");
-    let calls_before_ramp = target.calls();
 
     let (mut admitted, mut held_back) = (0, 0);
     for _ in 0..8 {
@@ -3910,13 +3903,10 @@ async fn the_ramp_applies_to_calls_not_joined_fetches() {
             }
         }
     }
-    let calls = target.calls() - calls_before_ramp;
-    assert!(admitted > calls, "some fetches joined an admitted call");
-    // Every call and every fetch turned away was one of the ramp's decisions. A decision handed
-    // back by a joined fetch can leave the ramp one request ahead or behind for a while.
-    assert!(
-        calls.abs_diff(held_back) <= 1,
-        "half of the decisions are admitted: {calls} calls, {held_back} turned away"
+    assert_eq!(
+        (admitted, held_back),
+        (8, 8),
+        "half of the fetches are admitted"
     );
 }
 

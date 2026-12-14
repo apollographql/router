@@ -55,7 +55,7 @@ expression: response
               "operationKind": "query",
               "operationName": "Query_fetch_dependent_failure__Subgraph1__0",
               "outputRewrites": null,
-              "schemaAwareHash": "b98297123bad2d36d071b2e6246cd9dd967b36d0fad78c29af8a72ea268a4f4d",
+              "schemaAwareHash": "1dde4a9c76e8dcdab0fa83ac2f8f20ba518734163e59de0121fa550dce9e487f",
               "serviceName": "Subgraph1",
               "variableUsages": []
             },
@@ -106,7 +106,7 @@ expression: response
                     "operationKind": "query",
                     "operationName": "Query_fetch_dependent_failure__Subgraph1__1",
                     "outputRewrites": null,
-                    "schemaAwareHash": "76218ecd468a644629595ebf07f8df90b9973eb36484760df733fe2e3af9c74f",
+                    "schemaAwareHash": "906d216a0cc602ac5224c359524618308813e54772fa8c37d91dc054af5eb1a7",
                     "serviceName": "Subgraph1",
                     "variableUsages": [
                       "contextualArgument_1_0"

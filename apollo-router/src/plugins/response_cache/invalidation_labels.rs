@@ -4,10 +4,10 @@
 use std::collections::HashSet;
 
 use http::HeaderName;
-use http::HeaderValue;
 use itertools::Itertools;
 
 use crate::Context;
+use crate::http_ext::header_value_from_str;
 use crate::plugins::response_cache::INTERNAL_CACHE_TAG_PREFIX;
 use crate::plugins::response_cache::metrics::CdnTagHeaderOutcome;
 use crate::plugins::response_cache::metrics::record_cdn_tag_header_error;
@@ -274,7 +274,7 @@ impl InvalidationLabels {
             }
         };
 
-        match HeaderValue::from_str(&header) {
+        match header_value_from_str(&header) {
             Ok(invalidation_labels) => {
                 headers.insert(header_name, invalidation_labels);
                 // Deliberately doesn't log the header value itself: it's built per response and
@@ -632,6 +632,22 @@ mod tests {
     }
 
     #[test]
+    fn maybe_emit_header_accepts_non_ascii_tags() {
+        let labels = InvalidationLabels {
+            tags: HashSet::from(["Одеса".to_string()]),
+            ..Default::default()
+        };
+        let mut headers = http::HeaderMap::new();
+
+        labels.maybe_emit_header(
+            &mut headers,
+            &cdn_config(|c| c.header_name = "X-Cache-Tag".to_string()),
+        );
+
+        assert_eq!(headers["X-Cache-Tag"].as_bytes(), "Одеса".as_bytes());
+    }
+
+    #[test]
     fn maybe_emit_header_joins_multiple_tags_with_configured_delimiter() {
         // Equal-length tags: the number that fit under max_bytes is independent of the
         // HashSet's arbitrary iteration order, so this stays deterministic.
@@ -873,7 +889,7 @@ mod tests {
     #[test]
     fn maybe_emit_header_skips_on_invalid_header_value() {
         // A CR/LF pair is not legal inside an HTTP header value, so the joined header string
-        // fails `HeaderValue::from_str` even though every individual tag is a well-formed
+        // is not a valid header value even though every individual tag is a well-formed
         // `String` — this is the `invalid_header_value` sibling of
         // `maybe_emit_header_skips_on_invalid_header_name` above, which covers the header *name*
         // side of the same fallibility.

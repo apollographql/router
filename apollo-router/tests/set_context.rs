@@ -49,7 +49,14 @@ fn get_configuration() -> serde_json::Value {
 }
 
 async fn run_single_request(query: &str, mocks: &[(&'static str, &'static str)]) -> Response {
-    let configuration = get_configuration();
+    run_single_request_with(get_configuration(), query, mocks).await
+}
+
+async fn run_single_request_with(
+    configuration: serde_json::Value,
+    query: &str,
+    mocks: &[(&'static str, &'static str)],
+) -> Response {
     let harness = setup_from_mocks(configuration, mocks);
     let supergraph_service = harness.build_supergraph().await.unwrap();
     let request = supergraph::Request::fake_builder()
@@ -164,6 +171,52 @@ async fn test_set_context_list_of_lists_rust_qp() {
     .await;
 
     snap!(response);
+}
+
+/// With orphan errors hoisted, an error that names no entity reaches the client once, though
+/// the fetch went out once per context value.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_set_context_a_hoisted_error_is_reported_once() {
+    static QUERY_WITH_LIST_OF_LISTS: &str = r#"
+        query QueryLL {
+            tList {
+                id
+                uList {
+                    field
+                }
+            }
+        }"#;
+    let mut configuration = get_configuration();
+    configuration["experimental_hoist_orphan_errors"] = json!({ "all": { "enabled": true } });
+    let response = run_single_request_with(
+        configuration,
+        QUERY_WITH_LIST_OF_LISTS,
+        &[
+            (
+                "Subgraph1",
+                include_str!("fixtures/set_context/one_per_entity_context_error.json"),
+            ),
+            ("Subgraph2", include_str!("fixtures/set_context/two.json")),
+        ],
+    )
+    .await;
+
+    let errors: Vec<_> = response
+        .errors
+        .iter()
+        .map(|error| {
+            (
+                error.message.as_str(),
+                error.path.as_ref().map(|path| path.to_string()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        [("the subgraph is unhappy", Some("/tList".to_string()))],
+        "{:?}",
+        response.errors
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

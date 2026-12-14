@@ -36,6 +36,7 @@ use crate::connectors::json_selection::Alias;
 use crate::connectors::json_selection::NamedSelection;
 use crate::connectors::json_selection::NamingPrefix;
 use crate::connectors::json_selection::TopLevelSelection;
+use crate::utils::selection_set_or_empty;
 
 impl JSONSelection {
     /// Apply a selection set to create a new [`JSONSelection`]
@@ -175,7 +176,7 @@ impl SubSelection {
                             &selection.path,
                             abstract_types,
                             document,
-                            &field.selection_set,
+                            &selection_set_or_empty(field),
                         );
 
                         new_selections.push(NamedSelection {
@@ -337,7 +338,8 @@ mod tests {
             .next()
             .unwrap()
             .selection_set
-            .clone();
+            .clone()
+            .expect("field has a subselection");
         (document.into_inner(), selection_set)
     }
 

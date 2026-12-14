@@ -489,7 +489,7 @@ fn build_selection_set(
                     ),
                 },
             )?;
-            build_selection_set(&mut new_field.selection_set, schema, sel)?;
+            build_selection_set(new_field.selection_set_mut(), schema, sel)?;
         } else {
             // A leaf field must not be a list.
             if new_field.ty().is_list() {

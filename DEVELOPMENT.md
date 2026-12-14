@@ -35,8 +35,6 @@ Some tests that use the features above are configured with `required_to_start: t
 
 **Note:** `-d` runs services in the background. Remove `-d` if you want to see logs or run in foreground.
 
-Several tests also require the `redis-cli` binary; this is installed by default if you use `mise`.
-
 #### Enterprise feature testing
 
 Some tests require Apollo GraphOS credentials to test enterprise features like licensing, reporting, and Apollo Studio integration.

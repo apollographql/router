@@ -439,7 +439,7 @@ impl<'de> serde::Deserialize<'de> for HeaderMap {
         for (k, v) in <HashMap<String, String>>::deserialize(deserializer)? {
             map.insert(
                 http::HeaderName::from_bytes(k.as_bytes()).map_err(D::Error::custom)?,
-                http::HeaderValue::from_str(&v).map_err(D::Error::custom)?,
+                crate::http_ext::header_value_from_str(&v).map_err(D::Error::custom)?,
             );
         }
         Ok(Self(map))
