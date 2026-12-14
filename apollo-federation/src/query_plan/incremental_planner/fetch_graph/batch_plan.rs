@@ -1,5 +1,3 @@
-use apollo_compiler::Name;
-
 use super::plan_builder::BuiltFetch;
 use super::plan_builder::gated;
 use crate::query_plan::FetchNode;
@@ -7,29 +5,18 @@ use crate::query_plan::FlattenMember;
 use crate::query_plan::FlattenNode;
 use crate::query_plan::NodeId;
 use crate::query_plan::PlanNode;
-use crate::query_plan::conditions::ConditionKind;
 use crate::query_plan::fetch_dependency_graph::FetchIdGenerator;
 
-type Gates = Vec<(Name, ConditionKind)>;
-
-pub(crate) fn build_batch(fetches: Vec<BuiltFetch>, ids: &FetchIdGenerator) -> (PlanNode, usize) {
-    let mut batches: Vec<(Gates, Vec<FlattenMember>)> = Vec::new();
+pub(crate) fn build_batch(fetches: Vec<BuiltFetch>, ids: &FetchIdGenerator) -> PlanNode {
+    let mut gates = Vec::new();
+    let mut members: Vec<FlattenMember> = Vec::new();
     for built in fetches {
-        let mut gates = built.conditions;
-        gates.sort();
-        gates.dedup();
+        gates = built.conditions;
         let member = FlattenMember {
             paths: built.merge_at.into_iter().collect(),
             fetch: built.fetch,
         };
-        let batch = match batches.iter().position(|(known, _)| *known == gates) {
-            Some(position) => &mut batches[position].1,
-            None => {
-                batches.push((gates, Vec::new()));
-                &mut batches.last_mut().expect("a batch was just added").1
-            }
-        };
-        match batch
+        match members
             .iter_mut()
             .find(|known| same_fetch(&known.fetch, &member.fetch))
         {
@@ -40,28 +27,14 @@ pub(crate) fn build_batch(fetches: Vec<BuiltFetch>, ids: &FetchIdGenerator) -> (
                     }
                 }
             }
-            None => batch.push(member),
+            None => members.push(member),
         }
     }
-    let requests = batches.len();
-    let mut nodes: Vec<PlanNode> = batches
-        .into_iter()
-        .map(|(gates, members)| {
-            let flatten = FlattenNode {
-                members,
-                node_id: NodeId(ids.next_id()),
-            };
-            gated(PlanNode::Flatten(flatten), gates.into_iter().rev(), ids)
-        })
-        .collect();
-    let node = match nodes.len() {
-        1 => nodes.pop().expect("one node"),
-        _ => PlanNode::Parallel(crate::query_plan::ParallelNode {
-            nodes,
-            node_id: NodeId(ids.next_id()),
-        }),
+    let flatten = FlattenNode {
+        members,
+        node_id: NodeId(ids.next_id()),
     };
-    (node, requests)
+    gated(PlanNode::Flatten(flatten), gates, ids)
 }
 
 fn same_fetch(left: &FetchNode, right: &FetchNode) -> bool {

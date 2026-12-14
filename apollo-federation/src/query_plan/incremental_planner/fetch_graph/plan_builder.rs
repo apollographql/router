@@ -895,9 +895,8 @@ impl FetchGraph {
             0 => {}
             1 => alone.extend(batched.pop().map(|built| built.into_plan_node(&ids))),
             count => {
-                let (node, requests) = super::batch_plan::build_batch(batched, &ids);
-                *cost -= (count - requests) as QueryPlanCost * FETCH_COST * depth_factor;
-                alone.push(node);
+                *cost -= (count - 1) as QueryPlanCost * FETCH_COST * depth_factor;
+                alone.push(super::batch_plan::build_batch(batched, &ids));
             }
         }
         Ok(reduce_parallel(alone, &ids))
