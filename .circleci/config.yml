@@ -369,6 +369,8 @@ commands:
                 key: "<< pipeline.parameters.merge_version >>-lint"
                 paths:
                   - target
+                # Saved even when the step fails, for the reason given in xtask_test.
+                when: always
   xtask_release_preverify:
     steps:
       - run: cargo xtask release pre-verify
@@ -467,6 +469,8 @@ commands:
                 key: "<< pipeline.parameters.merge_version >>-compliance"
                 paths:
                   - target
+                # Saved even when the step fails, for the reason given in xtask_test.
+                when: always
   xtask_test:
     parameters:
       variant:
@@ -487,8 +491,9 @@ commands:
       - run:
           name: Delete large files from cache
           command: |
-            find target/debug/deps -type f -size +50M -delete
-            rm target/debug/router*
+            find target/debug/deps -type f -size +50M -delete 2>/dev/null || true
+            rm -f target/debug/router*
+          when: always
       - when:
           condition: *on_dev_branch
           steps:
@@ -496,6 +501,9 @@ commands:
                 key: "<< pipeline.parameters.merge_version >>-test-<< parameters.variant >>"
                 paths:
                   - target
+                # PRs cut from this commit have no other cache to restore, and a failed or flaky
+                # run still leaves a usable build: cargo rebuilds any unit it didn't finish.
+                when: always
       - store_test_results:
           # The results from nextest that power the CircleCI Insights.
           path: ./target/nextest/ci/junit.xml
