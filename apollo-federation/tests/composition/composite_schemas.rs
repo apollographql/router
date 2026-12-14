@@ -2773,4 +2773,70 @@ mod stable_key_arguments {
             [r#"@join__type(graph: A, key: "tags")"#]
         );
     }
+
+    #[test]
+    fn every_alternative_below_a_path_recalls_a_key() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query {
+              product(k: K! @is(field: "dimension.{ size: width | height }")): Product @lookup
+            }
+            input K @oneOf { size: Int }
+            type Product @key(fields: "dimension { width }") { id: ID! dimension: Dimension! }
+            type Dimension { width: Int! height: Int! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "dimension { width }")"#,
+                r#"@join__type(graph: A, key: "dimension { height }")"#,
+            ]
+        );
+    }
+
+    /// `n` arguments of a lookup, each with two alternatives, so `2^n` keys.
+    fn lookup_with_alternatives(n: usize) -> String {
+        let arguments: Vec<String> = (0..n)
+            .map(|i| format!("k{i}: K! @is(field: \"{{ x: a{i} }} | {{ y: b{i} }}\")"))
+            .collect();
+        let fields: String = (0..n).map(|i| format!("a{i}: Int b{i}: Int ")).collect();
+        format!(
+            "type Query {{ product({}): Product @lookup }}
+             input K @oneOf {{ x: Int y: Int }}
+             type Product {{ id: ID! {fields} }}",
+            arguments.join(", ")
+        )
+    }
+
+    #[test]
+    fn lookup_with_too_many_keys_is_an_error() {
+        let sdl = lookup_with_alternatives(14);
+        assert_error_codes(&[("a", &sdl)], &["LOOKUP_TOO_MANY_KEYS"]);
+    }
+
+    #[test]
+    fn lookup_at_the_key_limit_composes() {
+        // 2^6 = 64 keys.
+        let sdl = lookup_with_alternatives(6);
+        let supergraph = compose_sources(&[("a", &sdl)]).expect("composes");
+        assert_eq!(join_types(&supergraph, "Product").len(), 64);
+    }
+
+    #[test]
+    fn alternatives_nested_in_one_map_are_limited_too() {
+        let fields: Vec<String> = (0..14).map(|i| format!("f{i}: a{i} | b{i}")).collect();
+        let inputs: Vec<String> = (0..14).map(|i| format!("f{i}: Int")).collect();
+        let columns: String = (0..14).map(|i| format!("a{i}: Int b{i}: Int ")).collect();
+        let sdl = format!(
+            "type Query {{ product(k: K! @is(field: \"{{ {} }}\")): Product @lookup }}
+             input K {{ {} }}
+             type Product {{ id: ID! {columns} }}",
+            fields.join(", "),
+            inputs.join(" ")
+        );
+        assert_error_codes(&[("a", &sdl)], &["LOOKUP_TOO_MANY_KEYS"]);
+    }
 }

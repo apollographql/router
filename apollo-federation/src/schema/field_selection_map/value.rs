@@ -4,6 +4,7 @@
 //! fields of every possible type, and by composition ([`selections_for_type`]) to turn a lookup's
 //! arguments into the _stable key_ it recalls the entity by.
 
+use std::cell::Cell;
 use std::cell::RefCell;
 
 use apollo_compiler::Name;
@@ -223,6 +224,10 @@ impl Mappability<'_> {
 struct Collector<'a> {
     schema: &'a Schema,
     concrete: &'a Name,
+    /// The most field sets any combination may produce.
+    limit: usize,
+    /// Set when a combination would exceed `limit`, which stops it from growing.
+    exceeded: Cell<bool>,
 }
 
 impl Collector<'_> {
@@ -230,23 +235,15 @@ impl Collector<'_> {
         possible_types(self.schema, type_condition).contains(self.concrete)
     }
 
-    /// At the root, each alternative is a distinct way to recall the entity, and type conditions
-    /// leave out the ones that do not apply to the concrete type. Below a path the runtime type is
-    /// unknown statically, so every alternative is read.
+    /// Each alternative is a distinct way to recall the entity, wherever it is. At the root, type
+    /// conditions leave out the alternatives that do not apply to the concrete type. Below a path
+    /// the runtime type is unknown statically, so a type condition is kept as a fragment.
     fn value(&self, value: &SelectedValue, at_root: bool) -> Vec<String> {
-        if at_root {
-            return value
-                .alternatives
-                .iter()
-                .flat_map(|entry| self.entry(entry, true))
-                .collect();
-        }
-        let fields: Vec<String> = value
+        value
             .alternatives
             .iter()
-            .flat_map(|entry| self.entry(entry, false))
-            .collect();
-        vec![fields.join(" ")]
+            .flat_map(|entry| self.entry(entry, at_root))
+            .collect()
     }
 
     fn entry(&self, entry: &SelectedValueEntry, at_root: bool) -> Vec<String> {
@@ -258,8 +255,9 @@ impl Collector<'_> {
                 .filter_map(|object| self.path(path, at_root, Some(object)))
                 .collect(),
             SelectedValueEntry::PathList(path, list) => self
-                .path(path, at_root, Some(self.list(list)))
+                .list(list)
                 .into_iter()
+                .filter_map(|list| self.path(path, at_root, Some(list)))
                 .collect(),
             SelectedValueEntry::Object(object) => self.object(object, at_root),
         }
@@ -273,7 +271,7 @@ impl Collector<'_> {
             if let Some(type_condition) = &segment.type_condition {
                 text = Some(inline_fragment(type_condition, text.as_deref()));
             }
-            let field = field(&segment.field, &segment.arguments);
+            let field = segment.field.to_string();
             text = Some(match text {
                 Some(selection) => format!("{field} {{ {selection} }}"),
                 None => field,
@@ -294,48 +292,42 @@ impl Collector<'_> {
             .fold(vec![String::new()], |combinations, selected| {
                 let options = match selected {
                     SelectedObjectField::Labeled(_, value) => self.value(value, at_root),
-                    SelectedObjectField::Shorthand(name, arguments) => {
-                        vec![field(name, arguments)]
-                    }
+                    SelectedObjectField::Shorthand(name, _) => vec![name.to_string()],
                 };
-                combinations
-                    .iter()
-                    .flat_map(|fields| {
-                        options
-                            .iter()
-                            .map(move |option| format!("{fields} {option}").trim().to_string())
-                    })
-                    .collect()
+                cross_product(&combinations, &options, self.limit).unwrap_or_else(|| {
+                    self.exceeded.set(true);
+                    combinations
+                })
             })
     }
 
-    fn list(&self, list: &SelectedListValue) -> String {
+    fn list(&self, list: &SelectedListValue) -> Vec<String> {
         match list {
-            SelectedListValue::Value(value) => self
-                .value(value, false)
-                .into_iter()
-                .next()
-                .unwrap_or_default(),
+            SelectedListValue::Value(value) => self.value(value, false),
             SelectedListValue::List(inner) => self.list(inner),
         }
     }
 }
 
-fn field(name: &Name, arguments: &[Node<ast::Argument>]) -> String {
-    if arguments.is_empty() {
-        return name.to_string();
+/// Every pairing of a field set of `left` with one of `right`, joined as one field set. `None`
+/// when that is more than `limit` field sets.
+pub(crate) fn cross_product(
+    left: &[String],
+    right: &[String],
+    limit: usize,
+) -> Option<Vec<String>> {
+    if left.len().saturating_mul(right.len()) > limit {
+        return None;
     }
-    let arguments: Vec<String> = arguments
-        .iter()
-        .map(|argument| {
-            format!(
-                "{}: {}",
-                argument.name,
-                argument.value.serialize().no_indent()
-            )
-        })
-        .collect();
-    format!("{name}({})", arguments.join(", "))
+    Some(
+        left.iter()
+            .flat_map(|fields| {
+                right
+                    .iter()
+                    .map(move |option| format!("{fields} {option}").trim().to_string())
+            })
+            .collect(),
+    )
 }
 
 fn inline_fragment(type_condition: &Name, selection: Option<&str>) -> String {
@@ -346,16 +338,24 @@ fn inline_fragment(type_condition: &Name, selection: Option<&str>) -> String {
 }
 
 /// The output fields `value` reads when the root object has the concrete type `concrete`, as
-/// field-set text, one per way of reading it. Empty when no alternative applies.
+/// field-set text, one per way of reading it. Empty when no alternative applies. `None` when
+/// there are more than `limit` ways.
 ///
-/// Every alternative of a `@oneOf` input, at the top level or nested in an object, is a distinct
-/// way to recall the entity (a distinct _stable key_), hence one field set each. Alternatives in
-/// different fields combine.
+/// Every alternative of a `@oneOf` input, at the top level, nested in an object or below a path,
+/// is a distinct way to recall the entity (a distinct _stable key_), hence one field set each.
+/// Alternatives in different fields combine.
 pub(crate) fn selections_for_type(
     value: &SelectedValue,
     schema: &Schema,
     concrete: &Name,
-) -> Vec<String> {
-    let collector = Collector { schema, concrete };
-    collector.value(value, true)
+    limit: usize,
+) -> Option<Vec<String>> {
+    let collector = Collector {
+        schema,
+        concrete,
+        limit,
+        exceeded: Cell::new(false),
+    };
+    let selections = collector.value(value, true);
+    (!collector.exceeded.get() && selections.len() <= limit).then_some(selections)
 }

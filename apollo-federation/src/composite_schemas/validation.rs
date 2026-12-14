@@ -78,6 +78,25 @@ pub(crate) fn parse_field_selection_map_argument(
     })
 }
 
+/// The selection map `argument` reads its key from: its `@is` map, or the field named like the
+/// argument when it has no `@is`.
+pub(crate) fn lookup_argument_map(
+    argument: &Node<ast::InputValueDefinition>,
+    is_name: &Name,
+    coordinate: &dyn std::fmt::Display,
+) -> Result<SelectedValue, SingleFederationError> {
+    match argument.directives.get(is_name) {
+        Some(is) => parse_field_selection_map_argument(
+            is,
+            "is",
+            coordinate,
+            is_invalid_field_type,
+            is_invalid_syntax,
+        ),
+        None => Ok(SelectedValue::field(argument.name.clone())),
+    }
+}
+
 fn is_invalid_field_type(message: String) -> SingleFederationError {
     SingleFederationError::IsInvalidFieldType { message }
 }
@@ -427,41 +446,32 @@ impl SourceSchemaValidator<'_> {
                     ),
                 });
             }
-            let key_map = if let Some(is) = argument.directives.get(&self.names.is) {
-                if !is_lookup {
-                    self.error(SingleFederationError::IsInvalidUsage {
-                        message: format!(
-                            "The @is directive on \"{argument_coordinate}\" can only be applied to \
-                             arguments of @lookup fields."
-                        ),
-                    });
-                }
-                match parse_field_selection_map_argument(
-                    is,
-                    "is",
-                    &argument_coordinate,
-                    is_invalid_field_type,
-                    is_invalid_syntax,
-                ) {
-                    Ok(map) => {
-                        if has_arguments(&map) {
-                            self.error(SingleFederationError::IsFieldsHasArguments {
-                                message: format!(
-                                    "The @is directive on \"{argument_coordinate}\" selects \
-                                     fields with arguments; an @is selection map must consist of \
-                                     plain field paths."
-                                ),
-                            });
-                        }
-                        Some(map)
+            if argument.directives.has(&self.names.is) && !is_lookup {
+                self.error(SingleFederationError::IsInvalidUsage {
+                    message: format!(
+                        "The @is directive on \"{argument_coordinate}\" can only be applied to \
+                         arguments of @lookup fields."
+                    ),
+                });
+            }
+            let key_map = match lookup_argument_map(argument, &self.names.is, &argument_coordinate)
+            {
+                Ok(map) => {
+                    if has_arguments(&map) {
+                        self.error(SingleFederationError::IsFieldsHasArguments {
+                            message: format!(
+                                "The @is directive on \"{argument_coordinate}\" selects \
+                                 fields with arguments; an @is selection map must consist of \
+                                 plain field paths."
+                            ),
+                        });
                     }
-                    Err(error) => {
-                        self.error(error);
-                        None
-                    }
+                    Some(map)
                 }
-            } else {
-                Some(SelectedValue::field(argument.name.clone()))
+                Err(error) => {
+                    self.error(error);
+                    None
+                }
             };
             if let Some(require) = argument.directives.get(&self.names.require) {
                 if field_is_external {
