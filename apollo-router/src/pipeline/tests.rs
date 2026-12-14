@@ -11,6 +11,7 @@ use crate::services::SupergraphRequest;
 use crate::services::layers::apq::ApqStep;
 use crate::spec::Schema;
 
+mod circuit_breaker;
 mod plugin_instantiation;
 mod plugin_state;
 mod query_parsing;

@@ -325,12 +325,13 @@ impl InstrumentData {
             opt.subgraph.deduplicate_query,
             "$[?(@.all.deduplicate_query == true || @.subgraphs..deduplicate_query == true)]"
         );
-        // Presence of the block is the whole of the feature switch: every subgraph and connector
-        // source is protected as soon as `circuit_breaker` is configured at all, with the
-        // apollo-qos defaults where nothing overrides them. So `circuit_breaker: {}` counts.
+        // Every subgraph and connector source is protected as soon as `circuit_breaker` is
+        // configured, with the apollo-qos defaults where nothing overrides them, so
+        // `circuit_breaker: {}` counts. `enabled` defaults to on, so `!= false` matches it omitted
+        // as well as `true`; a top-level `enabled: false` is the same as no section.
         populate_config_instrument!(
             apollo.router.config.circuit_breaker,
-            "$.circuit_breaker",
+            "$.circuit_breaker[?(@.enabled != false)]",
             opt.subgraph.all,
             "$[?(@.all)]",
             opt.subgraph.subgraphs,
@@ -338,7 +339,21 @@ impl InstrumentData {
             opt.connector.all,
             "$[?(@.connector.all)]",
             opt.connector.sources,
-            "$[?(@.connector.sources)]"
+            "$[?(@.connector.sources)]",
+            opt.target.disabled,
+            "$[?(@.all.enabled == false || @.subgraphs..enabled == false || @.connector.all.enabled == false || @.connector.sources..enabled == false)]",
+            // From here on, a block counts only while it is on. A named block's `enabled` is never
+            // taken from `all`, so each block is checked against its own switch.
+            opt.mode.measure,
+            "$[?((@.all.mode == 'measure' && @.all.enabled != false) || @.subgraphs.*[?(@.mode == 'measure' && @.enabled != false)] || (@.connector.all.mode == 'measure' && @.connector.all.enabled != false) || @.connector.sources.*[?(@.mode == 'measure' && @.enabled != false)])]",
+            opt.max_sample_age,
+            "$[?((@.all.max_sample_age && @.all.enabled != false) || @.subgraphs.*[?(@.max_sample_age && @.enabled != false)] || (@.connector.all.max_sample_age && @.connector.all.enabled != false) || @.connector.sources.*[?(@.max_sample_age && @.enabled != false)])]",
+            opt.recovery.trials,
+            "$[?((@.all.recovery.trials && @.all.enabled != false) || @.subgraphs.*[?(@.recovery.trials && @.enabled != false)] || (@.connector.all.recovery.trials && @.connector.all.enabled != false) || @.connector.sources.*[?(@.recovery.trials && @.enabled != false)])]",
+            opt.recovery.failure_rate_threshold,
+            "$[?((@.all.recovery.failure_rate_threshold && @.all.enabled != false) || @.subgraphs.*[?(@.recovery.failure_rate_threshold && @.enabled != false)] || (@.connector.all.recovery.failure_rate_threshold && @.connector.all.enabled != false) || @.connector.sources.*[?(@.recovery.failure_rate_threshold && @.enabled != false)])]",
+            opt.recovery.ramp,
+            "$[?((@.all.recovery.ramp && @.all.enabled != false) || @.subgraphs.*[?(@.recovery.ramp && @.enabled != false)] || (@.connector.all.recovery.ramp && @.connector.all.enabled != false) || @.connector.sources.*[?(@.recovery.ramp && @.enabled != false)])]"
         );
 
         populate_config_instrument!(

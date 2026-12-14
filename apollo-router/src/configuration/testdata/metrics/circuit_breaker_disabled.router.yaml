@@ -1,0 +1,6 @@
+# `enabled: false` at the top level is the same as no `circuit_breaker` section, so
+# `apollo.router.config.circuit_breaker` must report nothing.
+circuit_breaker:
+  enabled: false
+  all:
+    consecutive_failures: 3

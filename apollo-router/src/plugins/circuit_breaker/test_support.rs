@@ -75,6 +75,7 @@ pub(crate) async fn assert_router_answers_record_nothing(
     };
     let service = circuit_breaker
         .subgraph_circuit_layer("products")
+        .expect("products is protected")
         .layer(answering(subgraph).await)
         .boxed_clone();
     let send = async |request| {

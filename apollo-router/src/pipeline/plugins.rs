@@ -18,6 +18,7 @@ use crate::plugin::PluginFactory;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginState;
 use crate::plugin::PluginStates;
+use crate::plugins::circuit_breaker;
 use crate::plugins::telemetry::reload::otel::apollo_opentelemetry_initialized;
 use crate::query_planner::SubgraphSchemas;
 use crate::services::Plugins;
@@ -148,7 +149,12 @@ pub(crate) async fn create_plugins(
 
     // Implements no wrap hook, so this position only sets construction order: its layers are
     // placed in `pipeline::stages`, outside every plugin's subgraph and connector request hooks.
-    registrar.add_optional("circuit_breaker").await;
+    // `enabled: false` is the same as leaving the section out, so no plugin is built.
+    if circuit_breaker::Config::is_turned_off(configuration) {
+        registrar.take_factory("apollo.circuit_breaker");
+    } else {
+        registrar.add_optional("circuit_breaker").await;
+    }
     registrar.add_mandatory("batching").await;
     registrar.add_user_plugins(extra).await;
 

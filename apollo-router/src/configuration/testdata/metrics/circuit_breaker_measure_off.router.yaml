@@ -1,0 +1,17 @@
+# Every block that measures is turned off, so `opt.mode.measure` is not set.
+circuit_breaker:
+  all:
+    enabled: false
+    mode: measure
+  subgraphs:
+    products:
+      enabled: false
+      mode: measure
+  connector:
+    all:
+      enabled: false
+      mode: measure
+    sources:
+      products.api:
+        enabled: false
+        mode: measure
