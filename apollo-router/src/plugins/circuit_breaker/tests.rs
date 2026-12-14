@@ -3864,10 +3864,11 @@ async fn a_ramp_turns_away_the_share_it_holds_back() {
     }
 }
 
-/// Deduplication sits beneath the circuit, so the ramp's share counts fetches, including those
-/// that could have joined another fetch's call.
+/// Deduplication sits beneath the circuit, so the ramp decides each of two identical concurrent
+/// fetches on its own rather than once for both. At a 0.5 step it admits one of each pair and
+/// holds back the other, so no admitted fetch joins another's call.
 #[tokio::test(start_paused = true)]
-async fn the_ramp_decides_each_joined_fetch() {
+async fn the_ramp_decides_each_of_two_concurrent_identical_fetches() {
     let target = Target::answering(StatusCode::INTERNAL_SERVER_ERROR);
     let service = placed_subgraph(
         serde_json::json!({
@@ -3892,22 +3893,19 @@ async fn the_ramp_decides_each_joined_fetch() {
     let trial = call().await.expect("answered");
     assert!(!turned_away(&trial), "the trial closes the circuit");
 
-    let (mut admitted, mut held_back) = (0, 0);
     for _ in 0..8 {
         let (first, second) = tokio::join!(call(), call());
-        for response in [first, second] {
-            if turned_away(&response.expect("answered")) {
-                held_back += 1;
-            } else {
-                admitted += 1;
-            }
-        }
+        let held_back = [first, second]
+            .into_iter()
+            .filter(|response| turned_away(response.as_ref().expect("answered")))
+            .count();
+        assert_eq!(
+            held_back, 1,
+            "the ramp decides each fetch of a pair on its own"
+        );
     }
-    assert_eq!(
-        (admitted, held_back),
-        (8, 8),
-        "half of the fetches are admitted"
-    );
+    // The first failure, the trial, and one call for each of the 8 admitted fetches.
+    assert_eq!(target.calls(), 10);
 }
 
 #[test]
