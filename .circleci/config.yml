@@ -107,6 +107,7 @@ executors:
     environment:
       MISE_ENV: ci,windows
       CARGO_BUILD_JOBS: 4
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
 
 # We don't use {{ arch }} because on windows it is unstable https://discuss.circleci.com/t/value-of-arch-unstable-on-windows/40079
 parameters:
@@ -165,6 +166,20 @@ commands:
             - ~/.cargo
             - ~/.rustup
             - ~/.local
+      - when:
+          condition:
+            equal: [*arm_linux_test_executor, << parameters.platform >>]
+          steps:
+            - run:
+                # rustc links with LLD by default only on x86_64 Linux, and the
+                # opt-in flags are unstable. The image's GCC 8 can't take
+                # -fuse-ld=lld, but it runs whichever `ld` it finds first in a
+                # -B directory, so point that at the toolchain's rust-lld.
+                name: Link with rust-lld
+                command: |
+                  mkdir -p ~/.rust-lld
+                  ln -sf "$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/rust-lld" ~/.rust-lld/ld
+                  echo "export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=\"-Clink-arg=-B$HOME/.rust-lld\"" >> "$BASH_ENV"
 
   # Even though all executors use bash there are a number of differences that can be taken care of up front.
   # Windows shell commands are found on the path before the linux subsystem commands, so use aliases to override.
