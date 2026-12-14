@@ -329,7 +329,7 @@ pub(crate) mod test_utils {
     }
 
     impl Metrics {
-        /// What `reader` holds now, for a test that installs a meter provider of its own.
+        /// The metrics `reader` holds now, rather than those of the test's shared meter provider.
         pub(crate) fn collect_from(reader: &impl MetricReader) -> Self {
             let mut metrics = Self::default();
             reader
