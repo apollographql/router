@@ -148,6 +148,13 @@ common_job_environment: &common_job_environment
 # Branches that PRs target: the dev branch of each release line.
 dev_branch_pattern: &dev_branch_pattern '^dev(-v[0-9.]+x)?$'
 
+# A PR's target cache key is the dev branch commit it left, so only dev branches may save:
+# a PR saving first would fill that key with its own changes, and caches are never replaced.
+on_dev_branch: &on_dev_branch
+  matches:
+    pattern: *dev_branch_pattern
+    value: "<< pipeline.git.branch >>"
+
 commands:
   setup_environment:
     parameters:
@@ -265,16 +272,27 @@ commands:
   # Create files that are useful for cache keys
   create_cache_keys:
     steps:
+      - find_dev_branch
       - run:
           name: Create cache keys
           command: |
             # The Rust index takes time to download. Update this daily.
             date +%j > ~/.daily_version
-            # The closest common ancestor to the default branch, so that test jobs can take advantage previous compiles
-            git remote set-head origin -a
-            TARGET_BRANCH=$(git rev-parse --abbrev-ref origin/HEAD)
-            echo "Target branch is ${TARGET_BRANCH}"
-            COMMON_ANCESTOR_REF=$(git merge-base HEAD "${TARGET_BRANCH}")
+            # Key target caches on the commit where this branch left its dev branch, so that a
+            # PR restores what a pipeline on that dev branch saved.
+            DEV=$(cat ~/.dev_branch)
+            if [ "${CIRCLE_BRANCH}" = "${DEV}" ]; then
+              COMMON_ANCESTOR_REF=$(git rev-parse HEAD)
+            else
+              if [ -n "${DEV}" ]; then
+                TARGET_BRANCH="origin/${DEV}"
+              else
+                git remote set-head origin -a
+                TARGET_BRANCH=$(git rev-parse --abbrev-ref origin/HEAD)
+              fi
+              echo "Target branch is ${TARGET_BRANCH}"
+              COMMON_ANCESTOR_REF=$(git merge-base HEAD "${TARGET_BRANCH}")
+            fi
             echo "Common ancestor is ${COMMON_ANCESTOR_REF}"
             echo "${CIRCLE_PROJECT_REPONAME}-${COMMON_ANCESTOR_REF}" > ~/.merge_version
 
@@ -350,8 +368,7 @@ commands:
             - "<< pipeline.parameters.merge_version >>-lint"
       - run: cargo xtask lint
       - when:
-          condition:
-            equal: ["dev", "<< pipeline.git.branch >>"]
+          condition: *on_dev_branch
           steps:
             - save_cache:
                 key: "<< pipeline.parameters.merge_version >>-lint"
@@ -431,7 +448,6 @@ commands:
       - unless:
           condition: *all_advisories_block
           steps:
-            - find_dev_branch
             - run:
                 name: Check compliance, failing only on advisories this branch introduces
                 command: |
@@ -450,8 +466,7 @@ commands:
                   echo "Failing only on advisories that ${BASE} didn't have where this branch started. check_advisories reports all of them."
                   cargo xtask check-compliance --advisory-base "${BASE}"
       - when:
-          condition:
-            equal: ["dev", "<< pipeline.git.branch >>"]
+          condition: *on_dev_branch
           steps:
             - save_cache:
                 key: "<< pipeline.parameters.merge_version >>-compliance"
@@ -480,8 +495,7 @@ commands:
             find target/debug/build -type f -size +50M -print -delete
             rm target/debug/router*
       - when:
-          condition:
-            equal: ["dev", "<< pipeline.git.branch >>"]
+          condition: *on_dev_branch
           steps:
             - save_cache:
                 key: "<< pipeline.parameters.merge_version >>-test-<< parameters.variant >>"
