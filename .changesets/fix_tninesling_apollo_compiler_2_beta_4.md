@@ -1,4 +1,4 @@
-### Update apollo-compiler to 2.0.0-beta.4 ([PR #PULL_NUMBER](https://github.com/apollographql/router/pull/PULL_NUMBER))
+### Update apollo-compiler to 2.0.0-beta.4 ([PR #11089](https://github.com/apollographql/router/pull/11089))
 
 This picks up [apollo-compiler 2.0.0-beta.4](https://github.com/apollographql/apollo-rs/releases/tag/apollo-compiler%402.0.0-beta.4).
 
@@ -13,4 +13,4 @@ Several validation rules that were not checked before are now enforced, so some 
 
 Variable coercion returns an error for input values nested more than 128 levels deep. Variable usage errors now point at the variable (`$v`) instead of the whole argument (`x: $v`).
 
-By [@tninesling](https://github.com/tninesling) in https://github.com/apollographql/router/pull/PULL_NUMBER
+By [@tninesling](https://github.com/tninesling) in https://github.com/apollographql/router/pull/11089
