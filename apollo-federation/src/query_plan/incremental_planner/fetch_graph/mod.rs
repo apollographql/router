@@ -1201,6 +1201,7 @@ impl FetchGraph {
             }
         }
         if self.batching {
+            self.leave_batches_unless_batchable();
             self.running_cost = self.recount_cost();
         }
     }

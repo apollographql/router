@@ -159,6 +159,18 @@ impl FetchGraph {
         }
     }
 
+    pub(super) fn leave_batches_unless_batchable(&mut self) {
+        let unbatchable: Vec<NodeIndex> = self
+            .graph
+            .node_indices()
+            .filter(|node| matches!(self.graph[*node].batch, BatchState::Member(_)))
+            .filter(|node| !self.batchable(*node))
+            .collect();
+        for node in unbatchable {
+            self.leave_batch(node);
+        }
+    }
+
     pub(super) fn leave_batch(&mut self, node: NodeIndex) {
         let BatchState::Member(batch) = self.graph[node].batch else {
             return;
@@ -541,6 +553,26 @@ mod tests {
         assert_eq!(graph.node_count(), 4);
         assert_eq!(requests(&graph), 4);
         graph.check_batches();
+    }
+
+    #[test]
+    fn a_merge_that_gives_a_fetch_a_deferred_child_takes_it_out_of_its_batch() {
+        let mut graph = batching_graph();
+        let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
+        let plain = entity(&mut graph, root, "inventory", item_path());
+        let mate = entity(&mut graph, root, "inventory", vec![]);
+        let waited_on = entity(&mut graph, root, "inventory", item_path());
+        let deferred =
+            graph.add_entity_group_with_defer(&Arc::from("reviews"), vec![], Some("d".into()));
+        graph.add_dependency(waited_on, deferred, vec![]);
+        assert_eq!(graph.batch_members(plain), Some(&[plain, mate][..]));
+
+        graph.delay_into_batches();
+        graph.merge_sibling_entities();
+
+        assert!(graph.has_edge(plain, deferred));
+        assert_eq!(graph.batch_members(plain), None);
+        assert_eq!(requests(&graph), 4);
     }
 
     #[test]
