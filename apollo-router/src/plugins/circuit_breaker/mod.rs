@@ -70,8 +70,8 @@
 //!   judges it. Deduplication runs after the hooks, so each request joined to a fetch is its own
 //!   sample, and a failure they share counts once for each of them. An expired timeout reaches the
 //!   circuit as the `504` or `Error::GatewayTimeout` it is rendered into and counts, a coprocessor
-//!   or plugin failing the fetch counts like any failure of the target's, and a response-cache hit
-//!   counts as a success, which also means an open circuit turns cache hits away.
+//!   or plugin failing the fetch counts like any failure of the target's, and an open circuit
+//!   turns away fetches the response cache would have answered.
 //!
 //! Some answers from beneath the circuit say nothing about the target's health, and the router
 //! marks them so that the classifiers below record no outcome for them:
