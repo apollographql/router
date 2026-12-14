@@ -145,8 +145,9 @@ common_job_environment: &common_job_environment
   CARGO_INCREMENTAL: 0
   MISE_VERSION: v2026.12.0
 
-# Branches that PRs target: the dev branch of each release line.
-dev_branch_pattern: &dev_branch_pattern '^dev(-v[0-9.]+x)?$'
+# Branches that PRs target, called dev branches in this file: each release line's dev branch
+# and its security release branch, such as dev-v2.16.x and security-v2.16.x.
+dev_branch_pattern: &dev_branch_pattern '^(dev(-v[0-9.]+x)?|security-v[0-9.]+x)$'
 
 # A PR's target cache key is the dev branch commit it left, so only dev branches may save:
 # a PR saving first would fill that key with its own changes, and caches are never replaced.
