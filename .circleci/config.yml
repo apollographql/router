@@ -144,6 +144,10 @@ common_job_environment: &common_job_environment
   RUST_BACKTRACE: full
   CARGO_INCREMENTAL: 0
   MISE_VERSION: v2026.12.0
+
+# Branches that PRs target: the dev branch of each release line.
+dev_branch_pattern: &dev_branch_pattern '^dev(-v[0-9.]+x)?$'
+
 commands:
   setup_environment:
     parameters:
@@ -230,6 +234,33 @@ commands:
                 name: Write arch
                 command: |
                   echo 'windows' >> ~/.arch
+
+  # Write the dev branch this commit belongs to into ~/.dev_branch, or an empty line when
+  # there is none. CircleCI doesn't expose a PR's target branch, so any other branch takes
+  # the dev branch it branched from most recently.
+  find_dev_branch:
+    steps:
+      - run:
+          name: Find this commit's dev branch
+          environment:
+            DEV_BRANCH: *dev_branch_pattern
+          command: |
+            DEV=""
+            if [[ "${CIRCLE_BRANCH}" =~ ${DEV_BRANCH} ]]; then
+              DEV="${CIRCLE_BRANCH}"
+            else
+              for BRANCH in $(git ls-remote --heads origin | sed -n 's|.*refs/heads/||p' | grep -E "${DEV_BRANCH}"); do
+                git fetch --quiet origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
+                MERGE_BASE=$(git merge-base HEAD "origin/${BRANCH}") || continue
+                DISTANCE=$(git rev-list --count "${MERGE_BASE}..HEAD")
+                if [ -z "${DEV}" ] || [ "${DISTANCE}" -lt "${BEST_DISTANCE}" ]; then
+                  DEV="${BRANCH}"
+                  BEST_DISTANCE=${DISTANCE}
+                fi
+              done
+            fi
+            echo "Dev branch is ${DEV:-unknown}"
+            echo "${DEV}" > ~/.dev_branch
 
   # Create files that are useful for cache keys
   create_cache_keys:
@@ -400,31 +431,21 @@ commands:
       - unless:
           condition: *all_advisories_block
           steps:
+            - find_dev_branch
             - run:
                 name: Check compliance, failing only on advisories this branch introduces
                 command: |
-                  DEV_BRANCH='^dev(-v[0-9.]+x)?$'
-                  if [[ "${CIRCLE_BRANCH}" =~ ${DEV_BRANCH} ]]; then
+                  DEV=$(cat ~/.dev_branch)
+                  if [ -z "${DEV}" ]; then
+                    echo "Could not find which dev branch this commit came from, so can't tell which advisories it introduces."
+                    echo "Merge or rebase onto the dev branch you are targeting and push again."
+                    exit 1
+                  fi
+                  if [ "${CIRCLE_BRANCH}" = "${DEV}" ]; then
                     # A push to a dev branch: compare with the commit before it.
                     BASE=HEAD^
                   else
-                    # CircleCI doesn't expose a PR's target branch, so use the dev branch
-                    # this commit branched from most recently.
-                    BASE=""
-                    for BRANCH in $(git ls-remote --heads origin | sed -n 's|.*refs/heads/||p' | grep -E "${DEV_BRANCH}"); do
-                      git fetch --quiet origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
-                      MERGE_BASE=$(git merge-base HEAD "origin/${BRANCH}") || continue
-                      DISTANCE=$(git rev-list --count "${MERGE_BASE}..HEAD")
-                      if [ -z "${BASE}" ] || [ "${DISTANCE}" -lt "${BEST_DISTANCE}" ]; then
-                        BASE="origin/${BRANCH}"
-                        BEST_DISTANCE=${DISTANCE}
-                      fi
-                    done
-                    if [ -z "${BASE}" ]; then
-                      echo "Could not find which dev branch this commit came from, so can't tell which advisories it introduces."
-                      echo "Merge or rebase onto the dev branch you are targeting and push again."
-                      exit 1
-                    fi
+                    BASE="origin/${DEV}"
                   fi
                   echo "Failing only on advisories that ${BASE} didn't have where this branch started. check_advisories reports all of them."
                   cargo xtask check-compliance --advisory-base "${BASE}"
