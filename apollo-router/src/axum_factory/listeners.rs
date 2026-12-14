@@ -1279,11 +1279,12 @@ mod tests {
     }
 
     /// Sends a request whose header list is over the advertised size. Returns the response status,
-    /// or the error code of the GOAWAY the router closed the connection with.
+    /// or the error code of the GOAWAY the router closed the connection with. The code is `None`
+    /// when the connection was reset before the client read the GOAWAY.
     async fn send_over_limit(
         addr: &ListenAddr,
         request: OverLimitRequest,
-    ) -> Result<StatusCode, h2::Reason> {
+    ) -> Result<StatusCode, Option<h2::Reason>> {
         let headers = match request {
             OverLimitRequest::Crumbs(size) => cookie_crumbs(size)
                 .into_iter()
@@ -1291,9 +1292,11 @@ mod tests {
                 .collect(),
             OverLimitRequest::SingleHeader(size) => vec![("x-large", "v".repeat(size))],
             OverLimitRequest::ContinuationFlood => {
-                return Err(send_raw_h2c(addr, &continuation_flood(1))
-                    .await
-                    .expect("a GOAWAY"));
+                return Err(Some(
+                    send_raw_h2c(addr, &continuation_flood(1))
+                        .await
+                        .expect("a GOAWAY"),
+                ));
             }
         };
 
@@ -1304,14 +1307,34 @@ mod tests {
                 // On the current-thread runtime the router records the error in the same poll
                 // that closes the connection, so it has been recorded once the client sees EOF.
                 let _ = conn.await;
-                let h2_err =
+                let mut chain =
                     std::iter::successors(Some(&err as &(dyn std::error::Error + 'static)), |e| {
                         e.source()
-                    })
+                    });
+                if let Some(h2_err) = chain
+                    .clone()
                     .find_map(|e| e.downcast_ref::<h2::Error>())
-                    .expect("an HTTP/2 error");
-                assert!(h2_err.is_go_away() && h2_err.is_remote(), "{h2_err:?}");
-                Err(h2_err.reason().unwrap())
+                    .filter(|e| !e.is_io())
+                {
+                    assert!(h2_err.is_go_away() && h2_err.is_remote(), "{h2_err:?}");
+                    return Err(h2_err.reason());
+                }
+                // The router stops reading once it decides to close, so a client blocked writing a
+                // large header block on a full send buffer sees a reset and never reads the GOAWAY.
+                // This depends on socket buffer sizes: on Windows CI the 200 KiB header hits it.
+                let io_err = chain
+                    .find_map(|e| e.downcast_ref::<std::io::Error>())
+                    .expect("an HTTP/2 or I/O error");
+                assert!(
+                    matches!(
+                        io_err.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::BrokenPipe
+                    ),
+                    "{io_err:?}"
+                );
+                Err(None)
             }
         }
     }
@@ -1354,14 +1377,21 @@ mod tests {
             let outcome = send_over_limit(&addr, request).await;
             server.shutdown().await.unwrap();
 
-            assert_eq!(outcome, expected);
-            match outcome {
-                Ok(_) => assert!(
-                    crate::metrics::collect_metrics()
-                        .find(CONNECTION_ERRORS)
-                        .is_none()
-                ),
+            match expected {
+                Ok(status) => {
+                    assert_eq!(outcome, Ok(status));
+                    assert!(
+                        crate::metrics::collect_metrics()
+                            .find(CONNECTION_ERRORS)
+                            .is_none()
+                    );
+                }
                 Err(reason) => {
+                    // The counter pins the code even when the client could not read the GOAWAY.
+                    assert!(
+                        outcome == Err(Some(reason)) || outcome == Err(None),
+                        "{outcome:?}"
+                    );
                     let (ip, port) = addr.ip_and_port().unwrap();
                     assert_counter!(
                         "apollo.router.server.connection.errors",
