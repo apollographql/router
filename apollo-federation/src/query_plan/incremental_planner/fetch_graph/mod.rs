@@ -406,7 +406,8 @@ pub(crate) struct FetchGraph {
     groups: HashMap<GroupKey, NodeIndex>,
     undo_log: Vec<FetchGraphOp>,
     /// Sum of FETCH_COST * pipelining_factor(depth) over all requests, plus
-    /// MEMBER_COST at its depth for each extra batch member, maintained incrementally as nodes and edges are added or rolled back.
+    /// MEMBER_COST at its depth for each extra batch member, maintained
+    /// incrementally as nodes and edges are added or rolled back.
     running_cost: QueryPlanCost,
     batches: Vec<Batch>,
     batching: bool,
@@ -751,6 +752,37 @@ impl FetchGraph {
             }
         }
         self.rejoin_batches(moved);
+    }
+
+    fn merge_depth(&self, node: NodeIndex) -> Option<u32> {
+        let fetch = &self.graph[node];
+        let unbatchable_leaf = !batch::can_batch(&fetch.kind, fetch.connector.is_some())
+            && self
+                .graph
+                .edges_directed(node, Direction::Outgoing)
+                .next()
+                .is_none();
+        (self.batching && !unbatchable_leaf).then_some(fetch.pipeline_depth)
+    }
+
+    fn restore_depths_from(&mut self, node: NodeIndex) {
+        let deepest_parent = self
+            .graph
+            .edges_directed(node, Direction::Incoming)
+            .map(|edge| self.graph[edge.source()].pipeline_depth + 1)
+            .max();
+        if let Some(depth) = deepest_parent {
+            self.raise_depth(node, depth);
+        }
+        let depth = self.graph[node].pipeline_depth;
+        let children: Vec<NodeIndex> = self
+            .graph
+            .edges_directed(node, Direction::Outgoing)
+            .map(|edge| edge.target())
+            .collect();
+        for child in children {
+            self.raise_depth(child, depth + 1);
+        }
     }
 
     /// Add an ordering-only dependency edge (no inputs) unless one exists.
@@ -1118,7 +1150,8 @@ impl FetchGraph {
     #[allow(clippy::type_complexity)]
     pub(crate) fn merge_sibling_entities(&mut self) {
         // Group by (subgraph, defer scope, condition-stripped merge_at,
-        // connector, and pipeline depth when batching).
+        // connector, and pipeline depth when batching). Leaves that cannot
+        // batch merge across depths, since moving one deeper delays nothing.
         // Nodes from different defer scopes never merge: the survivor keeps
         // one defer_ref, which would move the other scope's data into the
         // wrong block. IndexMap for deterministic processing order: when
@@ -1148,7 +1181,7 @@ impl FetchGraph {
                     node.connector
                         .as_ref()
                         .map(|connector| connector.id.synthetic_name()),
-                    self.batching.then_some(node.pipeline_depth),
+                    self.merge_depth(node_idx),
                 );
                 groups.entry(key).or_default().push(node_idx);
             }
@@ -1512,6 +1545,9 @@ impl FetchGraph {
                     .retain(|member| *member != merged);
             }
             self.graph.remove_node(merged);
+        }
+        if self.batching {
+            self.restore_depths_from(survivor);
         }
     }
 }

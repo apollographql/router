@@ -343,7 +343,7 @@ fn charged_after_leaving(
     }
 }
 
-fn can_batch(kind: &FetchGroupKind, has_connector: bool) -> bool {
+pub(super) fn can_batch(kind: &FetchGroupKind, has_connector: bool) -> bool {
     if has_connector {
         return false;
     }
@@ -573,6 +573,21 @@ mod tests {
         assert!(graph.has_edge(plain, deferred));
         assert_eq!(graph.batch_members(plain), None);
         assert_eq!(requests(&graph), 4);
+    }
+
+    #[test]
+    fn unbatchable_fetches_at_different_depths_still_merge() {
+        let mut graph = batching_graph();
+        let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
+        rest(&mut graph, root);
+        let review = entity(&mut graph, root, "reviews", vec![]);
+        rest(&mut graph, review);
+
+        graph.delay_into_batches();
+        graph.merge_sibling_entities();
+
+        assert_eq!(graph.node_count(), 3);
+        graph.check_batches();
     }
 
     #[test]
