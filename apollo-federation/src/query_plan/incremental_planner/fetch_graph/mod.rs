@@ -405,8 +405,8 @@ pub(crate) struct FetchGraph {
     /// LIFO undo releases it with that node.
     groups: HashMap<GroupKey, NodeIndex>,
     undo_log: Vec<FetchGraphOp>,
-    /// Sum of FETCH_COST * pipelining_factor(depth) over all requests,
-    /// maintained incrementally as nodes and edges are added or rolled back.
+    /// Sum of FETCH_COST * pipelining_factor(depth) over all requests, plus
+    /// MEMBER_COST at its depth for each extra batch member, maintained incrementally as nodes and edges are added or rolled back.
     running_cost: QueryPlanCost,
     batches: Vec<Batch>,
     batching: bool,
@@ -727,14 +727,15 @@ impl FetchGraph {
             return;
         }
         let mut queue = std::collections::VecDeque::new();
+        let mut moved = Vec::new();
         queue.push_back((node, min_depth));
         while let Some((n, new_depth)) = queue.pop_front() {
             if self.graph[n].pipeline_depth >= new_depth {
                 continue;
             }
-            let batched = matches!(self.graph[n].batch, BatchState::Member(_));
-            if batched {
+            if let BatchState::Member(batch) = self.graph[n].batch {
                 self.leave_batch(n);
+                moved.push((n, batch));
             }
             let cur = &mut self.graph[n];
             let old_depth = cur.pipeline_depth;
@@ -745,13 +746,11 @@ impl FetchGraph {
                 node_index: n,
                 old_depth,
             });
-            if batched {
-                self.join_batch_at(n, new_depth);
-            }
             for edge in self.graph.edges_directed(n, Direction::Outgoing) {
                 queue.push_back((edge.target(), new_depth + 1));
             }
         }
+        self.rejoin_batches(moved);
     }
 
     /// Add an ordering-only dependency edge (no inputs) unless one exists.
@@ -953,7 +952,8 @@ impl FetchGraph {
         self.graph.edge_count()
     }
 
-    /// Structural cost: FETCH_COST per group, scaled by pipeline depth.
+    /// Structural cost: FETCH_COST per request and MEMBER_COST per extra batch
+    /// member, scaled by pipeline depth. Never decreases as the graph grows.
     /// Maintained incrementally by insert_node, add_dependency, and rollback.
     pub(crate) fn cost(&self) -> QueryPlanCost {
         self.running_cost
