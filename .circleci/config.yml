@@ -14,6 +14,8 @@ executors:
       - image: ghcr.io/apollographql/ci-utility-docker-images/apollo-rust-builder:0.30.16
     resource_class: xlarge.gen2
     environment:
+      # 16GiB; the cap is unchanged because its release and lint jobs
+      # haven't been measured without it.
       CARGO_BUILD_JOBS: 4
       MISE_ENV: ci
   amd_linux_helm: &amd_linux_helm_executor
@@ -52,25 +54,30 @@ executors:
     resource_class: 2xlarge.gen2
     environment:
       MISE_ENV: ci
-      CARGO_BUILD_JOBS: 4
+      # An `apollo-router` test binary took ~3.7GiB to link with GNU ld (LLD,
+      # used here, is unmeasured), so 8 parallel jobs fit in this executor's
+      # 32GiB and 16 might not.
+      CARGO_BUILD_JOBS: 8
   arm_linux_build: &arm_linux_build_executor
     docker:
       - image: ghcr.io/apollographql/ci-utility-docker-images/apollo-rust-builder:0.30.16
-    resource_class: arm.xlarge
+    resource_class: arm.2xlarge
     environment:
       MISE_ENV: ci
-      CARGO_BUILD_JOBS: 4
+      # Docker reports the host's CPUs, so pin the job count to this
+      # executor's 16 vCPU.
+      CARGO_BUILD_JOBS: 16
   arm_linux_test: &arm_linux_test_executor
     docker:
       - image: ghcr.io/apollographql/ci-utility-docker-images/apollo-rust-builder:0.30.16
-    resource_class: arm.xlarge
+    resource_class: arm.2xlarge
     environment:
       MISE_ENV: ci
-      CARGO_BUILD_JOBS: 4
-      # NOTE(fnichol): With full debuginfo each `apollo-router` test binary is
-      # ~4GB and needs ~11GiB to link with GNU ld, so concurrent links exceed
-      # this executor's 32GiB and get OOM-killed. Line tables keep file:line in
-      # backtraces while cutting link memory to ~3.7GiB.
+      # Docker reports the host's CPUs, so pin the job count to this
+      # executor's 16 vCPU.
+      CARGO_BUILD_JOBS: 16
+      # Each `apollo-router` test binary needs ~11GiB to link with GNU ld and
+      # full debuginfo, ~3.7GiB with line tables, so 16 links fit in 64GiB.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
   macos_build: &macos_build_executor
@@ -94,19 +101,22 @@ executors:
   windows_build: &windows_build_executor
     machine:
       image: "windows-server-2022-gui:current"
-    resource_class: windows.xlarge
+    resource_class: windows.2xlarge
     shell: bash.exe --login -eo pipefail
     environment:
       MISE_ENV: ci,windows
-      CARGO_BUILD_JOBS: 4
+      # Half the 32 vCPU, so 8GiB per job: uncapped gives 4GiB, the ratio that
+      # ran out of memory before, and link memory here is unmeasured.
+      CARGO_BUILD_JOBS: 16
   windows_test: &windows_test_executor
     machine:
       image: "windows-server-2022-gui:current"
-    resource_class: windows.xlarge
+    resource_class: windows.2xlarge
     shell: bash.exe --login -eo pipefail
     environment:
       MISE_ENV: ci,windows
-      CARGO_BUILD_JOBS: 4
+      # Same cap and reason as windows_build.
+      CARGO_BUILD_JOBS: 16
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
 
 # We don't use {{ arch }} because on windows it is unstable https://discuss.circleci.com/t/value-of-arch-unstable-on-windows/40079
