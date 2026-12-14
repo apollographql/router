@@ -5,7 +5,6 @@ use petgraph::Direction;
 use petgraph::stable_graph::NodeIndex;
 use petgraph::visit::EdgeRef;
 use petgraph::visit::IntoEdgeReferences;
-use petgraph::visit::NodeIndexable;
 
 use super::FETCH_COST;
 use super::FetchGraph;
@@ -72,11 +71,16 @@ impl FetchGraph {
         }
         if self.graph[child].batch == BatchState::Undecided && self.batchable(child) {
             self.raise_depth(child, self.graph[parent].pipeline_depth + 1);
-            self.join_batch_at(child, self.graph[child].pipeline_depth);
+            self.join_batch_at(child, self.graph[child].pipeline_depth, None);
         }
     }
 
-    pub(super) fn join_batch_at(&mut self, node: NodeIndex, depth: u32) {
+    pub(super) fn join_batch_at(
+        &mut self,
+        node: NodeIndex,
+        depth: u32,
+        among: Option<&[usize]>,
+    ) -> usize {
         let fetch = &self.graph[node];
         let mut existing = None;
         let mut empty = None;
@@ -86,7 +90,8 @@ impl FetchGraph {
                 continue;
             };
             let member = &self.graph[first];
-            if member.subgraph == fetch.subgraph
+            if among.is_none_or(|among| among.contains(&index))
+                && member.subgraph == fetch.subgraph
                 && member.defer_ref == fetch.defer_ref
                 && member.pipeline_depth == depth
             {
@@ -115,6 +120,7 @@ impl FetchGraph {
             batch,
             prev,
         });
+        batch
     }
 
     pub(super) fn undo_join_batch(&mut self, node: NodeIndex, batch: usize, prev: BatchState) {
@@ -123,6 +129,36 @@ impl FetchGraph {
         self.graph[node].batch = prev;
         if !self.batches[batch].members.is_empty() {
             self.running_cost += refund(self.graph[node].pipeline_depth);
+        }
+    }
+
+    pub(super) fn rejoin_batches(&mut self, moved: Vec<(NodeIndex, usize)>) {
+        let emptied: Vec<bool> = moved
+            .iter()
+            .map(|(_, from)| self.batches[*from].members.is_empty())
+            .collect();
+        let mut regrouped: HashMap<usize, Vec<usize>> = HashMap::new();
+        for ((node, from), emptied) in moved.into_iter().zip(emptied) {
+            let depth = self.graph[node].pipeline_depth;
+            if emptied {
+                let among = regrouped.entry(from).or_default();
+                let batch = self.join_batch_at(node, depth, Some(among));
+                among.push(batch);
+            } else {
+                self.join_batch_at(node, depth, None);
+            }
+        }
+    }
+
+    pub(super) fn leave_batches_unless_batchable(&mut self) {
+        let unbatchable: Vec<NodeIndex> = self
+            .graph
+            .node_indices()
+            .filter(|node| matches!(self.graph[*node].batch, BatchState::Member(_)))
+            .filter(|node| !self.batchable(*node))
+            .collect();
+        for node in unbatchable {
+            self.leave_batch(node);
         }
     }
 
@@ -195,47 +231,6 @@ impl FetchGraph {
             }
         }
         self.running_cost = self.recount_cost();
-    }
-
-    pub(crate) fn delayed_cost(&self) -> QueryPlanCost {
-        let mut delayed = self.snapshot();
-        delayed.delay_into_batches();
-        delayed.running_cost
-    }
-
-    pub(crate) fn cost_lower_bound(&self) -> QueryPlanCost {
-        let mut by_depth: Vec<NodeIndex> = self.graph.node_indices().collect();
-        by_depth.sort_by_key(|node| self.graph[*node].pipeline_depth);
-        let mut bound = 0.0;
-        let mut groups: HashMap<(&Arc<str>, &Option<String>), usize> = HashMap::new();
-        let mut costliest: Vec<QueryPlanCost> = Vec::new();
-        let mut chains: Vec<Vec<(usize, QueryPlanCost)>> =
-            vec![Vec::new(); self.graph.node_bound()];
-        for &node in &by_depth {
-            let fetch = &self.graph[node];
-            let cost = FETCH_COST * pipelining_factor(fetch.pipeline_depth);
-            let mut chain = Vec::new();
-            for edge in self.graph.edges_directed(node, Direction::Incoming) {
-                merge_costliest(&mut chain, &chains[edge.source().index()]);
-            }
-            if !self.batchable(node) {
-                bound += cost;
-            } else {
-                let next = groups.len();
-                let group = *groups
-                    .entry((&fetch.subgraph, &fetch.defer_ref))
-                    .or_insert(next);
-                if group == costliest.len() {
-                    costliest.push(0.0);
-                }
-                let total = add_to_chain(&mut chain, group, cost);
-                costliest[group] = costliest[group].max(total);
-            }
-            chains[node.index()] = chain;
-        }
-        costliest
-            .into_iter()
-            .fold(bound, |bound, cost| bound + cost)
     }
 
     pub(super) fn recount_cost(&self) -> f64 {
@@ -320,32 +315,6 @@ impl FetchGraph {
     }
 }
 
-fn merge_costliest(chain: &mut Vec<(usize, QueryPlanCost)>, other: &[(usize, QueryPlanCost)]) {
-    for &(group, cost) in other {
-        match chain.binary_search_by_key(&group, |(group, _)| *group) {
-            Ok(index) => chain[index].1 = chain[index].1.max(cost),
-            Err(index) => chain.insert(index, (group, cost)),
-        }
-    }
-}
-
-fn add_to_chain(
-    chain: &mut Vec<(usize, QueryPlanCost)>,
-    group: usize,
-    cost: QueryPlanCost,
-) -> QueryPlanCost {
-    match chain.binary_search_by_key(&group, |(group, _)| *group) {
-        Ok(index) => {
-            chain[index].1 += cost;
-            chain[index].1
-        }
-        Err(index) => {
-            chain.insert(index, (group, cost));
-            cost
-        }
-    }
-}
-
 fn refund(depth: u32) -> QueryPlanCost {
     (FETCH_COST - MEMBER_COST) * pipelining_factor(depth)
 }
@@ -362,7 +331,7 @@ fn charged_after_leaving(
     }
 }
 
-fn can_batch(kind: &FetchGroupKind, has_connector: bool) -> bool {
+pub(super) fn can_batch(kind: &FetchGroupKind, has_connector: bool) -> bool {
     if has_connector {
         return false;
     }
@@ -375,7 +344,6 @@ fn can_batch(kind: &FetchGroupKind, has_connector: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
     use std::sync::Arc;
 
     use petgraph::stable_graph::NodeIndex;
@@ -385,12 +353,7 @@ mod tests {
     use crate::connectors::Connector;
     use crate::connectors::ConnectorErrorsSettings;
     use crate::connectors::JSONSelection;
-    use crate::query_plan::incremental_planner::bulb_search::AdvanceResult;
-    use crate::query_plan::incremental_planner::bulb_search::BulbConfig;
-    use crate::query_plan::incremental_planner::bulb_search::BulbSearchSpace;
-    use crate::query_plan::incremental_planner::bulb_search::bulb_search;
     use crate::query_plan::incremental_planner::fetch_graph::FetchGraph;
-    use crate::query_plan::incremental_planner::fetch_graph::FetchGraphCheckpoint;
     use crate::schema::position::CompositeTypeDefinitionPosition;
     use crate::schema::position::ObjectTypeDefinitionPosition;
 
@@ -461,133 +424,6 @@ mod tests {
     }
 
     #[test]
-    fn joining_a_deeper_batch_never_costs_less_than_the_bound() {
-        let mut graph = FetchGraph::new();
-        let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
-        let review = entity(&mut graph, root, "reviews", vec![]);
-        entity(&mut graph, review, "inventory", vec![]);
-        let lone = entity(&mut graph, root, "inventory", vec![]);
-        assert_eq!(graph.cost(), 401_000.0);
-        assert_eq!(graph.delayed_cost(), 301_200.0);
-        assert_eq!(graph.cost_lower_bound(), 301_000.0);
-
-        graph.add_dependency(review, lone, vec![]);
-        assert_eq!(graph.cost(), 301_200.0);
-
-        entity(&mut graph, lone, "inventory", vec![]);
-        assert_eq!(graph.cost(), 601_200.0);
-        assert_eq!(graph.cost_lower_bound(), 601_000.0);
-    }
-
-    #[test]
-    fn the_bound_follows_each_subgraph_through_a_shared_child() {
-        let mut graph = FetchGraph::new();
-        let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
-        let review = entity(&mut graph, root, "reviews", vec![]);
-        let stock = entity(&mut graph, root, "inventory", vec![]);
-        let shared = entity(&mut graph, review, "reviews", vec![]);
-        graph.add_dependency(stock, shared, vec![]);
-        entity(&mut graph, shared, "inventory", vec![]);
-        assert_eq!(graph.cost_lower_bound(), 701_000.0);
-    }
-
-    struct LateDependency {
-        effort: Cell<u64>,
-    }
-
-    struct Partial {
-        graph: FetchGraph,
-        root: NodeIndex,
-        review: NodeIndex,
-        awaits_review: Option<NodeIndex>,
-        decided: bool,
-    }
-
-    impl BulbSearchSpace for LateDependency {
-        type Candidate = Partial;
-        type Decision = ();
-        type Choice = &'static str;
-        type Checkpoint = (FetchGraphCheckpoint, Option<NodeIndex>, bool);
-
-        fn advance(&self, partial: &mut Partial) -> AdvanceResult<()> {
-            if let Some(node) = partial.awaits_review.take() {
-                partial.graph.add_dependency(partial.review, node, vec![]);
-            }
-            if partial.decided {
-                AdvanceResult::Complete
-            } else {
-                AdvanceResult::Decision(())
-            }
-        }
-        fn options(&self, _: &()) -> Vec<&'static str> {
-            vec!["ratings", "inventory"]
-        }
-        fn apply(&self, partial: &mut Partial, _: &(), subgraph: &&'static str) {
-            self.effort.set(self.effort.get() + 1);
-            let node = entity(&mut partial.graph, partial.root, subgraph, vec![]);
-            partial.awaits_review = (*subgraph == "inventory").then_some(node);
-            partial.decided = true;
-        }
-        fn checkpoint(&self, partial: &Partial) -> Self::Checkpoint {
-            (
-                partial.graph.checkpoint(),
-                partial.awaits_review,
-                partial.decided,
-            )
-        }
-        fn rollback(&self, partial: &mut Partial, checkpoint: Self::Checkpoint) {
-            partial.graph.rollback(checkpoint.0);
-            partial.awaits_review = checkpoint.1;
-            partial.decided = checkpoint.2;
-        }
-        fn snapshot(&self, partial: &Partial) -> Partial {
-            Partial {
-                graph: partial.graph.snapshot(),
-                ..*partial
-            }
-        }
-        fn cost(&self, partial: &Partial) -> f64 {
-            if partial.decided && partial.awaits_review.is_none() {
-                partial.graph.delayed_cost()
-            } else {
-                partial.graph.cost()
-            }
-        }
-        fn lower_bound(&self, partial: &Partial) -> f64 {
-            partial.graph.cost_lower_bound()
-        }
-        fn is_complete(&self, _: &Partial) -> bool {
-            true
-        }
-        fn effort(&self, _: &Partial) -> u64 {
-            self.effort.get()
-        }
-    }
-
-    #[test]
-    fn search_keeps_an_option_that_batching_makes_cheaper_later() {
-        let mut graph = FetchGraph::new();
-        let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
-        let review = entity(&mut graph, root, "reviews", vec![]);
-        entity(&mut graph, review, "inventory", vec![]);
-        let initial = Partial {
-            graph,
-            root,
-            review,
-            awaits_review: None,
-            decided: false,
-        };
-        let space = LateDependency {
-            effort: Cell::new(0),
-        };
-
-        let (best, _) = bulb_search(&space, initial, BulbConfig::default(), None);
-
-        let best = best.expect("finds a complete plan");
-        assert_eq!(best.graph.cost(), 301_200.0);
-    }
-
-    #[test]
     fn search_keeps_each_batch_at_one_depth() {
         let mut graph = FetchGraph::new();
         let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
@@ -596,11 +432,12 @@ mod tests {
         let b = entity(&mut graph, review, "inventory", vec![]);
         let raised = entity(&mut graph, root, "inventory", vec![]);
         assert_eq!(graph.batch_members(a), Some(&[a, b][..]));
-        assert_eq!(requests(&graph), 4);
+        let cost = graph.cost();
 
         graph.add_dependency(review, raised, vec![]);
-        assert_eq!(graph.batch_members(a), Some(&[a, b, raised][..]));
-        assert_eq!(requests(&graph), 3);
+        assert_eq!(graph.batch_members(a), Some(&[a, b][..]));
+        assert_eq!(graph.batch_members(raised), None);
+        assert!(graph.cost() > cost);
 
         let checkpoint = graph.checkpoint();
         let cost = graph.cost();
@@ -608,12 +445,16 @@ mod tests {
         graph.add_dependency(root, late, vec![]);
         graph.add_dependency(late, review, vec![]);
         assert_eq!(graph.graph[a].pipeline_depth, 3);
-        assert!(graph.same_unit(a, b) && graph.same_unit(a, raised));
+        assert!(graph.same_unit(a, b));
 
         graph.rollback(checkpoint);
         assert_eq!(graph.graph[a].pipeline_depth, 2);
-        assert_eq!(graph.batch_members(a), Some(&[a, b, raised][..]));
+        assert_eq!(graph.batch_members(a), Some(&[a, b][..]));
         assert_eq!(graph.cost(), cost);
+
+        graph.delay_into_batches();
+        assert!(graph.same_unit(a, raised));
+        assert_eq!(requests(&graph), 3);
     }
 
     #[test]
@@ -693,6 +534,41 @@ mod tests {
 
         assert_eq!(graph.node_count(), 4);
         assert_eq!(requests(&graph), 4);
+        graph.check_batches();
+    }
+
+    #[test]
+    fn a_merge_that_gives_a_fetch_a_deferred_child_takes_it_out_of_its_batch() {
+        let mut graph = FetchGraph::new();
+        let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
+        let plain = entity(&mut graph, root, "inventory", item_path());
+        let mate = entity(&mut graph, root, "inventory", vec![]);
+        let waited_on = entity(&mut graph, root, "inventory", item_path());
+        let deferred =
+            graph.add_entity_group_with_defer(&Arc::from("reviews"), vec![], Some("d".into()));
+        graph.add_dependency(waited_on, deferred, vec![]);
+        assert_eq!(graph.batch_members(plain), Some(&[plain, mate][..]));
+
+        graph.delay_into_batches();
+        graph.merge_sibling_entities();
+
+        assert!(graph.has_edge(plain, deferred));
+        assert_eq!(graph.batch_members(plain), None);
+        assert_eq!(requests(&graph), 4);
+    }
+
+    #[test]
+    fn unbatchable_fetches_at_different_depths_still_merge() {
+        let mut graph = FetchGraph::new();
+        let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
+        rest(&mut graph, root);
+        let review = entity(&mut graph, root, "reviews", vec![]);
+        rest(&mut graph, review);
+
+        graph.delay_into_batches();
+        graph.merge_sibling_entities();
+
+        assert_eq!(graph.node_count(), 3);
         graph.check_batches();
     }
 

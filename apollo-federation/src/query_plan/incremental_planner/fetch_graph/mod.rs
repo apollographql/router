@@ -406,8 +406,9 @@ pub(crate) struct FetchGraph {
     /// LIFO undo releases it with that node.
     groups: HashMap<GroupKey, NodeIndex>,
     undo_log: Vec<FetchGraphOp>,
-    /// Sum of FETCH_COST * pipelining_factor(depth) over all requests,
-    /// maintained incrementally as nodes and edges are added or rolled back.
+    /// Sum of FETCH_COST * pipelining_factor(depth) over all requests, plus
+    /// MEMBER_COST at its depth for each extra batch member, maintained
+    /// incrementally as nodes and edges are added or rolled back.
     running_cost: QueryPlanCost,
     batches: Vec<Batch>,
 }
@@ -722,14 +723,15 @@ impl FetchGraph {
             return;
         }
         let mut queue = std::collections::VecDeque::new();
+        let mut moved = Vec::new();
         queue.push_back((node, min_depth));
         while let Some((n, new_depth)) = queue.pop_front() {
             if self.graph[n].pipeline_depth >= new_depth {
                 continue;
             }
-            let batched = matches!(self.graph[n].batch, BatchState::Member(_));
-            if batched {
+            if let BatchState::Member(batch) = self.graph[n].batch {
                 self.leave_batch(n);
+                moved.push((n, batch));
             }
             let cur = &mut self.graph[n];
             let old_depth = cur.pipeline_depth;
@@ -740,12 +742,41 @@ impl FetchGraph {
                 node_index: n,
                 old_depth,
             });
-            if batched {
-                self.join_batch_at(n, new_depth);
-            }
             for edge in self.graph.edges_directed(n, Direction::Outgoing) {
                 queue.push_back((edge.target(), new_depth + 1));
             }
+        }
+        self.rejoin_batches(moved);
+    }
+
+    fn merge_depth(&self, node: NodeIndex) -> Option<u32> {
+        let fetch = &self.graph[node];
+        let unbatchable_leaf = !batch::can_batch(&fetch.kind, fetch.connector.is_some())
+            && self
+                .graph
+                .edges_directed(node, Direction::Outgoing)
+                .next()
+                .is_none();
+        (!unbatchable_leaf).then_some(fetch.pipeline_depth)
+    }
+
+    fn restore_depths_from(&mut self, node: NodeIndex) {
+        let deepest_parent = self
+            .graph
+            .edges_directed(node, Direction::Incoming)
+            .map(|edge| self.graph[edge.source()].pipeline_depth + 1)
+            .max();
+        if let Some(depth) = deepest_parent {
+            self.raise_depth(node, depth);
+        }
+        let depth = self.graph[node].pipeline_depth;
+        let children: Vec<NodeIndex> = self
+            .graph
+            .edges_directed(node, Direction::Outgoing)
+            .map(|edge| edge.target())
+            .collect();
+        for child in children {
+            self.raise_depth(child, depth + 1);
         }
     }
 
@@ -948,7 +979,8 @@ impl FetchGraph {
         self.graph.edge_count()
     }
 
-    /// Structural cost: FETCH_COST per group, scaled by pipeline depth.
+    /// Structural cost: FETCH_COST per request and MEMBER_COST per extra batch
+    /// member, scaled by pipeline depth. Never decreases as the graph grows.
     /// Maintained incrementally by insert_node, add_dependency, and rollback.
     pub(crate) fn cost(&self) -> QueryPlanCost {
         self.running_cost
@@ -1113,7 +1145,8 @@ impl FetchGraph {
     #[allow(clippy::type_complexity)]
     pub(crate) fn merge_sibling_entities(&mut self) {
         // Group by (subgraph, defer scope, condition-stripped merge_at,
-        // connector, and pipeline depth).
+        // connector, and pipeline depth). Leaves that cannot
+        // batch merge across depths, since moving one deeper delays nothing.
         // Nodes from different defer scopes never merge: the survivor keeps
         // one defer_ref, which would move the other scope's data into the
         // wrong block. IndexMap for deterministic processing order: when
@@ -1127,7 +1160,7 @@ impl FetchGraph {
                 Option<String>,
                 Vec<FetchDataPathElement>,
                 Option<String>,
-                u32,
+                Option<u32>,
             ),
             Vec<NodeIndex>,
         > = IndexMap::new();
@@ -1143,7 +1176,7 @@ impl FetchGraph {
                     node.connector
                         .as_ref()
                         .map(|connector| connector.id.synthetic_name()),
-                    node.pipeline_depth,
+                    self.merge_depth(node_idx),
                 );
                 groups.entry(key).or_default().push(node_idx);
             }
@@ -1195,6 +1228,7 @@ impl FetchGraph {
                 }
             }
         }
+        self.leave_batches_unless_batchable();
         self.running_cost = self.recount_cost();
     }
 
@@ -1505,6 +1539,7 @@ impl FetchGraph {
             }
             self.graph.remove_node(merged);
         }
+        self.restore_depths_from(survivor);
     }
 }
 
