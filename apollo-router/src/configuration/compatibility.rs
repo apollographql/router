@@ -730,10 +730,13 @@ fn file_expansion_removes_one_trailing_newline() {
     let mut file = tempfile::NamedTempFile::new().expect("can create a temp file");
     std::io::Write::write_all(&mut file, b"https://example.com/usage\n")
         .expect("can write the temp file");
-    let text = format!(
-        "telemetry:\n  apollo:\n    endpoint: \"${{file.{}}}\"\n",
-        file.path().to_string_lossy()
-    );
+    // JSON-quoted, so the backslashes in a Windows path are not read as YAML escapes.
+    let endpoint = serde_json::to_string(&format!("${{file.{}}}", file.path().display())).unwrap();
+    let text = indoc::formatdoc! {"
+        telemetry:
+          apollo:
+            endpoint: {endpoint}
+    "};
 
     let config = parse_configuration(
         &text,
