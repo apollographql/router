@@ -458,7 +458,7 @@ impl Create {
                     ))
                     .interact()?
                 {
-                    if let Some(rv) = Editor::new()
+                    if let Some(rv) = Editor::default()
                         .extension(".md")
                         .trim_newlines(true)
                         .edit(&rendered_template)
