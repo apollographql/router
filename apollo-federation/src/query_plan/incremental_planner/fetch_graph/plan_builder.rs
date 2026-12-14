@@ -24,6 +24,7 @@ use super::super::defer::DeferInfo;
 use super::FETCH_COST;
 use super::FetchGraph;
 use super::FetchGroupKind;
+use super::MEMBER_COST;
 use super::pipelining_factor;
 use crate::error::FederationError;
 use crate::operation::DirectiveList;
@@ -895,7 +896,7 @@ impl FetchGraph {
             0 => {}
             1 => alone.extend(batched.pop().map(|built| built.into_plan_node(&ids))),
             count => {
-                *cost -= (count - 1) as QueryPlanCost * FETCH_COST * depth_factor;
+                *cost -= (count - 1) as QueryPlanCost * (FETCH_COST - MEMBER_COST) * depth_factor;
                 alone.push(super::batch_plan::build_batch(batched, &ids));
             }
         }

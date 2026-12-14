@@ -9562,3 +9562,46 @@ fn inc_a_fetch_merges_with_its_sibling_before_delaying_into_a_batch() {
     "###
     );
 }
+
+#[test]
+fn inc_plan_cost_charges_batch_members_like_the_search() {
+    let planner = planner!(
+        config = incremental_config(),
+        a: r#"
+          type Query {
+            t: T
+            u: U
+          }
+
+          type T @key(fields: "id") {
+            id: ID!
+          }
+
+          type U @key(fields: "id") {
+            id: ID!
+          }
+        "#,
+        b: r#"
+          type T @key(fields: "id") {
+            id: ID!
+            x: Int
+          }
+
+          type U @key(fields: "id") {
+            id: ID!
+            y: Int
+          }
+        "#,
+    );
+    let api_schema = planner.api_schema();
+    let document = apollo_compiler::ExecutableDocument::parse_and_validate(
+        api_schema.schema(),
+        "{ t { x } u { y } }",
+        "test.graphql",
+    )
+    .expect("valid graphql document");
+    let plan = planner
+        .build_query_plan(&document, None, Default::default())
+        .expect("query plans");
+    assert_eq!(plan.statistics.best_plan_cost, 101_710.0);
+}
