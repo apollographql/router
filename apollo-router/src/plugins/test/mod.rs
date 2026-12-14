@@ -151,7 +151,7 @@ impl<T: Into<Box<dyn DynPlugin + 'static>> + 'static> PluginTestHarness<T> {
         })
     }
 
-    /// The plugin's state, which a reload built with this as `previous_state` copies.
+    /// The plugin's state. Pass it as `previous_state` to build the plugin as a reload would.
     ///
     /// # Panics
     /// Panics when `S` isn't the plugin's own state type.

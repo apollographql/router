@@ -521,10 +521,8 @@ pub(crate) trait InternalServiceBuilderExt<L>: Sized {
     where
         P: PluginPrivate;
 
-    /// Apply a plugin layer to a service stack, if the plugin has one for that stack.
-    ///
-    /// Like [`Self::apply_plugin_layer`], for a plugin that may leave a stack alone: the getter
-    /// returns `None` for a stack the plugin does not apply to.
+    /// Like [`Self::apply_plugin_layer`], but the getter returns `None` for a stack the plugin
+    /// leaves alone.
     fn apply_optional_plugin_layer<P, OutLayer>(
         self,
         plugins: &Plugins,
