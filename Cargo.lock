@@ -309,7 +309,7 @@ dependencies = [
  "http",
  "indexmap 2.14.2",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "levenshtein",
  "mime",
  "multi_try",
@@ -528,7 +528,7 @@ dependencies = [
  "indexmap 2.14.2",
  "indoc",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "itoa",
  "jsonpath-rust",
  "jsonpath_lib",
@@ -2478,7 +2478,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2711,7 +2711,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "778e2ac28f6c47af28e4907f13ffd1e1ddbd400980a9abd7c8df189bf578a5ad"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -4059,6 +4059,15 @@ name = "itertools"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
+dependencies = [
+ "either",
+]
+
+[[package]]
+name = "itertools"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
 dependencies = [
  "either",
 ]
@@ -8747,7 +8756,7 @@ version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0978bf7171b3d90bac376700cb56d606feb40f251a475a5d6634613564460b22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -9459,7 +9468,7 @@ dependencies = [
  "flate2",
  "graphql_client",
  "insta",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "libc",
  "memorable-wordlist",
  "nu-ansi-term",
