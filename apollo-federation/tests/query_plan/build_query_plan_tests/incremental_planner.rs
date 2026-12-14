@@ -9368,3 +9368,197 @@ fn inc_a_gated_batch_mate_does_not_wait_on_its_mates() {
     "###
     );
 }
+
+#[test]
+fn inc_a_fetch_merges_with_its_sibling_before_delaying_into_a_batch() {
+    let planner = planner!(
+        config = incremental_defer_config(),
+        a: r#"
+          type Query {
+            one: Media
+            p: P
+          }
+
+          interface Media @key(fields: "id") {
+            id: ID!
+          }
+
+          type Book implements Media @key(fields: "id") {
+            id: ID!
+          }
+
+          type Film implements Media @key(fields: "id") {
+            id: ID!
+          }
+
+          type P @key(fields: "id") {
+            id: ID!
+          }
+        "#,
+        b: r#"
+          type Review @key(fields: "id") {
+            id: ID!
+            body: String
+          }
+        "#,
+        c: r#"
+          type P @key(fields: "id") {
+            id: ID!
+            owner: User
+          }
+
+          type User @key(fields: "id") {
+            id: ID!
+          }
+        "#,
+        d: r#"
+          type Media @interfaceObject @key(fields: "id") {
+            id: ID!
+            score: Int
+            top: Review
+          }
+
+          type Review @key(fields: "id") {
+            id: ID!
+          }
+
+          type User @key(fields: "id") {
+            id: ID!
+            badge: String
+          }
+        "#,
+    );
+    assert_plan!(
+        &planner,
+        r#"
+          query($b: Boolean!) {
+            p { owner @skip(if: $b) { badge } }
+            one {
+              top { ... @defer { body } }
+              ... on Book { score }
+              ... on Film { score }
+            }
+          }
+        "#,
+        @r###"
+    QueryPlan {
+      Defer {
+        Primary {
+          { p { owner @skip(if: $b) { badge } } one { ... on Book { score } ... on Film { score } } }:
+          Sequence {
+            Fetch(service: "a") {
+              {
+                p {
+                  ... @skip(if: $b) {
+                    __typename
+                    id
+                  }
+                }
+                one {
+                  __typename
+                  ... on Book {
+                    __typename
+                    id
+                  }
+                  ... on Film {
+                    __typename
+                    id
+                  }
+                  id
+                }
+              }
+            },
+            Parallel {
+              Flatten(path: "one") {
+                Fetch(service: "d", id: 0) {
+                  {
+                    ... on Book {
+                      __typename
+                      id
+                    }
+                    ... on Film {
+                      __typename
+                      id
+                    }
+                    ... on Media {
+                      __typename
+                      id
+                    }
+                  } =>
+                  {
+                    ... on Media {
+                      score
+                      top {
+                        __typename
+                        id
+                      }
+                    }
+                  }
+                },
+              },
+              Sequence {
+                Skip(if: $b) {
+                  Flatten(path: "p") {
+                    Fetch(service: "c") {
+                      {
+                        ... on P {
+                          __typename
+                          id
+                        }
+                      } =>
+                      {
+                        ... on P {
+                          owner {
+                            __typename
+                            id
+                          }
+                        }
+                      }
+                    },
+                  },
+                },
+                Skip(if: $b) {
+                  Flatten(path: "p.owner") {
+                    Fetch(service: "d") {
+                      {
+                        ... on User {
+                          __typename
+                          id
+                        }
+                      } =>
+                      {
+                        ... on User {
+                          badge
+                        }
+                      }
+                    },
+                  },
+                },
+              },
+            },
+          },
+        }, [
+          Deferred(depends: [0], path: "one/top") {
+            { body }:
+            Flatten(path: "one.top") {
+              Fetch(service: "b") {
+                {
+                  ... on Review {
+                    __typename
+                    id
+                  }
+                } =>
+                {
+                  ... on Review {
+                    body
+                  }
+                }
+              },
+            },
+          },
+        ]
+      },
+    }
+    "###
+    );
+}
