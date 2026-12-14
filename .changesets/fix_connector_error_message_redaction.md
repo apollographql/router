@@ -22,4 +22,4 @@ telemetry:
 
 Traces that you export to your own observability tools are unaffected and still carry the full error message.
 
-By [@benjamn](https://github.com/benjamn) in https://github.com/apollographql/router/pull/PULL_NUMBER
+By [@benjamn](https://github.com/benjamn) in https://github.com/apollographql/router/pull/11085
