@@ -913,6 +913,8 @@ pub enum SingleFederationError {
     #[error("{message}")]
     LookupArgumentHasDefaultValue { message: String },
     #[error("{message}")]
+    LookupTooManyKeys { message: String },
+    #[error("{message}")]
     LookupKeyMissingForType { message: String },
     #[error("{message}")]
     LookupNotReachable { message: String },
@@ -1260,6 +1262,7 @@ impl SingleFederationError {
             SingleFederationError::LookupArgumentHasDefaultValue { .. } => {
                 ErrorCode::LookupArgumentHasDefaultValue
             }
+            SingleFederationError::LookupTooManyKeys { .. } => ErrorCode::LookupTooManyKeys,
             SingleFederationError::LookupKeyMissingForType { .. } => {
                 ErrorCode::LookupKeyMissingForType
             }
@@ -2636,6 +2639,17 @@ static LOOKUP_RETURNS_LIST: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
     )
 });
 
+static LOOKUP_TOO_MANY_KEYS: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
+    ErrorCodeDefinition::new(
+        "LOOKUP_TOO_MANY_KEYS".to_owned(),
+        "A `@lookup` field recalls an entity by too many distinct keys.".to_owned(),
+        Some(ErrorCodeMetadata {
+            added_in: "3.0.0",
+            replaces: &[],
+        }),
+    )
+});
+
 static LOOKUP_ARGUMENT_HAS_DEFAULT_VALUE: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
     ErrorCodeDefinition::new(
         "LOOKUP_ARGUMENT_HAS_DEFAULT_VALUE".to_owned(),
@@ -3204,6 +3218,7 @@ pub enum ErrorCode {
     LookupMustHaveArguments,
     LookupReturnsList,
     LookupArgumentHasDefaultValue,
+    LookupTooManyKeys,
     LookupKeyMissingForType,
     LookupNotReachable,
     IsInvalidSyntax,
@@ -3362,6 +3377,7 @@ impl ErrorCode {
             ErrorCode::LookupMustHaveArguments => &LOOKUP_MUST_HAVE_ARGUMENTS,
             ErrorCode::LookupReturnsList => &LOOKUP_RETURNS_LIST,
             ErrorCode::LookupArgumentHasDefaultValue => &LOOKUP_ARGUMENT_HAS_DEFAULT_VALUE,
+            ErrorCode::LookupTooManyKeys => &LOOKUP_TOO_MANY_KEYS,
             ErrorCode::LookupKeyMissingForType => &LOOKUP_KEY_MISSING_FOR_TYPE,
             ErrorCode::LookupNotReachable => &LOOKUP_NOT_REACHABLE,
             ErrorCode::IsInvalidSyntax => &IS_INVALID_SYNTAX,

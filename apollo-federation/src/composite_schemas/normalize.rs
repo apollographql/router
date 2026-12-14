@@ -33,39 +33,32 @@ use crate::schema::field_set::parse_field_set;
 /// Keys as parsed field sets, which compare equal however their fields are ordered.
 type Keys = IndexSet<Arc<SelectionSet>>;
 
-/// The `@key` applications of `schema` rewritten to match its lookups: for each object and
-/// interface type whose keys change, its complete new directive list.
-pub(crate) fn derive_key_resolvability(
-    schema: &ValidFederationSchema,
+/// Rewrite the `@key` applications of `schema`, a copy of the validated `validated`, to match its
+/// lookups. Returns whether any changed.
+pub(crate) fn normalize_keys(
+    validated: &ValidFederationSchema,
+    schema: &mut Schema,
     names: &CompositeNames,
-) -> Result<IndexMap<Name, ast::DirectiveList>, FederationError> {
-    let lookup_keys = recalled_keys_by_type(schema, names)?;
-    let mut rewritten = IndexMap::default();
-    for (type_name, ty) in &schema.schema().types {
+) -> Result<bool, FederationError> {
+    let lookup_keys = recalled_keys_by_type(validated, names)?;
+    let mut changed = false;
+    for (type_name, ty) in &validated.schema().types {
         let Some(recalled) = recalled_keys(type_name, ty, &lookup_keys) else {
             continue;
         };
-        if let Some(directives) = rewrite_keys(schema, type_name, ty, &recalled, names)? {
-            rewritten.insert(type_name.clone(), directives);
-        }
-    }
-    Ok(rewritten)
-}
-
-/// Replace the directives of the types [`derive_key_resolvability`] rewrote.
-pub(crate) fn apply_rewritten_keys(
-    schema: &mut Schema,
-    rewritten: IndexMap<Name, ast::DirectiveList>,
-) {
-    for (type_name, directives) in rewritten {
-        match schema.types.get_mut(&type_name) {
+        let Some(directives) = rewrite_keys(validated, type_name, ty, &recalled, names)? else {
+            continue;
+        };
+        match schema.types.get_mut(type_name) {
             Some(ExtendedType::Object(object)) => object.make_mut().directives = directives,
             Some(ExtendedType::Interface(interface)) => {
                 interface.make_mut().directives = directives
             }
-            _ => {}
+            _ => continue,
         }
+        changed = true;
     }
+    Ok(changed)
 }
 
 /// The keys source schema lookups recall entities by.
@@ -89,7 +82,14 @@ fn recalled_keys_by_type(
     let mut reported: IndexSet<(Name, String)> = IndexSet::default();
     for lookup in collect_lookups(schema.schema(), &names.lookup, &names.is) {
         let mut lookup_keys: IndexMap<Name, Keys> = IndexMap::default();
-        for LookupKey { concrete_type, key } in lookup.keys(schema.schema()) {
+        let keys = match lookup.keys(schema.schema()) {
+            Ok(keys) => keys,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
+        for LookupKey { concrete_type, key } in keys {
             match parse_field_set(schema, concrete_type.clone(), &key, true) {
                 Ok(parsed) => {
                     lookup_keys

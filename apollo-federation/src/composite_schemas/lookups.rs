@@ -4,25 +4,32 @@
 //! `@lookup` on the field and `@is` on its arguments (implicitly `@is(field: "<argument name>")`).
 
 use apollo_compiler::Name;
-use apollo_compiler::Node;
 use apollo_compiler::Schema;
-use apollo_compiler::ast::FieldDefinition;
 use apollo_compiler::schema::ExtendedType;
 
+use super::validation::ArgumentCoordinate;
+use super::validation::lookup_argument_map;
 use super::validation::lookup_reachable_types;
-use crate::schema::field_selection_map;
+use crate::error::SingleFederationError;
 use crate::schema::field_selection_map::SelectedValue;
 use crate::schema::field_selection_map::validate::possible_types;
+use crate::schema::field_selection_map::value::cross_product;
 use crate::schema::field_selection_map::value::selections_for_type;
 
 /// A `@lookup` field.
 #[derive(Debug, Clone)]
 pub(crate) struct Lookup {
+    /// `Type.field`, for messages.
+    coordinate: String,
     /// The named return type (an object, interface or union type).
     return_type: Name,
     /// Per argument, the `@is` map, or the implicit single-field map when it has no `@is`.
     argument_maps: Vec<SelectedValue>,
 }
+
+/// The most distinct keys a lookup may recall one type by. The alternatives of its `@is` maps
+/// multiply, so without a limit a few `@oneOf` arguments make composition take exponential time.
+pub(crate) const MAX_KEYS_PER_TYPE: usize = 100;
 
 /// One way a lookup recalls one concrete entity type.
 #[derive(Debug, Clone)]
@@ -41,20 +48,23 @@ impl Lookup {
     /// The keys by which this lookup recalls each of its possible concrete types. An argument
     /// whose map has several applicable alternatives (a `@oneOf` input) yields one key per
     /// alternative; several such arguments yield their combinations.
-    pub(crate) fn keys(&self, schema: &Schema) -> Vec<LookupKey> {
+    pub(crate) fn keys(&self, schema: &Schema) -> Result<Vec<LookupKey>, SingleFederationError> {
         let mut keys = Vec::new();
         for concrete in possible_types(schema, &self.return_type) {
+            let too_many = || SingleFederationError::LookupTooManyKeys {
+                message: format!(
+                    "The @lookup field \"{}\" recalls \"{concrete}\" by more than \
+                     {MAX_KEYS_PER_TYPE} distinct keys. The alternatives of its @is maps multiply, \
+                     so reduce the number of @oneOf alternatives.",
+                    self.coordinate
+                ),
+            };
             let mut combinations = vec![String::new()];
             for map in &self.argument_maps {
-                let options = selections_for_type(map, schema, &concrete);
-                combinations = combinations
-                    .iter()
-                    .flat_map(|key| {
-                        options
-                            .iter()
-                            .map(move |option| format!("{key} {option}").trim().to_string())
-                    })
-                    .collect();
+                let options = selections_for_type(map, schema, &concrete, MAX_KEYS_PER_TYPE)
+                    .ok_or_else(too_many)?;
+                combinations = cross_product(&combinations, &options, MAX_KEYS_PER_TYPE)
+                    .ok_or_else(too_many)?;
             }
             keys.extend(
                 combinations
@@ -66,7 +76,7 @@ impl Lookup {
                     }),
             );
         }
-        keys
+        Ok(keys)
     }
 }
 
@@ -80,33 +90,30 @@ pub(crate) fn collect_lookups(schema: &Schema, lookup_name: &Name, is_name: &Nam
         if !reachable.contains(type_name) {
             continue;
         }
-        let fields: Vec<&Node<FieldDefinition>> = match ty {
-            ExtendedType::Object(object) => object.fields.values().collect(),
-            ExtendedType::Interface(interface) => interface.fields.values().collect(),
-            _ => continue,
+        let ExtendedType::Object(object) = ty else {
+            continue;
         };
-        'fields: for field in fields {
+        for field in object.fields.values() {
             if !field.directives.has(lookup_name) {
                 continue;
             }
-            let mut argument_maps = Vec::new();
-            for argument in &field.arguments {
-                let map = match argument.directives.get(is_name) {
-                    Some(is) => {
-                        let Some(map) = is
-                            .specified_argument_by_name("field")
-                            .and_then(|v| v.as_str())
-                            .and_then(|text| field_selection_map::parse(text).ok())
-                        else {
-                            continue 'fields;
-                        };
-                        map
-                    }
-                    None => SelectedValue::field(argument.name.clone()),
-                };
-                argument_maps.push(map);
-            }
+            let argument_maps: Result<Vec<_>, _> = field
+                .arguments
+                .iter()
+                .map(|argument| {
+                    let coordinate = ArgumentCoordinate {
+                        type_name,
+                        field,
+                        argument,
+                    };
+                    lookup_argument_map(argument, is_name, &coordinate)
+                })
+                .collect();
+            let Ok(argument_maps) = argument_maps else {
+                continue;
+            };
             lookups.push(Lookup {
+                coordinate: format!("{type_name}.{}", field.name),
                 return_type: field.ty.inner_named_type().clone(),
                 argument_maps,
             });
