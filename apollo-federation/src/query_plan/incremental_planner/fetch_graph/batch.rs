@@ -192,6 +192,12 @@ impl FetchGraph {
         self.graph[node].batch = BatchState::Member(batch);
     }
 
+    pub(crate) fn merge_and_batch(&mut self) {
+        self.merge_sibling_entities();
+        self.delay_into_batches();
+        self.merge_sibling_entities();
+    }
+
     pub(crate) fn delay_into_batches(&mut self) {
         let mut by_subgraph: HashMap<(Arc<str>, Option<String>), Vec<NodeIndex>> = HashMap::new();
         let mut candidates = Vec::new();
@@ -570,6 +576,24 @@ mod tests {
 
         assert_eq!(graph.node_count(), 3);
         graph.check_batches();
+    }
+
+    #[test]
+    fn a_fetch_merges_with_its_sibling_before_delaying_into_a_batch() {
+        let mut graph = FetchGraph::new();
+        let root = graph.get_or_create_root_group(&Arc::from("catalog"), query_type());
+        let waited_on = entity(&mut graph, root, "inventory", item_path());
+        let deferred =
+            graph.add_entity_group_with_defer(&Arc::from("reviews"), vec![], Some("d".into()));
+        graph.add_dependency(waited_on, deferred, vec![]);
+        let sibling = entity(&mut graph, root, "inventory", item_path());
+        let review = entity(&mut graph, root, "reviews", vec![]);
+        entity(&mut graph, review, "inventory", vec![]);
+
+        graph.merge_and_batch();
+
+        assert!(graph.graph.contains_node(waited_on) != graph.graph.contains_node(sibling));
+        assert_eq!(graph.node_count(), 5);
     }
 
     #[test]
