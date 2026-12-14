@@ -14,8 +14,8 @@ executors:
       - image: ghcr.io/apollographql/ci-utility-docker-images/apollo-rust-builder:0.30.16
     resource_class: xlarge.gen2
     environment:
-      # 16GiB; the cap is unchanged because its release and lint jobs
-      # haven't been measured without it.
+      # This executor has 16GiB; its lint and release jobs haven't been
+      # measured without the cap.
       CARGO_BUILD_JOBS: 4
       MISE_ENV: ci
   amd_linux_helm: &amd_linux_helm_executor
@@ -75,13 +75,13 @@ executors:
       MISE_ENV: ci
       # Docker reports the host's CPUs, so pin the job and test thread counts
       # to this executor's 16 vCPU.
+      # Each `apollo-router` test binary needs ~11GiB to link with GNU ld and
+      # full debuginfo, ~3.7GiB with line tables, so 16 links fit in 64GiB.
       CARGO_BUILD_JOBS: 16
       NEXTEST_TEST_THREADS: 16
       # GCC links with the `ld` it finds in this directory, which the "Link
       # with rust-lld" step points at the toolchain's rust-lld.
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-Clink-arg=-B/root/.rust-lld"
-      # Each `apollo-router` test binary needs ~11GiB to link with GNU ld and
-      # full debuginfo, ~3.7GiB with line tables, so 16 links fit in 64GiB.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
   macos_build: &macos_build_executor
@@ -109,8 +109,8 @@ executors:
     shell: bash.exe --login -eo pipefail
     environment:
       MISE_ENV: ci,windows
-      # Half the 32 vCPU, so 8GiB per job: uncapped gives 4GiB, the ratio that
-      # ran out of memory before, and link memory here is unmeasured.
+      # Half the 32 vCPU, so 8GiB per job: 32 uncapped jobs on this class ran
+      # out of memory, and link memory with line tables is unmeasured here.
       CARGO_BUILD_JOBS: 16
   windows_test: &windows_test_executor
     machine:
