@@ -253,7 +253,16 @@ where
         // (coordinate, source, etc.). Mark the error as emitted so `From<RuntimeError>` carries
         // the flag through and the centralized catch-all in `count_operation_errors` won't fire a
         // duplicate.
-        emit_error_event(error.code(), &error.message, Some((*error.path).into()));
+        //
+        // The message can be text the upstream API returned (an `errors.message` mapping), so
+        // name the subgraph: that is what lets `telemetry.apollo.errors` redact or withhold it
+        // from Apollo.
+        emit_error_event(
+            error.code(),
+            &error.message,
+            Some((*error.path).into()),
+            Some(connector.id.subgraph_name.as_ref()),
+        );
         error.set_span_event_emitted(true);
     }
 

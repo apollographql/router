@@ -436,6 +436,18 @@ telemetry:
             send: false
 ```
 
+#### Errors from connectors
+
+The same settings apply to the errors of a subgraph that uses [Apollo Connectors](/graphos/connectors). The router reports those errors on the traces it sends to GraphOS instead of through federated tracing, so they need no support from a subgraph library.
+
+A connector's error message can contain text that the upstream API returned, for example when the connector's `errors.message` mapping takes it from the response body. By default the router therefore sends `<redacted>` in place of the message and leaves out the error's code:
+
+- To send the message and the code, set `redact` to `false` for the connector's subgraph.
+- To send the code but not the message, keep `redact` enabled and set `redaction_policy` to `extended`.
+- To send nothing about the error, set `send` to `false`.
+
+These settings affect only what the router sends to GraphOS. Traces that you export to your own observability tools carry the full error message.
+
 #### Enabling extended error reporting
 
 <div className="flex flex-row items-start gap-2 mt-2">

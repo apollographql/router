@@ -535,10 +535,7 @@ resourceSpans:
                 attributes:
                   - key: exception.message
                     value:
-                      stringValue: Request failed
-                  - key: graphql.error.extensions.code
-                    value:
-                      stringValue: CONNECTOR_FETCH
+                      stringValue: "<redacted>"
                   - key: graphql.error.path
                     value:
                       stringValue: "[redacted]"
@@ -587,10 +584,7 @@ resourceSpans:
                 attributes:
                   - key: exception.message
                     value:
-                      stringValue: Request failed
-                  - key: graphql.error.extensions.code
-                    value:
-                      stringValue: CONNECTOR_FETCH
+                      stringValue: "<redacted>"
                   - key: graphql.error.path
                     value:
                       stringValue: "[redacted]"

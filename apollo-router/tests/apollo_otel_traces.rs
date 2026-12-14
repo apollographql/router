@@ -35,6 +35,7 @@ use http::header::ACCEPT;
 use http_body_util::BodyExt as _;
 use once_cell::sync::Lazy;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use prost::Message;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -348,7 +349,19 @@ async fn get_connector_router_service(
     use_legacy_request_span: bool,
     mocked: bool,
 ) -> (JoinHandle<()>, BoxCloneService) {
+    get_connector_router_service_with_config(reports, use_legacy_request_span, mocked, |_| {}).await
+}
+
+/// Like `get_connector_router_service`, with `configure` given the chance to change the router's
+/// configuration first.
+async fn get_connector_router_service_with_config(
+    reports: Arc<Mutex<Vec<ExportTraceServiceRequest>>>,
+    use_legacy_request_span: bool,
+    mocked: bool,
+    configure: impl FnOnce(&mut serde_json::Value),
+) -> (JoinHandle<()>, BoxCloneService) {
     let (task, mut config) = config(use_legacy_request_span, false, reports).await;
+    configure(&mut config);
 
     // Stand up a localhost wiremock to replace the real
     // `https://jsonplaceholder.typicode.com/` egress the connector schema
@@ -978,6 +991,82 @@ async fn connector_error() {
         let reports = Arc::new(Mutex::new(vec![]));
         let report = get_connector_trace_report(reports, req, use_legacy_request_span).await;
         assert_report!(report);
+    }
+}
+
+/// The string attributes of every span event in a report, one map per event.
+fn span_event_attributes(
+    report: &ExportTraceServiceRequest,
+) -> Vec<std::collections::BTreeMap<String, String>> {
+    report
+        .resource_spans
+        .iter()
+        .flat_map(|resource_spans| &resource_spans.scope_spans)
+        .flat_map(|scope_spans| &scope_spans.spans)
+        .flat_map(|span| &span.events)
+        .map(|event| {
+            event
+                .attributes
+                .iter()
+                .filter_map(
+                    |attribute| match attribute.value.as_ref()?.value.as_ref()? {
+                        Value::StringValue(value) => Some((attribute.key.clone(), value.clone())),
+                        _ => None,
+                    },
+                )
+                .collect()
+        })
+        .collect()
+}
+
+/// The `connector_error` snapshot shows a connector's error message redacted, which is the
+/// default. `redact: false` must still send it to Apollo as the connector reported it.
+#[tokio::test(flavor = "multi_thread")]
+async fn connector_error_is_sent_unredacted_when_redact_is_false() {
+    for use_legacy_request_span in [true, false] {
+        let request = supergraph::Request::fake_builder()
+            .query("query{posts{id body title forceError}}")
+            .build()
+            .unwrap();
+        let req: router::Request = request.try_into().expect("could not convert request");
+        let reports = Arc::new(Mutex::new(vec![]));
+        let report = get_traces(
+            |reports, use_legacy_request_span, mocked| {
+                get_connector_router_service_with_config(
+                    reports,
+                    use_legacy_request_span,
+                    mocked,
+                    |config| {
+                        config["telemetry"]["apollo"]["errors"] =
+                            serde_json::json!({ "subgraph": { "all": { "redact": false } } });
+                    },
+                )
+            },
+            reports,
+            use_legacy_request_span,
+            false,
+            req,
+            // Wait for the report that carries the error events
+            |report| !span_event_attributes(report).is_empty(),
+        )
+        .await;
+
+        let events = span_event_attributes(&report);
+        assert!(!events.is_empty());
+        for event in events {
+            assert_eq!(
+                event.get("exception.message").map(String::as_str),
+                Some("Request failed")
+            );
+            assert_eq!(
+                event
+                    .get("graphql.error.extensions.code")
+                    .map(String::as_str),
+                Some("CONNECTOR_FETCH")
+            );
+            // The subgraph's name is only there to choose the settings to apply
+            assert_eq!(event.get("apollo.router.error.service"), None);
+        }
     }
 }
 

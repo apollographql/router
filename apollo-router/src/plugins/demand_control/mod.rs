@@ -582,6 +582,8 @@ impl Plugin for DemandControl {
                                         error_code.as_str(),
                                         &mapped_error.message,
                                         mapped_error.path.clone(),
+                                        // Produced by the router, not by a subgraph
+                                        None,
                                     );
                                     mapped_error.set_span_event_emitted(true);
                                 }

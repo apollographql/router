@@ -1496,6 +1496,57 @@ mod tests {
         assert!(!keys.contains(&"thread.id"));
     }
 
+    /// The Apollo exporter decides what to redact from an error event by the subgraph named on
+    /// it, so the name has to survive the trip from `emit_error_event` to the span's events.
+    #[test]
+    fn error_event_names_the_service_it_came_from() {
+        use crate::plugins::telemetry::tracing::apollo_telemetry::GRAPHQL_ERROR_SERVICE;
+        use crate::plugins::telemetry::tracing::apollo_telemetry::emit_error_event;
+
+        let tracer = TestTracer(Arc::new(Mutex::new(None)));
+        let subscriber = tracing_subscriber::registry()
+            .with(layer().force_sampling().with_tracer(tracer.clone()));
+
+        tracing::subscriber::with_default(subscriber, || {
+            let _guard = tracing::debug_span!("request",).entered();
+
+            emit_error_event(
+                "UPSTREAM_ERROR",
+                "upstream said no",
+                None,
+                Some("connectors"),
+            );
+            emit_error_event("ROUTER_ERROR", "router said no", None, None);
+        });
+
+        let events = tracer.with_data(|data| data.builder.events.clone().unwrap_or_default());
+        let events = events
+            .into_iter()
+            .map(|event| {
+                let attributes = event
+                    .attributes
+                    .into_iter()
+                    .map(|kv| (kv.key.to_string(), kv.value))
+                    .collect::<HashMap<_, _>>();
+                (
+                    attributes[FIELD_EXCEPTION_MESSAGE].as_str().to_string(),
+                    attributes,
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        assert_eq!(events.len(), 2);
+
+        let from_subgraph = &events["upstream said no"];
+        assert_eq!(from_subgraph[GRAPHQL_ERROR_SERVICE].as_str(), "connectors");
+        assert_eq!(
+            from_subgraph[FIELD_EXCEPTION_MESSAGE].as_str(),
+            "upstream said no"
+        );
+
+        let from_router = &events["router said no"];
+        assert!(!from_router.contains_key(GRAPHQL_ERROR_SERVICE));
+    }
+
     #[test]
     fn propagates_error_fields_from_event_to_span() {
         let tracer = TestTracer(Arc::new(Mutex::new(None)));

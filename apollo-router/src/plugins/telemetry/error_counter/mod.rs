@@ -287,6 +287,7 @@ fn count_operation_errors<'a>(
                     maybe_code.as_deref().unwrap_or(""),
                     &error.message,
                     error.path.clone(),
+                    (!service.is_empty()).then_some(service.as_str()),
                 );
             }
 

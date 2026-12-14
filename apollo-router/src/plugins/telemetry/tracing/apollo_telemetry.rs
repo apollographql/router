@@ -137,6 +137,9 @@ pub(crate) const OPERATION_SUBTYPE: Key = Key::from_static_str("apollo_private.o
 const EXT_TRACE_ID: Key = Key::from_static_str("trace_id");
 pub(crate) const GRAPHQL_ERROR_EXT_CODE: &str = "graphql.error.extensions.code";
 pub(crate) const GRAPHQL_ERROR_PATH: &str = "graphql.error.path";
+/// The subgraph an error came from. Named after the attribute of the same meaning on the
+/// `apollo.router.operations.error` metric.
+pub(crate) const GRAPHQL_ERROR_SERVICE: &str = "apollo.router.error.service";
 
 /// The set of attributes to include when sending to the Apollo Reports protocol.
 const REPORTS_INCLUDE_ATTRS: [Key; 26] = [
@@ -186,10 +189,15 @@ const OTLP_EXT_INCLUDE_ATTRS: [Key; 13] = [
 ];
 
 /// Attributes on events to include when sending to the OTLP protocol.
-const OTLP_EXT_INCLUDE_EVENT_ATTRS: [Key; 3] = [
+///
+/// `GRAPHQL_ERROR_SERVICE` is kept only so that the Apollo exporter can look up the subgraph's
+/// error configuration. It is removed again before export (see
+/// `ApolloOtlpExporter::extract_span_events`).
+const OTLP_EXT_INCLUDE_EVENT_ATTRS: [Key; 4] = [
     Key::from_static_str(GRAPHQL_ERROR_EXT_CODE),
     Key::from_static_str(FIELD_EXCEPTION_MESSAGE),
     Key::from_static_str(GRAPHQL_ERROR_PATH),
+    Key::from_static_str(GRAPHQL_ERROR_SERVICE),
 ];
 
 const REPORTS_INCLUDE_SPANS: [&str; 16] = [
@@ -211,13 +219,26 @@ const REPORTS_INCLUDE_SPANS: [&str; 16] = [
     SUBSCRIPTION_EVENT_SPAN_NAME,
 ];
 
-pub(crate) fn emit_error_event(error_code: &str, error_message: &str, error_path: Option<Path>) {
+/// Record a GraphQL error as an event on the current span.
+///
+/// `error_service` is the subgraph the error came from, or `None` for an error the router
+/// produced itself. The message is recorded as given, so that the operator's own trace exporters
+/// see it in full. What reaches Apollo is decided later, per subgraph, by
+/// `telemetry.apollo.errors` (see `ApolloOtlpExporter::extract_span_events`), which is why a
+/// subgraph error must name its service here: an event without one is exported unredacted.
+pub(crate) fn emit_error_event(
+    error_code: &str,
+    error_message: &str,
+    error_path: Option<Path>,
+    error_service: Option<&str>,
+) {
     if let Some(path) = error_path {
         tracing::event!(
             Level::ERROR,
             { GRAPHQL_ERROR_EXT_CODE } = error_code,
             { FIELD_EXCEPTION_MESSAGE } = error_message,
             { GRAPHQL_ERROR_PATH } = path.to_string().as_str(),
+            { GRAPHQL_ERROR_SERVICE } = error_service,
             { EVENT_ATTRIBUTE_OMIT_LOG } = true,
             error_message
         );
@@ -226,6 +247,7 @@ pub(crate) fn emit_error_event(error_code: &str, error_message: &str, error_path
             Level::ERROR,
             { GRAPHQL_ERROR_EXT_CODE } = error_code,
             { FIELD_EXCEPTION_MESSAGE } = error_message,
+            { GRAPHQL_ERROR_SERVICE } = error_service,
             { EVENT_ATTRIBUTE_OMIT_LOG } = true,
             error_message
         );
