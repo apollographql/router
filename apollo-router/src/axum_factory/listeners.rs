@@ -1298,11 +1298,7 @@ mod tests {
                     std::iter::successors(Some(&err as &(dyn std::error::Error + 'static)), |e| {
                         e.source()
                     });
-                if let Some(h2_err) = chain
-                    .clone()
-                    .find_map(|e| e.downcast_ref::<h2::Error>())
-                    .filter(|e| !e.is_io())
-                {
+                if let Some(h2_err) = chain.clone().find_map(|e| e.downcast_ref::<h2::Error>()) {
                     assert!(h2_err.is_go_away() && h2_err.is_remote(), "{h2_err:?}");
                     return Err(h2_err.reason());
                 }
