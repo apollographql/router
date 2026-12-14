@@ -680,7 +680,7 @@ jobs:
             CHANGED=$(git diff --name-only "$BASE" HEAD)
             echo "Changed files:"
             echo "$CHANGED"
-            if echo "$CHANGED" | grep -qE '^(apollo-router/(src|tests|benches|build)/|apollo-federation/|Cargo\.(toml|lock)|[^/]+/Cargo\.toml|rust-toolchain\.toml|xtask/)'; then
+            if echo "$CHANGED" | grep -qE '^(apollo-router/(src|tests|benches|build)/|apollo-federation/|Cargo\.(toml|lock)|[^/]+/Cargo\.toml|rust-toolchain\.toml|xtask/|\.circleci/|\.config/nextest\.toml)'; then
               echo "Source files changed -- running tests"
               exit 0
             fi
