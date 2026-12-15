@@ -588,6 +588,7 @@ GraphOS Router 3.0 preview enables the new [incremental query planner] by defaul
 GraphOS Router v3.0 follows the September 2026 version of the GraphQL specification by default. The September 2025 specification closes several gaps in validation in particular.
 
 - Default values for arguments in GraphQL schemas are now validated against their type.
+- Input object default values must not form a cycle, such as `input A { a: A = {} }`.
 - `@deprecated(reason: null)` is no longer allowed in GraphQL schemas.
 - `@deprecated` must not appear on required arguments or input object fields (non-null with no default value).
 - If an object or interface field is marked `@deprecated`, the interface field it implements must also be deprecated.
@@ -597,16 +598,6 @@ The September 2026 specification adds the following:
 
 - Operations may contain empty selection sets, such as `product {}`. The field resolves to `{}` when present and `null` otherwise.
 - Directive definitions accept directives, including `@deprecated`. Introspection adds `__Schema.directives(includeDeprecated:)`, `__Directive.isDeprecated`, `__Directive.deprecationReason`, and the `DIRECTIVE_DEFINITION` location.
-- Input object default values must not form a cycle, such as `input A { a: A = {} }`.
-- Default values must not provide the same input object field more than once, such as `input D { a: In = { x: 1, x: 2 } }`.
-
-The router also enforces validation rules from earlier versions of the specification that GraphOS Router v2 did not check. Operations that break these rules, including persisted queries that are already registered, are rejected with `GRAPHQL_VALIDATION_FAILED`:
-
-- An input object value must not provide the same field more than once, such as `{ f(o: { a: 1, a: 2 }) }`. This also applies to directive arguments in the supergraph schema.
-- Fields with the same response name must not have list arguments of different lengths, such as `{ f(a: [1]) f(a: [1, 2]) }`.
-- A nullable variable with a `null` default must not be used where a non-null value is required, such as `query ($v: Int = null) { g(x: $v) }` where `x` is `Int!`.
-- A nullable variable must not be used inside a list or input object where a non-null value is required, such as `list(x: [$v])` where `$v` is `Int` and `x` is `[Int!]`.
-- Variables inside an object value passed to a custom scalar must be defined, such as `$u` in `{ s(a: { x: $u }) }`.
 
 **Upgrade step**:
 - Run the new router version.
@@ -617,8 +608,6 @@ The router also enforces validation rules from earlier versions of the specifica
 supergraph:
   validate_default_values: false
 ```
-
-- Before upgrading, check that your operations and persisted queries are valid under the new operation validation rules.
 
 ### Graph artifacts
 
