@@ -51,7 +51,7 @@ impl Plugin for ExposeQueryPlan {
 
     fn execution_service(&self, service: execution::BoxCloneService) -> execution::BoxCloneService {
         ServiceBuilder::new()
-            .checkpoint_async(|req: execution::Request| async move {
+            .checkpoint(|req: execution::Request| {
                 let setting = req
                     .context
                     .get::<_, Setting>(ENABLED_CONTEXT_KEY)

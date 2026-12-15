@@ -934,6 +934,7 @@ fn discriminant_directive_location(location: &apollo_compiler::ast::DirectiveLoc
         DirectiveLocation::EnumValue => 16,
         DirectiveLocation::InputObject => 17,
         DirectiveLocation::InputFieldDefinition => 18,
+        DirectiveLocation::DirectiveDefinition => 19,
     }
 }
 

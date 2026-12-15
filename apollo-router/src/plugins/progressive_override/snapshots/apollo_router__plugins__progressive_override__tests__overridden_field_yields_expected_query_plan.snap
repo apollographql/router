@@ -35,7 +35,7 @@ expression: query_plan
               "operationKind": "query",
               "id": null,
               "outputRewrites": null,
-              "schemaAwareHash": "eb3631310974048a5123ff165a299336c1dc3fdd7355da7a6ed767125d3472d3",
+              "schemaAwareHash": "9354fe3629edc31dc6a3a3e6c58892dae294dc4fa35ea967e36bff008a82f912",
               "authorization": {
                 "is_authenticated": false,
                 "scopes": [],
@@ -81,7 +81,7 @@ expression: query_plan
                     "operationKind": "query",
                     "id": null,
                     "outputRewrites": null,
-                    "schemaAwareHash": "6135bb8bc2ccc6e38e945fe32d48b456991a54e13c63b2757fde2ec1910392a2",
+                    "schemaAwareHash": "7e14ddcd19c47e699f4883a2d7d136c80da08ab3868629eb62fa2ff0f3abd4ac",
                     "authorization": {
                       "is_authenticated": false,
                       "scopes": [],

@@ -88,7 +88,8 @@ use tracing::error;
 use tracing::info;
 use tracing::warn;
 
-use crate::configuration::shared::Client;
+use crate::configuration::shared::HttpClientConfig;
+use crate::http_ext::header_value_from_str;
 use crate::services::http::HttpClientService;
 use crate::services::http::HttpRequest;
 use crate::services::router;
@@ -509,7 +510,7 @@ impl SnapshotServer {
                 .with_native_roots()
                 .expect("Able to load native roots")
                 .with_no_client_auth(),
-            Client::builder().build(),
+            HttpClientConfig::builder().build(),
         )
         .expect("can create a HttpService");
         let app = Router::new()
@@ -565,7 +566,7 @@ impl Snapshot {
             for (name, values) in self.response.headers.into_iter() {
                 if let Ok(name) = HeaderName::from_str(&name.clone()) {
                     for value in values {
-                        if let Ok(value) = HeaderValue::from_str(&value.clone()) {
+                        if let Ok(value) = header_value_from_str(&value) {
                             headers.insert(name.clone(), value);
                         }
                     }

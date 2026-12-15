@@ -478,6 +478,39 @@ async fn test_connector_insert_static() -> Result<(), BoxError> {
     Ok(())
 }
 
+#[test]
+fn test_insert_accepts_non_ascii_values() {
+    let inserts: Vec<Insert> = serde_json::from_value(serde_json::json!([
+        { "name": "x-static", "value": "Panevėžys" },
+        { "name": "x-context", "from_context": "my_key" },
+        { "name": "x-body", "path": "$.operationName" },
+    ]))
+    .expect("non-ASCII static values are accepted in configuration");
+    let rules = HeaderRules::new(inserts.into_iter().map(Operation::Insert).collect());
+    let mut request = example_request();
+    request
+        .context
+        .insert("my_key", "Одеса".to_string())
+        .unwrap();
+    request.supergraph_request = Arc::new(
+        http::Request::builder()
+            .body(
+                Request::builder()
+                    .query("query")
+                    .operation_name("Jaén")
+                    .build(),
+            )
+            .unwrap(),
+    );
+
+    rules.modify_subgraph_request(&mut request);
+
+    let headers = request.subgraph_request.headers();
+    assert_eq!(headers["x-static"].as_bytes(), "Panevėžys".as_bytes());
+    assert_eq!(headers["x-context"].as_bytes(), "Одеса".as_bytes());
+    assert_eq!(headers["x-body"].as_bytes(), "Jaén".as_bytes());
+}
+
 #[tokio::test]
 async fn test_insert_from_context() -> Result<(), BoxError> {
     let (mock, mut handle) = tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>();
@@ -709,7 +742,7 @@ async fn test_remove_exact_multiple() -> Result<(), BoxError> {
         executable_document: None,
         id: SubgraphRequestId(String::new()),
         is_deferred_fetch: false,
-        is_aliased_entities_fetch: false,
+        fetch_batch: None,
     };
 
     let call = tokio::spawn(service.ready().await?.call(req));
@@ -1175,7 +1208,7 @@ async fn test_propagate_reserved() -> Result<(), BoxError> {
         executable_document: None,
         id: SubgraphRequestId(String::new()),
         is_deferred_fetch: false,
-        is_aliased_entities_fetch: false,
+        fetch_batch: None,
     };
     let received = send_through_layer(rules, request).await;
     let headers = received
@@ -1245,7 +1278,7 @@ async fn test_propagate_multiple_matching_rules() -> Result<(), BoxError> {
         executable_document: None,
         id: SubgraphRequestId(String::new()),
         is_deferred_fetch: false,
-        is_aliased_entities_fetch: false,
+        fetch_batch: None,
     };
     let received = send_through_layer(rules, request).await;
     let headers = received
@@ -1341,7 +1374,7 @@ fn example_request() -> SubgraphRequest {
         executable_document: None,
         id: SubgraphRequestId(String::new()),
         is_deferred_fetch: false,
-        is_aliased_entities_fetch: false,
+        fetch_batch: None,
     }
 }
 

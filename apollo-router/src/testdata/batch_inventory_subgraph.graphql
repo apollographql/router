@@ -1,0 +1,14 @@
+scalar _Any
+
+union _Entity = Item
+
+type Query {
+  _entities(representations: [_Any!]!): [_Entity]!
+  stockCount: Int
+}
+
+type Item {
+  id: ID!
+  pages(first: Int): Int
+  minutes: Int
+}

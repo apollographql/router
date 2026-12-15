@@ -46,6 +46,54 @@ mod simple_cases {
     }
 
     #[test]
+    fn keeps_deprecated_on_directive_definition() {
+        let subgraph_a = generate_subgraph(
+            "subgraphA",
+            r#"@link(url: "https://specs.custom.dev/foo/v1.0", import: ["@foo"])"#,
+            r#"@composeDirective(name: "@foo")"#,
+            r#"directive @foo @deprecated(reason: "old") on FIELD_DEFINITION"#,
+            "@foo",
+        );
+        let subgraph_b = generate_subgraph("subgraphB", "", "", "", "");
+
+        let result = compose(vec![subgraph_a, subgraph_b]).unwrap();
+        assert_has_directive_definition(
+            &result,
+            r#"directive @foo @deprecated(reason: "old") on FIELD_DEFINITION"#,
+        );
+    }
+
+    #[test]
+    fn hints_on_dropped_directive_definition_directives() {
+        let subgraph_a = generate_subgraph(
+            "subgraphA",
+            r#"@link(url: "https://specs.custom.dev/foo/v1.0", import: ["@foo", "@meta"])"#,
+            r#"@composeDirective(name: "@foo") @composeDirective(name: "@meta")"#,
+            r#"
+            directive @meta on DIRECTIVE_DEFINITION | FIELD_DEFINITION
+            directive @foo @meta on FIELD_DEFINITION
+            "#,
+            "@foo",
+        );
+        let subgraph_b = generate_subgraph("subgraphB", "", "", "", "");
+
+        let result = compose(vec![subgraph_a, subgraph_b]).unwrap();
+        assert_has_directive_definition(&result, "directive @foo on FIELD_DEFINITION");
+        let hints: Vec<_> = result
+            .hints()
+            .iter()
+            .map(|hint| (hint.definition.code(), hint.message.as_str()))
+            .collect();
+        assert_eq!(
+            hints,
+            vec![(
+                "DIRECTIVE_COMPOSITION_WARN",
+                r#"Directive "@meta" applied to the definition of "@foo" in subgraph "subgraphA" is not supported and will not be part of the supergraph."#,
+            )]
+        );
+    }
+
+    #[test]
     fn simple_success_case_no_import() {
         let subgraph_a = generate_subgraph(
             "subgraphA",
@@ -299,18 +347,19 @@ mod federation_directives {
         );
         let subgraph_b = generate_subgraph("subgraphB", "", "", "", "");
 
+        // The join spec link itself is rejected before `@composeDirective` is considered.
         let result = compose(vec![subgraph_a, subgraph_b]).unwrap_err().errors;
         assert_eq!(result.len(), 1);
         let error = result.first().unwrap();
         assert_eq!(
             error.code().definition().code().to_string(),
-            "DIRECTIVE_COMPOSITION_ERROR"
+            "SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH"
         );
         assert_eq!(
             error.to_string(),
-            format!(
-                "Composing federation directive \"{directive}\" in subgraph \"subgraphA\" is not supported"
-            )
+            "[subgraphA] The \"https://specs.apollo.dev/join/v0.2\" spec cannot be linked in a \
+             subgraph. Subgraphs should only link the federation, link and connect specs, and \
+             import supported directives through the federation spec."
         );
     }
 }

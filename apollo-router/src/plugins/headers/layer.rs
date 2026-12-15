@@ -5,7 +5,6 @@ use std::task::Poll;
 
 use apollo_federation::connectors::runtime::http_json_transport::TransportRequest;
 use http::HeaderMap;
-use http::HeaderValue;
 use http::header::ACCEPT;
 use http::header::ACCEPT_ENCODING;
 use http::header::CONNECTION;
@@ -29,6 +28,7 @@ use super::config::Insert;
 use super::config::Operation;
 use super::config::Propagate;
 use super::config::Remove;
+use crate::http_ext::header_value_from_str;
 use crate::services::SubgraphRequest;
 use crate::services::connector;
 
@@ -213,7 +213,7 @@ impl Insert {
                     .ok()
                     .flatten()
                 {
-                    match HeaderValue::from_str(&val) {
+                    match header_value_from_str(&val) {
                         Ok(header_value) => {
                             headers.insert(&insert_from_context.name, header_value);
                         }
@@ -242,7 +242,7 @@ impl Insert {
                     Value::String(text) => Cow::Borrowed(text.as_str()),
                     other => Cow::Owned(other.to_string()),
                 };
-                match HeaderValue::from_str(&text) {
+                match header_value_from_str(&text) {
                     Ok(header_value) => {
                         headers.insert(&from_body.name, header_value);
                     }

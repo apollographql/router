@@ -22,6 +22,7 @@ use crate::json_ext::Value;
 use crate::plugins::batching::config::BatchingConfig;
 use crate::plugins::batching::config::BatchingMode;
 use crate::plugins::batching::metrics::BatchMetrics;
+use crate::plugins::batching::metrics::BatchSource;
 use crate::plugins::batching::state::Batch;
 use crate::plugins::batching::state::BatchQuery;
 use crate::services::router;
@@ -296,7 +297,8 @@ where
                 // Record metrics _before_ checking batch size so users can see if their max size is
                 // appropriate. This is a bit awkward, the metrics for batching really need some
                 // love
-                self.metrics.record(&self.config.mode, result.len(), None);
+                self.metrics
+                    .record_received(&self.config.mode, result.len());
 
                 if self.config.exceeds_batch_size(&result) {
                     return Err(TranslateError {
@@ -344,7 +346,12 @@ where
                         .values()
                         .any(|v| v.enabled)
             })
-            .and_then(|a| a.then_some(Arc::new(Batch::spawn_handler(batch_size))));
+            .and_then(|a| {
+                a.then_some(Arc::new(Batch::spawn_handler(
+                    batch_size,
+                    BatchSource::Client,
+                )))
+            });
 
         let mut ok_results_it = batch.into_iter();
         let first = ok_results_it

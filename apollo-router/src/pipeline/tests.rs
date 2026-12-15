@@ -8,9 +8,12 @@ use super::*;
 use crate::configuration::Configuration;
 use crate::pipeline::tests::stage_stack::required_stage_plugins;
 use crate::services::SupergraphRequest;
+use crate::services::layers::apq::ApqStep;
 use crate::spec::Schema;
 
+mod circuit_breaker;
 mod plugin_instantiation;
+mod plugin_state;
 mod query_parsing;
 pub(crate) mod stage_stack;
 mod subgraph_apq;
@@ -109,9 +112,17 @@ async fn create_plugins_instantiates_mandatory_plugins() {
     let schema = test_schema(&configuration);
     let (_planner, subgraph_schemas) = create_query_planner(&schema, &configuration).unwrap();
 
-    let plugins = create_plugins(&configuration, &schema, subgraph_schemas, None, None, None)
-        .await
-        .unwrap();
+    let (plugins, _) = create_plugins(
+        &configuration,
+        &schema,
+        subgraph_schemas,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     assert!(plugins.contains_key("apollo.include_subgraph_errors"));
     assert!(plugins.contains_key("apollo.traffic_shaping"));
@@ -141,8 +152,11 @@ async fn apq_expander_enabled_reports_an_unknown_hash_as_not_found() {
     assert!(configuration.apq.enabled);
 
     let expander = build_apq_expander(&configuration, None);
-    let mut response = expander
-        .supergraph_request(hash_only_apq_request())
+    let ApqStep::Lookup(lookup) = expander.supergraph_request(hash_only_apq_request()) else {
+        panic!("a hash-only request reads the cache");
+    };
+    let mut response = lookup
+        .resolve()
         .await
         .expect_err("a cache miss short-circuits the request");
 
@@ -156,10 +170,10 @@ async fn apq_expander_disabled_rejects_persisted_query_requests() {
     configuration.apq.enabled = false;
 
     let expander = build_apq_expander(&configuration, None);
-    let mut response = expander
-        .supergraph_request(hash_only_apq_request())
-        .await
-        .expect_err("persisted queries are rejected when APQ is disabled");
+    let ApqStep::Ready(Err(mut response)) = expander.supergraph_request(hash_only_apq_request())
+    else {
+        panic!("persisted queries are rejected when APQ is disabled");
+    };
 
     let graphql = response.next_response().await.expect("one response");
     assert_eq!(graphql.errors[0].message, "PersistedQueryNotSupported");
@@ -271,7 +285,7 @@ async fn construction_spans_form_the_documented_tree() {
 
     let configuration = test_configuration();
     let schema = test_schema(&configuration);
-    build_pipeline(configuration, schema, None, None, None)
+    build_pipeline(configuration, schema, None, None, None, None)
         .await
         .expect("pipeline builds");
 

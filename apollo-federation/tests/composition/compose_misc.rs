@@ -619,13 +619,17 @@ fn misc_conflicting_subgraph_names_sanitization() {
 
 mod supergraph_spec_imports {
     use apollo_federation::subgraph::typestate::Subgraph;
-    use insta::assert_snapshot;
 
     use crate::composition::assert_composition_errors;
     use crate::composition::compose;
 
+    const POLICY_LINK_ERROR: (&str, &str) = (
+        "SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH",
+        r#"[accounts] The "https://specs.apollo.dev/policy/v0.1" spec cannot be linked in a subgraph. Subgraphs should only link the federation, link and connect specs, and import supported directives through the federation spec."#,
+    );
+
     #[test]
-    fn fed2_with_explicit_supergraph_spec_import_propagates_policy() {
+    fn fed2_with_explicit_supergraph_spec_import_errors() {
         let sdl = r#"
             extend schema
                 @link(url: "https://specs.apollo.dev/federation/v2.5", import: ["@key"])
@@ -642,9 +646,8 @@ mod supergraph_spec_imports {
         "#;
         let subgraph =
             Subgraph::parse("accounts", "http://accounts/graphql", sdl).expect("valid subgraph");
-
-        let supergraph = compose(vec![subgraph]).expect("composition should succeed");
-        assert_snapshot!(supergraph.schema().schema());
+        let result = compose(vec![subgraph]);
+        assert_composition_errors(&result, &[POLICY_LINK_ERROR]);
     }
 
     #[test]
@@ -707,7 +710,7 @@ mod supergraph_spec_imports {
     }
 
     #[test]
-    fn fed1_with_link_bootstrap_and_supergraph_spec_import_propagates_policy() {
+    fn fed1_with_link_bootstrap_and_supergraph_spec_import_errors() {
         let sdl = r#"
             schema
                 @link(url: "https://specs.apollo.dev/link/v1.0")
@@ -737,9 +740,8 @@ mod supergraph_spec_imports {
         "#;
         let subgraph =
             Subgraph::parse("accounts", "http://accounts/graphql", sdl).expect("valid subgraph");
-
-        let supergraph = compose(vec![subgraph]).expect("composition should succeed");
-        assert_snapshot!(supergraph.schema().schema());
+        let result = compose(vec![subgraph]);
+        assert_composition_errors(&result, &[POLICY_LINK_ERROR]);
     }
 
     #[test]

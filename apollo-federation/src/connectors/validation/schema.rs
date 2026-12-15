@@ -41,6 +41,7 @@ use crate::schema::position::ObjectOrInterfaceTypeDefinitionPosition;
 use crate::subgraph::spec::CONTEXT_DIRECTIVE_NAME;
 use crate::subgraph::spec::EXTERNAL_DIRECTIVE_NAME;
 use crate::subgraph::spec::FROM_CONTEXT_DIRECTIVE_NAME;
+use crate::utils::field_selections;
 
 mod keys;
 
@@ -283,7 +284,7 @@ fn fields_seen_by_resolvable_keys(schema: &SchemaInfo) -> IndexSet<(Name, Name)>
             let t = (type_name, field.name.clone());
             if !seen_fields.contains(&t) {
                 seen_fields.insert(t);
-                field.selection_set.selections.iter().for_each(|selection| {
+                field_selections(field).iter().for_each(|selection| {
                     selections.push((field.ty().inner_named_type().clone(), selection.clone()));
                 });
             }

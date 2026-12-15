@@ -227,8 +227,9 @@ struct FleetDetector {
 #[async_trait::async_trait]
 impl PluginPrivate for FleetDetector {
     type Config = Conf;
+    type State = ();
 
-    async fn new(plugin: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    async fn new(plugin: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
         debug!("initialising fleet detection plugin");
 
         let deployment_type = get_deployment_type(

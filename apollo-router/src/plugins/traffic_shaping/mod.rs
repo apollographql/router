@@ -12,6 +12,7 @@ mod timeout;
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_federation::connectors::runtime::http_json_transport::TransportRequest;
@@ -330,8 +331,9 @@ pub(crate) struct TrafficShaping {
 #[async_trait::async_trait]
 impl PluginPrivate for TrafficShaping {
     type Config = Config;
+    type State = ();
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
         Ok(Self {
             config: init.config,
             rate_limit_subgraphs: Mutex::new(HashMap::new()),
@@ -434,7 +436,7 @@ impl TrafficShaping {
     pub(crate) fn subgraph_client_config(
         &self,
         service_name: &str,
-    ) -> crate::configuration::shared::Client {
+    ) -> crate::configuration::shared::HttpClientConfig {
         Self::merge_config(
             self.config.all.as_ref(),
             self.config.subgraphs.get(service_name),
@@ -446,7 +448,7 @@ impl TrafficShaping {
     pub(crate) fn connector_client_config(
         &self,
         source_name: &str,
-    ) -> crate::configuration::shared::Client {
+    ) -> crate::configuration::shared::HttpClientConfig {
         let source_config = self.config.connector.sources.get(source_name).cloned();
         Self::merge_config(self.config.connector.all.as_ref(), source_config.as_ref())
             .map(Into::into)
@@ -461,14 +463,13 @@ impl TrafficShaping {
 ///
 /// 1. admission: a buffer, error responses, load shedding and rate limit (the stage places the
 ///    buffer itself)
-/// 2. deduplication (subgraphs only)
-/// 3. timeout, which answers its own errors
-/// 4. compression
-/// 5. backpressure buffer
+/// 2. timeout, which answers its own errors
+/// 3. compression
+/// 4. backpressure buffer
 ///
-/// The timeout sits below deduplication, so a request joined to an identical one in flight is
-/// bounded by that one's timeout. The [`admission`] module explains the order of the admission
-/// parts.
+/// Subgraph deduplication is placed separately, beneath every plugin hook, so its key covers the
+/// headers the hooks add. Each request joined to a fetch is still bounded by its own timeout. The
+/// [`admission`] module explains the order of the admission parts.
 impl TrafficShaping {
     /// This subgraph's shaping: its own block merged over `all`, or `all` alone.
     fn subgraph_shaping(&self, name: &str) -> Option<Shaping> {
@@ -674,7 +675,7 @@ impl TrafficShaping {
     }
 }
 
-impl From<Shaping> for crate::configuration::shared::Client {
+impl From<Shaping> for crate::configuration::shared::HttpClientConfig {
     fn from(shaping: Shaping) -> Self {
         Self {
             http2: shaping.http2.unwrap_or_default(),
@@ -692,7 +693,7 @@ impl From<Shaping> for crate::configuration::shared::Client {
     }
 }
 
-impl From<ConnectorShaping> for crate::configuration::shared::Client {
+impl From<ConnectorShaping> for crate::configuration::shared::HttpClientConfig {
     fn from(shaping: ConnectorShaping) -> Self {
         Self {
             http2: shaping.experimental_http2.unwrap_or_default(),
@@ -887,9 +888,11 @@ mod test {
                     ),
                 ]),
                 None,
+                None,
             )
             .await
-            .expect("create plugins should work"),
+            .expect("create plugins should work")
+            .0,
         );
 
         for (_, plugin) in plugins.iter() {
@@ -1051,13 +1054,16 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config.subgraph_client_config("products"),
-            crate::configuration::shared::Client {
+            crate::configuration::shared::HttpClientConfig {
                 http2: Http2Config::Enable,
                 dns_resolution_strategy: Some(DnsResolutionStrategy::Ipv6ThenIpv4),
                 pool_idle_timeout: default_pool_idle_timeout(),
@@ -1066,7 +1072,7 @@ mod test {
         );
         assert_eq!(
             shaping_config.subgraph_client_config("reviews"),
-            crate::configuration::shared::Client {
+            crate::configuration::shared::HttpClientConfig {
                 http2: Http2Config::Disable,
                 dns_resolution_strategy: Some(DnsResolutionStrategy::Ipv4Only),
                 pool_idle_timeout: default_pool_idle_timeout(),
@@ -1075,7 +1081,7 @@ mod test {
         );
         assert_eq!(
             shaping_config.subgraph_client_config("this_doesnt_exist"),
-            crate::configuration::shared::Client {
+            crate::configuration::shared::HttpClientConfig {
                 http2: Http2Config::Disable,
                 dns_resolution_strategy: Some(DnsResolutionStrategy::Ipv6Only),
                 pool_idle_timeout: default_pool_idle_timeout(),
@@ -1103,9 +1109,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config.subgraph_client_config("products").http2,
@@ -1138,9 +1147,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         for subgraph in ["products", "unconfigured"] {
             assert_eq!(
@@ -1290,9 +1302,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1346,9 +1361,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1403,9 +1421,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1452,9 +1473,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1484,9 +1508,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1546,9 +1573,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1600,9 +1630,12 @@ mod test {
         )
         .unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config
@@ -1641,9 +1674,12 @@ mod test {
     async fn test_keep_alive_is_none_when_not_configured() {
         let config = yaml_serde::from_str::<Config>("{}").unwrap();
 
-        let shaping_config = TrafficShaping::new(PluginInit::fake_builder().config(config).build())
-            .await
-            .unwrap();
+        let shaping_config = TrafficShaping::new(
+            PluginInit::fake_builder().config(config).build(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             shaping_config

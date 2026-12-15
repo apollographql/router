@@ -13,6 +13,7 @@ use apollo_compiler::executable::SelectionSet;
 use apollo_compiler::schema::ExtendedType;
 use apollo_federation::query_plan::serializable_document::SerializableDocument;
 use apollo_federation::subgraph::spec::ENTITIES_QUERY;
+use apollo_federation::utils::selection_set_or_empty;
 use serde_json_bytes::Value;
 
 use super::CostBySubgraph;
@@ -572,7 +573,7 @@ impl StaticCostCalculator {
 
         let child_cost = self.score_selection_set(
             ctx,
-            &field.selection_set,
+            &selection_set_or_empty(field),
             field.ty().inner_named_type(),
             &sizing.own_list_size_directives,
             &sizing.descended_list_sizes,
@@ -1128,7 +1129,9 @@ impl<'schema> ResponseCostCalculator<'schema> {
                 response_field_cost += definition
                     .and_then(|d| d.type_cost_directive())
                     .map_or(1.0, |cost| cost.weight());
-                self.visit_selections(request, variables, &field.selection_set, children);
+                if let Some(selection_set) = &field.selection_set {
+                    self.visit_selections(request, variables, selection_set, children);
+                }
             }
         }
 
@@ -1444,6 +1447,26 @@ mod tests {
         let response = br#"{"data":{"doSomething":6}}"#;
 
         assert_eq!(basic_actual_cost(schema, query, "{}", response), 10.0)
+    }
+
+    #[test]
+    fn aliased_fields_cost_the_same_as_unaliased_fields() {
+        let schema = "type Query { book: Book } type Book { pages: Int author: Author } type Author { name: String }";
+        let plain = basic_actual_cost(
+            schema,
+            "{ book { pages author { name } } }",
+            "{}",
+            br#"{"data":{"book":{"pages":3,"author":{"name":"a"}}}}"#,
+        );
+        let aliased = basic_actual_cost(
+            schema,
+            "{ b: book { p: pages a: author { n: name } } }",
+            "{}",
+            br#"{"data":{"b":{"p":3,"a":{"n":"a"}}}}"#,
+        );
+
+        assert!(plain > 0.0);
+        assert_eq!(aliased, plain);
     }
 
     #[test]

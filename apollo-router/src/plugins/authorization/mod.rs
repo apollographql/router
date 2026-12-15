@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use apollo_compiler::ExecutableDocument;
 use apollo_compiler::ast;
@@ -55,6 +56,94 @@ pub(crate) const AUTHENTICATION_REQUIRED_KEY: &str =
 pub(crate) const REQUIRED_SCOPES_KEY: &str = "apollo::authorization::required_scopes";
 pub(crate) const REQUIRED_POLICIES_KEY: &str = "apollo::authorization::required_policies";
 
+/// Applies GraphQL [list input coercion] to a value given for a list type: a list is used as-is,
+/// and any other value is treated as a list containing only that value.
+///
+/// The spec doesn't wrap null: it stays null for a nullable list type, and is an error for a
+/// non-null one. It's wrapped here anyway. The arguments this is used for are non-null at every
+/// level, so a valid schema has no null to coerce, and if one is there regardless, wrapping it
+/// makes it an item of an inner list, where (not being a string) it's a requirement that no
+/// request meets. Leaving it out instead would lose the requirement it was written in.
+///
+/// [list input coercion]: https://spec.graphql.org/September2025/#sec-List.Input-Coercion
+fn coerce_to_list(
+    value: &apollo_compiler::Node<ast::Value>,
+) -> &[apollo_compiler::Node<ast::Value>] {
+    match value.as_ref() {
+        ast::Value::List(items) => items,
+        _ => std::slice::from_ref(value),
+    }
+}
+
+/// Reads the requirements in a directive argument that is a list of lists of strings: the `scopes`
+/// argument of `@requiresScopes` or the `policies` argument of `@policy`. Each inner list is one
+/// alternative way to meet the requirement, by having everything that the inner list names.
+///
+/// The value in the schema isn't necessarily a list of lists of strings, and it must not be taken
+/// for a weaker requirement than the one that was written when it isn't:
+///
+/// - GraphQL validation accepts non-list values for list types, so `"a"` and `["a"]` are both
+///   valid ways to write `[["a"]]`, and `["a", "b"]` is a valid way to write `[["a"], ["b"]]`.
+///   Those are read as the list of lists they stand for.
+/// - Scopes and policies are custom scalars, so GraphQL validation accepts any value for them,
+///   but only a string can be matched against what a request has. An alternative that has
+///   anything else in it (like `1`, an unquoted `admin`, or a further list) is `None` here, for an
+///   alternative that no request can meet.
+///
+/// Note that `[]` has no alternatives, and is a requirement that every request meets. A directive
+/// without the argument has no alternatives here either, but [`is_requirement_met`] doesn't treat
+/// it as `[]`.
+pub(crate) fn requirement_alternatives<'a>(
+    directive: &'a ast::Directive,
+    argument_name: &str,
+) -> impl Iterator<Item = Option<HashSet<String>>> + use<'a> {
+    directive
+        .specified_argument_by_name(argument_name)
+        .map(coerce_to_list)
+        .into_iter()
+        .flatten()
+        .map(|alternative| {
+            coerce_to_list(alternative)
+                .iter()
+                .map(|value| value.as_str().map(str::to_owned))
+                .collect()
+        })
+}
+
+/// Returns whether having `granted` meets the requirements in the given directive argument (see
+/// [`requirement_alternatives`]): either there are no alternatives, or one of them is fully in
+/// `granted`.
+///
+/// The argument is required, so a directive without it can't come from a valid schema. It is a
+/// requirement that no request meets, rather than one with no alternatives.
+pub(crate) fn is_requirement_met(
+    directive: &ast::Directive,
+    argument_name: &str,
+    granted: &HashSet<String>,
+) -> bool {
+    if directive
+        .specified_argument_by_name(argument_name)
+        .is_none()
+    {
+        return false;
+    }
+    let mut alternatives = requirement_alternatives(directive, argument_name).peekable();
+    alternatives.peek().is_none()
+        || alternatives
+            .any(|alternative| alternative.is_some_and(|required| granted.is_superset(&required)))
+}
+
+/// Returns everything named by the requirements in the given directive argument (see
+/// [`requirement_alternatives`]), leaving out the alternatives that no request can meet.
+pub(crate) fn requirement_names<'a>(
+    directive: &'a ast::Directive,
+    argument_name: &str,
+) -> impl Iterator<Item = String> + use<'a> {
+    requirement_alternatives(directive, argument_name)
+        .flatten()
+        .flatten()
+}
+
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CacheKeyMetadata {
     pub(crate) is_authenticated: bool,
@@ -72,6 +161,26 @@ pub(crate) fn any_linked(names: &AccessControlDirectiveNames) -> bool {
     names.authenticated.is_some() || names.requires_scopes.is_some() || names.policy.is_some()
 }
 
+impl CacheKeyMetadata {
+    /// The metadata for a request that sends several fetches. Subgraph requests are deduplicated
+    /// and cached under this metadata as well as their body, so the request carries every
+    /// requirement any of its fetches has: two requests are shared only when they are authorized
+    /// the same way for all of them. Sorted, so the same requirements compare equal.
+    pub(crate) fn combined<'a>(each: impl IntoIterator<Item = &'a CacheKeyMetadata>) -> Self {
+        let mut combined = CacheKeyMetadata::default();
+        for metadata in each {
+            combined.is_authenticated |= metadata.is_authenticated;
+            combined.scopes.extend(metadata.scopes.iter().cloned());
+            combined.policies.extend(metadata.policies.iter().cloned());
+        }
+        combined.scopes.sort();
+        combined.scopes.dedup();
+        combined.policies.sort();
+        combined.policies.dedup();
+        combined
+    }
+}
+
 /// Authorization plugin
 #[apollo_configuration::configuration]
 #[schemars(rename = "AuthorizationConfig")]
@@ -80,12 +189,6 @@ pub(crate) struct Conf {
     require_authentication: bool,
     /// `@authenticated`, `@requiresScopes` and `@policy` directives
     directives: Directives,
-}
-
-impl Conf {
-    pub(crate) fn error_config(&self) -> ErrorConfig {
-        self.directives.errors
-    }
 }
 
 #[apollo_configuration::configuration]
@@ -133,7 +236,6 @@ pub(crate) enum ErrorLocation {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct UnauthorizedPaths {
     pub(crate) paths: Vec<Path>,
-    pub(crate) errors: ErrorConfig,
 }
 
 /// What [`AuthorizationPlugin::filter_query`] did to an operation.
@@ -148,64 +250,12 @@ pub(crate) enum FilterResult {
     },
 }
 
-impl UnauthorizedPaths {
-    pub(crate) fn log_unauthorized_paths(&self) {
-        // nothing to do if we have no paths or we're not supposed to log
-        if self.paths.is_empty() || !self.errors.log {
-            return;
-        }
-
-        tracing::Span::current().in_scope(|| {
-            let unauthorized_paths = self
-                .paths
-                .iter()
-                .map(|path| path.to_string())
-                .collect::<Vec<_>>();
-
-            tracing::event!(tracing_core::Level::ERROR, unauthorized_query_paths = ?unauthorized_paths, "Authorization error",);
-        })
-    }
-
-    pub(crate) fn update_response_with_unauthorized_path_errors(
-        &self,
-        response: &mut graphql::Response,
-    ) {
-        let unauthorized_path_errors = self.paths.iter().map(|path| {
-            graphql::Error::builder()
-                .message("Unauthorized field or type")
-                .path(path.clone())
-                .extension_code("UNAUTHORIZED_FIELD_OR_TYPE")
-                .build()
-        });
-
-        match self.errors.response {
-            ErrorLocation::Errors => {
-                response.errors.extend(unauthorized_path_errors);
-            }
-            ErrorLocation::Extensions => {
-                let serialized_auth_errors = unauthorized_path_errors
-                    .map(|err| {
-                        serde_json_bytes::to_value(err)
-                            .expect("error serialization should not fail")
-                    })
-                    .collect();
-                response
-                    .extensions
-                    .insert("authorizationErrors", Value::Array(serialized_auth_errors));
-            }
-            ErrorLocation::Disabled => {}
-        }
-    }
-}
-
 fn default_enable_directives() -> bool {
     true
 }
 
 pub(crate) struct AuthorizationPlugin {
-    require_authentication: bool,
-    reject_unauthorized: bool,
-    directives_enabled: bool,
+    config: Conf,
     supergraph_schema: ValidFederationSchema,
     directives: AccessControlDirectiveNames,
 }
@@ -250,7 +300,7 @@ impl AuthorizationPlugin {
     /// layers above are provided under this one condition, so a document reaching the
     /// router-service layer always went through the requirements layer.
     fn directives_in_effect(&self) -> bool {
-        self.directives_enabled && any_linked(&self.directives)
+        self.config.directives.enabled && any_linked(&self.directives)
     }
 
     pub(crate) fn configuration(configuration: &Configuration) -> Conf {
@@ -258,6 +308,61 @@ impl AuthorizationPlugin {
             .typed_plugin_config::<Conf>("apollo.authorization")
             .cloned()
             .unwrap_or_default()
+    }
+
+    fn report_authorization_errors_inner(
+        errors: &ErrorConfig,
+        unauthorized: &UnauthorizedPaths,
+        response: &mut graphql::Response,
+    ) {
+        if errors.log {
+            tracing::Span::current().in_scope(|| {
+                let unauthorized_paths = unauthorized
+                    .paths
+                    .iter()
+                    .map(|path| path.to_string())
+                    .collect::<Vec<_>>();
+
+                tracing::event!(tracing_core::Level::ERROR, unauthorized_query_paths = ?unauthorized_paths, "Authorization error",);
+            })
+        }
+
+        let graphql_errors = unauthorized.paths.iter().map(|path| {
+            graphql::Error::builder()
+                .message("Unauthorized field or type")
+                .path(path.clone())
+                .extension_code("UNAUTHORIZED_FIELD_OR_TYPE")
+                .build()
+        });
+
+        match errors.response {
+            ErrorLocation::Errors => {
+                response.errors.extend(graphql_errors);
+            }
+            ErrorLocation::Extensions => {
+                let serialized_auth_errors = graphql_errors
+                    .map(|err| {
+                        serde_json_bytes::to_value(err)
+                            .expect("error serialization should not fail")
+                    })
+                    .collect();
+                response
+                    .extensions
+                    .insert("authorizationErrors", Value::Array(serialized_auth_errors));
+            }
+            ErrorLocation::Disabled => {}
+        }
+    }
+
+    /// Report authorization errors for the given (non-empty) unauthorized paths,
+    /// as an error log and/or on the given GraphQL response.
+    pub(crate) fn report_authorization_errors(
+        configuration: &Configuration,
+        unauthorized: &UnauthorizedPaths,
+        response: &mut graphql::Response,
+    ) {
+        let error_config = Self::configuration(configuration).directives.errors;
+        Self::report_authorization_errors_inner(&error_config, unauthorized, response);
     }
 
     pub(crate) fn generate_cache_metadata(
@@ -377,12 +482,12 @@ impl AuthorizationPlugin {
     }
 
     pub(crate) fn filter_query(
-        configuration: &Conf,
+        config: &Conf,
         key: &QueryKey,
         schema: &Schema,
         directives: &AccessControlDirectiveNames,
     ) -> Result<FilterResult, QueryPlannerError> {
-        let dry_run = configuration.directives.dry_run;
+        let dry_run = config.directives.dry_run;
 
         // The filtered query will then be used
         // to generate selections for response formatting, to execute introspection and
@@ -599,6 +704,7 @@ impl AuthorizationPlugin {
 #[async_trait::async_trait]
 impl PluginPrivate for AuthorizationPlugin {
     type Config = Conf;
+    type State = ();
 
     fn licensed_features(
         config: &Self::Config,
@@ -621,11 +727,9 @@ impl PluginPrivate for AuthorizationPlugin {
         settings
     }
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
         Ok(AuthorizationPlugin {
-            require_authentication: init.config.require_authentication,
-            reject_unauthorized: init.config.directives.reject_unauthorized,
-            directives_enabled: init.config.directives.enabled,
+            config: init.config,
             directives: init.supergraph.access_control_directive_names(),
             supergraph_schema: init.supergraph.schema,
         })
@@ -635,9 +739,9 @@ impl PluginPrivate for AuthorizationPlugin {
         &self,
         service: supergraph::BoxCloneService,
     ) -> supergraph::BoxCloneService {
-        if self.require_authentication {
+        if self.config.require_authentication {
             ServiceBuilder::new()
-                .checkpoint_async(move |request: supergraph::Request| async move {
+                .checkpoint(move |request: supergraph::Request| {
                     // Whether to reject unauthenticated requests is an authorization policy,
                     // same as `@authenticated`/`@requiresScopes`/`@policy` — authentication only
                     // verifies tokens, it doesn't decide this.
@@ -671,22 +775,24 @@ impl PluginPrivate for AuthorizationPlugin {
         if !self.directives_in_effect() {
             return service;
         }
-        let reject_unauthorized = self.reject_unauthorized;
+        let errors = self.config.directives.errors;
+        let reject_unauthorized = self.config.directives.reject_unauthorized;
 
         ServiceBuilder::new()
             // Ahead of the counter below, so a refused operation stays uncounted.
-            .checkpoint_async(move |request: execution::Request| async move {
+            .checkpoint(move |request: execution::Request| {
                 if reject_unauthorized && !request.query_plan.query.unauthorized.paths.is_empty() {
-                    let unauthorized = request.query_plan.query.unauthorized.clone();
-                    unauthorized.log_unauthorized_paths();
-
                     // We knowingly build an invalid response here. Execution was prevented,
                     // so we should respond with a request error and no data. Instead, we're
                     // responding with execution errors and a fake/incorrect `data: null`. We
                     // maintain backwards compatibility for the time being.
                     // Tracked in ROUTER-2063.
                     let mut response = graphql::Response::builder().data(Value::Null).build();
-                    unauthorized.update_response_with_unauthorized_path_errors(&mut response);
+                    Self::report_authorization_errors_inner(
+                        &errors,
+                        &request.query_plan.query.unauthorized,
+                        &mut response,
+                    );
 
                     return Ok(ControlFlow::Break(
                         execution::Response::new_from_graphql_response(response, request.context),

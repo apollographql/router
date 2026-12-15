@@ -88,6 +88,7 @@ use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::FetchDataRewrite;
 use crate::query_plan::FetchNode;
 use crate::schema::ValidFederationSchema;
+use crate::utils::field_selections;
 
 //==================================================================================================
 // Completeness: dropping the synthetic arguments
@@ -124,10 +125,12 @@ pub(super) fn remove_context_arguments(
                 let mut copy = (*field).clone();
                 copy.arguments
                     .retain(|argument| !is_contextual(variables, argument));
-                copy.selection_set.selections = remove_context_arguments(
-                    variables,
-                    std::mem::take(&mut copy.selection_set.selections),
-                );
+                if let Some(selection_set) = &mut copy.selection_set {
+                    selection_set.selections = remove_context_arguments(
+                        variables,
+                        std::mem::take(&mut selection_set.selections),
+                    );
+                }
                 Selection::Field(Node::new(copy))
             }
             Selection::InlineFragment(fragment) => {
@@ -438,7 +441,7 @@ fn reached_under_key(
                     &child_type,
                     &carried.descend(level),
                     path,
-                    &field.selection_set.selections,
+                    field_selections(field),
                 ));
             }
             Selection::InlineFragment(fragment) => {

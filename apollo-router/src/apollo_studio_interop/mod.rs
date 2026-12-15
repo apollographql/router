@@ -26,6 +26,7 @@ use apollo_compiler::executable::Selection;
 use apollo_compiler::executable::SelectionSet;
 use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::validation::Valid;
+use apollo_federation::utils::selection_set_or_empty;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
@@ -557,7 +558,7 @@ impl UsageGenerator<'_> {
         for selection in &selection_set.selections {
             match selection {
                 Selection::Field(field) => {
-                    self.extract_signature_fragments(&field.selection_set);
+                    self.extract_signature_fragments(&selection_set_or_empty(field));
                 }
                 Selection::InlineFragment(fragment) => {
                     self.extract_signature_fragments(&fragment.selection_set);
@@ -666,8 +667,8 @@ impl UsageGenerator<'_> {
                         .or_default()
                         .insert(field.name.to_string());
 
-                    let field_type = field.selection_set.ty.to_string();
-                    self.extract_fields(&field_type, &field.selection_set);
+                    let field_type = field.ty().inner_named_type().to_string();
+                    self.extract_fields(&field_type, &selection_set_or_empty(field));
                 }
                 Selection::InlineFragment(fragment) => {
                     let frag_type_name = match fragment.type_condition.clone() {
@@ -777,7 +778,7 @@ impl UsageGenerator<'_> {
                             self.process_extended_refs_for_value(type_name.to_string(), &arg.value);
                         }
                     }
-                    self.process_extended_refs_for_selection_set(&field.selection_set);
+                    self.process_extended_refs_for_selection_set(&selection_set_or_empty(field));
                 }
                 Selection::InlineFragment(fragment) => {
                     self.process_extended_refs_for_selection_set(&fragment.selection_set);
@@ -1152,7 +1153,7 @@ fn format_field(
 
     // In the JS implementation, only the fragment directives are sorted (this is overridden in enhanced mode)
     format_directives(&field.directives, false, normalization_algorithm, f)?;
-    format_selection_set(&field.selection_set, normalization_algorithm, f)
+    format_selection_set(&selection_set_or_empty(field), normalization_algorithm, f)
 }
 
 fn format_inline_fragment(

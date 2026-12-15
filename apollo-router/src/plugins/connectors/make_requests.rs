@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use apollo_compiler::ExecutableDocument;
+use apollo_compiler::Schema;
 use apollo_compiler::executable::FieldSet;
 use apollo_compiler::executable::Selection;
 use apollo_compiler::validation::Valid;
@@ -12,6 +13,8 @@ use apollo_federation::connectors::runtime::http_json_transport::TransportReques
 use apollo_federation::connectors::runtime::http_json_transport::make_request;
 use apollo_federation::connectors::runtime::inputs::RequestInputs;
 use apollo_federation::connectors::runtime::key::ResponseKey;
+use apollo_federation::utils::field_selections;
+use apollo_federation::utils::selection_set_or_empty;
 use parking_lot::Mutex;
 
 use crate::Context;
@@ -22,7 +25,9 @@ const REPRESENTATIONS_VAR: &str = "representations";
 const ENTITIES: &str = "_entities";
 const TYPENAME: &str = "__typename";
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn make_requests(
+    schema: &Schema,
     operation: &Valid<ExecutableDocument>,
     variables: &Variables,
     keys: Option<&Valid<FieldSet>>,
@@ -33,15 +38,15 @@ pub(crate) fn make_requests(
 ) -> Result<Vec<Request>, MakeRequestError> {
     let request_params = match connector.entity_resolver {
         Some(EntityResolver::Explicit) | Some(EntityResolver::TypeSingle) => {
-            entities_from_request(connector.clone(), operation, variables)
+            entities_from_request(connector.clone(), schema, operation, variables)
         }
         Some(EntityResolver::Implicit) => {
-            entities_with_fields_from_request(connector.clone(), operation, variables)
+            entities_with_fields_from_request(connector.clone(), schema, operation, variables)
         }
         Some(EntityResolver::TypeBatch) => {
             batch_entities_from_request(connector.clone(), operation, variables, keys)
         }
-        None => root_fields(connector.clone(), operation, variables),
+        None => root_fields(connector.clone(), schema, operation, variables),
     }?;
 
     request_params_to_requests(
@@ -142,6 +147,7 @@ pub(crate) enum MakeRequestError {
 /// ```
 fn root_fields(
     connector: Arc<Connector>,
+    schema: &Schema,
     operation: &Valid<ExecutableDocument>,
     variables: &Variables,
 ) -> Result<Vec<ResponseKey>, MakeRequestError> {
@@ -163,7 +169,7 @@ fn root_fields(
                     .unwrap_or_else(|| &field.name)
                     .to_string();
 
-                let args = graphql_utils::field_arguments_map(field, &variables.variables)
+                let args = graphql_utils::field_arguments_map(schema, field, &variables.variables)
                     .map_err(|err| {
                         InvalidArguments(format!("cannot get inputs from field arguments: {err}"))
                     })?;
@@ -178,7 +184,7 @@ fn root_fields(
                     selection: Arc::new(connector.selection.apply_selection_set(
                         &connector.abstract_types(),
                         operation.as_ref(),
-                        &field.selection_set,
+                        &selection_set_or_empty(field),
                         None,
                     )),
                     inputs: request_inputs,
@@ -219,13 +225,14 @@ fn root_fields(
 /// Returns a list of request inputs and the response key (index in the array).
 fn entities_from_request(
     connector: Arc<Connector>,
+    schema: &Schema,
     operation: &Valid<ExecutableDocument>,
     variables: &Variables,
 ) -> Result<Vec<ResponseKey>, MakeRequestError> {
     use MakeRequestError::*;
 
     let Some(representations) = variables.variables.get(REPRESENTATIONS_VAR) else {
-        return root_fields(connector, operation, variables);
+        return root_fields(connector, schema, operation, variables);
     };
 
     let op = operation
@@ -238,7 +245,7 @@ fn entities_from_request(
     let selection = Arc::new(connector.selection.apply_selection_set(
         &connector.abstract_types(),
         operation.as_ref(),
-        &entities_field.selection_set,
+        &selection_set_or_empty(entities_field),
         None,
     ));
 
@@ -303,6 +310,7 @@ fn entities_from_request(
 /// name/alias of field) for each.
 fn entities_with_fields_from_request(
     connector: Arc<Connector>,
+    schema: &Schema,
     operation: &Valid<ExecutableDocument>,
     variables: &Variables,
 ) -> Result<Vec<ResponseKey>, MakeRequestError> {
@@ -315,9 +323,7 @@ fn entities_with_fields_from_request(
 
     let (entities_field, typename_requested) = graphql_utils::get_entity_fields(operation, op)?;
 
-    let types_and_fields = entities_field
-        .selection_set
-        .selections
+    let types_and_fields = field_selections(entities_field)
         .iter()
         .map(|selection| match selection {
             Selection::Field(_) => Ok::<_, MakeRequestError>(vec![]),
@@ -406,12 +412,12 @@ fn entities_with_fields_from_request(
             let selection = Arc::new(connector.selection.apply_selection_set(
                 &connector.abstract_types(),
                 operation.as_ref(),
-                &field.selection_set,
+                &selection_set_or_empty(field),
                 None,
             ));
 
             representations.iter().map(move |(i, representation)| {
-                let args = graphql_utils::field_arguments_map(field, &variables.variables)
+                let args = graphql_utils::field_arguments_map(schema, field, &variables.variables)
                     .map_err(|err| {
                         InvalidArguments(format!("cannot get inputs from field arguments: {err}"))
                     })?;
@@ -487,7 +493,7 @@ fn batch_entities_from_request(
     let selection = Arc::new(connector.selection.apply_selection_set(
         &connector.abstract_types(),
         operation.as_ref(),
-        &entities_field.selection_set,
+        &selection_set_or_empty(entities_field),
         Some(keys),
     ));
 
@@ -568,7 +574,6 @@ mod tests {
         Variables {
             variables: vars.as_object().unwrap().clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         }
     }
 
@@ -621,7 +626,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &operation, &variables), @r###"
+        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &schema, &operation, &variables), @r###"
         Ok(
             [
                 RootField {
@@ -694,7 +699,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &operation, &variables), @r###"
+        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &schema, &operation, &variables), @r###"
         Ok(
             [
                 RootField {
@@ -711,6 +716,103 @@ mod tests {
                     selection: "$",
                     inputs: RequestInputs {
                         args: {"var":"variable"},
+                        this: {},
+                        batch: []
+                    },
+                },
+            ],
+        )
+        "###);
+    }
+
+    #[test]
+    fn test_root_fields_absent_variables() {
+        let schema = Arc::new(
+            Schema::parse_and_validate(
+                "type Query {b(var: String, n: Int = 5, obj: In, list: [String]): String}
+                input In { a: String, b: Int }",
+                "./",
+            )
+            .unwrap(),
+        );
+
+        // `ConnectorService` coerces variables before this runs, so a variable
+        // is absent only when the client omitted it and it has no default.
+        let operation = Arc::new(
+            ExecutableDocument::parse_and_validate(
+                &schema,
+                r#"query($absent: String, $nAbsent: Int, $sent: String, $sentNull: String) {
+                    absent: b(var: $absent, n: $nAbsent, obj: { a: $absent, b: 1 }, list: [$absent, "x"])
+                    sent: b(var: $sent, obj: { a: $sent })
+                    explicitNull: b(var: $sentNull, obj: { a: $sentNull })
+                }"#
+                .to_string(),
+                "./",
+            )
+            .unwrap(),
+        );
+
+        let variables = create_test_variables(serde_json_bytes::json!({
+            "sent": "value",
+            "sentNull": null,
+        }));
+
+        let connector = Connector {
+            spec: ConnectSpec::V0_1,
+            schema_subtypes_map: Connector::subtypes_map_from_schema(&schema),
+            id: ConnectId::new(
+                "subgraph_name".into(),
+                None,
+                name!(Query),
+                name!(b),
+                None,
+                0,
+            ),
+            transport: Some(HttpJsonTransport {
+                source_template: "http://localhost/api".parse().ok(),
+                connect_template: "/path".parse().unwrap(),
+                ..Default::default()
+            }),
+            selection: JSONSelection::parse("$").unwrap(),
+            entity_resolver: None,
+            config: Default::default(),
+            max_requests: None,
+            batch_settings: None,
+            request_headers: Default::default(),
+            response_headers: Default::default(),
+            request_variable_keys: Default::default(),
+            response_variable_keys: Default::default(),
+            error_settings: Default::default(),
+            output_type: None,
+            label: "test label".into(),
+        };
+
+        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &schema, &operation, &variables), @r###"
+        Ok(
+            [
+                RootField {
+                    name: "absent",
+                    selection: "$",
+                    inputs: RequestInputs {
+                        args: {"obj":{"b":1},"list":[null,"x"],"n":5},
+                        this: {},
+                        batch: []
+                    },
+                },
+                RootField {
+                    name: "sent",
+                    selection: "$",
+                    inputs: RequestInputs {
+                        args: {"var":"value","obj":{"a":"value"},"n":5},
+                        this: {},
+                        batch: []
+                    },
+                },
+                RootField {
+                    name: "explicitNull",
+                    selection: "$",
+                    inputs: RequestInputs {
+                        args: {"var":null,"obj":{"a":null},"n":5},
                         this: {},
                         batch: []
                     },
@@ -763,7 +865,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -796,7 +897,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &operation, &variables), @r###"
+        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &schema, &operation, &variables), @r###"
         Ok(
             [
                 RootField {
@@ -820,6 +921,82 @@ mod tests {
             ],
         )
         "###);
+    }
+
+    #[test]
+    fn test_root_fields_integer_literals_above_int32() {
+        let schema = Arc::new(
+            Schema::parse_and_validate(
+                r#"
+                scalar Long
+                input Filter { id: ID }
+                type Query {
+                  c(id: ID, ids: [ID], filter: Filter, long: Long, default: ID = 3000217078): String
+                }
+                "#,
+                "./",
+            )
+            .expect("test schema should be valid"),
+        );
+
+        let operation = ExecutableDocument::parse_and_validate(
+            &schema,
+            r#"
+            {
+                c(id: 3000217077, ids: [3000217077], filter: { id: 3000217077 }, long: 3000217077)
+            }
+            "#
+            .to_string(),
+            "./",
+        )
+        .expect("test operation should be valid");
+
+        let connector = Connector {
+            spec: ConnectSpec::V0_1,
+            schema_subtypes_map: Connector::subtypes_map_from_schema(&schema),
+            id: ConnectId::new(
+                "subgraph_name".into(),
+                None,
+                name!(Query),
+                name!(c),
+                None,
+                0,
+            ),
+            transport: Some(HttpJsonTransport {
+                source_template: "http://localhost/api".parse().ok(),
+                connect_template: "/path".parse().expect("URL template should parse"),
+                ..Default::default()
+            }),
+            selection: JSONSelection::parse("$").expect("selection should parse"),
+            entity_resolver: None,
+            config: Default::default(),
+            max_requests: None,
+            batch_settings: None,
+            request_headers: Default::default(),
+            response_headers: Default::default(),
+            request_variable_keys: Default::default(),
+            response_variable_keys: Default::default(),
+            error_settings: Default::default(),
+            output_type: None,
+            label: "test label".into(),
+        };
+
+        // Only `Int` is limited to 32 bits, which validation already enforces.
+        assert_debug_snapshot!(super::root_fields(Arc::new(connector), &schema, &operation, &create_test_variables(serde_json_bytes::json!({}))), @r#"
+        Ok(
+            [
+                RootField {
+                    name: "c",
+                    selection: "$",
+                    inputs: RequestInputs {
+                        args: {"id":3000217077,"ids":[3000217077],"filter":{"id":3000217077},"long":3000217077,"default":3000217078},
+                        this: {},
+                        batch: []
+                    },
+                },
+            ],
+        )
+        "#);
     }
 
     #[test]
@@ -878,7 +1055,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -911,7 +1087,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::entities_from_request(Arc::new(connector), &operation, &variables).unwrap(), @r###"
+        assert_debug_snapshot!(super::entities_from_request(Arc::new(connector), &subgraph_schema, &operation, &variables).unwrap(), @r###"
         [
             Entity {
                 index: 0,
@@ -992,7 +1168,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -1025,7 +1200,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::entities_from_request(Arc::new(connector), &operation, &variables).unwrap(), @r###"
+        assert_debug_snapshot!(super::entities_from_request(Arc::new(connector), &subgraph_schema, &operation, &variables).unwrap(), @r###"
         [
             Entity {
                 index: 0,
@@ -1087,7 +1262,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -1120,7 +1294,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::entities_from_request(Arc::new(connector), &operation, &variables).unwrap(), @r###"
+        assert_debug_snapshot!(super::entities_from_request(Arc::new(connector), &schema, &operation, &variables).unwrap(), @r###"
         [
             RootField {
                 name: "a",
@@ -1204,7 +1378,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -1237,7 +1410,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::entities_with_fields_from_request(Arc::new(connector), &operation, &variables).unwrap(), @r###"
+        assert_debug_snapshot!(super::entities_with_fields_from_request(Arc::new(connector), &subgraph_schema, &operation, &variables).unwrap(), @r###"
         [
             EntityField {
                 index: 0,
@@ -1356,7 +1529,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -1389,7 +1561,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::entities_with_fields_from_request(Arc::new(connector), &operation, &variables).unwrap(), @r###"
+        assert_debug_snapshot!(super::entities_with_fields_from_request(Arc::new(connector), &subgraph_schema, &operation, &variables).unwrap(), @r###"
         [
             EntityField {
                 index: 0,
@@ -1505,7 +1677,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -1538,7 +1709,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::entities_with_fields_from_request(Arc::new(connector), &operation, &variables).unwrap(), @r###"
+        assert_debug_snapshot!(super::entities_with_fields_from_request(Arc::new(connector), &subgraph_schema, &operation, &variables).unwrap(), @r###"
         [
             EntityField {
                 index: 0,
@@ -1625,7 +1796,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -1725,7 +1895,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -1830,7 +1999,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -1937,7 +2105,6 @@ mod tests {
             .unwrap()
             .clone(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
 
         let connector = Connector {
@@ -1967,7 +2134,7 @@ mod tests {
             label: "test label".into(),
         };
 
-        assert_debug_snapshot!(super::entities_from_request(Arc::new(connector), &operation, &variables).unwrap(), @r###"
+        assert_debug_snapshot!(super::entities_from_request(Arc::new(connector), &subgraph_schema, &operation, &variables).unwrap(), @r###"
         [
             Entity {
                 index: 0,
@@ -2000,7 +2167,6 @@ mod tests {
         let variables = Variables {
             variables: Default::default(),
             inverted_paths: Default::default(),
-            contextual_arguments: Default::default(),
         };
         let supergraph_request = Arc::new(
             http::Request::builder()
@@ -2039,6 +2205,7 @@ mod tests {
         };
 
         let requests: Vec<_> = super::make_requests(
+            &schema,
             &operation,
             &variables,
             None,
@@ -2148,7 +2315,7 @@ mod tests {
             label: "test".into(),
         };
 
-        let keys = super::root_fields(Arc::new(conn), &operation, &variables).unwrap();
+        let keys = super::root_fields(Arc::new(conn), &schema, &operation, &variables).unwrap();
         assert_eq!(keys.len(), 1);
         let key = keys.into_iter().next().unwrap();
 

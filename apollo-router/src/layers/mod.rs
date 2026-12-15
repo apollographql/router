@@ -19,6 +19,7 @@ use crate::layers::instrument::InstrumentLayer;
 use crate::layers::map_future_with_request_data::MapFutureWithRequestDataLayer;
 use crate::layers::map_future_with_request_data::MapFutureWithRequestDataService;
 use crate::layers::rust_plugins::RustPluginsLayer;
+use crate::layers::sync_checkpoint::CheckpointLayer;
 use crate::layers::unconstrained_buffer::UnconstrainedBufferLayer;
 use crate::plugin::DynPlugin;
 use crate::plugin::PluginPrivate;
@@ -30,6 +31,7 @@ pub mod instrument;
 pub mod map_first_graphql_response;
 pub mod map_future_with_request_data;
 pub(crate) mod rust_plugins;
+pub mod sync_checkpoint;
 pub mod unconstrained_buffer;
 
 // Note: We use Buffer in many places throughout the router. 50_000 represents
@@ -46,6 +48,54 @@ pub(crate) const DEFAULT_BUFFER_SIZE: usize = 50_000;
 /// (e.g.: checkpoints) to a [`Service`].
 #[allow(clippy::type_complexity)]
 pub trait ServiceBuilderExt<L>: Sized {
+    /// Runs `checkpoint_fn` on each request and either passes the request on or answers it.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// # use std::ops::ControlFlow;
+    /// # use http::Method;
+    /// # use tower::ServiceBuilder;
+    /// # use tower_service::Service;
+    /// # use tracing::info_span;
+    /// # use apollo_router::services::supergraph;
+    /// # use apollo_router::layers::ServiceBuilderExt;
+    /// # fn test(service: supergraph::BoxCloneService) {
+    /// let _ = ServiceBuilder::new()
+    ///     .checkpoint(|req: supergraph::Request|{
+    ///         if req.supergraph_request.method() != Method::POST {
+    ///             Ok(ControlFlow::Break(supergraph::Response::builder()
+    ///                 .data("Only POST requests are allowed")
+    ///                 .context(req.context)
+    ///                 .build()?))
+    ///         } else {
+    ///             Ok(ControlFlow::Continue(req))
+    ///         }
+    ///     })
+    ///     .service(service);
+    /// # }
+    /// ```
+    fn checkpoint<S, Request>(
+        self,
+        checkpoint_fn: impl Fn(
+            Request,
+        ) -> Result<
+            ControlFlow<<S as Service<Request>>::Response, Request>,
+            <S as Service<Request>>::Error,
+        > + Send
+        + Sync
+        + 'static,
+    ) -> ServiceBuilder<Stack<CheckpointLayer<S, Request>, L>>
+    where
+        S: Service<Request> + Send + 'static,
+        Request: Send + 'static,
+        S::Future: Send,
+        S::Response: Send + 'static,
+        S::Error: Into<BoxError> + Send + 'static,
+    {
+        self.layer(CheckpointLayer::new(checkpoint_fn))
+    }
+
     /// Decide if processing should continue or not, and if not allow returning of a response.
     /// Unlike checkpoint it is possible to perform async operations in the callback. However
     /// the resulting service requires `S: Clone`. Since `BoxCloneService` is already `Clone`,
@@ -471,6 +521,16 @@ pub(crate) trait InternalServiceBuilderExt<L>: Sized {
     where
         P: PluginPrivate;
 
+    /// Like [`Self::apply_plugin_layer`], but the getter returns `None` for a stack the plugin
+    /// leaves alone.
+    fn apply_optional_plugin_layer<P, OutLayer>(
+        self,
+        plugins: &Plugins,
+        get_layer: impl FnOnce(&P) -> Option<OutLayer>,
+    ) -> ServiceBuilder<Stack<OptionLayer<OutLayer>, L>>
+    where
+        P: PluginPrivate;
+
     /// Apply the layer of a *mandatory* plugin to a service stack.
     ///
     /// Unlike [`Self::apply_plugin_layer`], the layer is applied as the getter returns it,
@@ -489,7 +549,7 @@ pub(crate) trait InternalServiceBuilderExt<L>: Sized {
 }
 
 /// Find the single instance of plugin type `P` in the registry, if it was built.
-fn find_plugin<P: PluginPrivate>(plugins: &Plugins) -> Option<&P> {
+pub(crate) fn find_plugin<P: PluginPrivate>(plugins: &Plugins) -> Option<&P> {
     plugins
         .values()
         .find_map(|plugin| plugin.as_any().downcast_ref::<P>())
@@ -519,6 +579,17 @@ impl<L> InternalServiceBuilderExt<L> for ServiceBuilder<L> {
         P: PluginPrivate,
     {
         self.option_layer(find_plugin::<P>(plugins).map(get_layer))
+    }
+
+    fn apply_optional_plugin_layer<P, OutLayer>(
+        self,
+        plugins: &Plugins,
+        get_layer: impl FnOnce(&P) -> Option<OutLayer>,
+    ) -> ServiceBuilder<Stack<OptionLayer<OutLayer>, L>>
+    where
+        P: PluginPrivate,
+    {
+        self.option_layer(find_plugin::<P>(plugins).and_then(get_layer))
     }
 
     fn apply_required_plugin_layer<P, OutLayer>(

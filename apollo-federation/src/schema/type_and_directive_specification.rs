@@ -778,6 +778,7 @@ impl TypeAndDirectiveSpecification for DirectiveSpecification {
                     .collect(),
                 repeatable: self.repeatable,
                 locations: self.locations.clone(),
+                directives: Default::default(),
             }),
         )
     }

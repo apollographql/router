@@ -11,11 +11,11 @@ pub(crate) use caching_query_planner::*;
 pub use plan::QueryPlan;
 pub(crate) use plan::*;
 pub(crate) use query_planner_service::*;
-pub(crate) use subgraph_context::build_operation_with_aliasing;
 
 pub use self::fetch::OperationKind;
 use crate::spec::SchemaHash;
 
+pub(crate) mod batch_operation;
 mod caching_query_planner;
 mod convert;
 mod execution;
@@ -161,5 +161,7 @@ pub(crate) mod log {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod batch_test_support;
 #[cfg(test)]
 mod tests;

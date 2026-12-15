@@ -281,6 +281,8 @@ fn correctly_handle_case_where_there_is_too_many_plans_to_consider() {
     let field = operation.selection_set.selections[0].as_field().unwrap();
     let mut names: Vec<_> = field
         .selection_set
+        .as_ref()
+        .expect("field has a subselection")
         .selections
         .iter()
         .map(|sel| sel.as_field().unwrap().name.as_str().to_owned())

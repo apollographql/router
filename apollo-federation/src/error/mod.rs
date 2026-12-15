@@ -945,6 +945,8 @@ pub enum SingleFederationError {
     #[error("{message}")]
     KeyResolvableInSourceSchema { message: String },
     #[error("{message}")]
+    SupergraphSpecLinkedInSubgraph { message: String },
+    #[error("{message}")]
     ContextInSourceSchemaUnsupported { message: String },
     #[error("{message}")]
     InternalInvalidUsage { message: String },
@@ -1003,6 +1005,52 @@ pub enum SingleFederationError {
     },
     #[error("{message}")]
     MissingTransitiveAuthRequirements { message: String },
+    #[error(
+        "Invalid value for argument \"{argument_name}\" of @{directive_name} on \"{coordinate}\": found {}, but every scope or policy must be a quoted string{}",
+        NonStringAuthRequirementValue::written(.values),
+        NonStringAuthRequirementValue::suggestion(.values)
+    )]
+    NonStringAuthRequirement {
+        directive_name: String,
+        argument_name: String,
+        coordinate: String,
+        // One collection, rather than a field per form, keeps this enum small.
+        /// The scopes or policies that aren't strings.
+        values: Vec<NonStringAuthRequirementValue>,
+    },
+}
+
+/// A scope or policy that isn't a string, as found by composition.
+#[derive(Clone, Debug)]
+pub struct NonStringAuthRequirementValue {
+    /// The value as a GraphQL value.
+    pub written: String,
+    /// The value rewritten as a GraphQL string, if it can be. Lists and objects can't.
+    pub quoted: Option<String>,
+}
+
+impl NonStringAuthRequirementValue {
+    fn written(values: &[Self]) -> String {
+        values
+            .iter()
+            .map(|value| value.written.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// What to say after the error message to suggest the quoted forms, if there are any.
+    fn suggestion(values: &[Self]) -> String {
+        let quoted = values
+            .iter()
+            .filter_map(|value| value.quoted.as_deref())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if quoted.is_empty() {
+            String::new()
+        } else {
+            format!(", such as {quoted}")
+        }
+    }
 }
 
 impl SingleFederationError {
@@ -1238,6 +1286,9 @@ impl SingleFederationError {
             SingleFederationError::KeyResolvableInSourceSchema { .. } => {
                 ErrorCode::KeyResolvableInSourceSchema
             }
+            SingleFederationError::SupergraphSpecLinkedInSubgraph { .. } => {
+                ErrorCode::SupergraphSpecLinkedInSubgraph
+            }
             SingleFederationError::ContextInSourceSchemaUnsupported { .. } => {
                 ErrorCode::ContextInSourceSchemaUnsupported
             }
@@ -1297,6 +1348,9 @@ impl SingleFederationError {
             }
             SingleFederationError::MissingTransitiveAuthRequirements { .. } => {
                 ErrorCode::MissingTransitiveAuthRequirements
+            }
+            SingleFederationError::NonStringAuthRequirement { .. } => {
+                ErrorCode::NonStringAuthRequirement
             }
         }
     }
@@ -2765,6 +2819,18 @@ static KEY_RESOLVABLE_IN_SOURCE_SCHEMA: LazyLock<ErrorCodeDefinition> = LazyLock
     )
 });
 
+static SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
+    ErrorCodeDefinition::new(
+        "SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH".to_owned(),
+        "A subgraph links an Apollo spec other than the federation, link and connect specs."
+            .to_owned(),
+        Some(ErrorCodeMetadata {
+            added_in: "3.0.0",
+            replaces: &[],
+        }),
+    )
+});
+
 static CONTEXT_IN_SOURCE_SCHEMA_UNSUPPORTED: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
     ErrorCodeDefinition::new(
         "CONTEXT_IN_SOURCE_SCHEMA_UNSUPPORTED".to_owned(),
@@ -2996,6 +3062,17 @@ static MISSING_TRANSITIVE_AUTH_REQUIREMENTS: LazyLock<ErrorCodeDefinition> = Laz
         )
 });
 
+static NON_STRING_AUTH_REQUIREMENT: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
+    ErrorCodeDefinition::new(
+        "NON_STRING_AUTH_REQUIREMENT".to_owned(),
+        "The scopes of @requiresScopes and the policies of @policy must be lists of lists of strings.".to_owned(),
+        Some(ErrorCodeMetadata {
+            added_in: "2.16.7",
+            replaces: &[],
+        }),
+    )
+});
+
 #[derive(Debug, PartialEq)]
 pub enum ErrorCode {
     /// An error raised by one of the connectors (`@source`/`@connect`) validations. Those codes
@@ -3110,6 +3187,7 @@ pub enum ErrorCode {
     InternalOverrideCollision,
     RequiresInSourceSchema,
     KeyResolvableInSourceSchema,
+    SupergraphSpecLinkedInSubgraph,
     ContextInSourceSchemaUnsupported,
     InternalInvalidUsage,
     InternalInputTypeReferencedPublicly,
@@ -3133,6 +3211,7 @@ pub enum ErrorCode {
     QueryRootMissing,
     AuthRequirementsAppliedOnInterface,
     MissingTransitiveAuthRequirements,
+    NonStringAuthRequirement,
 }
 
 impl ErrorCode {
@@ -3266,6 +3345,7 @@ impl ErrorCode {
             ErrorCode::InternalOverrideCollision => &INTERNAL_OVERRIDE_COLLISION,
             ErrorCode::RequiresInSourceSchema => &REQUIRES_IN_SOURCE_SCHEMA,
             ErrorCode::KeyResolvableInSourceSchema => &KEY_RESOLVABLE_IN_SOURCE_SCHEMA,
+            ErrorCode::SupergraphSpecLinkedInSubgraph => &SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH,
             ErrorCode::ContextInSourceSchemaUnsupported => &CONTEXT_IN_SOURCE_SCHEMA_UNSUPPORTED,
             ErrorCode::InternalInvalidUsage => &INTERNAL_INVALID_USAGE,
             ErrorCode::InternalInputTypeReferencedPublicly => {
@@ -3298,6 +3378,7 @@ impl ErrorCode {
                 &AUTH_REQUIREMENTS_APPLIED_ON_INTERFACE
             }
             ErrorCode::MissingTransitiveAuthRequirements => &MISSING_TRANSITIVE_AUTH_REQUIREMENTS,
+            ErrorCode::NonStringAuthRequirement => &NON_STRING_AUTH_REQUIREMENT,
         }
     }
 }

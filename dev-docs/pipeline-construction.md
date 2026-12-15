@@ -46,7 +46,7 @@ sequenceDiagram
     BP-->>SM: Pipeline (router service, plugins, cache handle, pipeline handle)
 ```
 
-The state machine holds the returned `Pipeline` across reloads: it implements `RouterFactory` (per-request `create()`, `web_endpoints()`, `pipeline_handle()`) and supplies the previous configuration and in-memory query-plan cache when the next reload builds its successor.
+The state machine holds the returned `Pipeline` across reloads: it implements `RouterFactory` (per-request `create()`, `web_endpoints()`, `pipeline_handle()`) and supplies the previous configuration, in-memory query-plan cache and plugin states when the next reload builds its successor.
 
 ### Why the split is sound
 

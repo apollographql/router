@@ -13,7 +13,7 @@ Fetch(
         id: None,
         output_rewrites: None,
         schema_aware_hash: QueryHash(
-            "1a54b15d7eb9299491d022cc3cdeb6b57d8c9639b98cebf004bc4b7b32beabdc",
+            "dec3250696f56aa81efd3cd4f6742a2df887b97590545b578b9394ee0065e3a3",
         ),
         authorization: CacheKeyMetadata {
             is_authenticated: false,

@@ -231,6 +231,7 @@ fn default_poll_interval() -> Duration {
 #[async_trait::async_trait]
 impl PluginPrivate for AuthenticationPlugin {
     type Config = Conf;
+    type State = ();
 
     fn licensed_features(
         config: &Self::Config,
@@ -250,7 +251,7 @@ impl PluginPrivate for AuthenticationPlugin {
         .collect()
     }
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
         let subgraph = Self::init_subgraph(&init).await?;
         let router = Self::init_router(&init).await?;
         let connector = Self::init_connector(init).await?;
@@ -279,10 +280,12 @@ impl PluginPrivate for AuthenticationPlugin {
         }
 
         let jwks_manager = router_config.jwks_manager.clone();
-        let configuration = router_config.configuration.clone();
+        let configuration = Arc::new(router_config.configuration.clone());
 
         ServiceBuilder::new()
             .instrument(authentication_service_span())
+            // Not `checkpoint`: verification is CPU work, and `call` can run on a buffer's single
+            // worker task, so it runs in each request's own future instead.
             .checkpoint_async(move |request: router::Request| {
                 let configuration = configuration.clone();
                 let jwks_manager = jwks_manager.clone();
