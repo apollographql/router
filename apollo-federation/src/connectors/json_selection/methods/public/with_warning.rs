@@ -596,7 +596,8 @@ mod tests {
             .next()
             .unwrap()
             .selection_set
-            .clone();
+            .clone()
+            .expect("field has a subselection");
         (document.into_inner(), set)
     }
 

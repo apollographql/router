@@ -2,16 +2,22 @@ use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use apollo_compiler::Name;
+use apollo_compiler::Node;
 use apollo_compiler::ast::Directive;
 use apollo_compiler::ast::Value;
 use apollo_compiler::collections::IndexMap;
 use apollo_compiler::collections::IndexSet;
+use apollo_compiler::parser::SourceMap;
 
 use crate::bail;
+use crate::compat::CoerceOptions;
+use crate::compat::coerce_value;
 use crate::error::CompositionError;
 use crate::error::FederationError;
 use crate::error::MultipleFederationErrors;
+use crate::error::NonStringAuthRequirementValue;
 use crate::error::SingleFederationError;
+use crate::error::SubgraphLocation;
 use crate::internal_error;
 use crate::link::authenticated_spec_definition::AUTHENTICATED_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::context_spec_definition::CONTEXT_VERSIONS;
@@ -23,6 +29,7 @@ use crate::link::requires_scopes_spec_definition::REQUIRES_SCOPES_DIRECTIVE_NAME
 use crate::link::requires_scopes_spec_definition::REQUIRES_SCOPES_SCOPES_ARGUMENT_NAME;
 use crate::link::spec::Identity;
 use crate::link::spec_definition::SpecDefinition;
+use crate::merger::hints::HintCode;
 use crate::operation::FieldSelection;
 use crate::operation::Selection;
 use crate::operation::SelectionSet;
@@ -32,6 +39,7 @@ use crate::schema::ValidFederationSchema;
 use crate::schema::argument_composition_strategies::dnf_conjunction;
 use crate::schema::field_set::parse_field_set;
 use crate::schema::position::CompositeTypeDefinitionPosition;
+use crate::schema::position::DirectiveTargetPosition;
 use crate::schema::position::HasAppliedDirectives;
 use crate::schema::position::ObjectOrInterfaceFieldDefinitionPosition;
 use crate::schema::position::ObjectOrInterfaceTypeDefinitionPosition;
@@ -42,6 +50,7 @@ use crate::subgraph::spec::FROM_CONTEXT_DIRECTIVE_NAME;
 use crate::subgraph::spec::REQUIRES_DIRECTIVE_NAME;
 use crate::subgraph::typestate::Subgraph;
 use crate::subgraph::typestate::Validated;
+use crate::supergraph::CompositionHint;
 
 pub(crate) fn validate_no_access_control_on_interfaces(
     schema: &ValidFederationSchema,
@@ -88,6 +97,266 @@ pub(crate) fn validate_no_access_control_on_interfaces(
         }
     }
     Ok(())
+}
+
+/// Validates that the `scopes` of `@requiresScopes` and the `policies` of `@policy` are lists of
+/// lists of strings, with nothing but a string as an item of an inner list.
+///
+/// `Scope` and `Policy` are custom scalars, so GraphQL validation accepts any value for them,
+/// including a further level of lists. But the router reads them as strings, and a scope or policy
+/// that isn't one can't be matched against what a request has, so the requirement it's part of
+/// couldn't be enforced as written.
+///
+/// This expects the arguments to have been through `coerce_access_control_arguments()`, so that
+/// values relying on list input coercion already are lists of lists.
+pub(crate) fn validate_access_control_values_are_strings(
+    schema: &ValidFederationSchema,
+    errors: &mut MultipleFederationErrors,
+) -> Result<(), FederationError> {
+    /// Collects the items of the inner lists that aren't strings. A value that isn't a list of
+    /// lists is an internal error, since coercion should have made it one.
+    fn non_strings<'a>(
+        value: &'a Node<Value>,
+        directive_name: &Name,
+        argument_name: &Name,
+        coordinate: &dyn std::fmt::Display,
+    ) -> Result<Vec<&'a Node<Value>>, FederationError> {
+        let not_coerced = || {
+            internal_error!(
+                "Argument \"{argument_name}\" of @{directive_name} on \"{coordinate}\" is {}, \
+                 which is not a list of lists: it was expected to be coerced before validation",
+                value.serialize().no_indent()
+            )
+        };
+        let mut found = Vec::new();
+        for alternative in value.as_list().ok_or_else(not_coerced)? {
+            found.extend(
+                alternative
+                    .as_list()
+                    .ok_or_else(not_coerced)?
+                    .iter()
+                    .filter(|item| !matches!(item.as_ref(), Value::String(_))),
+            );
+        }
+        Ok(found)
+    }
+
+    /// The value rewritten as a GraphQL string, when that's plausibly what was meant: `admin`
+    /// becomes `"admin"`, and `1` becomes `"1"`. Lists and objects have no such rewrite.
+    fn quoted(value: &Value) -> Option<String> {
+        let text = match value {
+            Value::Enum(name) => name.to_string(),
+            Value::Int(int) => int.as_str().to_owned(),
+            Value::Float(float) => float.as_str().to_owned(),
+            Value::Boolean(boolean) => boolean.to_string(),
+            _ => return None,
+        };
+        Some(Value::String(text).serialize().no_indent().to_string())
+    }
+
+    fn validate<T: HasAppliedDirectives + std::fmt::Display>(
+        position: &T,
+        schema: &FederationSchema,
+        directive_name: &Name,
+        argument_name: &Name,
+        errors: &mut MultipleFederationErrors,
+    ) -> Result<(), FederationError> {
+        for application in position.get_applied_directives(schema, directive_name) {
+            let Some(value) = application
+                .as_ref()
+                .specified_argument_by_name(argument_name)
+            else {
+                bail!(
+                    "Required argument \"{argument_name}\" of @{directive_name} on \"{position}\" was not present"
+                );
+            };
+            let found = non_strings(value, directive_name, argument_name, position)?;
+            if found.is_empty() {
+                continue;
+            }
+            errors
+                .errors
+                .push(SingleFederationError::NonStringAuthRequirement {
+                    directive_name: directive_name.to_string(),
+                    argument_name: argument_name.to_string(),
+                    coordinate: position.to_string(),
+                    values: found
+                        .iter()
+                        .map(|value| NonStringAuthRequirementValue {
+                            written: value.serialize().no_indent().to_string(),
+                            quoted: quoted(value),
+                        })
+                        .collect(),
+                });
+        }
+        Ok(())
+    }
+
+    let federation_spec = get_federation_spec_definition_from_subgraph(schema)?;
+    for (directive, argument_name) in [
+        (
+            REQUIRES_SCOPES_DIRECTIVE_NAME_IN_SPEC,
+            REQUIRES_SCOPES_SCOPES_ARGUMENT_NAME,
+        ),
+        (POLICY_DIRECTIVE_NAME_IN_SPEC, POLICY_POLICIES_ARGUMENT_NAME),
+    ] {
+        let Some(directive_name) = federation_spec.directive_name_in_schema(schema, &directive)
+        else {
+            continue;
+        };
+        let referencers = schema.referencers().get_directive(&directive_name);
+        macro_rules! validate_all {
+            ($($positions:ident),*) => {
+                $(for position in &referencers.$positions {
+                    validate(position, schema, &directive_name, &argument_name, errors)?;
+                })*
+            };
+        }
+        validate_all!(
+            object_types,
+            object_fields,
+            interface_types,
+            interface_fields,
+            scalar_types,
+            enum_types
+        );
+    }
+    Ok(())
+}
+
+/// Applies GraphQL list input coercion to the `scopes` argument of `@requiresScopes` and the
+/// `policies` argument of `@policy` in a subgraph, returning a hint for each application whose
+/// value relied on it.
+///
+/// Those arguments are lists of lists, and GraphQL validation accepts a non-list value for a list
+/// type, so `"a"` and `["a", "b"]` are valid ways to write `[["a"]]` and `[["a"], ["b"]]`. Merging
+/// reads these values as lists of lists (and copies them into the supergraph for router to do the
+/// same), so they are given that nesting here. The hint is because the result is easy to get wrong:
+/// `["a", "b"]` reads like one list of requirements, but coerces to two alternatives.
+pub(crate) fn coerce_access_control_arguments(
+    subgraph_name: &str,
+    schema: &mut FederationSchema,
+) -> Result<Vec<CompositionHint>, FederationError> {
+    let federation_spec = get_federation_spec_definition_from_subgraph(schema)?;
+
+    let mut hints = Vec::new();
+    for (directive, argument_name) in [
+        (
+            REQUIRES_SCOPES_DIRECTIVE_NAME_IN_SPEC,
+            REQUIRES_SCOPES_SCOPES_ARGUMENT_NAME,
+        ),
+        (POLICY_DIRECTIVE_NAME_IN_SPEC, POLICY_POLICIES_ARGUMENT_NAME),
+    ] {
+        let Some(directive_name) = federation_spec.directive_name_in_schema(schema, &directive)
+        else {
+            continue;
+        };
+        // The name is resolved from the spec whether or not the subgraph has the directive, so a
+        // subgraph without its definition just isn't using it.
+        let Some(definition) = schema.schema().directive_definitions.get(&directive_name) else {
+            continue;
+        };
+        let Some(argument) = definition.argument_by_name(&argument_name) else {
+            bail!(
+                "Subgraph \"{subgraph_name}\" has no definition of argument \"{argument_name}\" for @{directive_name}"
+            );
+        };
+        let argument_type = argument.ty.as_ref().clone();
+
+        // The positions are copied out of the schema, since it's mutated while going through them.
+        let positions: Vec<_> = schema
+            .referencers()
+            .get_directive(&directive_name)
+            .iter()
+            .collect();
+        for position in positions {
+            position.update_directive_arguments(
+                schema,
+                &directive_name,
+                |schema, application| {
+                    let schema = schema.schema();
+                    // GraphQL validation hasn't run yet, so the subgraph author may have left out the
+                    // argument. That's reported by validation afterwards, as is a value that can't be
+                    // coerced, so neither is an error here. Nor is giving the argument more than
+                    // once, where only the first is looked at.
+                    let index = application
+                        .arguments
+                        .iter()
+                        .position(|argument| argument.name == argument_name)?;
+                    let written = &application.arguments[index].value;
+                    // Besides wrapping non-list values given for list types (which
+                    // `coerce_and_validate_schema_values()` deliberately doesn't do for schemas),
+                    // `coerce_value()` also turns enum values into strings for the String type and
+                    // strings into enum values for enum types, and partially validates the value.
+                    // Scopes and policies are custom scalars, which it leaves alone and accepts any
+                    // value for, so only the wrapping applies here. It stops at a null given for a
+                    // non-null type, which may leave the value partly coerced, but validation
+                    // rejects such a value afterwards, so the result is ignored.
+                    let mut coerced = written.clone();
+                    _ = coerce_value(
+                        &schema.types,
+                        &mut coerced,
+                        &argument_type,
+                        &CoerceOptions {
+                            coerce_non_list_values_for_list_types: true,
+                        },
+                    );
+                    if coerced == *written {
+                        return None;
+                    }
+                    hints.push(implicitly_coerced_hint(
+                        subgraph_name,
+                        &position,
+                        application,
+                        &argument_name,
+                        written,
+                        &coerced,
+                        &schema.sources,
+                    ));
+                    let mut arguments = application.arguments.clone();
+                    arguments[index].make_mut().value = coerced;
+                    Some(arguments)
+                },
+            )?;
+        }
+    }
+    Ok(hints)
+}
+
+/// The hint for an application of an access control directive whose argument was `written` as a
+/// value that list input coercion turned into `coerced`.
+fn implicitly_coerced_hint(
+    subgraph_name: &str,
+    position: &DirectiveTargetPosition,
+    application: &Node<Directive>,
+    argument_name: &Name,
+    written: &Node<Value>,
+    coerced: &Node<Value>,
+    sources: &SourceMap,
+) -> CompositionHint {
+    // Left empty when the application has no source location, rather than made up.
+    let locations = application
+        .line_column_range(sources)
+        .map(|range| SubgraphLocation {
+            subgraph: subgraph_name.to_owned(),
+            range,
+        })
+        .into_iter()
+        .collect();
+    CompositionHint {
+        definition: HintCode::ImplicitlyCoercedAccessControlArgument.definition(),
+        message: format!(
+            "[{subgraph_name}] Argument \"{argument_name}\" of @{directive} on \"{position}\" is \
+             {written}, which is not a list of lists, so GraphQL list input coercion makes it \
+             {coerced}. In a list of lists, every item of an inner list is required and any \
+             one inner list is sufficient, which may not be what the value as written suggests. \
+             Write the value as a list of lists instead of relying on coercion.",
+            directive = application.name,
+            written = written.serialize().no_indent(),
+            coerced = coerced.serialize().no_indent(),
+        ),
+        locations,
+    }
 }
 
 // need to verify usage of @requires and @fromContext on fields that require authorization
@@ -149,11 +418,16 @@ pub(crate) fn validate_transitive_access_control_requirements_in_the_supergraph(
         }
     }
 
-    let validator = AccessControlValidator::new(
+    let mut validator = AccessControlValidator::new(
         supergraph_schema,
         join_spec_definition,
         subgraph_names_to_join_spec_name,
     )?;
+    // Checking implementations assumes that each implementation has every field of its interfaces.
+    // If merge validation already reported errors, that may not hold, and composition fails anyway.
+    // GraphQL validation of the supergraph runs later, so no errors here doesn't mean the
+    // supergraph is valid.
+    validator.merge_reported_errors = !errors.is_empty();
     for requires_coordinate in fields_with_requires {
         errors.extend(validator.validate_requires(requires_coordinate)?);
     }
@@ -172,6 +446,9 @@ struct AccessControlValidator<'validator> {
     requires_scopes_directive_name: Option<Name>,
     policy_directive_name: Option<Name>,
     contexts: IndexMap<String, IndexSet<Name>>,
+    /// Whether merge validation reported errors before this check. When true, implementations of
+    /// interface fields aren't checked.
+    merge_reported_errors: bool,
 }
 
 impl<'validator> AccessControlValidator<'validator> {
@@ -236,6 +513,7 @@ impl<'validator> AccessControlValidator<'validator> {
             requires_scopes_directive_name,
             policy_directive_name,
             contexts,
+            merge_reported_errors: false,
         })
     }
 
@@ -243,8 +521,29 @@ impl<'validator> AccessControlValidator<'validator> {
         &self,
         requires_position: ObjectOrInterfaceFieldDefinitionPosition,
     ) -> Result<Vec<CompositionError>, FederationError> {
-        let auth_requirements_on_requires = self
-            .calculate_auth_requirements_to_verify(&requires_position, &REQUIRES_DIRECTIVE_NAME)?;
+        let mut errors = self.validate_requires_on(&requires_position, &requires_position)?;
+        // Composition already fails, so skip the implementations to avoid repeating the error.
+        if !errors.is_empty() {
+            return Ok(errors);
+        }
+        for implementation_position in self.implementation_positions(&requires_position)? {
+            errors.extend(self.validate_requires_on(&requires_position, &implementation_position)?);
+        }
+        Ok(errors)
+    }
+
+    /// Verifies the `@requires` selections of `requires_position` against the auth requirements of
+    /// `auth_position`, which is either `requires_position` itself or one of its implementations.
+    fn validate_requires_on(
+        &self,
+        requires_position: &ObjectOrInterfaceFieldDefinitionPosition,
+        auth_position: &ObjectOrInterfaceFieldDefinitionPosition,
+    ) -> Result<Vec<CompositionError>, FederationError> {
+        let auth_requirements_on_requires = self.calculate_auth_requirements_to_verify(
+            requires_position,
+            auth_position,
+            &REQUIRES_DIRECTIVE_NAME,
+        )?;
         let join_directives_on_requires = requires_position
             .get_applied_directives(&self.valid_schema.schema, &self.join_field_directive_name);
         let mut errors = vec![];
@@ -253,12 +552,32 @@ impl<'validator> AccessControlValidator<'validator> {
                 .join_spec_definition
                 .field_directive_arguments(join_directive_on_requires)?;
             if let Some(requires_field_set) = join_field_args.requires {
-                let field_set = parse_field_set(
+                let parsed_field_set = parse_field_set(
                     &self.valid_schema,
                     requires_position.type_name().into(),
                     requires_field_set,
                     false,
                 )?;
+                // Narrow the selections onto `auth_position`'s type, as the query planner does, so
+                // they resolve to the fields actually read for it. On an object type, a fragment
+                // such as `... on Node` can't narrow it further, so it's removed instead of being
+                // checked against the interface, whose auth combines all implementations.
+                // Fragments that can't apply (e.g. under a field whose type an implementation
+                // narrows) are dropped.
+                //
+                // Narrowing can fail when the supergraph is invalid in a way that's only reported
+                // later, e.g. an implementation field whose type isn't a subtype of the interface
+                // field's. The selection is then checked as parsed, against the interface's fields,
+                // whose auth combines the implementations', instead of failing with an internal
+                // error or being skipped. If that check passes, composition goes on to report the
+                // validation error.
+                let field_set = match parsed_field_set.flatten_unnecessary_fragments(
+                    &auth_position.parent().into(),
+                    &self.valid_schema,
+                ) {
+                    Ok(narrowed_field_set) => narrowed_field_set,
+                    Err(_) => parsed_field_set,
+                };
                 if let Err(e) = self.verify_auth_requirements_on_selection_set(
                     &field_set,
                     &auth_requirements_on_requires,
@@ -276,8 +595,29 @@ impl<'validator> AccessControlValidator<'validator> {
         &self,
         context_position: ObjectOrInterfaceFieldDefinitionPosition,
     ) -> Result<Vec<CompositionError>, FederationError> {
+        let mut errors = self.validate_from_context_on(&context_position, &context_position)?;
+        // Composition already fails, so skip the implementations to avoid repeating the error.
+        if !errors.is_empty() {
+            return Ok(errors);
+        }
+        for implementation_position in self.implementation_positions(&context_position)? {
+            errors.extend(
+                self.validate_from_context_on(&context_position, &implementation_position)?,
+            );
+        }
+        Ok(errors)
+    }
+
+    /// Verifies the `@fromContext` selections of `context_position` against the auth requirements
+    /// of `auth_position`, which is either `context_position` itself or one of its implementations.
+    fn validate_from_context_on(
+        &self,
+        context_position: &ObjectOrInterfaceFieldDefinitionPosition,
+        auth_position: &ObjectOrInterfaceFieldDefinitionPosition,
+    ) -> Result<Vec<CompositionError>, FederationError> {
         let auth_requirements_on_context = self.calculate_auth_requirements_to_verify(
-            &context_position,
+            context_position,
+            auth_position,
             &FROM_CONTEXT_DIRECTIVE_NAME,
         )?;
         let join_directives_on_from_context = context_position
@@ -301,7 +641,8 @@ impl<'validator> AccessControlValidator<'validator> {
                                 let error =
                                     SingleFederationError::MissingTransitiveAuthRequirements {
                                         message: format!(
-                                            "Field \"{context_position}\" does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive data in context {} from @fromContext selection set.",
+                                            "{} does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive data in context {} from @fromContext selection set.",
+                                            auth_requirements_on_context.describe_field(),
                                             context_arg.context
                                         ),
                                     };
@@ -339,8 +680,38 @@ impl<'validator> AccessControlValidator<'validator> {
         Ok(errors)
     }
 
+    /// Returns the field of each implementation when `position` is an interface field, and nothing
+    /// otherwise.
+    ///
+    /// In the supergraph, an `@interfaceObject` field with `@requires` or `@fromContext` is an
+    /// interface field, but clients reach it through the implementations. An interface's
+    /// type-level auth can come from only some implementations, or combine theirs, so passing the
+    /// check on the interface field doesn't mean each implementation's requirements cover the
+    /// transitive data.
+    fn implementation_positions(
+        &self,
+        position: &ObjectOrInterfaceFieldDefinitionPosition,
+    ) -> Result<Vec<ObjectOrInterfaceFieldDefinitionPosition>, FederationError> {
+        let ObjectOrInterfaceFieldDefinitionPosition::Interface(interface_field) = position else {
+            return Ok(vec![]);
+        };
+        if self.merge_reported_errors {
+            return Ok(vec![]);
+        }
+        Ok(self
+            .valid_schema
+            .possible_runtime_types(interface_field.parent().into())?
+            .into_iter()
+            .map(|object_type| object_type.field(interface_field.field_name.clone()).into())
+            .collect())
+    }
+
+    /// Calculates the auth requirements of `target_position`, which is either `reported_position`
+    /// or one of its implementations. Errors name `reported_position`, the field that the user
+    /// wrote, and the implementation when it differs.
     fn calculate_auth_requirements_to_verify(
         &self,
+        reported_position: &ObjectOrInterfaceFieldDefinitionPosition,
         target_position: &ObjectOrInterfaceFieldDefinitionPosition,
         target_directive: &Name,
     ) -> Result<AuthRequirements, FederationError> {
@@ -384,7 +755,9 @@ impl<'validator> AccessControlValidator<'validator> {
             .transpose()?
             .flatten();
         Ok(AuthRequirements {
-            field_coordinate: target_position.to_string(),
+            field_coordinate: reported_position.to_string(),
+            implementation: (target_position != reported_position)
+                .then(|| target_position.type_name().clone()),
             directive: target_directive.clone(),
             requirements: AuthRequirementsOnElement {
                 is_authenticated: requires_authenticated,
@@ -444,8 +817,9 @@ impl<'validator> AccessControlValidator<'validator> {
             Err(FederationError::SingleFederationError(
                 SingleFederationError::MissingTransitiveAuthRequirements {
                     message: format!(
-                        "Field \"{}\" does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive field \"{field_position}\" data from @{} selection set.",
-                        auth_requirements.field_coordinate, auth_requirements.directive
+                        "{} does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive field \"{field_position}\" data from @{} selection set.",
+                        auth_requirements.describe_field(),
+                        auth_requirements.directive
                     ),
                 },
             ))
@@ -464,8 +838,9 @@ impl<'validator> AccessControlValidator<'validator> {
             Err(FederationError::SingleFederationError(
                 SingleFederationError::MissingTransitiveAuthRequirements {
                     message: format!(
-                        "Field \"{}\" does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive data in inline fragment type condition \"{condition_position}\" from @{} selection set.",
-                        auth_requirements.field_coordinate, auth_requirements.directive
+                        "{} does not specify necessary @authenticated, @requiresScopes and/or @policy auth requirements to access the transitive data in inline fragment type condition \"{condition_position}\" from @{} selection set.",
+                        auth_requirements.describe_field(),
+                        auth_requirements.directive
                     ),
                 },
             ))
@@ -639,12 +1014,28 @@ static EMPTY_DNF_SET: LazyLock<BTreeSet<BTreeSet<String>>> = LazyLock::new(|| {
 
 #[derive(Debug)]
 struct AuthRequirements {
+    /// The field with `@requires` or `@fromContext`, as the user wrote it.
     field_coordinate: String,
+    /// The implementation whose requirements are verified, when the field is an `@interfaceObject`
+    /// field checked on one of the implementations it stands in for.
+    implementation: Option<Name>,
     directive: Name,
     requirements: AuthRequirementsOnElement,
 }
 
 impl AuthRequirements {
+    /// Describes the field for error messages, e.g. `Field "Node.leaked" (via implementation
+    /// "PublicUser")`.
+    fn describe_field(&self) -> String {
+        match &self.implementation {
+            Some(implementation) => format!(
+                "Field \"{}\" (via implementation \"{implementation}\")",
+                self.field_coordinate
+            ),
+            None => format!("Field \"{}\"", self.field_coordinate),
+        }
+    }
+
     fn satisfies(&self, other: &Option<AuthRequirementsOnElement>) -> bool {
         // auth requirements on element have to be an implication of type + field requirements
         other

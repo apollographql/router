@@ -80,7 +80,7 @@ expression: response
               "operationKind": "query",
               "id": null,
               "outputRewrites": null,
-              "schemaAwareHash": "a3ef3fa912777a21187bea4a6f2f48b321413cda4899c3da3a59d4f940c54bea",
+              "schemaAwareHash": "6bcec3baba1977eba793ec2514f0bed425242a1a6ac7fc886fdb6915cdb5d905",
               "authorization": {
                 "is_authenticated": false,
                 "scopes": [],
@@ -148,7 +148,7 @@ expression: response
                         "operationKind": "query",
                         "id": null,
                         "outputRewrites": null,
-                        "schemaAwareHash": "7f3c7ceefa3907ce539b3b7037ef7ec099ccb19634ae5b23f41a51ead78f937f",
+                        "schemaAwareHash": "0948c0b5c872f591f0b7c56188c0613d80a34c5e385138971dbefc71b694f936",
                         "authorization": {
                           "is_authenticated": false,
                           "scopes": [],
@@ -217,7 +217,7 @@ expression: response
                         "operationKind": "query",
                         "id": null,
                         "outputRewrites": null,
-                        "schemaAwareHash": "b3d354353a47736db671878029ffc5b5a60d3c3db60c688ee2b2b0dd40739f5e",
+                        "schemaAwareHash": "80ee0877937d01fafeabc61dd1263d13d16891ef2200cd919535db0da8c9ebe9",
                         "authorization": {
                           "is_authenticated": false,
                           "scopes": [],

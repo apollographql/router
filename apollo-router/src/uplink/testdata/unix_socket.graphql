@@ -22,8 +22,8 @@ directive @link(url: String, as: String, for: link__Purpose, import: [link__Impo
 
 directive @authenticated on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
 
-scalar federation__Scope
-directive @requiresScopes(scopes: [[federation__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+scalar requiresScopes__Scope
+directive @requiresScopes(scopes: [[requiresScopes__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
 
 scalar join__FieldSet
 

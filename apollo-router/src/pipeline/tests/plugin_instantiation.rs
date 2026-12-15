@@ -181,6 +181,7 @@ async fn plugins_receive_their_previous_config_on_reload() {
         None,
         None,
         Some(Arc::new(previous)),
+        None,
     )
     .await
     .expect("the plugins build");

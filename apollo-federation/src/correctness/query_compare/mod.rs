@@ -98,6 +98,7 @@ use super::response_shape_compare::PathConstraint;
 use super::response_shape_compare::PossibleTypes;
 use crate::schema::ValidFederationSchema;
 use crate::schema::position::ObjectTypeDefinitionPosition;
+use crate::utils::field_selections;
 
 //==================================================================================================
 // Entry point
@@ -586,7 +587,7 @@ fn match_child_task<'doc, T: PathConstraint>(
 fn merged_selections<'doc>(fields: &[&'doc Field]) -> Vec<&'doc Selection> {
     fields
         .iter()
-        .flat_map(|field| field.selection_set.selections.iter())
+        .flat_map(|field| field_selections(field).iter())
         .collect()
 }
 
@@ -888,7 +889,7 @@ fn conditioned_contributions<'doc>(
         .map(|entry| {
             (
                 entry.condition.boolean_condition.clone(),
-                entry.field.selection_set.selections.iter().collect(),
+                field_selections(entry.field).iter().collect(),
             )
         })
         .collect()
@@ -1160,10 +1161,8 @@ fn composite_field_includes_at_runtime_type(
     if !schema.is_composite(&definition.ty) {
         return false;
     }
-    let left_selections: Vec<&Selection> =
-        left_entry.field.selection_set.selections.iter().collect();
-    let right_selections: Vec<&Selection> =
-        right_entry.field.selection_set.selections.iter().collect();
+    let left_selections: Vec<&Selection> = field_selections(left_entry.field).iter().collect();
+    let right_selections: Vec<&Selection> = field_selections(right_entry.field).iter().collect();
     selection_set_syntactically_includes(
         schema,
         schema.possible_types(definition.ty.inner_named_type()),
@@ -1343,9 +1342,8 @@ fn selection_syntactically_includes(
                 && same_arguments(&left.arguments, &right.arguments)
                 && same_directive_list(&left.directives, &right.directives)
                 && {
-                    let left_sub: Vec<&Selection> = left.selection_set.selections.iter().collect();
-                    let right_sub: Vec<&Selection> =
-                        right.selection_set.selections.iter().collect();
+                    let left_sub: Vec<&Selection> = field_selections(left).iter().collect();
+                    let right_sub: Vec<&Selection> = field_selections(right).iter().collect();
                     // Only worth locating the sub-selection when something there could be vacuous.
                     let child = if holds_a_fragment(&left_sub) || holds_a_fragment(&right_sub) {
                         child_position(schema, position, &right.name)

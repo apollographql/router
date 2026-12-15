@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 pub(crate) use self::fetch::OperationKind;
+use super::batch_operation::BatchOperation;
 use super::fetch;
 use super::subscription::SubscriptionNode;
 use crate::apollo_studio_interop::UsageReporting;
@@ -324,6 +325,7 @@ impl PlanNode {
                 for member in &mut flatten.members {
                     member.fetch.init_parsed_operation(subgraph_schemas)?;
                 }
+                flatten.prepare_batch_operation();
             }
             PlanNode::Defer {
                 primary, deferred, ..
@@ -385,6 +387,7 @@ impl PlanNode {
                         .fetch
                         .init_parsed_operation_and_hash_subquery(subgraph_schemas)?;
                 }
+                flatten.prepare_batch_operation();
             }
             PlanNode::Defer {
                 primary, deferred, ..
@@ -555,6 +558,9 @@ impl PlanNode {
                         .fetch
                         .extract_authorization_metadata(schema, directives, key);
                 }
+                // The shared operation copies each fetch, so it is prepared again to carry the
+                // authorization the response cache keys on.
+                flatten.prepare_batch_operation();
             }
             PlanNode::Defer {
                 primary, deferred, ..
@@ -602,6 +608,10 @@ pub(crate) struct FlattenNode {
     pub(crate) members: Vec<FlattenMember>,
     #[serde(default)]
     pub(crate) node_id: NodeId,
+    /// The operation the members share when they go out together, prepared once their
+    /// operations are parsed.
+    #[serde(skip)]
+    pub(crate) batch_operation: Option<Arc<BatchOperation>>,
 }
 
 /// One fetch of a `FlattenNode`, with the paths its response merges at.
@@ -622,6 +632,19 @@ impl FlattenNode {
                 fetch,
             }],
             node_id: Default::default(),
+            batch_operation: None,
+        }
+    }
+
+    fn prepare_batch_operation(&mut self) {
+        // A fetch alone at one path goes out on its own until the response cache can look up a
+        // batch's fetches. One that reads context still needs a shared operation, so its groups
+        // of entities can go out together.
+        let lone_without_context = self
+            .single()
+            .is_some_and(|(_, fetch)| fetch.kind.context_rewrites().is_none());
+        if !lone_without_context {
+            self.batch_operation = BatchOperation::new(&self.members).map(Arc::new);
         }
     }
 

@@ -227,6 +227,7 @@ mod tests {
     use crate::graphql;
     use crate::plugins::batching::BatchingPlugin;
     use crate::plugins::batching::config::BatchingConfig;
+    use crate::plugins::batching::metrics::BatchSource;
     use crate::plugins::batching::state::Batch;
     use crate::plugins::batching::state::BatchQuery;
     use crate::plugins::test::PluginTestHarness;
@@ -309,7 +310,7 @@ mod tests {
 
         let query_plan = plan_query(query, schema, configuration.clone()).await;
 
-        let batch = Arc::new(Batch::spawn_handler(1));
+        let batch = Arc::new(Batch::spawn_handler(1, BatchSource::Client));
         let batch_query = Batch::query_for_index(batch, 0).unwrap();
 
         let context = Context::new();
@@ -496,7 +497,7 @@ mod tests {
 
         let query_plan = plan_query(query, schema, configuration.clone()).await;
 
-        let batch = Arc::new(Batch::spawn_handler(1));
+        let batch = Arc::new(Batch::spawn_handler(1, BatchSource::Client));
         let batch_query = Batch::query_for_index(batch, 0).unwrap();
 
         let context = Context::new();

@@ -4423,3 +4423,85 @@ async fn query_plan_complexity_exceeded_returns_bad_request() {
         Some("QUERY_PLAN_COMPLEXITY_EXCEEDED")
     );
 }
+
+#[tokio::test]
+async fn empty_deferred_fragment_keeps_the_field() {
+    let service = TestHarness::builder()
+        .configuration_json(serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "experimental_mock_subgraphs": {
+                "user": { "query": { "currentUser": { "__typename": "User", "id": "0" } } },
+            },
+        }))
+        .unwrap()
+        .schema(SCHEMA)
+        .build_supergraph()
+        .await
+        .unwrap();
+
+    let request = supergraph::Request::fake_builder()
+        .query("{ currentUser { ... @defer {} } }")
+        .context(defer_context())
+        .build()
+        .unwrap();
+    let mut stream = service.oneshot(request).await.unwrap();
+    let mut responses = Vec::new();
+    while let Some(response) = stream.next_response().await {
+        responses.push(serde_json::to_value(response).unwrap());
+    }
+
+    assert_eq!(
+        responses,
+        vec![serde_json::json!({ "data": { "currentUser": {} } })]
+    );
+}
+
+#[tokio::test]
+async fn skipped_selection_beside_defer_stays_in_primary() {
+    let service = TestHarness::builder()
+        .configuration_json(serde_json::json!({
+            "include_subgraph_errors": { "all": true },
+            "experimental_mock_subgraphs": {
+                "user": {
+                    "query": {
+                        "currentUser": {
+                            "__typename": "User",
+                            "id": "0",
+                            "activeOrganization": { "__typename": "Organization", "id": "1" },
+                        },
+                    },
+                    "entities": [{ "__typename": "User", "id": "0", "name": "Ada" }],
+                },
+            },
+        }))
+        .unwrap()
+        .schema(SCHEMA)
+        .build_supergraph()
+        .await
+        .unwrap();
+
+    let request = supergraph::Request::fake_builder()
+        .query("{ currentUser { activeOrganization { id @skip(if: true) } ... @defer { name } } }")
+        .context(defer_context())
+        .build()
+        .unwrap();
+    let mut stream = service.oneshot(request).await.unwrap();
+    let mut responses = Vec::new();
+    while let Some(response) = stream.next_response().await {
+        responses.push(serde_json::to_value(response).unwrap());
+    }
+
+    assert_eq!(
+        responses,
+        vec![
+            serde_json::json!({
+                "data": { "currentUser": { "activeOrganization": {} } },
+                "hasNext": true
+            }),
+            serde_json::json!({
+                "hasNext": false,
+                "incremental": [{ "data": { "name": "Ada" }, "path": ["currentUser"] }]
+            }),
+        ]
+    );
+}

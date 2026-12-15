@@ -1,6 +1,6 @@
 [package]
 name = "apollo-router"
-version = "3.0.0-preview.0"
+version = "3.0.0-preview.1"
 authors = ["Apollo Graph, Inc. <packages@apollographql.com>"]
 repository = "https://github.com/apollographql/router/"
 documentation = "https://docs.rs/apollo-router"
@@ -62,8 +62,8 @@ anyhow = "1.0.86"
 apollo-cache-memory.workspace = true
 apollo-compiler.workspace = true
 apollo-configuration.workspace = true
-apollo-federation = { path = "../apollo-federation", version = "=3.0.0-preview.0" }
-apollo-qos = "0.10.4"
+apollo-federation = { path = "../apollo-federation", version = "=3.0.0-preview.1" }
+apollo-qos = "0.11.0"
 apollo-redaction = { version = "0.3.2", features = ["schemars"] }
 async-compression = { version = "0.4.6", features = [
     "tokio",
@@ -142,7 +142,7 @@ hyper-rustls = { version = "0.27.3", default-features = false, features = [
     "rustls-native-certs",
 ] }
 indexmap = { version = "2.2.6", features = ["serde"] }
-itertools = "0.15.0"
+itertools = "0.16.0"
 jsonpath_lib = "0.3.0"
 jsonpath-rust = "0.3.5"
 jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
@@ -312,7 +312,7 @@ tikv-jemalloc-sys = { version = "0.7.0", features = ["profiling"] }
 [dev-dependencies]
 axum = { version = "0.8.1", features = ["http2", "ws"] }
 ctor = "1.0.0"
-ecdsa = { version = "0.17.0", features = ["algorithm", "pem", "pkcs8"] }
+ecdsa = { version = "0.17.1", features = ["algorithm", "pem", "pkcs8"] }
 encoding_rs.workspace = true
 fred = { version = "10.1.0", features = [
     "enable-rustls",
@@ -320,10 +320,11 @@ fred = { version = "10.1.0", features = [
     "i-cluster",
     "tcp-user-timeouts",
     "replicas",
+    "monitor",
 ] }
 futures-test = "0.3.30"
 insta.workspace = true
-jsonschema = { version = "0.64.0", default-features = false }
+jsonschema = { version = "0.66.0", default-features = false }
 maplit = "1.0.2"
 brotli = "9.0.0"
 memchr = { version = "2.7.4", default-features = false }
@@ -367,7 +368,7 @@ tracing-subscriber = { version = "0.3.20", default-features = false, features = 
 tracing-opentelemetry = "0.34"
 tracing-test = "=0.2.6"
 tracing-mock = "0.1.0-beta.1"
-walkdir = "2.5.0"
+walkdir = "3.0.0"
 wiremock = "0.6"
 libtest-mimic = "0.8.0"
 rstest = "0.29.0"

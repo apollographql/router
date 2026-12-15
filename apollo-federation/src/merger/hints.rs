@@ -44,6 +44,7 @@ pub enum HintCode {
     ContextualArgumentNotContextualInAllSubgraphs,
     InterfaceKeyMissingImplementationType,
     LookupReturnsNonNullableType,
+    ImplicitlyCoercedAccessControlArgument,
 }
 
 impl HintCode {
@@ -113,6 +114,9 @@ impl HintCode {
                 &INTERFACE_KEY_MISSING_IMPLEMENTATION_TYPE
             }
             HintCode::LookupReturnsNonNullableType => &LOOKUP_RETURNS_NON_NULLABLE_TYPE,
+            HintCode::ImplicitlyCoercedAccessControlArgument => {
+                &IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT
+            }
         }
     }
 
@@ -437,6 +441,15 @@ pub(crate) static INTERFACE_KEY_MISSING_IMPLEMENTATION_TYPE: LazyLock<HintCodeDe
             "INTERFACE_KEY_MISSING_IMPLEMENTATION_TYPE",
             HintLevel::Warn,
             "Interface key missing implementation type",
+        )
+    });
+
+pub(crate) static IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT: LazyLock<HintCodeDefinition> =
+    LazyLock::new(|| {
+        HintCodeDefinition::new(
+            "IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT",
+            HintLevel::Warn,
+            "An access control directive argument is not a list of lists and has been coerced into one",
         )
     });
 
