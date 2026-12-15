@@ -3,8 +3,6 @@
 //! subgraph operation per fetch group, entity representations from edge
 //! inputs, and @defer partitioning.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -408,7 +406,7 @@ impl FetchGraph {
 
         let selections = self.batch_member_selections(ctx, nodes)?;
         let units = self.units(nodes, &selections);
-        let unit_order = self.unit_order(nodes, &units)?;
+        let unit_order = self.unit_order(nodes, &units);
         let scope = PlanScope {
             depth,
             fetch_ids,
@@ -536,52 +534,16 @@ impl FetchGraph {
         Ok((selection_set, group_conditions))
     }
 
-    fn unit_order(
-        &self,
-        nodes: &[NodeIndex],
-        units: &Units,
-    ) -> Result<Vec<NodeIndex>, FederationError> {
+    fn unit_order(&self, nodes: &[NodeIndex], units: &Units) -> Vec<NodeIndex> {
         let mut by_depth: Vec<NodeIndex> = nodes
             .iter()
             .copied()
             .filter(|node| units.members.contains_key(node))
             .collect();
-        if by_depth.len() == nodes.len() {
-            return Ok(by_depth);
+        if by_depth.len() < nodes.len() {
+            by_depth.sort_by_key(|unit| self.graph[*unit].pipeline_depth);
         }
-        by_depth.sort_by_key(|unit| self.graph[*unit].pipeline_depth);
-        let rank: HashMap<NodeIndex, usize> = by_depth
-            .iter()
-            .enumerate()
-            .map(|(rank, unit)| (*unit, rank))
-            .collect();
-        let mut waiting: HashMap<NodeIndex, usize> = by_depth
-            .iter()
-            .map(|unit| (*unit, units.parents(*unit).len()))
-            .collect();
-        let mut ready: BinaryHeap<Reverse<usize>> = by_depth
-            .iter()
-            .filter(|unit| waiting[unit] == 0)
-            .map(|unit| Reverse(rank[unit]))
-            .collect();
-        let mut order = Vec::with_capacity(by_depth.len());
-        while let Some(Reverse(next)) = ready.pop() {
-            let unit = by_depth[next];
-            order.push(unit);
-            for child in units.children(unit) {
-                let parents_left = waiting.get_mut(child).expect("a unit's children are units");
-                *parents_left -= 1;
-                if *parents_left == 0 {
-                    ready.push(Reverse(rank[child]));
-                }
-            }
-        }
-        if order.len() != by_depth.len() {
-            return Err(FederationError::internal(
-                "batched fetch groups depend on each other in a cycle",
-            ));
-        }
-        Ok(order)
+        by_depth
     }
 
     /// Recursively build `DeferredDeferBlock`s for a set of labels; a label
