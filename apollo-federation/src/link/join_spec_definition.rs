@@ -79,6 +79,7 @@ pub(crate) const JOIN_MEMBER_ARGUMENT_NAME: Name = name!("member");
 pub(crate) const JOIN_CONTEXTARGUMENTS_ARGUMENT_NAME: Name = name!("contextArguments");
 pub(crate) const JOIN_LOOKUP_ARGUMENT_NAME: Name = name!("lookup");
 pub(crate) const JOIN_LOOKUPARGUMENTS_ARGUMENT_NAME: Name = name!("lookupArguments");
+pub(crate) const JOIN_SELECTION_ARGUMENT_NAME: Name = name!("selection");
 pub(crate) const JOIN_DEFAULT_ARGUMENT_NAME: Name = name!("default");
 pub(crate) const JOIN_REQUIREARGUMENTS_ARGUMENT_NAME: Name = name!("requireArguments");
 pub(crate) const JOIN_INTERNALDEFINITIONS_ARGUMENT_NAME: Name = name!("internalDefinitions");
@@ -1317,17 +1318,17 @@ impl SpecDefinition for JoinSpecDefinition {
             fn argument_fields(selection_required: bool) -> Vec<ArgumentSpecification> {
                 vec![
                     ArgumentSpecification {
-                        name: name!("name"),
+                        name: JOIN_NAME_ARGUMENT_NAME,
                         get_type: |_, _| Ok(ty!(String!)),
                         default_value: None,
                     },
                     ArgumentSpecification {
-                        name: name!("type"),
+                        name: JOIN_TYPE_ARGUMENT_NAME,
                         get_type: |_, _| Ok(ty!(String!)),
                         default_value: None,
                     },
                     ArgumentSpecification {
-                        name: name!("selection"),
+                        name: JOIN_SELECTION_ARGUMENT_NAME,
                         get_type: if selection_required {
                             |schema, link| Ok(field_selection_map_type(schema, link)?.non_null())
                         } else {
@@ -1336,7 +1337,7 @@ impl SpecDefinition for JoinSpecDefinition {
                         default_value: None,
                     },
                     ArgumentSpecification {
-                        name: name!("default"),
+                        name: JOIN_DEFAULT_ARGUMENT_NAME,
                         get_type: |_, _| Ok(ty!(String)),
                         default_value: None,
                     },

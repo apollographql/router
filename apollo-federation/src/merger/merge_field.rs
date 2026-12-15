@@ -39,8 +39,11 @@ use crate::link::federation_spec_definition::FEDERATION_USED_OVERRIDEN_ARGUMENT_
 use crate::link::join_spec_definition::JOIN_DEFAULT_ARGUMENT_NAME;
 use crate::link::join_spec_definition::JOIN_LOOKUP_ARGUMENT_NAME;
 use crate::link::join_spec_definition::JOIN_LOOKUPARGUMENTS_ARGUMENT_NAME;
+use crate::link::join_spec_definition::JOIN_NAME_ARGUMENT_NAME;
 use crate::link::join_spec_definition::JOIN_OVERRIDE_LABEL_ARGUMENT_NAME;
 use crate::link::join_spec_definition::JOIN_REQUIREARGUMENTS_ARGUMENT_NAME;
+use crate::link::join_spec_definition::JOIN_SELECTION_ARGUMENT_NAME;
+use crate::link::join_spec_definition::JOIN_TYPE_ARGUMENT_NAME;
 use crate::merger::merge::Merger;
 use crate::merger::merge::Sources;
 use crate::merger::merge::map_sources;
@@ -1126,13 +1129,8 @@ impl Merger {
 
         // GraphQL Federation metadata (`lookup`, `lookupArguments`, `requireArguments`) lives on
         // join__field.
-        for (&idx, source) in &sources {
-            let Some(source) = source else {
-                continue;
-            };
-            if self.has_composite_field_metadata(idx, source) {
-                return Ok(true);
-            }
+        if self.any_source_has_composite_metadata(&sources) {
+            return Ok(true);
         }
 
         // We can avoid the join__field if:
@@ -1214,6 +1212,17 @@ impl Merger {
         Ok(false)
     }
 
+    fn any_source_has_composite_metadata(
+        &self,
+        sources: &Sources<DirectiveTargetPosition>,
+    ) -> bool {
+        sources.iter().any(|(&idx, source)| {
+            source
+                .as_ref()
+                .is_some_and(|source| self.has_composite_field_metadata(idx, source))
+        })
+    }
+
     /// Whether a field of a GraphQL Federation source schema carries metadata recorded on
     /// `@join__field`: it is a `@lookup` (only lookup arguments can have `@is`), or had `@require`
     /// arguments.
@@ -1274,17 +1283,17 @@ impl Merger {
         let record = |argument: &InputValueDefinition, selection: Option<String>| {
             let mut fields = vec![
                 (
-                    FEDERATION_NAME_ARGUMENT_NAME,
+                    JOIN_NAME_ARGUMENT_NAME,
                     Node::new(Value::String(argument.name.to_string())),
                 ),
                 (
-                    FEDERATION_TYPE_ARGUMENT_NAME,
+                    JOIN_TYPE_ARGUMENT_NAME,
                     Node::new(Value::String(argument.ty.to_string())),
                 ),
             ];
             if let Some(selection) = selection {
                 fields.push((
-                    FEDERATION_SELECTION_ARGUMENT_NAME,
+                    JOIN_SELECTION_ARGUMENT_NAME,
                     Node::new(Value::String(selection)),
                 ));
             }
