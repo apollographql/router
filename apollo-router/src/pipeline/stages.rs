@@ -110,11 +110,14 @@ pub(crate) fn build_apq_expander(
     redis: Option<RedisCacheStorage>,
 ) -> APQExpander {
     if configuration.apq.enabled {
-        APQExpander::with_cache(DeduplicatingCache::with_capacity(
-            configuration.apq.router.cache.in_memory.limit,
-            redis,
-            "APQ",
-        ))
+        APQExpander::with_cache(
+            DeduplicatingCache::with_capacity(
+                configuration.apq.router.cache.in_memory.limit,
+                redis,
+                "APQ",
+            ),
+            &configuration.limits.router,
+        )
     } else {
         APQExpander::disabled()
     }
