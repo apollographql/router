@@ -294,7 +294,7 @@ where
         // The circuit judges execution, never admission: what admission turns away never
         // reaches it, and the timeout and every plugin hook are beneath it, so an expired
         // timeout or a failing coprocessor counts against the subgraph.
-        .apply_plugin_layer(plugins, |c: &CircuitBreaker| c.subgraph_circuit_layer(name))
+        .apply_optional_plugin_layer(plugins, |c: &CircuitBreaker| c.subgraph_circuit_layer(name))
         // The timeout bounds the plugins and the call beneath it.
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| t.subgraph_timeout_layer(name))
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
@@ -370,7 +370,7 @@ pub(crate) fn build_connector_request_services(
                 // so no plugin hook sees it.
                 .layer(RequestLimitLayer)
                 .layer(box_layer())
-                .apply_plugin_layer(plugins, |c: &CircuitBreaker| {
+                .apply_optional_plugin_layer(plugins, |c: &CircuitBreaker| {
                     c.connector_source_circuit_layer(&source)
                 })
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {

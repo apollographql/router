@@ -43,7 +43,7 @@ http.workspace = true
 hashbrown = "0.17.0"
 heck.workspace = true
 indexmap = { version = "2.2.6", features = ["serde"] }
-itertools = "0.15.0"
+itertools = "0.16.0"
 levenshtein = "1"
 multimap = "0.10.0"
 multi_try = "0.3.0"

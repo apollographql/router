@@ -217,10 +217,13 @@ impl HttpServerFactory for AxumHttpServerFactory {
                 listeners_and_routers
                     .into_iter()
                     .map(|((listen_addr, listener), router)| {
+                        // Connection metrics need the bound port when port 0 is configured. The
+                        // configured address stays with the listener so a reload can reuse it.
+                        let bound_addr = listener.local_addr().expect("checked above");
                         let (server, shutdown_sender) = serve_router_on_listen_addr(
                             router,
                             pipeline_handle.clone(),
-                            listen_addr.clone(),
+                            bound_addr,
                             listener,
                             configuration.clone(),
                             all_connections_stopped_sender.clone(),

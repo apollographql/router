@@ -142,14 +142,13 @@ async fn test_router_timeout_operation_name_in_tracing() -> Result<(), BoxError>
             r#"
             traffic_shaping:
                 router:
-                    # NB: Normally in tests we would set the timeout to 1ns. But here,
-                    # we are testing a feature that requires GraphQL parsing. If the timeout
-                    # is set to almost 0, then we might time out well before we get to the parser.
-                    # This value could still be racey, but hopefully we can get away with it.
-                    timeout: 100ms
+                    # The operation name only reaches the span once the query is parsed, so
+                    # the timeout must leave time for the first parse, which also starts the
+                    # compute job thread pool.
+                    timeout: 1s
             "#,
         )
-        .responder(ResponseTemplate::new(500).set_delay(Duration::from_millis(250)))
+        .responder(ResponseTemplate::new(500).set_delay(Duration::from_secs(5)))
         .build()
         .await;
 

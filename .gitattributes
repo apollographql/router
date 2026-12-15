@@ -2,3 +2,6 @@
 
 licenses.html linguist-vendored
 Cargo.lock linguist-generated=false
+
+# Tests edit GraphQL fixtures by matching "\n", so keep them LF on Windows checkouts too.
+*.graphql text eol=lf

@@ -10,7 +10,7 @@ use tonic::metadata::MetadataMap;
 use tower::BoxError;
 
 use crate::plugins::telemetry::config::Conf;
-use crate::plugins::telemetry::metrics::BlockingSafeTokioRuntime;
+use crate::plugins::telemetry::metrics::TelemetryRuntime;
 use crate::plugins::telemetry::otlp::Config;
 use crate::plugins::telemetry::otlp::Protocol;
 use crate::plugins::telemetry::otlp::TelemetryDataKind;
@@ -38,7 +38,7 @@ impl TracingConfigurator for super::super::otlp::Config {
         let named_exporter = NamedSpanExporter::new(exporter, "otlp");
         let batch_span_processor = BatchSpanProcessor::builder(
             named_exporter,
-            BlockingSafeTokioRuntime::new_for_tracing("otlp-tracing"),
+            TelemetryRuntime::new_for_tracing("otlp-tracing"),
         )
         .with_batch_config(config.batch_processor.clone().with_env_overrides()?.into())
         .build()
