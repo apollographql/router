@@ -14,6 +14,8 @@ executors:
       - image: ghcr.io/apollographql/ci-utility-docker-images/apollo-rust-builder:0.30.16
     resource_class: xlarge.gen2
     environment:
+      # This executor has 16GiB; its lint and release jobs haven't been
+      # measured without the cap.
       CARGO_BUILD_JOBS: 4
       MISE_ENV: ci
   amd_linux_helm: &amd_linux_helm_executor
@@ -52,25 +54,34 @@ executors:
     resource_class: 2xlarge.gen2
     environment:
       MISE_ENV: ci
-      CARGO_BUILD_JOBS: 4
+      # An `apollo-router` test binary took ~3.7GiB to link with GNU ld (LLD,
+      # used here, is unmeasured), so 8 parallel jobs fit in this executor's
+      # 32GiB and 16 might not.
+      CARGO_BUILD_JOBS: 8
   arm_linux_build: &arm_linux_build_executor
     docker:
       - image: ghcr.io/apollographql/ci-utility-docker-images/apollo-rust-builder:0.30.16
-    resource_class: arm.xlarge
+    resource_class: arm.2xlarge
     environment:
       MISE_ENV: ci
-      CARGO_BUILD_JOBS: 4
+      # Docker reports the host's CPUs, so pin the job count to this
+      # executor's 16 vCPU.
+      CARGO_BUILD_JOBS: 16
   arm_linux_test: &arm_linux_test_executor
     docker:
       - image: ghcr.io/apollographql/ci-utility-docker-images/apollo-rust-builder:0.30.16
-    resource_class: arm.xlarge
+    resource_class: arm.2xlarge
     environment:
       MISE_ENV: ci
-      CARGO_BUILD_JOBS: 4
-      # NOTE(fnichol): With full debuginfo each `apollo-router` test binary is
-      # ~4GB and needs ~11GiB to link with GNU ld, so concurrent links exceed
-      # this executor's 32GiB and get OOM-killed. Line tables keep file:line in
-      # backtraces while cutting link memory to ~3.7GiB.
+      # Docker reports the host's CPUs, so pin the job and test thread counts
+      # to this executor's 16 vCPU.
+      # Each `apollo-router` test binary needs ~11GiB to link with GNU ld and
+      # full debuginfo, ~3.7GiB with line tables, so 16 links fit in 64GiB.
+      CARGO_BUILD_JOBS: 16
+      NEXTEST_TEST_THREADS: 16
+      # GCC links with the `ld` it finds in this directory, which the "Link
+      # with rust-lld" step points at the toolchain's rust-lld.
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-Clink-arg=-B/root/.rust-lld"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
   macos_build: &macos_build_executor
@@ -94,19 +105,23 @@ executors:
   windows_build: &windows_build_executor
     machine:
       image: "windows-server-2022-gui:current"
-    resource_class: windows.xlarge
+    resource_class: windows.2xlarge
     shell: bash.exe --login -eo pipefail
     environment:
       MISE_ENV: ci,windows
-      CARGO_BUILD_JOBS: 4
+      # Half the 32 vCPU, so 8GiB per job: 32 uncapped jobs on this class ran
+      # out of memory, and link memory with line tables is unmeasured here.
+      CARGO_BUILD_JOBS: 16
   windows_test: &windows_test_executor
     machine:
       image: "windows-server-2022-gui:current"
-    resource_class: windows.xlarge
+    resource_class: windows.2xlarge
     shell: bash.exe --login -eo pipefail
     environment:
       MISE_ENV: ci,windows
-      CARGO_BUILD_JOBS: 4
+      # Same cap and reason as windows_build.
+      CARGO_BUILD_JOBS: 16
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
 
 # We don't use {{ arch }} because on windows it is unstable https://discuss.circleci.com/t/value-of-arch-unstable-on-windows/40079
 parameters:
@@ -177,6 +192,20 @@ commands:
             - ~/.cargo
             - ~/.rustup
             - ~/.local
+      - when:
+          condition:
+            equal: [*arm_linux_test_executor, << parameters.platform >>]
+          steps:
+            - run:
+                # rustc links with LLD by default only on x86_64 Linux, and the
+                # opt-in flags are unstable. The image's GCC 8 can't take
+                # -fuse-ld=lld, but it runs whichever `ld` it finds first in a
+                # -B directory. The arm_linux_test executor passes that
+                # directory to GCC; this points its `ld` at the toolchain's rust-lld.
+                name: Link with rust-lld
+                command: |
+                  mkdir -p /root/.rust-lld
+                  ln -sf "$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/rust-lld" /root/.rust-lld/ld
 
   # Even though all executors use bash there are a number of differences that can be taken care of up front.
   # Windows shell commands are found on the path before the linux subsystem commands, so use aliases to override.
@@ -245,7 +274,8 @@ commands:
 
   # Write the dev branch this commit belongs to into ~/.dev_branch, or an empty line when
   # there is none. CircleCI doesn't expose a PR's target branch, so any other branch takes
-  # the dev branch it branched from most recently.
+  # the dev branch it branched from most recently. A job that calls it more than once looks it
+  # up only the first time.
   find_dev_branch:
     steps:
       - run:
@@ -253,6 +283,11 @@ commands:
           environment:
             DEV_BRANCH: *dev_branch_pattern
           command: |
+            if [ -f ~/.dev_branch ]; then
+              DEV=$(cat ~/.dev_branch)
+              echo "Dev branch is ${DEV:-unknown} (found earlier in this job)"
+              exit 0
+            fi
             DEV=""
             if [[ "${CIRCLE_BRANCH}" =~ ${DEV_BRANCH} ]]; then
               DEV="${CIRCLE_BRANCH}"
@@ -495,10 +530,10 @@ commands:
             cargo xtask test --no-fail-fast --workspace --locked --features ci,snapshot,mock_subgraphs_testing
 
       - run:
-          name: Delete large files from cache
-          command: |
-            find target/debug/build -type f -size +50M -print -delete 2>/dev/null || true
-            rm -f target/debug/router*
+          name: Remove workspace build outputs from cache
+          # Every PR rebuilds the workspace crates, so cache only the dependencies. Cargo removes
+          # their outputs and fingerprints together, so the cache it leaves is always consistent.
+          command: cargo clean --workspace --locked
           when: always
       - when:
           condition: *on_dev_branch
@@ -641,21 +676,37 @@ jobs:
     executor: << parameters.platform >>
     steps:
       - checkout
+      - find_dev_branch
       - run:
           name: Skip if no source files changed
           command: |
-            # Always run on the default branch (post-merge); nightly triggers also target it
-            git remote set-head origin -a
-            DEFAULT_BRANCH=$(git rev-parse --abbrev-ref origin/HEAD | sed 's|^origin/||')
-            if [ "$CIRCLE_BRANCH" = "$DEFAULT_BRANCH" ]; then
+            if [ "<< parameters.nightly >>" = "true" ]; then
+              echo "Nightly pipeline -- running tests"
               exit 0
             fi
-            git fetch origin "$DEFAULT_BRANCH"
-            BASE=$(git merge-base HEAD "origin/$DEFAULT_BRANCH" 2>/dev/null || git rev-parse HEAD~1)
+            if [ -n "<< pipeline.git.tag >>" ]; then
+              echo "Release tag << pipeline.git.tag >> -- running tests"
+              exit 0
+            fi
+            # Dev branches always run, because they save the caches that PRs restore.
+            DEV=$(cat ~/.dev_branch)
+            if [ "$CIRCLE_BRANCH" = "$DEV" ]; then
+              echo "On dev branch ${DEV} -- running tests"
+              exit 0
+            fi
+            if [ -z "$DEV" ]; then
+              echo "No dev branch found for this commit -- running tests"
+              exit 0
+            fi
+            if ! BASE=$(git merge-base HEAD "origin/$DEV"); then
+              echo "No merge base with origin/${DEV} -- running tests"
+              exit 0
+            fi
+            echo "Comparing with ${BASE}, where this branch left ${DEV}"
             CHANGED=$(git diff --name-only "$BASE" HEAD)
             echo "Changed files:"
             echo "$CHANGED"
-            if echo "$CHANGED" | grep -qE '^(apollo-router/(src|tests|benches|build)/|apollo-federation/|Cargo\.(toml|lock)|[^/]+/Cargo\.toml|rust-toolchain\.toml|xtask/)'; then
+            if echo "$CHANGED" | grep -qE '^(apollo-router/(src|tests|benches|build)/|apollo-federation/|Cargo\.(toml|lock)|[^/]+/Cargo\.toml|rust-toolchain\.toml|xtask/|\.circleci/|\.config/nextest\.toml)'; then
               echo "Source files changed -- running tests"
               exit 0
             fi

@@ -2,6 +2,9 @@
 # of the way, so that a span buffered by the processor can only reach the collector via the
 # flush performed when the tracer provider is shut down at exit.
 telemetry:
+  apollo:
+    otlp_tracing_protocol: http
+    otlp_metrics_protocol: http
   exporters:
     tracing:
       common:
