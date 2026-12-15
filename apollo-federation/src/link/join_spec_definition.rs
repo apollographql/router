@@ -118,12 +118,16 @@ impl<'doc> JoinArgument<'doc> {
         };
         let (mut name, mut type_, mut selection, mut default) = (None, None, None, None);
         for (input_field_name, field_value) in input_object {
-            let slot = match input_field_name.as_str() {
-                "name" => &mut name,
-                "type" => &mut type_,
-                "selection" => &mut selection,
-                "default" => &mut default,
-                _ => bail!(r#"Found unknown {list_name} input field "{input_field_name}""#),
+            let slot = if *input_field_name == JOIN_NAME_ARGUMENT_NAME {
+                &mut name
+            } else if *input_field_name == JOIN_TYPE_ARGUMENT_NAME {
+                &mut type_
+            } else if *input_field_name == JOIN_SELECTION_ARGUMENT_NAME {
+                &mut selection
+            } else if *input_field_name == JOIN_DEFAULT_ARGUMENT_NAME {
+                &mut default
+            } else {
+                bail!(r#"Found unknown {list_name} input field "{input_field_name}""#)
             };
             if slot.is_some() {
                 bail!(r#"Input field "{input_field_name}" in {list_name} is repeated"#)
@@ -134,7 +138,9 @@ impl<'doc> JoinArgument<'doc> {
             *slot = Some(text);
         }
         let (Some(name), Some(type_)) = (name, type_) else {
-            bail!(r#"Input fields "name" and "type" are required in {list_name}"#)
+            bail!(
+                r#"Input fields "{JOIN_NAME_ARGUMENT_NAME}" and "{JOIN_TYPE_ARGUMENT_NAME}" are required in {list_name}"#
+            )
         };
         Ok(Self {
             name,

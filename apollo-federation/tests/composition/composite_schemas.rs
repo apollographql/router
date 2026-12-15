@@ -3411,6 +3411,29 @@ mod extraction {
     }
 
     #[test]
+    fn internal_type_keeps_its_interfaces() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            interface Lookups { productById(id: ID!): Product }
+            type Query {
+              productById(id: ID!): Product @lookup
+              lookups: InternalLookups! @internal
+            }
+            type InternalLookups implements Lookups @internal {
+              productById(id: ID!): Product @lookup
+            }
+            type Product @key(fields: "id") { id: ID! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            extracted_type(&supergraph, "a", "InternalLookups"),
+            "type InternalLookups implements Lookups {\n  productById(id: ID!): Product @federation__lookup\n}\n"
+        );
+    }
+
+    #[test]
     fn internal_one_of_input_keeps_one_of() {
         // The lookup's `@is` alternatives are only valid against a `@oneOf` input.
         let supergraph = compose_sources(&[(

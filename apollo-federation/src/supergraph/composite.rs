@@ -15,7 +15,6 @@ use apollo_compiler::ast::InputValueDefinition;
 use apollo_compiler::collections::IndexMap;
 use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::schema::InputObjectType;
-use apollo_compiler::schema::InterfaceType;
 use apollo_compiler::schema::ObjectType;
 
 use super::subgraph::FederationSubgraph;
@@ -32,8 +31,6 @@ use crate::link::join_spec_definition::JoinSpecDefinition;
 use crate::link::spec_definition::SpecDefinition;
 use crate::schema::FederationSchema;
 use crate::schema::position::InputObjectTypeDefinitionPosition;
-use crate::schema::position::InterfaceFieldDefinitionPosition;
-use crate::schema::position::InterfaceTypeDefinitionPosition;
 use crate::schema::position::ObjectFieldDefinitionPosition;
 use crate::schema::position::ObjectTypeDefinitionPosition;
 
@@ -270,9 +267,8 @@ fn parse_internal_definitions(
     })
 }
 
-/// First phase of restoring a graph's `@internal` elements: add the types (internal object and
-/// interface types empty, internal input types complete), before any field referencing them is
-/// extracted.
+/// First phase of restoring a graph's `@internal` elements: add the types (internal object types
+/// empty, internal input types complete), before any field referencing them is extracted.
 pub(super) fn add_internal_types(
     subgraph: &mut FederationSubgraph,
     sdl: &str,
@@ -283,9 +279,6 @@ pub(super) fn add_internal_types(
         match definition {
             ast::Definition::ObjectTypeDefinition(object) => {
                 ensure_object(schema, &object.name)?;
-            }
-            ast::Definition::InterfaceTypeDefinition(interface) => {
-                ensure_interface(schema, &interface.name)?;
             }
             // Extracted normally when another subgraph keeps the type public in the supergraph.
             ast::Definition::InputObjectTypeDefinition(input)
@@ -327,26 +320,6 @@ pub(super) fn add_internal_types(
     Ok(())
 }
 
-fn ensure_interface(schema: &mut FederationSchema, name: &Name) -> Result<(), FederationError> {
-    if schema.schema().types.contains_key(name) {
-        return Ok(());
-    }
-    let position = InterfaceTypeDefinitionPosition {
-        type_name: name.clone(),
-    };
-    position.pre_insert(schema)?;
-    position.insert(
-        schema,
-        Node::new(InterfaceType {
-            description: None,
-            name: name.clone(),
-            implements_interfaces: Default::default(),
-            directives: Default::default(),
-            fields: Default::default(),
-        }),
-    )
-}
-
 fn ensure_object(schema: &mut FederationSchema, name: &Name) -> Result<(), FederationError> {
     if schema.schema().types.contains_key(name) {
         return Ok(());
@@ -366,7 +339,8 @@ fn ensure_object(schema: &mut FederationSchema, name: &Name) -> Result<(), Feder
 }
 
 /// Second phase of restoring a graph's `@internal` elements: add the internal fields (on internal
-/// types and on public types).
+/// types and on public root types), and the interfaces internal types implement, which are public
+/// and extracted by now.
 pub(super) fn add_internal_definitions(
     subgraph: &mut FederationSubgraph,
     sdl: &str,
@@ -384,14 +358,14 @@ pub(super) fn add_internal_definitions(
     .collect::<Result<_, _>>()?;
 
     for definition in &document.definitions {
-        let (type_name, fields, is_object) = match definition {
-            ast::Definition::ObjectTypeDefinition(object) => (&object.name, &object.fields, true),
-            ast::Definition::ObjectTypeExtension(object) => (&object.name, &object.fields, true),
-            ast::Definition::InterfaceTypeDefinition(interface) => {
-                (&interface.name, &interface.fields, false)
-            }
-            ast::Definition::InterfaceTypeExtension(interface) => {
-                (&interface.name, &interface.fields, false)
+        let (type_name, fields, interfaces) = match definition {
+            ast::Definition::ObjectTypeDefinition(object) => (
+                &object.name,
+                &object.fields,
+                object.implements_interfaces.as_slice(),
+            ),
+            ast::Definition::ObjectTypeExtension(object) => {
+                (&object.name, &object.fields, [].as_slice())
             }
             // Added by `add_internal_types`.
             ast::Definition::InputObjectTypeDefinition(_) => continue,
@@ -406,27 +380,17 @@ pub(super) fn add_internal_definitions(
                 .into());
             }
         };
-        if is_object {
-            ensure_object(schema, type_name)?;
-        } else {
-            ensure_interface(schema, type_name)?;
+        ensure_object(schema, type_name)?;
+        let position = ObjectTypeDefinitionPosition::new(type_name.clone());
+        for interface in interfaces {
+            position.insert_implements_interface(schema, Node::new(interface.clone()))?;
         }
         for field in fields {
-            let field_name = field.name.clone();
-            let field = rename_directives(field, &renames);
-            if is_object {
-                ObjectFieldDefinitionPosition {
-                    type_name: type_name.clone(),
-                    field_name,
-                }
-                .insert(schema, field)?;
-            } else {
-                InterfaceFieldDefinitionPosition {
-                    type_name: type_name.clone(),
-                    field_name,
-                }
-                .insert(schema, field)?;
+            ObjectFieldDefinitionPosition {
+                type_name: type_name.clone(),
+                field_name: field.name.clone(),
             }
+            .insert(schema, rename_directives(field, &renames))?;
         }
     }
     Ok(())
