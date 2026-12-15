@@ -985,7 +985,9 @@ impl FetchGraph {
     }
 
     /// Structural cost: FETCH_COST per request and MEMBER_COST per extra batch
-    /// member, scaled by pipeline depth. Never decreases as the graph grows.
+    /// member, scaled by pipeline depth. Never decreases as the graph grows,
+    /// provided a new fetch gets its first edge in the same step: the first
+    /// edge can move a fetch charged a full request into a batch.
     /// Maintained incrementally by insert_node, add_dependency, and rollback.
     pub(crate) fn cost(&self) -> QueryPlanCost {
         self.running_cost
