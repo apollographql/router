@@ -523,10 +523,10 @@ commands:
             cargo xtask test --no-fail-fast --workspace --locked --features ci,snapshot
 
       - run:
-          name: Delete large files from cache
-          command: |
-            find target/debug/deps -type f -size +50M -delete 2>/dev/null || true
-            rm -f target/debug/router*
+          name: Remove workspace build outputs from cache
+          # Every PR rebuilds the workspace crates, so cache only the dependencies. Cargo removes
+          # their outputs and fingerprints together, so the cache it leaves is always consistent.
+          command: cargo clean --workspace --locked
           when: always
       - when:
           condition: *on_dev_branch
