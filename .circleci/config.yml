@@ -524,12 +524,10 @@ commands:
             cargo xtask test --no-fail-fast --workspace --locked --features ci,snapshot,mock_subgraphs_testing
 
       - run:
-          name: Delete large files from cache
-          command: |
-            # Static libraries here are build script outputs. Cargo won't rerun a build script
-            # it considers fresh, so deleting one breaks every build that restores this cache.
-            find target/debug/build -type f -size +50M ! -name '*.a' -print -delete 2>/dev/null || true
-            rm -f target/debug/router*
+          name: Remove workspace build outputs from cache
+          # Every PR rebuilds the workspace crates, so cache only the dependencies. Cargo removes
+          # their outputs and fingerprints together, so the cache it leaves is always consistent.
+          command: cargo clean --workspace --locked
           when: always
       - when:
           condition: *on_dev_branch
