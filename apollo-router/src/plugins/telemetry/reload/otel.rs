@@ -213,8 +213,8 @@ pub(in crate::plugins::telemetry) fn set_installed_tracer_provider(
 /// processors have buffered.
 ///
 /// Must be called from a blocking thread, and while the Tokio runtime is still alive: shutdown
-/// blocks until each span processor has flushed, and those processors need the runtime to make
-/// progress.
+/// blocks until each span processor has flushed or its timeout has passed, and those processors
+/// need the runtime to make progress.
 pub(crate) fn shutdown_installed_tracer_provider() {
     // Take the provider out before shutting it down: shutdown can emit logs and metrics, which
     // must not re-enter this lock.
@@ -233,7 +233,8 @@ pub(crate) fn shutdown_installed_tracer_provider() {
 /// regardless.
 ///
 /// Must be called from a blocking thread while the Tokio runtime is still alive: shutting a batch
-/// processor down blocks until it has flushed, and it needs the runtime to make progress.
+/// processor down blocks until it has flushed or its timeout has passed, and it needs the runtime
+/// to make progress.
 pub(in crate::plugins::telemetry) fn shutdown_tracer_provider(provider: Option<SdkTracerProvider>) {
     let Some(provider) = provider else {
         return;
