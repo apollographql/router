@@ -18,6 +18,7 @@ use crate::error::Error as RouterError;
 use crate::graphql::ErrorExtension;
 use crate::graphql::IntoGraphQLErrors;
 use crate::query_planner::OperationKind;
+use crate::services::layers::apq;
 use crate::services::query_parsing;
 use crate::services::query_parsing::ParsedDocument;
 use crate::services::supergraph;
@@ -29,6 +30,7 @@ use crate::spec::SpecError;
 /// This stores values in the request context:
 /// - [`ParsedDocument`]
 /// - "operation_name" and "operation_kind"
+/// - `apollo::apq::registered`, when the request registers a query with APQ
 /// - [`Arc`]`<`[`UsageReporting`]`>` if there was an error; normally, this would be populated
 ///   by the caching query planner, but we do not reach that code if we fail early here.
 pub(crate) struct ParseQueryLayer {
@@ -143,6 +145,7 @@ where
                     req.context
                         .extensions()
                         .with_lock(|lock| lock.insert::<ParsedDocument>(doc));
+                    apq::complete_registration(&req.context);
 
                     inner.call(req).await
                 }
