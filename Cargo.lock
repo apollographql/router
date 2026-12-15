@@ -192,9 +192,9 @@ dependencies = [
 
 [[package]]
 name = "apollo-compiler"
-version = "2.0.0-beta.4"
+version = "2.0.0-beta.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd30a002082e39b4ab7a8f03410b6a8c70dd4304d015fefcfc68d1fa1a152da0"
+checksum = "f264c4469ba69f45f34dfff6be6974ee41ea353a83f5b50df0beb828cd0b1688"
 dependencies = [
  "apollo-parser",
  "ariadne",
@@ -450,9 +450,9 @@ dependencies = [
 
 [[package]]
 name = "apollo-parser"
-version = "0.9.0-beta.4"
+version = "0.9.0-beta.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a2466089080bab19f0edfa159978bd72396387794e4a5447b9f7d3ae917d95d"
+checksum = "9d4b6a78d139d0d40bccb7ab98f5152016c9d3c4c97fe549016de3ad648c8da9"
 dependencies = [
  "memchr",
  "rowan",
@@ -4604,6 +4604,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "memorable-wordlist"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6557,12 +6566,13 @@ dependencies = [
 
 [[package]]
 name = "rowan"
-version = "0.16.1"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "417a3a9f582e349834051b8a10c8d71ca88da4211e4093528e36b9845f6b5f21"
+checksum = "14b574c58582fa59fa43a2feb6608b8744184659f08a2e0117e4b8224d95ed61"
 dependencies = [
  "countme",
  "hashbrown 0.14.5",
+ "memoffset",
  "rustc-hash 1.1.0",
  "text-size",
 ]
