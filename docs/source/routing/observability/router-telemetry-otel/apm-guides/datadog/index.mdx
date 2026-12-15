@@ -6,6 +6,12 @@ description: Learn how to connect your Apollo Router to Datadog for distributed 
 
 Integrate your Apollo Router with Datadog to gain comprehensive visibility into your GraphQL infrastructure through distributed tracing, metrics, and performance monitoring.
 
+<Note>
+
+This guide covers sending telemetry directly from your router to Datadog. It isn't the same feature as the deprecated GraphOS Studio [Datadog integration](/graphos/platform/insights/datadog-forwarding), which forwards `apollo.operations` metrics from GraphOS and reaches end-of-life on March 31, 2027. If you use that integration, follow this guide to replace it. For more information, see the [end-of-life FAQ](https://support.apollographql.com/space/ETKB/3189899452/Experimental+Performance+Alerts+and+GraphOS+Datadog+Integration%3A+End-of-Life+FAQ).
+
+</Note>
+
 ## Recommended setup flow
 
 1. **[Connect to Datadog](/graphos/routing/observability/router-telemetry-otel/apm-guides/datadog/connecting-to-datadog)**: Choose and configure your connection method
