@@ -171,8 +171,10 @@ fn recalled_keys(type_name: &Name, ty: &ExtendedType, recalled: &RecalledKeys) -
 }
 
 /// The directives of `ty` with every declared key that is not `recalled` made unresolvable and
-/// every `recalled` key that is not declared added. A recalled key is not added to an interface
-/// that lacks its fields. `None` when nothing changes.
+/// every `recalled` key that is not declared added to an object type. A key is never added to an
+/// interface: that would make it a federation 2 interface entity, which must define every
+/// implementation in the supergraph, and a source schema only knows its own. `None` when nothing
+/// changes.
 fn rewrite_keys(
     schema: &ValidFederationSchema,
     type_name: &Name,
@@ -204,13 +206,11 @@ fn rewrite_keys(
         }
         declared.insert(key);
     }
+    if matches!(ty, ExtendedType::Interface(_)) {
+        return Ok(changed.then_some(directives));
+    }
     for key in recalled.iter().filter(|key| !declared.contains(*key)) {
         let fields = FieldSetDisplay(key).to_string();
-        if matches!(ty, ExtendedType::Interface(_))
-            && parse_field_set(schema, type_name.clone(), &fields, true).is_err()
-        {
-            continue;
-        }
         directives.push(Node::new(ast::Directive {
             name: names.key.clone(),
             arguments: vec![Node::new(ast::Argument {

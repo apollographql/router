@@ -2313,7 +2313,7 @@ mod key_resolvability {
     }
 
     #[test]
-    fn key_implied_by_an_interface_lookup_is_added_to_the_interface() {
+    fn key_implied_by_an_interface_lookup_is_not_added_to_the_interface() {
         let supergraph = compose_sources(&[(
             "a",
             r#"
@@ -2325,7 +2325,7 @@ mod key_resolvability {
         .expect("composes");
         assert_eq!(
             join_types(&supergraph, "Media"),
-            [r#"@join__type(graph: A, key: "id")"#]
+            [r#"@join__type(graph: A)"#]
         );
         assert_eq!(
             join_types(&supergraph, "Book"),
@@ -2333,23 +2333,34 @@ mod key_resolvability {
         );
     }
 
+    // An interface key would require "a" to define "Review", which only "b" knows about.
     #[test]
-    fn key_is_not_added_to_an_interface_that_lacks_its_fields() {
-        let supergraph = compose_sources(&[(
-            "a",
-            r#"
-            type Query { media(id: ID!): Media @lookup }
-            interface Media { name: String }
-            type Book implements Media { id: ID! name: String }
-            "#,
-        )])
+    fn interface_lookup_composes_with_implementations_from_another_source_schema() {
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { node(id: ID!): Node @lookup }
+                interface Node { id: ID! }
+                type Product implements Node { id: ID! name: String }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { reviews: [Review] }
+                interface Node { id: ID! }
+                type Review implements Node { id: ID! body: String }
+                "#,
+            ),
+        ])
         .expect("composes");
         assert_eq!(
-            join_types(&supergraph, "Media"),
-            [r#"@join__type(graph: A)"#]
+            join_types(&supergraph, "Node"),
+            [r#"@join__type(graph: A)"#, r#"@join__type(graph: B)"#]
         );
         assert_eq!(
-            join_types(&supergraph, "Book"),
+            join_types(&supergraph, "Product"),
             [r#"@join__type(graph: A, key: "id")"#]
         );
     }
