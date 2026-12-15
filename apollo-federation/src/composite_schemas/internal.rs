@@ -95,7 +95,11 @@ pub(crate) fn remove_internal_elements(
                         ast::ObjectTypeDefinition {
                             description: None,
                             name: name.clone(),
-                            implements_interfaces: Vec::new(),
+                            implements_interfaces: object
+                                .implements_interfaces
+                                .iter()
+                                .map(|i| Name::clone(i))
+                                .collect(),
                             directives: ast::DirectiveList::new(),
                             fields: object
                                 .fields
@@ -112,7 +116,11 @@ pub(crate) fn remove_internal_elements(
                         ast::InterfaceTypeDefinition {
                             description: None,
                             name: name.clone(),
-                            implements_interfaces: Vec::new(),
+                            implements_interfaces: interface
+                                .implements_interfaces
+                                .iter()
+                                .map(|i| Name::clone(i))
+                                .collect(),
                             directives: ast::DirectiveList::new(),
                             fields: interface
                                 .fields
