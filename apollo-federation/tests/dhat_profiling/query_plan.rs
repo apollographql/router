@@ -52,10 +52,10 @@ fn valid_query_plan() {
     const MAX_ALLOCATIONS_QUERY_PLANNER: u64 = 18_168;
 
     // Number of bytes when the heap size reached its global maximum with a 5% buffer.
-    // Actual number: 928_923.
+    // Actual number: 975_725, measured on Windows CI.
     //
-    // Planning adds 125_138 bytes to heap max (928_923-803_785=125_138).
-    const MAX_BYTES_QUERY_PLAN: usize = 975_369; // ~953 KiB
+    // Planning adds 131_962 bytes to heap max on Windows (975_725-843_763=131_962).
+    const MAX_BYTES_QUERY_PLAN: usize = 1_024_511; // ~1000 KiB
 
     // Total number of allocations with a 5% buffer.
     // Actual number: 24_559.
