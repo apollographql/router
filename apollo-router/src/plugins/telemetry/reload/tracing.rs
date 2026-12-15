@@ -27,9 +27,14 @@ use std::time::Duration;
 use opentelemetry::Context;
 use opentelemetry::propagation::TextMapCompositePropagator;
 use opentelemetry::propagation::TextMapPropagator;
+use opentelemetry::trace::SpanId;
+use opentelemetry::trace::TraceContextExt;
+use opentelemetry::trace::TraceId;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::error::OTelSdkError;
 use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::trace::IdGenerator;
+use opentelemetry_sdk::trace::RandomIdGenerator;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_sdk::trace::Span;
 use opentelemetry_sdk::trace::SpanData;
@@ -55,7 +60,8 @@ impl<'a> TracingBuilder<'a> {
         Self {
             common,
             builder: common.configure_tracer_provider_builder(
-                opentelemetry_sdk::trace::SdkTracerProvider::builder(),
+                opentelemetry_sdk::trace::SdkTracerProvider::builder()
+                    .with_id_generator(PropagatedTraceIdGenerator::default()),
             ),
         }
     }
@@ -199,6 +205,34 @@ pub(crate) fn create_propagator(
     TextMapCompositePropagator::new(propagators)
 }
 
+/// Gives a root span the trace id of a current context that has a trace id but no span id.
+///
+/// The request header propagator, and the Datadog and X-Ray propagators when a request carries no
+/// parent span id, extract such a context. Since `opentelemetry_sdk` 0.33.1 the SDK does not take
+/// the trace id from it and asks for a new one instead. `PropagatingMakeSpan` makes the extracted
+/// context current before it creates the router span, so the router span stays a root span on
+/// the propagated trace, as it was before 0.33.1.
+#[derive(Debug, Default)]
+struct PropagatedTraceIdGenerator(RandomIdGenerator);
+
+impl IdGenerator for PropagatedTraceIdGenerator {
+    fn new_trace_id(&self) -> TraceId {
+        let cx = Context::current();
+        let span = cx.span();
+        let span_context = span.span_context();
+        if span_context.trace_id() != TraceId::INVALID && span_context.span_id() == SpanId::INVALID
+        {
+            span_context.trace_id()
+        } else {
+            self.0.new_trace_id()
+        }
+    }
+
+    fn new_span_id(&self) -> SpanId {
+        self.0.new_span_id()
+    }
+}
+
 /// Trait for trace exporters to contribute to tracer provider construction
 pub(crate) trait TracingConfigurator {
     fn config(conf: &Conf) -> &Self;
@@ -209,14 +243,20 @@ pub(crate) trait TracingConfigurator {
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
+    use std::collections::HashMap;
 
     use opentelemetry::trace::Span as _;
-    use opentelemetry::trace::SpanId;
+    use opentelemetry::trace::SpanContext;
+    use opentelemetry::trace::TraceFlags;
+    use opentelemetry::trace::TraceState;
     use opentelemetry::trace::Tracer as _;
     use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_aws::trace::XrayPropagator;
     use opentelemetry_sdk::trace::Sampler;
 
     use super::*;
+    use crate::plugins::telemetry::config::TraceIdFormat;
+    use crate::plugins::telemetry::tracing::datadog_exporter::DatadogPropagator;
 
     #[derive(Debug, PartialEq)]
     enum ProcessorCall {
@@ -300,5 +340,69 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::request_header(
+        Box::new(CustomTraceIdPropagator::new("x-trace-id".to_string(), TraceIdFormat::Uuid)),
+        ("x-trace-id", "04f9e396-465c-4840-bc2b-f493b8b1a7fc"),
+        TraceId::from(0x04f9e396465c4840bc2bf493b8b1a7fc_u128)
+    )]
+    #[case::datadog_without_parent_id(
+        Box::new(DatadogPropagator::default()),
+        ("x-datadog-trace-id", "1234"),
+        TraceId::from(1234_u128)
+    )]
+    #[case::xray_without_parent(
+        Box::new(XrayPropagator::default()),
+        ("x-amzn-trace-id", "Root=1-5759e988-bd862e3fe1be46a994272793"),
+        TraceId::from(0x5759e988bd862e3fe1be46a994272793_u128)
+    )]
+    fn trace_id_without_span_id_starts_a_root_span_on_that_trace(
+        #[case] propagator: Box<dyn TextMapPropagator>,
+        #[case] header: (&str, &str),
+        #[case] trace_id: TraceId,
+    ) -> Result<(), BoxError> {
+        let mut config = Conf::default();
+        // Records the span whatever sampling decision the header carries.
+        config.exporters.tracing.common.parent_based_sampler = false;
+        let provider = TracingBuilder::new(&config).build();
+        let cx = propagator.extract(&HashMap::from([(
+            header.0.to_string(),
+            header.1.to_string(),
+        )]));
+
+        // `PropagatingMakeSpan` makes the extracted context current while the router span starts.
+        let _current = cx.clone().attach();
+        let span = provider
+            .tracer("test")
+            .start_with_context("router", &cx)
+            .exported_data()
+            .ok_or("SDK did not record the router span")?;
+
+        assert_eq!(span.span_context.trace_id(), trace_id);
+        assert_eq!(span.parent_span_id, SpanId::INVALID);
+        Ok(())
+    }
+
+    #[test]
+    fn root_span_started_inside_a_trace_starts_a_new_trace() {
+        let provider = TracingBuilder::new(&Conf::default()).build();
+        let current_trace_id = TraceId::from(1_u128);
+        let _current = Context::new()
+            .with_remote_span_context(SpanContext::new(
+                current_trace_id,
+                SpanId::from(1_u64),
+                TraceFlags::SAMPLED,
+                true,
+                TraceState::default(),
+            ))
+            .attach();
+
+        let span = provider
+            .tracer("test")
+            .start_with_context("root", &Context::new());
+
+        assert_ne!(span.span_context().trace_id(), current_trace_id);
     }
 }
