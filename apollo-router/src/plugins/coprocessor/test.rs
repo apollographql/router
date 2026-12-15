@@ -52,6 +52,63 @@ pub(crate) fn assert_coprocessor_operations_metrics(
     }
 }
 
+/// A coprocessor that replies to every call with `status` and the router's own payload, set to
+/// `control: continue`, as a coprocessor that rejects by status alone would.
+#[cfg(test)]
+pub(crate) fn echoing_coprocessor(
+    status: http::StatusCode,
+) -> (
+    tower_test::mock::Mock<crate::services::http::HttpRequest, crate::services::http::HttpResponse>,
+    tokio::task::JoinHandle<()>,
+) {
+    use crate::services::router;
+
+    let (mock, mut handle) = tower_test::mock::pair::<
+        crate::services::http::HttpRequest,
+        crate::services::http::HttpResponse,
+    >();
+    let driver = tokio::spawn(async move {
+        while let Some((req, responder)) = handle.next_request().await {
+            let payload = router::body::into_bytes(req.http_request.into_body())
+                .await
+                .unwrap();
+            let mut reply: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            reply["control"] = serde_json::json!("continue");
+            responder.send_response(crate::services::http::HttpResponse {
+                http_response: http::Response::builder()
+                    .status(status)
+                    .body(router::body::from_bytes(
+                        serde_json::to_vec(&reply).unwrap(),
+                    ))
+                    .unwrap(),
+                context: req.context,
+            });
+        }
+    });
+    (mock, driver)
+}
+
+/// Asserts that a stage passed the request on when the coprocessor replied 200, and failed it
+/// with the wrong-status error otherwise.
+#[cfg(test)]
+pub(crate) fn assert_fails_unless_200<T>(
+    status: http::StatusCode,
+    result: Result<T, tower::BoxError>,
+) {
+    match result {
+        Ok(_) => assert_eq!(status, http::StatusCode::OK, "a {status} reply must fail"),
+        Err(error) => {
+            assert_ne!(status, http::StatusCode::OK, "a 200 reply failed: {error}");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Coprocessor returned the wrong HTTP status: expected `200 OK` found `{status}`"
+                )
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -86,6 +143,8 @@ mod tests {
     use crate::plugins::coprocessor::supergraph::SupergraphResponseConf;
     use crate::plugins::coprocessor::supergraph::SupergraphStage;
     use crate::plugins::coprocessor::test::assert_coprocessor_operations_metrics;
+    use crate::plugins::coprocessor::test::assert_fails_unless_200;
+    use crate::plugins::coprocessor::test::echoing_coprocessor;
     use crate::plugins::coprocessor::was_incoming_payload_valid;
     use crate::plugins::telemetry::config_new::conditions::SelectorOrValue;
     use crate::services::PipelineStep;
@@ -6471,6 +6530,108 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::ok(StatusCode::OK)]
+    #[case::unauthorized(StatusCode::UNAUTHORIZED)]
+    #[tokio::test]
+    async fn router_request_stage_fails_unless_coprocessor_replies_200(#[case] status: StatusCode) {
+        let (http_client, http_driver) = echoing_coprocessor(status);
+        let (router_mock, router_driver) = create_mock_router_service();
+        let service = create_router_stage_for_request_validation_test().as_service(
+            http_client,
+            router_mock.boxed_clone(),
+            "http://test".to_string(),
+            Arc::default(),
+            true,
+        );
+
+        let result = service
+            .oneshot(router::Request::fake_builder().build().unwrap())
+            .await;
+
+        assert_fails_unless_200(status, result);
+        crate::plugin::test::await_mock_driver(router_driver).await;
+        crate::plugin::test::await_mock_driver(http_driver).await;
+    }
+
+    #[rstest::rstest]
+    #[case::ok(StatusCode::OK)]
+    #[case::unauthorized(StatusCode::UNAUTHORIZED)]
+    #[tokio::test]
+    async fn router_response_stage_fails_unless_coprocessor_replies_200(
+        #[case] status: StatusCode,
+    ) {
+        let (http_client, http_driver) = echoing_coprocessor(status);
+        let (router_mock, router_driver) = create_mock_router_service();
+        let service = create_router_stage_for_response_validation_test().as_service(
+            http_client,
+            router_mock.boxed_clone(),
+            "http://test".to_string(),
+            Arc::default(),
+            true,
+        );
+
+        let result = service
+            .oneshot(router::Request::fake_builder().build().unwrap())
+            .await;
+
+        assert_fails_unless_200(status, result);
+        crate::plugin::test::await_mock_driver(router_driver).await;
+        crate::plugin::test::await_mock_driver(http_driver).await;
+    }
+
+    #[rstest::rstest]
+    #[case::ok(StatusCode::OK)]
+    #[case::unauthorized(StatusCode::UNAUTHORIZED)]
+    #[tokio::test]
+    async fn subgraph_request_stage_fails_unless_coprocessor_replies_200(
+        #[case] status: StatusCode,
+    ) {
+        let (http_client, http_driver) = echoing_coprocessor(status);
+        let (subgraph_mock, subgraph_driver) = create_mock_subgraph_service();
+        let service = create_subgraph_stage_for_request_validation_test().as_service(
+            http_client,
+            subgraph_mock.boxed_clone(),
+            "http://test".to_string(),
+            "my_service".to_string(),
+            true,
+        );
+
+        let result = service
+            .oneshot(subgraph::Request::fake_builder().build())
+            .await;
+
+        assert_fails_unless_200(status, result);
+        crate::plugin::test::await_mock_driver(subgraph_driver).await;
+        crate::plugin::test::await_mock_driver(http_driver).await;
+    }
+
+    #[rstest::rstest]
+    #[case::ok(StatusCode::OK)]
+    #[case::unauthorized(StatusCode::UNAUTHORIZED)]
+    #[tokio::test]
+    async fn subgraph_response_stage_fails_unless_coprocessor_replies_200(
+        #[case] status: StatusCode,
+    ) {
+        let (http_client, http_driver) = echoing_coprocessor(status);
+        let (subgraph_mock, subgraph_driver) = create_mock_subgraph_service();
+        let service = create_subgraph_stage_for_validation_test().as_service(
+            http_client,
+            subgraph_mock.boxed_clone(),
+            "http://test".to_string(),
+            "my_service".to_string(),
+            true,
+        );
+
+        let result = service
+            .oneshot(subgraph::Request::fake_builder().build())
+            .await;
+
+        assert_fails_unless_200(status, result);
+        crate::plugin::test::await_mock_driver(subgraph_driver).await;
+        crate::plugin::test::await_mock_driver(http_driver).await;
+    }
+
     #[cfg(test)]
     mod connector_tests {
         use std::str::FromStr;
@@ -6498,6 +6659,8 @@ mod tests {
         use crate::plugins::coprocessor::connector::ConnectorResponseConf;
         use crate::plugins::coprocessor::connector::ConnectorStage;
         use crate::plugins::coprocessor::test::assert_coprocessor_operations_metrics;
+        use crate::plugins::coprocessor::test::assert_fails_unless_200;
+        use crate::plugins::coprocessor::test::echoing_coprocessor;
         use crate::plugins::telemetry::config_new::conditions::Condition;
         use crate::services::PipelineStep;
         use crate::services::connector::request_service;
@@ -7687,6 +7850,68 @@ mod tests {
                 }
                 _ => panic!("Expected MappedResponse::Error"),
             }
+        }
+
+        #[rstest::rstest]
+        #[case::ok(http::StatusCode::OK)]
+        #[case::unauthorized(http::StatusCode::UNAUTHORIZED)]
+        #[tokio::test]
+        async fn connector_request_stage_fails_unless_coprocessor_replies_200(
+            #[case] status: http::StatusCode,
+        ) {
+            let connector_stage = ConnectorStage {
+                request: ConnectorRequestConf {
+                    body: true,
+                    ..Default::default()
+                },
+                response: Default::default(),
+            };
+            let mock_connector_service = crate::plugin::test::MockConnector::new(
+                [(r#"{"query":"test"}"#.to_string(), "ok".to_string())].into(),
+            );
+            let (http_client, http_driver) = echoing_coprocessor(status);
+            let service = connector_stage.as_service(
+                http_client,
+                mock_connector_service.boxed_clone(),
+                "http://test".to_string(),
+                "my_connector_source".to_string(),
+            );
+
+            let result = service.oneshot(create_test_connector_request()).await;
+
+            assert_fails_unless_200(status, result);
+            crate::plugin::test::await_mock_driver(http_driver).await;
+        }
+
+        #[rstest::rstest]
+        #[case::ok(http::StatusCode::OK)]
+        #[case::unauthorized(http::StatusCode::UNAUTHORIZED)]
+        #[tokio::test]
+        async fn connector_response_stage_fails_unless_coprocessor_replies_200(
+            #[case] status: http::StatusCode,
+        ) {
+            let connector_stage = ConnectorStage {
+                request: Default::default(),
+                response: ConnectorResponseConf {
+                    body: true,
+                    ..Default::default()
+                },
+            };
+            let mock_connector_service = crate::plugin::test::MockConnector::new(
+                [(r#"{"query":"test"}"#.to_string(), "ok".to_string())].into(),
+            );
+            let (http_client, http_driver) = echoing_coprocessor(status);
+            let service = connector_stage.as_service(
+                http_client,
+                mock_connector_service.boxed_clone(),
+                "http://test".to_string(),
+                "my_connector_source".to_string(),
+            );
+
+            let result = service.oneshot(create_test_connector_request()).await;
+
+            assert_fails_unless_200(status, result);
+            crate::plugin::test::await_mock_driver(http_driver).await;
         }
     }
 

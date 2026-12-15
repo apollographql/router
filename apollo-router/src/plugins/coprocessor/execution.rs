@@ -640,6 +640,8 @@ mod tests {
     use crate::json_ext::Object;
     use crate::metrics::FutureMetricsExt;
     use crate::plugins::coprocessor::test::assert_coprocessor_operations_metrics;
+    use crate::plugins::coprocessor::test::assert_fails_unless_200;
+    use crate::plugins::coprocessor::test::echoing_coprocessor;
     use crate::services::execution;
     use crate::services::http::HttpRequest;
     use crate::services::http::HttpResponse;
@@ -1674,5 +1676,58 @@ mod tests {
         let body = res.response.body_mut().next().await.unwrap();
         assert_eq!(body.data.unwrap()["test"], "valid_response");
         crate::plugin::test::await_mock_driver(exec_driver).await;
+    }
+
+    #[rstest::rstest]
+    #[case::ok(StatusCode::OK)]
+    #[case::unauthorized(StatusCode::UNAUTHORIZED)]
+    #[tokio::test]
+    async fn execution_request_stage_fails_unless_coprocessor_replies_200(
+        #[case] status: StatusCode,
+    ) {
+        let (http_client, http_driver) = echoing_coprocessor(status);
+        let (exec_mock, mut exec_handle) = create_mock_execution_service();
+        // Answers every call, so a request that wrongly gets through fails the assertion below
+        // instead of waiting forever for a reply.
+        let exec_driver = tokio::spawn(async move {
+            while let Some((req, responder)) = exec_handle.next_request().await {
+                responder.send_response(
+                    execution::Response::builder()
+                        .context(req.context)
+                        .build()
+                        .unwrap(),
+                );
+            }
+        });
+        let service = build_request_validation_service(http_client, exec_mock, true);
+
+        let result = service
+            .oneshot(execution::Request::fake_builder().build())
+            .await;
+
+        assert_fails_unless_200(status, result);
+        crate::plugin::test::await_mock_driver(exec_driver).await;
+        crate::plugin::test::await_mock_driver(http_driver).await;
+    }
+
+    #[rstest::rstest]
+    #[case::ok(StatusCode::OK)]
+    #[case::unauthorized(StatusCode::UNAUTHORIZED)]
+    #[tokio::test]
+    async fn execution_response_stage_fails_unless_coprocessor_replies_200(
+        #[case] status: StatusCode,
+    ) {
+        let (http_client, http_driver) = echoing_coprocessor(status);
+        let (exec_mock, exec_handle) = create_mock_execution_service();
+        let exec_driver = spawn_exec_driver(exec_handle);
+        let service = build_response_validation_service(http_client, exec_mock, true);
+
+        let result = service
+            .oneshot(execution::Request::fake_builder().build())
+            .await;
+
+        assert_fails_unless_200(status, result);
+        crate::plugin::test::await_mock_driver(exec_driver).await;
+        crate::plugin::test::await_mock_driver(http_driver).await;
     }
 }
