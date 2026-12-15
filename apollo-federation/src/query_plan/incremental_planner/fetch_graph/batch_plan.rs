@@ -8,10 +8,12 @@ use crate::query_plan::PlanNode;
 use crate::query_plan::fetch_dependency_graph::FetchIdGenerator;
 
 pub(crate) fn build_batch(fetches: Vec<BuiltFetch>, ids: &FetchIdGenerator) -> PlanNode {
-    let mut gates = Vec::new();
+    let gates = fetches
+        .first()
+        .map(|built| built.conditions.clone())
+        .unwrap_or_default();
     let mut members: Vec<FlattenMember> = Vec::new();
     for built in fetches {
-        gates = built.conditions;
         let member = FlattenMember {
             paths: built.merge_at.into_iter().collect(),
             fetch: built.fetch,
