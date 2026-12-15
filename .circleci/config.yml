@@ -274,7 +274,8 @@ commands:
 
   # Write the dev branch this commit belongs to into ~/.dev_branch, or an empty line when
   # there is none. CircleCI doesn't expose a PR's target branch, so any other branch takes
-  # the dev branch it branched from most recently.
+  # the dev branch it branched from most recently. A job that calls it more than once looks it
+  # up only the first time.
   find_dev_branch:
     steps:
       - run:
@@ -282,6 +283,11 @@ commands:
           environment:
             DEV_BRANCH: *dev_branch_pattern
           command: |
+            if [ -f ~/.dev_branch ]; then
+              DEV=$(cat ~/.dev_branch)
+              echo "Dev branch is ${DEV:-unknown} (found earlier in this job)"
+              exit 0
+            fi
             DEV=""
             if [[ "${CIRCLE_BRANCH}" =~ ${DEV_BRANCH} ]]; then
               DEV="${CIRCLE_BRANCH}"
@@ -670,17 +676,33 @@ jobs:
     executor: << parameters.platform >>
     steps:
       - checkout
+      - find_dev_branch
       - run:
           name: Skip if no source files changed
           command: |
-            # Always run on the default branch (post-merge); nightly triggers also target it
-            git remote set-head origin -a
-            DEFAULT_BRANCH=$(git rev-parse --abbrev-ref origin/HEAD | sed 's|^origin/||')
-            if [ "$CIRCLE_BRANCH" = "$DEFAULT_BRANCH" ]; then
+            if [ "<< parameters.nightly >>" = "true" ]; then
+              echo "Nightly pipeline -- running tests"
               exit 0
             fi
-            git fetch origin "$DEFAULT_BRANCH"
-            BASE=$(git merge-base HEAD "origin/$DEFAULT_BRANCH" 2>/dev/null || git rev-parse HEAD~1)
+            if [ -n "<< pipeline.git.tag >>" ]; then
+              echo "Release tag << pipeline.git.tag >> -- running tests"
+              exit 0
+            fi
+            # Dev branches always run, because they save the caches that PRs restore.
+            DEV=$(cat ~/.dev_branch)
+            if [ "$CIRCLE_BRANCH" = "$DEV" ]; then
+              echo "On dev branch ${DEV} -- running tests"
+              exit 0
+            fi
+            if [ -z "$DEV" ]; then
+              echo "No dev branch found for this commit -- running tests"
+              exit 0
+            fi
+            if ! BASE=$(git merge-base HEAD "origin/$DEV"); then
+              echo "No merge base with origin/${DEV} -- running tests"
+              exit 0
+            fi
+            echo "Comparing with ${BASE}, where this branch left ${DEV}"
             CHANGED=$(git diff --name-only "$BASE" HEAD)
             echo "Changed files:"
             echo "$CHANGED"
