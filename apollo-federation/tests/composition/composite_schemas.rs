@@ -2091,6 +2091,15 @@ mod internal_merging {
             sdl.contains("input Dimension @join__type(graph: C) {\n  depth: Int!\n}"),
             "{sdl}"
         );
+        // Each graph extracts its own `Dimension`.
+        assert_eq!(
+            extracted_type(&supergraph, "a", "Dimension"),
+            "input Dimension {\n  width: Int\n}\n"
+        );
+        assert_eq!(
+            extracted_type(&supergraph, "b", "Dimension"),
+            "input Dimension {\n  length: Int!\n}\n"
+        );
     }
 
     #[test]
@@ -3452,5 +3461,318 @@ mod extraction {
             extracted_type(&supergraph, "a", "ProductBy"),
             "input ProductBy @oneOf {\n  id: ID\n  sku: String\n}\n"
         );
+    }
+}
+
+/// Defaults on elements removed before merging (`@require` arguments and `@internal` elements) are
+/// restored on extraction, where they must be valid for the merged input and enum types.
+mod removed_default_values {
+    use super::*;
+
+    #[test]
+    fn require_argument_default_uses_input_field_missing_from_another_graph() {
+        let errors = errors(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                input Dims { w: Int! extra: Int }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  price(d: Dims = { w: 1, extra: 2 } @require(field: "{ w: weight }")): Int
+                }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productByIdInB(id: ID!): Product @lookup  dims(d: Dims): Int }
+                input Dims { w: Int! }
+                type Product @key(fields: "id") { id: ID! weight: Int }
+                "#,
+            ),
+        ]);
+        assert_eq!(
+            errors,
+            [(
+                "FIELD_ARGUMENT_DEFAULT_MISMATCH".to_string(),
+                r#"The default value {w: 1, extra: 2} of "Product.price(d:)" in subgraph "a" is not valid for type "Dims" as merged across subgraphs."#
+                    .to_string(),
+            )]
+        );
+    }
+
+    #[test]
+    fn internal_input_field_default_uses_enum_value_missing_from_another_graph() {
+        let errors = errors(&[
+            (
+                "a",
+                r#"
+                type Query {
+                  products: [Product]
+                  product(by: By! @is(field: "{ id }")): Product @lookup @internal
+                  u(u: U): Int
+                }
+                enum U { KG LB }
+                input By @internal { id: ID! u: U = LB }
+                type Product @key(fields: "id") { id: ID! }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productInB(id: ID!): Product @lookup  u2(u: U): Int }
+                enum U { KG }
+                type Product @key(fields: "id") { id: ID! name: String }
+                "#,
+            ),
+        ]);
+        assert_eq!(
+            errors,
+            [(
+                "INPUT_FIELD_DEFAULT_MISMATCH".to_string(),
+                r#"The default value LB of "By.u" in subgraph "a" is not valid for type "U" as merged across subgraphs."#
+                    .to_string(),
+            )]
+        );
+    }
+
+    #[test]
+    fn require_argument_default_keeps_an_extra_implementing_argument_optional() {
+        // GraphQL only allows an implementing field an extra argument if it is optional, so the
+        // extracted argument needs its default.
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                interface Priced { price: Int }
+                type Product implements Priced @key(fields: "id") {
+                  id: ID!
+                  price(w: Int! = 3 @require(field: "weight")): Int
+                }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productByIdInB(id: ID!): Product @lookup }
+                type Product @key(fields: "id") { id: ID! weight: Int! }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        assert_eq!(
+            extracted_field(&supergraph, "a", "Product", "price"),
+            r#"price(
+  w: Int! = 3 @federation__require(field: "weight"),
+): Int"#
+        );
+    }
+
+    #[test]
+    fn defaults_using_types_referenced_only_by_removed_elements_compose() {
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query {
+                  products: [Product]
+                  product(by: By! @is(field: "{ id }")): Product @lookup @internal
+                }
+                enum U { KG LB }
+                input By @internal { id: ID! u: U = LB }
+                input Dims @internal { u: U! }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  price(d: Dims = { u: KG } @require(field: "{ u: unit }")): Int
+                }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productInB(id: ID!): Product @lookup }
+                enum U { KG }
+                type Product @key(fields: "id") { id: ID! unit: U }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        assert_eq!(
+            extracted_field(&supergraph, "a", "Product", "price"),
+            r#"price(
+  d: Dims = {
+    u: KG,
+  } @federation__require(field: "{ u: unit }"),
+): Int"#
+        );
+    }
+}
+
+/// `@is` and `@require` maps are restored on extraction, where they must be valid for the merged
+/// input types: merging keeps only the input fields every defining subgraph has.
+mod restored_selection_maps {
+    use super::*;
+
+    #[test]
+    fn is_alternative_uses_input_field_missing_from_another_graph() {
+        let errors = errors(&[
+            (
+                "a",
+                r#"
+                type Query { product(by: By! @is(field: "{ id } | { sku }")): Product @lookup @shareable }
+                input By @oneOf { id: ID sku: String }
+                type Product @key(fields: "id") @key(fields: "sku") { id: ID! sku: String! }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { product(by: By! @is(field: "{ id }")): Product @lookup @shareable }
+                input By @oneOf { id: ID }
+                type Product @key(fields: "id") { id: ID! name: String }
+                "#,
+            ),
+        ]);
+        assert_eq!(
+            errors,
+            [(
+                "IS_INVALID_FIELDS".to_string(),
+                r#"[a] The @is directive on "Query.product(by:)" has a field selection map "{ id } | { sku }" that is invalid for the input types as merged across subgraphs: field "sku" is not defined on input type "By"."#
+                    .to_string(),
+            )]
+        );
+    }
+
+    #[test]
+    fn require_map_uses_input_field_missing_from_another_graph() {
+        let errors = errors(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                input Dims { w: Int extra: Int }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  price(d: Dims @require(field: "{ w: weight, extra: extra }")): Int
+                }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productByIdInB(id: ID!): Product @lookup  dims(d: Dims): Int }
+                input Dims { w: Int }
+                type Product @key(fields: "id") { id: ID! weight: Int extra: Int }
+                "#,
+            ),
+        ]);
+        assert_eq!(
+            errors,
+            [(
+                "REQUIRE_INVALID_FIELDS".to_string(),
+                r#"[a] The @require directive on "Product.price(d:)" has a field selection map "{ w: weight, extra: extra }" that is invalid for the input types as merged across subgraphs: field "extra" is not defined on input type "Dims"."#
+                    .to_string(),
+            )]
+        );
+    }
+
+    #[test]
+    fn internal_lookup_map_uses_nested_input_field_missing_from_another_graph() {
+        let errors = errors(&[
+            (
+                "a",
+                r#"
+                type Query {
+                  products: [Product]
+                  productById(id: ID!): Product @lookup
+                  product(by: By! @is(field: "{ key: { id: id, sku: sku } }")): Product
+                    @lookup @internal
+                }
+                input By @internal { key: K! }
+                input K { id: ID! sku: String }
+                type Product @key(fields: "id sku") { id: ID! sku: String }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productInB(id: ID!): Product @lookup  k(k: K): Int }
+                input K { id: ID! }
+                type Product @key(fields: "id") { id: ID! name: String }
+                "#,
+            ),
+        ]);
+        assert_eq!(
+            errors,
+            [(
+                "IS_INVALID_FIELDS".to_string(),
+                r#"[a] The @is directive on "Query.product(by:)" has a field selection map "{ key: { id: id, sku: sku } }" that is invalid for the input types as merged across subgraphs: field "sku" is not defined on input type "K"."#
+                    .to_string(),
+            )]
+        );
+    }
+
+    #[test]
+    fn is_map_on_input_another_graph_marks_one_of() {
+        let errors = errors(&[
+            (
+                "a",
+                r#"
+                type Query {
+                  productById(id: ID!): Product @lookup
+                  product(key: K! @is(field: "{ id: id, sku: sku }")): Product @lookup
+                }
+                input K { id: ID sku: String }
+                type Product @key(fields: "id") { id: ID! sku: String }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productInB(id: ID!): Product @lookup  k(k: K): Int }
+                input K @oneOf { id: ID sku: String }
+                type Product @key(fields: "id") { id: ID! name: String }
+                "#,
+            ),
+        ]);
+        assert_eq!(
+            errors,
+            [(
+                "IS_INVALID_FIELDS".to_string(),
+                r#"[a] The @is directive on "Query.product(key:)" has a field selection map "{ id: id, sku: sku }" that is invalid for the input types as merged across subgraphs: a selected object value for the @oneOf input type "K" must select exactly one field."#
+                    .to_string(),
+            )]
+        );
+    }
+
+    #[test]
+    fn maps_valid_for_merged_input_types_compose() {
+        // `Dims` is only referenced by the requirement, and `By` is the same in both graphs.
+        compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { product(by: By! @is(field: "{ id } | { sku }")): Product @lookup @shareable }
+                input By @oneOf { id: ID sku: String }
+                input Dims { w: Int }
+                type Product @key(fields: "id") @key(fields: "sku") {
+                  id: ID!
+                  sku: String!
+                  price(d: Dims @require(field: "{ w: weight }")): Int
+                }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { product(by: By! @is(field: "{ id }")): Product @lookup @shareable }
+                input By @oneOf { id: ID sku: String }
+                type Product @key(fields: "id") { id: ID! weight: Int }
+                "#,
+            ),
+        ])
+        .expect("composes");
     }
 }
