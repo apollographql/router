@@ -797,4 +797,28 @@ mod tests {
         let result = Schema::parse(schema, &Default::default());
         assert!(result.is_err());
     }
+
+    #[test]
+    fn validate_default_values_false_still_rejects_cyclic_defaults() {
+        let schema = with_supergraph_boilerplate(
+            r#"
+        input A { b: B = {} }
+        input B { a: A = {} }
+        type Query { q(a: A = {}): Int }
+        "#,
+        );
+        let config = Configuration::fake_builder()
+            .supergraph(
+                crate::configuration::Supergraph::fake_builder()
+                    .validate_default_values(false)
+                    .build(),
+            )
+            .build()
+            .expect("config");
+        let error = Schema::parse(&schema, &config).expect_err("cyclic defaults are rejected");
+        assert!(
+            error.to_string().contains("form a cycle"),
+            "unexpected error: {error}"
+        );
+    }
 }
