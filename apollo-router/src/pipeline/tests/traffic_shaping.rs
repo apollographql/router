@@ -2,14 +2,17 @@
 //!
 //! Each test builds the real stack with the stage builders, through [`stage_stack`], which puts a
 //! [`tower_test::mock`] beneath traffic shaping, so the tests see what the target actually
-//! receives. Time is paused, so timeouts and rate-limit intervals elapse deterministically.
+//! receives. Timeout and rate refill tests pause Tokio's clock, which apollo-qos reads too.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use apollo_federation::connectors::runtime::errors::Error;
 use http::HeaderValue;
 use http::StatusCode;
 use http::header::CONTENT_ENCODING;
+use indexmap::IndexMap;
+use tower::BoxError;
 use tower::Service;
 use tower::ServiceExt;
 
@@ -17,8 +20,11 @@ use super::stage_stack;
 use super::stage_stack::Handle;
 use super::stage_stack::SourceHandle;
 use crate::metrics::FutureMetricsExt;
+use crate::pipeline::build_connector_request_services;
+use crate::pipeline::stages::wrap_subgraph_service;
 use crate::plugin::test::assert_no_mock_calls;
 use crate::plugins::traffic_shaping::APOLLO_TRAFFIC_SHAPING;
+use crate::plugins::traffic_shaping::assert_gradual_refill;
 use crate::services::SubgraphRequest;
 use crate::services::SubgraphResponse;
 use crate::services::SubgraphServices;
@@ -62,12 +68,6 @@ async fn answer_next(handle: &mut Handle) -> SubgraphRequest {
             .build(),
     );
     request
-}
-
-fn rate_limit_of_one_per_100ms() -> serde_json::Value {
-    serde_json::json!({ "all": {
-        "global_rate_limit": { "capacity": 1, "interval": "100ms" }
-    } })
 }
 
 async fn send(service: &mut subgraph::BoxCloneService) -> SubgraphResponse {
@@ -116,40 +116,92 @@ async fn subgraph_without_shaping_config_is_not_shaped() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn rate_limited_request_never_reaches_the_subgraph() {
-    let (mut service, mut handle) = subgraph_service(rate_limit_of_one_per_100ms()).await;
-
-    let (first, _) = tokio::join!(send(&mut service), answer_next(&mut handle));
-    assert_eq!(first.response.status(), StatusCode::OK);
-
-    let limited = send(&mut service).await;
-    assert_eq!(limited.response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        error_code(&limited).as_deref(),
-        Some("REQUEST_RATE_LIMITED")
-    );
-
-    tokio::time::advance(Duration::from_millis(100)).await;
-
-    let (after_interval, _) = tokio::join!(send(&mut service), answer_next(&mut handle));
-    assert_eq!(after_interval.response.status(), StatusCode::OK);
-    // Only the first and last of the three requests reached the subgraph.
-    assert_no_mock_calls(handle).await;
+async fn rate_limited_request_never_reaches_the_subgraph() -> Result<(), BoxError> {
+    let (mut service, mut handle) = subgraph_service(serde_json::json!({
+        "all": { "global_rate_limit": { "capacity": 2, "interval": "4s" } }
+    }))
+    .await;
+    let driver = tokio::spawn(async move {
+        for _ in 0..3 {
+            answer_next(&mut handle).await;
+        }
+        assert_no_mock_calls(handle).await;
+    });
+    assert_gradual_refill(async || {
+        let response = send(&mut service).await;
+        if response.response.status() == StatusCode::OK {
+            return Ok(true);
+        }
+        assert_eq!(response.response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error_code(&response).as_deref(),
+            Some("REQUEST_RATE_LIMITED")
+        );
+        Ok(false)
+    })
+    .await?;
+    tokio::time::timeout(Duration::from_secs(2), driver).await??;
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn clones_of_the_service_share_one_rate_limit() {
-    let (services, mut handle) = subgraph_services(rate_limit_of_one_per_100ms()).await;
-    let mut first = services.get(SUBGRAPH).unwrap();
-    let mut second = services.get(SUBGRAPH).unwrap();
-
+async fn clones_of_the_service_share_one_rate_limit() -> Result<(), BoxError> {
+    let plugins = Arc::new(
+        stage_stack::stage_plugins(&[(
+            APOLLO_TRAFFIC_SHAPING,
+            serde_json::json!({
+                "all": { "global_rate_limit": { "capacity": 1, "interval": "1min" } },
+                "subgraphs": {
+                    SUBGRAPH: { "deduplicate_query": false },
+                    "named": { "global_rate_limit": { "capacity": 2, "interval": "1min" } }
+                }
+            }),
+        )])
+        .await,
+    );
+    let (mock, mut handle) = tower_test::mock::pair();
+    // Every service shares the mock, so one handle sees what any of them sends.
+    let build = || SubgraphServices {
+        services: Arc::new(
+            [SUBGRAPH, "other", "named"]
+                .into_iter()
+                .map(|name| {
+                    (
+                        name.to_string(),
+                        wrap_subgraph_service(name, mock.clone(), &plugins),
+                    )
+                })
+                .collect(),
+        ),
+    };
+    let services = build();
+    let rebuilt = build();
+    let mut first = services.get(SUBGRAPH).ok_or("missing subgraph service")?;
     let (ok, _) = tokio::join!(send(&mut first), answer_next(&mut handle));
     assert_eq!(ok.response.status(), StatusCode::OK);
-    assert_eq!(
-        send(&mut second).await.response.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    for stack in [&services, &rebuilt] {
+        let mut service = stack.get(SUBGRAPH).ok_or("missing subgraph service")?;
+        let limited = send(&mut service).await;
+        assert_eq!(limited.response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error_code(&limited).as_deref(),
+            Some("REQUEST_RATE_LIMITED")
+        );
+    }
+    for (name, burst) in [("other", 1), ("named", 2)] {
+        let mut service = services.get(name).ok_or("missing subgraph service")?;
+        for _ in 0..burst {
+            let (ok, _) = tokio::join!(send(&mut service), answer_next(&mut handle));
+            assert_eq!(ok.response.status(), StatusCode::OK, "{name}");
+        }
+        assert_eq!(
+            error_code(&send(&mut service).await).as_deref(),
+            Some("REQUEST_RATE_LIMITED"),
+            "{name}"
+        );
+    }
     assert_no_mock_calls(handle).await;
+    Ok(())
 }
 
 /// Sends two identical requests concurrently, and checks that `expected` of them reach the
@@ -296,12 +348,6 @@ fn source_response(request: &HttpRequest) -> HttpResponse {
     }
 }
 
-fn source_rate_limit_of_one_per_100ms() -> serde_json::Value {
-    serde_json::json!({ "connector": { "all": {
-        "global_rate_limit": { "capacity": 1, "interval": "100ms" }
-    } } })
-}
-
 async fn send_to_source(service: &mut request_service::BoxCloneService) -> Result<(), Error> {
     let response = service
         .ready()
@@ -346,44 +392,78 @@ async fn source_without_shaping_config_is_not_shaped() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn rate_limited_request_never_reaches_the_source() {
-    let (service, mut handle) = source_services(source_rate_limit_of_one_per_100ms()).await;
+async fn rate_limited_request_never_reaches_the_source() -> Result<(), BoxError> {
+    let (service, mut handle) = source_services(serde_json::json!({
+        "connector": { "all": { "global_rate_limit": { "capacity": 2, "interval": "4s" } } }
+    }))
+    .await;
     let mut service = service();
-
-    let (first, _) = tokio::join!(
-        send_to_source(&mut service),
-        answer_next_source(&mut handle)
-    );
-    assert!(first.is_ok());
-
-    assert!(matches!(
-        send_to_source(&mut service).await,
-        Err(Error::RateLimited)
-    ));
-
-    tokio::time::advance(Duration::from_millis(100)).await;
-
-    let (after_interval, _) = tokio::join!(
-        send_to_source(&mut service),
-        answer_next_source(&mut handle)
-    );
-    assert!(after_interval.is_ok());
-    // Only the first and last of the three requests reached the source.
-    assert_no_mock_calls(handle).await;
+    let driver = tokio::spawn(async move {
+        for _ in 0..3 {
+            answer_next_source(&mut handle).await;
+        }
+        assert_no_mock_calls(handle).await;
+    });
+    assert_gradual_refill(async || {
+        let result = send_to_source(&mut service).await;
+        assert!(result.is_ok() || matches!(result, Err(Error::RateLimited)));
+        Ok(result.is_ok())
+    })
+    .await?;
+    tokio::time::timeout(Duration::from_secs(2), driver).await??;
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn clones_of_the_source_service_share_one_rate_limit() {
-    let (service, mut handle) = source_services(source_rate_limit_of_one_per_100ms()).await;
-    let (mut first, mut second) = (service(), service());
-
+async fn clones_of_the_source_service_share_one_rate_limit() -> Result<(), BoxError> {
+    let other = "other.test_sourcename";
+    let named = "test_subgraph.named";
+    let plugins = Arc::new(
+        stage_stack::stage_plugins(&[(
+            APOLLO_TRAFFIC_SHAPING,
+            serde_json::json!({
+                "connector": {
+                    "all": { "global_rate_limit": { "capacity": 1, "interval": "1min" } },
+                    "sources": {
+                        (named): { "global_rate_limit": { "capacity": 2, "interval": "1min" } }
+                    }
+                }
+            }),
+        )])
+        .await,
+    );
+    let (mock, mut handle) = tower_test::mock::pair();
+    let clients: IndexMap<_, _> = [SOURCE, other, named]
+        .into_iter()
+        .map(|source| (source.to_string(), mock.clone().boxed_clone()))
+        .collect();
+    let services = build_connector_request_services(clients.clone(), &plugins);
+    let rebuilt = build_connector_request_services(clients, &plugins);
+    let mut first = services.get(SOURCE.to_string());
     let (ok, _) = tokio::join!(send_to_source(&mut first), answer_next_source(&mut handle));
     assert!(ok.is_ok());
-    assert!(matches!(
-        send_to_source(&mut second).await,
-        Err(Error::RateLimited)
-    ));
+    for stack in [&services, &rebuilt] {
+        assert!(matches!(
+            send_to_source(&mut stack.get(SOURCE.to_string())).await,
+            Err(Error::RateLimited)
+        ));
+    }
+    for (source, burst) in [(other, 1), (named, 2)] {
+        let mut service = services.get(source.to_string());
+        for _ in 0..burst {
+            let (ok, _) = tokio::join!(
+                send_to_source(&mut service),
+                answer_next_source(&mut handle)
+            );
+            assert!(ok.is_ok(), "{source}");
+        }
+        assert!(
+            matches!(send_to_source(&mut service).await, Err(Error::RateLimited)),
+            "{source}"
+        );
+    }
     assert_no_mock_calls(handle).await;
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
