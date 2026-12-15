@@ -1979,6 +1979,30 @@ mod internal_merging {
         assert!(!sdl.contains("ProductKey"), "{sdl}");
         assert!(!sdl.contains("OtherKey"), "{sdl}");
     }
+
+    #[test]
+    fn internal_type_keeps_its_interfaces() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            interface Lookups { productById(id: ID!): Product }
+            type Query {
+              productById(id: ID!): Product @lookup
+              lookups: InternalLookups! @internal
+            }
+            type InternalLookups implements Lookups @internal {
+              productById(id: ID!): Product @lookup
+            }
+            type Product @key(fields: "id") { id: ID! }
+            "#,
+        )])
+        .expect("composes");
+        let sdl = print_sdl(supergraph.schema().schema());
+        assert!(
+            sdl.contains(r#"internalDefinitions: "type InternalLookups implements Lookups {"#),
+            "{sdl}"
+        );
+    }
 }
 
 mod internal_root_type {
