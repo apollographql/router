@@ -348,6 +348,11 @@ telemetry:
 
 ## Limits
 
+- `apollo.platform.qos.limits.requests` counts requests that reach a configured [traffic-shaping rate limit](/graphos/routing/performance/traffic-shaping#rate-limiting). Each quota check increments the counter once.
+  - `limit.kind` is `rate`.
+  - `limit.name` identifies the bucket as `router`, `subgraph:<name>`, or `connector:<subgraph>.<source>`.
+  - `limit.status` is `accepted` or `rejected`. Router concurrency refusals occur before the quota check.
+
 - `apollo.router.limits.subgraph_response_size.exceeded`: A counter of subgraph responses aborted because their body exceeded the configured `http_max_response_size` limit under `limits.subgraph`.
   - `subgraph.name`: The name of the subgraph whose response was aborted.
 
