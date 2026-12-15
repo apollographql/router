@@ -53,6 +53,19 @@ Whenever a poll request fails, the gateway retries that request (again, using ro
 
 Even if a particular poll request fails all of its retries, the gateway continues polling as usual at the next interval (with its own set of retries if needed). In the meantime, the gateway continues using its most recent successfully obtained configuration.
 
+<Caution>
+
+By default, versions of `@apollo/gateway` prior to v0.34.0 don't use Uplink. They fetch their configuration from a legacy schema delivery service that Apollo is decommissioning. The same applies to versions prior to v0.45.0 that set `schemaConfigDeliveryEndpoint: null`.
+
+The decommissioning happens in two stages:
+
+- Starting February 16, 2027, these gateways stop receiving schema changes.
+- Starting March 31, 2027, these gateways can't start up.
+
+`@apollo/gateway` v0.x has been end-of-life since September 2023. Upgrade to `@apollo/gateway` v2.x or move to GraphOS Router. For more information, see the [end-of-life FAQ](https://support.apollographql.com/space/ETKB/3189965059/GCS+Schema+Delivery%3A+End-of-Life+FAQ).
+
+</Caution>
+
 ## Configuring polling behavior
 
 You can configure the following aspects of your router's Uplink polling behavior:
