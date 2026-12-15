@@ -3776,3 +3776,204 @@ mod restored_selection_maps {
         .expect("composes");
     }
 }
+
+/// Hand-edited supergraphs with malformed GraphQL Federation metadata are reported as invalid
+/// supergraphs.
+mod malformed_metadata {
+    use super::*;
+
+    fn supergraph_sdl() -> String {
+        compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query {
+                  products(filter: Filter): [Product]
+                  productById(id: ID!): Product @lookup
+                  byInternal(by: In! @is(field: "{ id }")): Product @lookup @internal
+                }
+                input Filter { color: Color }
+                enum Color { RED }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  color: Color
+                  price(first: Int, w: Int = 3 @require(field: "weight")): Int
+                }
+                input In @internal { id: ID! }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productInB(id: ID!): Product @lookup }
+                type Product @key(fields: "id") { id: ID! weight: Int }
+                "#,
+            ),
+        ])
+        .expect("composes")
+        .schema()
+        .schema()
+        .to_string()
+    }
+
+    /// The `(code, message)` pairs of extracting the supergraph with `edits` applied to its SDL.
+    #[track_caller]
+    fn extraction_errors(edits: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut sdl = supergraph_sdl();
+        for (from, to) in edits {
+            assert!(sdl.contains(from), "{from} is not in:\n{sdl}");
+            sdl = sdl.replacen(from, to, 1);
+        }
+        apollo_federation::Supergraph::new(&sdl)
+            .and_then(|supergraph| supergraph.extract_subgraphs())
+            .expect_err("extraction fails")
+            .into_errors()
+            .into_iter()
+            .map(|e| (e.code().definition().code().to_string(), e.to_string()))
+            .collect()
+    }
+
+    #[track_caller]
+    fn assert_invalid(edits: &[(&str, &str)], message: &str) {
+        assert_eq!(
+            extraction_errors(edits),
+            [(
+                "INVALID_FEDERATION_SUPERGRAPH".to_string(),
+                message.to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn unedited_supergraph_extracts() {
+        apollo_federation::Supergraph::new(&supergraph_sdl())
+            .and_then(|supergraph| supergraph.extract_subgraphs())
+            .expect("extracts");
+    }
+
+    #[test]
+    fn require_argument_of_unknown_type() {
+        assert_invalid(
+            &[(
+                r#"type: "Int", selection: "weight""#,
+                r#"type: "Nope", selection: "weight""#,
+            )],
+            r#"invalid type "Nope" for argument "w" in @join__field"#,
+        );
+    }
+
+    #[test]
+    fn require_argument_type_with_trailing_definitions() {
+        assert_invalid(
+            &[(
+                r#"type: "Int", selection: "weight""#,
+                r#"type: "Int } input X { y: Int", selection: "weight""#,
+            )],
+            r#"invalid type or default value for argument "w" in @join__field"#,
+        );
+    }
+
+    #[test]
+    fn require_argument_default_with_trailing_definitions() {
+        assert_invalid(
+            &[(r#"default: "3""#, r#"default: "3 } input X { y: Int""#)],
+            r#"invalid type or default value for argument "w" in @join__field"#,
+        );
+    }
+
+    #[test]
+    fn require_argument_named_like_an_existing_argument() {
+        assert_invalid(
+            &[(
+                r#"{name: "w", type: "Int""#,
+                r#"{name: "first", type: "Int""#,
+            )],
+            r#"duplicate argument "first" on field "price" in @join__field"#,
+        );
+    }
+
+    #[test]
+    fn require_argument_with_invalid_selection() {
+        assert_invalid(
+            &[(r#"selection: "weight""#, r#"selection: "weight.""#)],
+            r#"invalid selection "weight." for argument "w" in @join__field"#,
+        );
+    }
+
+    #[test]
+    fn duplicate_internal_field() {
+        assert_invalid(
+            &[(
+                r#"): Product @lookup\n}"#,
+                r#"): Product @lookup\n  byInternal: Product\n}"#,
+            )],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": field "Query.byInternal" is defined more than once"#,
+        );
+    }
+
+    #[test]
+    fn duplicate_internal_argument() {
+        assert_invalid(
+            &[(
+                r#"by: In! @is(field: \"{ id }\"),\n"#,
+                r#"by: In! @is(field: \"{ id }\"),\n    by: In!,\n"#,
+            )],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": argument "Query.byInternal(by:)" is defined more than once"#,
+        );
+    }
+
+    #[test]
+    fn internal_input_named_like_an_existing_enum() {
+        assert_invalid(
+            &[
+                (r#"by: In!"#, r#"by: Color!"#),
+                (r#"input In {"#, r#"input Color {"#),
+            ],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": type "Color" is already defined"#,
+        );
+    }
+
+    #[test]
+    fn internal_input_named_like_a_public_input() {
+        assert_invalid(
+            &[
+                (r#"by: In!"#, r#"by: Filter!"#),
+                (r#"input In {"#, r#"input Filter {"#),
+            ],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": type "Filter" is already defined"#,
+        );
+    }
+
+    #[test]
+    fn internal_object_named_like_a_public_type() {
+        assert_invalid(
+            &[(
+                r#"input In {"#,
+                r#"type Product {\n  x: Int\n}\n\ninput In {"#,
+            )],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": type "Product" is already defined"#,
+        );
+    }
+
+    #[test]
+    fn internal_field_of_unknown_type() {
+        assert_invalid(
+            &[(
+                r#"): Product @lookup\n}"#,
+                r#"): Product @lookup\n  other: Nope\n}"#,
+            )],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": Object field "Query.other"'s inner type "Nope" does not refer to an existing output type."#,
+        );
+    }
+
+    #[test]
+    fn internal_type_implementing_an_unknown_interface() {
+        assert_invalid(
+            &[(
+                r#"input In {"#,
+                r#"type Extra implements Nope {\n  f: Int\n}\n\ninput In {"#,
+            )],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": Object type "Extra"'s implements "Nope" does not refer to an existing interface."#,
+        );
+    }
+}

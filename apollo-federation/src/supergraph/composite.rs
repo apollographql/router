@@ -7,17 +7,22 @@
 //! `@internal` elements, so that the query planner reads lookups from the extracted subgraph
 //! exactly as it reads `@key`.
 
+use std::fmt::Display;
+
 use apollo_compiler::Name;
 use apollo_compiler::Node;
 use apollo_compiler::ast;
 use apollo_compiler::ast::FieldDefinition;
 use apollo_compiler::ast::InputValueDefinition;
 use apollo_compiler::collections::IndexMap;
+use apollo_compiler::collections::IndexSet;
 use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::schema::InputObjectType;
 use apollo_compiler::schema::ObjectType;
+use itertools::Itertools;
 
 use super::subgraph::FederationSubgraph;
+use crate::bail;
 use crate::error::FederationError;
 use crate::error::SingleFederationError;
 use crate::link::federation_spec_definition::FEDERATION_FIELD_ARGUMENT_NAME;
@@ -30,6 +35,7 @@ use crate::link::join_spec_definition::JoinArgument;
 use crate::link::join_spec_definition::JoinSpecDefinition;
 use crate::link::spec_definition::SpecDefinition;
 use crate::schema::FederationSchema;
+use crate::schema::field_selection_map;
 use crate::schema::position::InputObjectTypeDefinitionPosition;
 use crate::schema::position::ObjectFieldDefinitionPosition;
 use crate::schema::position::ObjectTypeDefinitionPosition;
@@ -100,14 +106,28 @@ fn directive_name(
         })
 }
 
-fn selection_map_directive(name: Name, selection: &str) -> Node<ast::Directive> {
-    Node::new(ast::Directive {
+fn invalid_join_field(message: String) -> FederationError {
+    SingleFederationError::InvalidFederationSupergraph { message }.into()
+}
+
+/// The `@is` or `@require` application restoring the selection map of `argument`.
+fn selection_map_directive(
+    name: Name,
+    selection: &str,
+    argument: &str,
+) -> Result<Node<ast::Directive>, FederationError> {
+    if field_selection_map::parse(selection).is_err() {
+        return Err(invalid_join_field(format!(
+            "invalid selection \"{selection}\" for argument \"{argument}\" in @join__field"
+        )));
+    }
+    Ok(Node::new(ast::Directive {
         name,
         arguments: vec![Node::new(ast::Argument {
             name: FEDERATION_FIELD_ARGUMENT_NAME,
             value: Node::new(ast::Value::String(selection.to_string())),
         })],
-    })
+    }))
 }
 
 /// Apply a field's lookup metadata to the extracted field: `@lookup`, the lookup's arguments with
@@ -134,22 +154,7 @@ pub(super) fn apply_field_metadata(
             schema,
             &FEDERATION_IS_DIRECTIVE_NAME_IN_SPEC,
         )?;
-        // Rebuilt in the graph's order, as the merged field may lack some of them.
-        let mut merged = std::mem::take(&mut subgraph_field.arguments);
-        for recorded in &application.lookup_arguments {
-            let mut argument = match merged.iter().position(|a| a.name == recorded.name) {
-                Some(index) => merged.remove(index),
-                None => recorded_argument(recorded)?,
-            };
-            if let Some(selection) = recorded.selection {
-                argument
-                    .make_mut()
-                    .directives
-                    .push(selection_map_directive(is.clone(), selection));
-            }
-            subgraph_field.arguments.push(argument);
-        }
-        subgraph_field.arguments.extend(merged);
+        restore_lookup_arguments(subgraph_field, &application.lookup_arguments, &is, schema)?;
     }
     if !application.require_arguments.is_empty() {
         let require = directive_name(
@@ -157,23 +162,76 @@ pub(super) fn apply_field_metadata(
             schema,
             &FEDERATION_REQUIRE_DIRECTIVE_NAME_IN_SPEC,
         )?;
-        for recorded in &application.require_arguments {
-            let Some(selection) = recorded.selection else {
-                return Err(SingleFederationError::InvalidFederationSupergraph {
-                    message: format!(
-                        "@join__field(requireArguments:) has no selection for argument \"{}\"",
-                        recorded.name
-                    ),
-                }
-                .into());
-            };
-            let mut argument = recorded_argument(recorded)?;
-            argument
-                .make_mut()
-                .directives
-                .push(selection_map_directive(require.clone(), selection));
-            subgraph_field.arguments.push(argument);
+        restore_require_arguments(
+            subgraph_field,
+            &application.require_arguments,
+            &require,
+            schema,
+        )?;
+    }
+    if application.lookup_arguments.is_empty() && application.require_arguments.is_empty() {
+        return Ok(());
+    }
+    let mut names = IndexSet::default();
+    if let Some(duplicate) = subgraph_field
+        .arguments
+        .iter()
+        .find(|argument| !names.insert(&argument.name))
+    {
+        return Err(invalid_join_field(format!(
+            "duplicate argument \"{}\" on field \"{}\" in @join__field",
+            duplicate.name, subgraph_field.name
+        )));
+    }
+    Ok(())
+}
+
+fn restore_lookup_arguments(
+    subgraph_field: &mut FieldDefinition,
+    lookup_arguments: &[JoinArgument],
+    is: &Name,
+    schema: &FederationSchema,
+) -> Result<(), FederationError> {
+    // Rebuilt in the graph's order, as the merged field may lack some of them.
+    let mut merged = std::mem::take(&mut subgraph_field.arguments);
+    for recorded in lookup_arguments {
+        let mut argument = match merged.iter().position(|a| a.name == recorded.name) {
+            Some(index) => merged.remove(index),
+            None => recorded_argument(recorded, schema)?,
+        };
+        if let Some(selection) = recorded.selection {
+            argument.make_mut().directives.push(selection_map_directive(
+                is.clone(),
+                selection,
+                recorded.name,
+            )?);
         }
+        subgraph_field.arguments.push(argument);
+    }
+    subgraph_field.arguments.extend(merged);
+    Ok(())
+}
+
+fn restore_require_arguments(
+    subgraph_field: &mut FieldDefinition,
+    require_arguments: &[JoinArgument],
+    require: &Name,
+    schema: &FederationSchema,
+) -> Result<(), FederationError> {
+    for recorded in require_arguments {
+        let Some(selection) = recorded.selection else {
+            return Err(invalid_join_field(format!(
+                "@join__field(requireArguments:) has no selection for argument \"{}\"",
+                recorded.name
+            )));
+        };
+        let mut argument = recorded_argument(recorded, schema)?;
+        argument.make_mut().directives.push(selection_map_directive(
+            require.clone(),
+            selection,
+            recorded.name,
+        )?);
+        subgraph_field.arguments.push(argument);
     }
     Ok(())
 }
@@ -181,30 +239,36 @@ pub(super) fn apply_field_metadata(
 /// The definition of an argument recorded in `@join__field`, without directives.
 fn recorded_argument(
     recorded: &JoinArgument,
+    schema: &FederationSchema,
 ) -> Result<Node<InputValueDefinition>, FederationError> {
-    let invalid = |what: &str| -> FederationError {
-        SingleFederationError::InvalidFederationSupergraph {
-            message: format!(
-                "invalid {what} for argument \"{}\" in @join__field",
-                recorded.name
-            ),
-        }
-        .into()
+    let invalid = |what: &str| {
+        invalid_join_field(format!(
+            "invalid {what} for argument \"{}\" in @join__field",
+            recorded.name
+        ))
     };
-    // Parsed as an input field, since apollo-compiler has no parser for a lone value.
+    // Parsed as an input field, since apollo-compiler has no parser for a lone value. A single
+    // definition with a single field rules out a type or default that closes the wrapper early.
     let sdl = match recorded.default {
         Some(default) => format!("input T {{ f: {} = {default} }}", recorded.type_),
         None => format!("input T {{ f: {} }}", recorded.type_),
     };
     let document = ast::Document::parse(sdl, "argument.graphql")
         .map_err(|_| invalid("type or default value"))?;
-    let Some(ast::Definition::InputObjectTypeDefinition(input)) = document.definitions.first()
+    let [ast::Definition::InputObjectTypeDefinition(input)] = document.definitions.as_slice()
     else {
         return Err(invalid("type or default value"));
     };
     let [field] = input.fields.as_slice() else {
         return Err(invalid("type or default value"));
     };
+    let is_input_type = matches!(
+        schema.schema().types.get(field.ty.inner_named_type()),
+        Some(ExtendedType::Scalar(_) | ExtendedType::Enum(_) | ExtendedType::InputObject(_))
+    );
+    if !is_input_type {
+        return Err(invalid(&format!("type \"{}\"", recorded.type_)));
+    }
     Ok(Node::new(InputValueDefinition {
         description: None,
         name: Name::new(recorded.name).map_err(|_| invalid("name"))?,
@@ -252,19 +316,35 @@ fn rename_directives(field: &FieldDefinition, renames: &[(Name, Name)]) -> Node<
     })
 }
 
+fn invalid_internal_definitions(subgraph_name: &str, details: impl Display) -> FederationError {
+    SingleFederationError::InvalidFederationSupergraph {
+        message: format!(
+            "invalid @join__graph(internalDefinitions:) for subgraph \"{subgraph_name}\": {details}"
+        ),
+    }
+    .into()
+}
+
+/// Report an error from adding an internal definition to the extracted subgraph, such as a
+/// reference to a type it lacks, as an invalid supergraph rather than as an internal error.
+fn invalid_internal_definition(subgraph_name: &str, error: FederationError) -> FederationError {
+    let details = error
+        .into_errors()
+        .into_iter()
+        .map(|error| match error {
+            SingleFederationError::Internal { message } => message,
+            error => error.to_string(),
+        })
+        .join("; ");
+    invalid_internal_definitions(subgraph_name, details)
+}
+
 fn parse_internal_definitions(
     subgraph_name: &str,
     sdl: &str,
 ) -> Result<ast::Document, FederationError> {
-    ast::Document::parse(sdl, "internal.graphql").map_err(|e| {
-        SingleFederationError::InvalidFederationSupergraph {
-            message: format!(
-                "invalid @join__graph(internalDefinitions:) for subgraph \"{subgraph_name}\": {}",
-                e.errors
-            ),
-        }
-        .into()
-    })
+    ast::Document::parse(sdl, "internal.graphql")
+        .map_err(|e| invalid_internal_definitions(subgraph_name, e.errors))
 }
 
 /// First phase of restoring a graph's `@internal` elements: add the types (internal object types
@@ -274,31 +354,36 @@ pub(super) fn add_internal_types(
     sdl: &str,
 ) -> Result<(), FederationError> {
     let document = parse_internal_definitions(&subgraph.name, sdl)?;
+    let subgraph_name = &subgraph.name;
     let schema = &mut subgraph.schema;
+    // Internal types are not extracted from the supergraph: the graph does not contribute them to
+    // the merged types, even when another graph has a public type of the same name.
     for definition in &document.definitions {
-        match definition {
-            ast::Definition::ObjectTypeDefinition(object) => {
-                ensure_object(schema, &object.name)?;
-            }
-            // Extracted normally when another subgraph keeps the type public in the supergraph.
-            ast::Definition::InputObjectTypeDefinition(input)
-                if !schema.schema().types.contains_key(&input.name)
-                    && !schema.referencers().contains_type_name(&input.name) =>
-            {
-                let position = InputObjectTypeDefinitionPosition {
-                    type_name: input.name.clone(),
-                };
-                position.pre_insert(schema)?;
-            }
-            _ => {}
+        let name = match definition {
+            ast::Definition::ObjectTypeDefinition(object) => &object.name,
+            ast::Definition::InputObjectTypeDefinition(input) => &input.name,
+            _ => continue,
+        };
+        if schema.schema().types.contains_key(name) || schema.referencers().contains_type_name(name)
+        {
+            return Err(invalid_internal_definitions(
+                subgraph_name,
+                format!("type \"{name}\" is already defined"),
+            ));
         }
+        let result = match definition {
+            ast::Definition::ObjectTypeDefinition(_) => ensure_object(schema, name),
+            _ => InputObjectTypeDefinitionPosition {
+                type_name: name.clone(),
+            }
+            .pre_insert(schema),
+        };
+        result.map_err(|e| invalid_internal_definition(subgraph_name, e))?;
     }
     // Input objects are inserted once all of them are pre-inserted, as they may reference each
     // other.
     for definition in &document.definitions {
-        if let ast::Definition::InputObjectTypeDefinition(input) = definition
-            && !schema.schema().types.contains_key(&input.name)
-        {
+        if let ast::Definition::InputObjectTypeDefinition(input) = definition {
             InputObjectTypeDefinitionPosition {
                 type_name: input.name.clone(),
             }
@@ -314,7 +399,8 @@ pub(super) fn add_internal_types(
                         .map(|field| (field.name.clone(), Node::new((**field).clone())))
                         .collect(),
                 }),
-            )?;
+            )
+            .map_err(|e| invalid_internal_definition(subgraph_name, e))?;
         }
     }
     Ok(())
@@ -347,6 +433,7 @@ pub(super) fn add_internal_definitions(
     federation_spec_definition: &FederationSpecDefinition,
 ) -> Result<(), FederationError> {
     let document = parse_internal_definitions(&subgraph.name, sdl)?;
+    let subgraph_name = &subgraph.name;
     let schema = &mut subgraph.schema;
     let renames: Vec<(Name, Name)> = [
         FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC,
@@ -370,28 +457,52 @@ pub(super) fn add_internal_definitions(
             // Added by `add_internal_types`.
             ast::Definition::InputObjectTypeDefinition(_) => continue,
             _ => {
-                return Err(SingleFederationError::InvalidFederationSupergraph {
-                    message: format!(
-                        "unexpected definition in @join__graph(internalDefinitions:) for subgraph \
-                         \"{}\"",
-                        subgraph.name
-                    ),
-                }
-                .into());
+                return Err(invalid_internal_definitions(
+                    subgraph_name,
+                    "unexpected definition",
+                ));
             }
         };
-        ensure_object(schema, type_name)?;
+        ensure_object(schema, type_name)
+            .map_err(|e| invalid_internal_definition(subgraph_name, e))?;
         let position = ObjectTypeDefinitionPosition::new(type_name.clone());
         for interface in interfaces {
-            position.insert_implements_interface(schema, Node::new(interface.clone()))?;
+            position
+                .insert_implements_interface(schema, Node::new(interface.clone()))
+                .map_err(|e| invalid_internal_definition(subgraph_name, e))?;
         }
         for field in fields {
-            ObjectFieldDefinitionPosition {
-                type_name: type_name.clone(),
-                field_name: field.name.clone(),
-            }
-            .insert(schema, rename_directives(field, &renames))?;
+            add_internal_field(schema, type_name, field, &renames)
+                .map_err(|e| invalid_internal_definition(subgraph_name, e))?;
         }
     }
     Ok(())
+}
+
+fn add_internal_field(
+    schema: &mut FederationSchema,
+    type_name: &Name,
+    field: &Node<FieldDefinition>,
+    renames: &[(Name, Name)],
+) -> Result<(), FederationError> {
+    let position = ObjectFieldDefinitionPosition {
+        type_name: type_name.clone(),
+        field_name: field.name.clone(),
+    };
+    if position.try_get(schema.schema()).is_some() {
+        bail!("field \"{position}\" is defined more than once");
+    }
+    let mut names = IndexSet::default();
+    if let Some(duplicate) = field
+        .arguments
+        .iter()
+        .find(|argument| !names.insert(&argument.name))
+    {
+        bail!(
+            "argument \"{type_name}.{}({}:)\" is defined more than once",
+            field.name,
+            duplicate.name
+        );
+    }
+    position.insert(schema, rename_directives(field, renames))
 }
