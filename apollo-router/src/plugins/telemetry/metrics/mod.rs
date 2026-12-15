@@ -13,4 +13,4 @@ pub(crate) use overflow::OverflowCounting;
 pub(crate) use overflow::OverflowMetricExporter;
 pub(crate) use overflow::OverflowTracker;
 pub(crate) use retry::RetryMetricExporter;
-pub(crate) use runtime::BlockingSafeTokioRuntime;
+pub(crate) use runtime::TelemetryRuntime;
