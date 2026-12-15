@@ -842,27 +842,22 @@ impl FetchGraph {
             .unwrap_or_default();
         let ids = ctx.fetch_id_generator.clone();
         let mut batched = Vec::with_capacity(members.len());
-        let mut alone = Vec::new();
         for &member in members {
-            let Some(built) = self.build_fetch(ctx, member, scope, depth, cost)? else {
-                continue;
-            };
-            if built.fetch.id.is_some() {
-                alone.push(built.into_plan_node(&ids));
-            } else {
+            if let Some(built) = self.build_fetch(ctx, member, scope, depth, cost)? {
+                debug_assert!(built.fetch.id.is_none());
                 batched.push(built);
             }
         }
-        let depth_factor = pipelining_factor(depth);
-        match batched.len() {
-            0 => {}
-            1 => alone.extend(batched.pop().map(|built| built.into_plan_node(&ids))),
+        Ok(match batched.len() {
+            0 => None,
+            1 => batched.pop().map(|built| built.into_plan_node(&ids)),
             count => {
-                *cost -= (count - 1) as QueryPlanCost * (FETCH_COST - MEMBER_COST) * depth_factor;
-                alone.push(super::batch_plan::build_batch(batched, &ids));
+                *cost -= (count - 1) as QueryPlanCost
+                    * (FETCH_COST - MEMBER_COST)
+                    * pipelining_factor(depth);
+                Some(super::batch_plan::build_batch(batched, &ids))
             }
-        }
-        Ok(reduce_parallel(alone, &ids))
+        })
     }
 
     fn materialize_node(
