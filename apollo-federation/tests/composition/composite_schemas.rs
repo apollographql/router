@@ -2251,6 +2251,35 @@ mod composition_output {
     }
 
     #[test]
+    fn interface_field_requirements() {
+        let supergraph = compose_sources(&[
+            (
+                "accounts",
+                r#"
+                type Query { accountById(id: ID!): Account @lookup userById(id: ID!): User @lookup }
+                interface Account @key(fields: "id") {
+                  id: ID!
+                  displayName(locale: String @require(field: "<User>.preferredLocale")): String
+                }
+                type User implements Account @key(fields: "id") {
+                  id: ID!
+                  displayName(locale: String @require(field: "preferredLocale")): String
+                }
+                "#,
+            ),
+            (
+                "users",
+                r#"
+                type Query { userByIdInUsers(id: ID!): User @lookup }
+                type User @key(fields: "id") { id: ID! preferredLocale: String }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        insta::assert_snapshot!(composition_summary(&supergraph));
+    }
+
+    #[test]
     fn keys_are_inferred_from_lookups() {
         // No `@key` at all: the lookups imply `id` (via `@is`) and `upc`.
         let supergraph = compose_sources(&[(

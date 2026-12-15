@@ -1315,8 +1315,10 @@ impl SpecDefinition for JoinSpecDefinition {
                 });
                 Ok(Type::Named(name))
             }
-            fn argument_fields(selection_required: bool) -> Vec<ArgumentSpecification> {
-                vec![
+            // A `@require` argument always has a selection and may have a default value. Lookup
+            // arguments cannot have defaults, and only those with `@is` have a selection.
+            fn argument_fields(require: bool) -> Vec<ArgumentSpecification> {
+                let mut fields = vec![
                     ArgumentSpecification {
                         name: JOIN_NAME_ARGUMENT_NAME,
                         get_type: |_, _| Ok(ty!(String!)),
@@ -1329,19 +1331,22 @@ impl SpecDefinition for JoinSpecDefinition {
                     },
                     ArgumentSpecification {
                         name: JOIN_SELECTION_ARGUMENT_NAME,
-                        get_type: if selection_required {
+                        get_type: if require {
                             |schema, link| Ok(field_selection_map_type(schema, link)?.non_null())
                         } else {
                             field_selection_map_type
                         },
                         default_value: None,
                     },
-                    ArgumentSpecification {
+                ];
+                if require {
+                    fields.push(ArgumentSpecification {
                         name: JOIN_DEFAULT_ARGUMENT_NAME,
                         get_type: |_, _| Ok(ty!(String)),
                         default_value: None,
-                    },
-                ]
+                    });
+                }
+                fields
             }
             specs.push(Box::new(ScalarTypeSpecification {
                 name: JOIN_FIELD_SELECTION_MAP_NAME_IN_SPEC,

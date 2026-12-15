@@ -21,6 +21,7 @@ use apollo_compiler::collections::IndexSet;
 use apollo_compiler::name;
 use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::schema::InputObjectType;
+use apollo_compiler::schema::ObjectType;
 
 use super::CompositeNames;
 use super::validation::fields_of;
@@ -53,13 +54,16 @@ pub(crate) fn is_internal_type(ty: &ExtendedType, internal: &Name) -> bool {
 
 /// Remove from a subgraph schema (directive names as in `schema`):
 /// - fields annotated `@internal`;
-/// - object and interface types annotated `@internal`, or whose fields are all `@internal`, other
-///   than root operation types (only their internal fields are removed, which is every field
-///   but `_service`/`_entities` for a root type annotated `@internal`);
+/// - object types annotated `@internal`, or whose fields are all `@internal`, other than root
+///   operation types (only their internal fields are removed, which is every field but
+///   `_service`/`_entities` for a root type annotated `@internal`);
 /// - arguments annotated `@require` on the remaining fields;
 /// - input object types annotated `@internal`. Source-schema validation
 ///   (`INTERNAL_INPUT_TYPE_REFERENCED_PUBLICLY`) guarantees that only the elements removed above
 ///   reference them.
+///
+/// Interfaces only lose their `@require` arguments: validation rejects `@internal` on interface
+/// types and fields.
 ///
 /// Returns what was removed, or `None` when nothing was.
 pub(crate) fn remove_internal_elements(
@@ -72,12 +76,12 @@ pub(crate) fn remove_internal_elements(
         .iter_root_operations()
         .map(|(_, name)| Name::clone(name))
         .collect();
-    let internal_types: IndexSet<Name> = schema
+    let internal_types: Vec<Name> = schema
         .types
         .iter()
         .filter(|(name, ty)| {
             !root_types.contains(*name)
-                && matches!(ty, ExtendedType::Object(_) | ExtendedType::Interface(_))
+                && matches!(ty, ExtendedType::Object(_))
                 && is_internal_type(ty, internal)
         })
         .map(|(name, _)| name.clone())
@@ -87,64 +91,39 @@ pub(crate) fn remove_internal_elements(
     let mut changed = false;
 
     for name in &internal_types {
-        if let Some(ty) = schema.types.shift_remove(name) {
+        if let Some(ExtendedType::Object(object)) = schema.types.shift_remove(name) {
             changed = true;
-            document.definitions.extend(internal_type(ty, names));
+            document.definitions.push(internal_object(&object, names));
         }
     }
 
     for (type_name, ty) in schema.types.iter_mut() {
-        let extension = match ty {
-            ExtendedType::Object(object) => {
-                // Only a root type can still be annotated `@internal` here: the annotation is
-                // shorthand for `@internal` on each of its fields, but the type itself stays.
-                let type_is_internal = object.directives.has(internal);
-                let object = object.make_mut();
-                let (fields, type_changed) = take_internal_fields(
-                    type_name,
-                    &mut object.fields,
-                    &mut object.implements_interfaces,
-                    type_is_internal,
-                    &internal_types,
-                    names,
-                    &mut removed,
-                );
-                changed |= type_changed;
-                (!fields.is_empty()).then(|| {
-                    ast::Definition::ObjectTypeExtension(Node::new(ast::ObjectTypeExtension {
+        let object = match ty {
+            ExtendedType::Object(object) => object,
+            ExtendedType::Interface(interface) => {
+                for field in interface.make_mut().fields.values_mut() {
+                    changed |=
+                        take_require_arguments(type_name, field, &names.require, &mut removed);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        let (fields, type_changed) =
+            take_internal_fields(type_name, object.make_mut(), names, &mut removed);
+        changed |= type_changed;
+        if !fields.is_empty() {
+            document
+                .definitions
+                .push(ast::Definition::ObjectTypeExtension(Node::new(
+                    ast::ObjectTypeExtension {
                         name: type_name.clone(),
                         implements_interfaces: Vec::new(),
                         directives: ast::DirectiveList::new(),
                         fields,
-                    }))
-                })
-            }
-            ExtendedType::Interface(interface) => {
-                let interface = interface.make_mut();
-                let (fields, type_changed) = take_internal_fields(
-                    type_name,
-                    &mut interface.fields,
-                    &mut interface.implements_interfaces,
-                    false,
-                    &internal_types,
-                    names,
-                    &mut removed,
-                );
-                changed |= type_changed;
-                (!fields.is_empty()).then(|| {
-                    ast::Definition::InterfaceTypeExtension(Node::new(
-                        ast::InterfaceTypeExtension {
-                            name: type_name.clone(),
-                            implements_interfaces: Vec::new(),
-                            directives: ast::DirectiveList::new(),
-                            fields,
-                        },
-                    ))
-                })
-            }
-            _ => None,
-        };
-        document.definitions.extend(extension);
+                    },
+                )));
+        }
     }
 
     let internal_inputs: Vec<Name> = schema
@@ -169,37 +148,23 @@ pub(crate) fn remove_internal_elements(
     Some(removed)
 }
 
-/// The definition recorded for an internal object or interface type removed from the schema.
-fn internal_type(ty: ExtendedType, names: &CompositeNames) -> Option<ast::Definition> {
-    let implements =
-        |interfaces: &IndexSet<Node<Name>>| interfaces.iter().map(|i| Name::clone(i)).collect();
-    let fields = |fields: &IndexMap<Name, Node<ast::FieldDefinition>>| {
-        fields
+/// The definition recorded for an internal object type removed from the schema.
+fn internal_object(object: &ObjectType, names: &CompositeNames) -> ast::Definition {
+    ast::Definition::ObjectTypeDefinition(Node::new(ast::ObjectTypeDefinition {
+        description: None,
+        name: object.name.clone(),
+        implements_interfaces: object
+            .implements_interfaces
+            .iter()
+            .map(|i| Name::clone(i))
+            .collect(),
+        directives: ast::DirectiveList::new(),
+        fields: object
+            .fields
             .values()
             .map(|field| internal_field(field, names))
-            .collect()
-    };
-    match ty {
-        ExtendedType::Object(object) => Some(ast::Definition::ObjectTypeDefinition(Node::new(
-            ast::ObjectTypeDefinition {
-                description: None,
-                name: object.name.clone(),
-                implements_interfaces: implements(&object.implements_interfaces),
-                directives: ast::DirectiveList::new(),
-                fields: fields(&object.fields),
-            },
-        ))),
-        ExtendedType::Interface(interface) => Some(ast::Definition::InterfaceTypeDefinition(
-            Node::new(ast::InterfaceTypeDefinition {
-                description: None,
-                name: interface.name.clone(),
-                implements_interfaces: implements(&interface.implements_interfaces),
-                directives: ast::DirectiveList::new(),
-                fields: fields(&interface.fields),
-            }),
-        )),
-        _ => None,
-    }
+            .collect(),
+    }))
 }
 
 /// The definition recorded for an internal input object type removed from the schema.
@@ -230,36 +195,33 @@ fn internal_input(name: Name, input: &InputObjectType) -> ast::Definition {
     }))
 }
 
-/// Remove from a type that is merged its internal fields, the `@require` arguments of its
-/// remaining fields, and the interfaces removed as internal types. Returns the internal fields to
-/// record, and whether anything was removed.
+/// Remove from an object type that is merged its internal fields and the `@require` arguments of
+/// its remaining fields. Returns the internal fields to record, and whether anything was removed.
 fn take_internal_fields(
     type_name: &Name,
-    fields: &mut IndexMap<Name, Node<ast::FieldDefinition>>,
-    implements_interfaces: &mut IndexSet<Node<Name>>,
-    type_is_internal: bool,
-    internal_types: &IndexSet<Name>,
+    object: &mut ObjectType,
     names: &CompositeNames,
     removed: &mut RemovedElements,
 ) -> (Vec<Node<ast::FieldDefinition>>, bool) {
+    // Only a root type can still be annotated `@internal` here: the annotation is shorthand for
+    // `@internal` on each of its fields, but the type itself stays.
+    let type_is_internal = object.directives.has(&names.internal);
     let is_internal = |name: &Name, f: &ast::FieldDefinition| {
         f.directives.has(&names.internal) || (type_is_internal && !is_federation_root_field(name))
     };
-    let internal_fields: Vec<_> = fields
+    let internal_fields: Vec<_> = object
+        .fields
         .iter()
         .filter(|(name, f)| is_internal(name, f))
         .map(|(_, f)| internal_field(f, names))
         .collect();
     let mut changed = !internal_fields.is_empty();
     if changed {
-        fields.retain(|name, f| !is_internal(name, f));
+        object.fields.retain(|name, f| !is_internal(name, f));
     }
-    for field in fields.values_mut() {
+    for field in object.fields.values_mut() {
         changed |= take_require_arguments(type_name, field, &names.require, removed);
     }
-    let before = implements_interfaces.len();
-    implements_interfaces.retain(|i| !internal_types.contains(&**i));
-    changed |= before != implements_interfaces.len();
     (internal_fields, changed)
 }
 
