@@ -46,6 +46,8 @@ pub(crate) use self::apollo_configuration_parse::ExternalValues;
 #[cfg(test)]
 pub(crate) use self::apollo_configuration_parse::Migration;
 #[cfg(test)]
+pub(crate) use self::apollo_configuration_parse::check_plugin_rules;
+#[cfg(test)]
 pub(crate) use self::apollo_configuration_parse::parse_configuration;
 #[cfg(test)]
 pub(crate) use self::apollo_configuration_parse::parse_without_inputs;
