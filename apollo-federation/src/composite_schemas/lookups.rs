@@ -27,8 +27,9 @@ pub(crate) struct Lookup {
     argument_maps: Vec<SelectedValue>,
 }
 
-/// The most distinct keys a lookup may recall one type by. The alternatives of its `@is` maps
-/// multiply, so without a limit a few `@oneOf` arguments make composition take exponential time.
+/// The most keys a lookup may recall one type by, counting every combination of the alternatives
+/// of its `@is` maps, before removing duplicates. The combinations multiply, so without a limit a
+/// few `@oneOf` arguments make composition take exponential time.
 pub(crate) const MAX_KEYS_PER_TYPE: usize = 100;
 
 /// One way a lookup recalls one concrete entity type.
@@ -54,7 +55,7 @@ impl Lookup {
             let too_many = || SingleFederationError::LookupTooManyKeys {
                 message: format!(
                     "The @lookup field \"{}\" recalls \"{concrete}\" by more than \
-                     {MAX_KEYS_PER_TYPE} distinct keys. The alternatives of its @is maps multiply, \
+                     {MAX_KEYS_PER_TYPE} keys. The alternatives of its @is maps multiply, \
                      so reduce the number of @oneOf alternatives.",
                     self.coordinate
                 ),

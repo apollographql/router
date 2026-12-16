@@ -25,8 +25,7 @@ use crate::schema::field_selection_map::SelectedValue;
 use crate::schema::field_selection_map::validate::has_arguments;
 use crate::schema::field_selection_map::validate::possible_types;
 use crate::schema::field_selection_map::value::Unmappable;
-use crate::schema::field_selection_map::value::check_mappable;
-use crate::schema::field_selection_map::value::referenced_fields;
+use crate::schema::field_selection_map::value::map_fields;
 use crate::supergraph::CompositionHint;
 use crate::supergraph::FEDERATION_ENTITIES_FIELD_NAME;
 use crate::supergraph::FEDERATION_ENTITY_TYPE_NAME;
@@ -612,36 +611,57 @@ impl SourceSchemaValidator<'_> {
                 field,
                 argument,
             };
+            let mut with_arguments: IndexSet<(Name, Name)> = IndexSet::default();
+            let mut abstract_typed: IndexSet<(Name, Name)> = IndexSet::default();
             for concrete in &concrete_types {
-                let Err(unmappable) = check_mappable(map, self.schema, concrete) else {
-                    continue;
-                };
-                let reason = match (argument.directives.has(&self.names.is), unmappable) {
-                    (false, _) => {
-                        format!("\"{concrete}\" has no field named \"{}\"", argument.name)
+                let mapped = map_fields(map, self.schema, concrete);
+                for (field, referenced) in mapped.referenced {
+                    if referenced.declares_arguments {
+                        with_arguments.insert(field.clone());
                     }
-                    (true, Unmappable::NotAdmitted) => format!(
-                        "no alternative of its @is selection map \"{map}\" applies to \"{concrete}\""
-                    ),
-                    (true, Unmappable::MissingField { type_name, field }) => format!(
-                        "its @is selection map \"{map}\" selects \"{type_name}.{field}\", which is \
-                         not defined"
-                    ),
-                };
-                let target = if concrete == return_type {
-                    format!("\"{concrete}\"")
-                } else {
-                    format!("the possible type \"{concrete}\" of \"{return_type}\"")
-                };
-                self.error(SingleFederationError::LookupKeyMissingForType {
-                    message: format!(
-                        "The argument \"{coordinate}\" of the @lookup field cannot be mapped for \
-                         {target}: {reason}."
-                    ),
-                });
+                    if referenced.abstract_type {
+                        abstract_typed.insert(field);
+                    }
+                }
+                if let Err(unmappable) = mapped.mappable {
+                    self.report_unmappable(&coordinate, map, concrete, unmappable);
+                }
             }
-            self.validate_key_fields(&coordinate, map, &concrete_types);
+            self.validate_key_fields(&coordinate, &with_arguments, &abstract_typed);
         }
+    }
+
+    /// `LOOKUP_KEY_MISSING_FOR_TYPE`
+    fn report_unmappable(
+        &mut self,
+        coordinate: &ArgumentCoordinate<'_>,
+        map: &SelectedValue,
+        concrete: &Name,
+        unmappable: Unmappable,
+    ) {
+        let argument = coordinate.argument;
+        let return_type = coordinate.field.ty.inner_named_type();
+        let reason = match (argument.directives.has(&self.names.is), unmappable) {
+            (false, _) => format!("\"{concrete}\" has no field named \"{}\"", argument.name),
+            (true, Unmappable::NotAdmitted) => format!(
+                "no alternative of its @is selection map \"{map}\" applies to \"{concrete}\""
+            ),
+            (true, Unmappable::MissingField { type_name, field }) => format!(
+                "its @is selection map \"{map}\" selects \"{type_name}.{field}\", which is not \
+                 defined"
+            ),
+        };
+        let target = if concrete == return_type {
+            format!("\"{concrete}\"")
+        } else {
+            format!("the possible type \"{concrete}\" of \"{return_type}\"")
+        };
+        self.error(SingleFederationError::LookupKeyMissingForType {
+            message: format!(
+                "The argument \"{coordinate}\" of the @lookup field cannot be mapped for \
+                 {target}: {reason}."
+            ),
+        });
     }
 
     /// A lookup argument is a stable key, so the fields it maps to are restricted like the fields
@@ -652,28 +672,16 @@ impl SourceSchemaValidator<'_> {
     fn validate_key_fields(
         &mut self,
         coordinate: &ArgumentCoordinate<'_>,
-        map: &SelectedValue,
-        concrete_types: &IndexSet<Name>,
+        with_arguments: &IndexSet<(Name, Name)>,
+        abstract_typed: &IndexSet<(Name, Name)>,
     ) {
-        let mut with_arguments: IndexSet<(Name, Name)> = IndexSet::default();
-        let mut abstract_typed: IndexSet<(Name, Name)> = IndexSet::default();
-        for concrete in concrete_types {
-            for (field, referenced) in referenced_fields(map, self.schema, concrete) {
-                if referenced.declares_arguments {
-                    with_arguments.insert(field.clone());
-                }
-                if referenced.abstract_type {
-                    abstract_typed.insert(field);
-                }
-            }
-        }
         if !with_arguments.is_empty() {
             self.error(SingleFederationError::IsFieldsHasArguments {
                 message: format!(
                     "The argument \"{coordinate}\" of the @lookup field maps to {}, which \
                      declares arguments; a field that is part of a stable key must not declare \
                      any arguments.",
-                    quoted(&with_arguments)
+                    quoted(with_arguments)
                 ),
             });
         }
@@ -683,7 +691,7 @@ impl SourceSchemaValidator<'_> {
                     "The argument \"{coordinate}\" of the @lookup field maps to {}, which is of \
                      an interface or union type; a field that is part of a stable key must not \
                      be.",
-                    quoted(&abstract_typed)
+                    quoted(abstract_typed)
                 ),
             });
         }
