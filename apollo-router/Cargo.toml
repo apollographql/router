@@ -175,8 +175,14 @@ once_cell = "1.19.0"
 # groups `^tracing` and `^opentelemetry*` dependencies together as of
 # https://github.com/apollographql/router/pull/1509.  A comment which exists
 # there (and on `tracing` packages below) should be updated should this change.
-opentelemetry = { version = "0.33", features = ["trace", "metrics"] }
-opentelemetry_sdk = { version = "0.33", default-features = false, features = [
+#
+# Pinned to 0.33.0: opentelemetry_sdk 0.33.1 ignores trace IDs taken from the
+# `propagation.request.header_name` header and starts a new trace instead
+# (https://github.com/open-telemetry/opentelemetry-rust/issues/3789).
+# Relax both pins, here and in dev-dependencies, once a release includes the fix
+# (https://github.com/open-telemetry/opentelemetry-rust/pull/3790).
+opentelemetry = { version = "=0.33.0", features = ["trace", "metrics"] }
+opentelemetry_sdk = { version = "=0.33.0", default-features = false, features = [
     "rt-tokio",
     "trace",
     "metrics",
@@ -332,8 +338,8 @@ mockall = "0.15.0"
 num-traits = "0.2.19"
 once_cell.workspace = true
 opentelemetry-stdout = { version = "0.33", features = ["trace"] }
-opentelemetry = { version = "0.33", features = ["testing"] }
-opentelemetry_sdk = { version = "0.33", features = ["testing"] }
+opentelemetry = { version = "=0.33.0", features = ["testing"] }
+opentelemetry_sdk = { version = "=0.33.0", features = ["testing"] }
 opentelemetry-proto = { version = "0.33", features = [
     "metrics",
     "trace",
