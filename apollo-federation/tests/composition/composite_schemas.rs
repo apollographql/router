@@ -71,6 +71,17 @@ const PRODUCTS: &str = r#"
     }
 "#;
 
+/// A linked source schema with a requirement.
+const SHIPPING: &str = r#"
+    extend schema
+      @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@key", "@lookup", "@require"])
+    type Query { shippingById(id: ID!): Product @lookup }
+    type Product @key(fields: "id") {
+      id: ID!
+      shippingEstimate(weight: Int @require(field: "weight")): Int
+    }
+"#;
+
 const WEIGHTS: &str = r#"
     extend schema @link(url: "https://specs.apollo.dev/federation/v2.11", import: ["@key"])
     type Query { products: [Product] }
@@ -2339,6 +2350,30 @@ mod composition_output {
         let supergraph = compose_sources(&[("products", PRODUCTS)]).expect("composes");
         let sdl = print_sdl(supergraph.schema().schema());
         assert!(sdl.contains("https://specs.apollo.dev/join/v0.6"), "{sdl}");
+    }
+
+    #[test]
+    fn only_source_schemas_are_marked() {
+        let supergraph = compose_sources(&[
+            ("products", PRODUCTS),
+            ("shipping", SHIPPING),
+            ("weights", WEIGHTS),
+        ])
+        .expect("composes");
+        let sdl = print_sdl(supergraph.schema().schema());
+        let graphs: Vec<&str> = sdl
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.contains("@join__graph(") && !line.starts_with("directive"))
+            .collect();
+        assert_eq!(
+            graphs,
+            [
+                r#"PRODUCTS @join__graph(name: "products", url: "http://products", sourceSchema: true)"#,
+                r#"SHIPPING @join__graph(name: "shipping", url: "http://shipping", sourceSchema: true)"#,
+                r#"WEIGHTS @join__graph(name: "weights", url: "http://weights")"#,
+            ]
+        );
     }
 
     #[test]

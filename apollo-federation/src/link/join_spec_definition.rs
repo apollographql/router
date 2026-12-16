@@ -82,6 +82,7 @@ pub(crate) const JOIN_LOOKUPARGUMENTS_ARGUMENT_NAME: Name = name!("lookupArgumen
 pub(crate) const JOIN_SELECTION_ARGUMENT_NAME: Name = name!("selection");
 pub(crate) const JOIN_DEFAULT_ARGUMENT_NAME: Name = name!("default");
 pub(crate) const JOIN_REQUIREARGUMENTS_ARGUMENT_NAME: Name = name!("requireArguments");
+pub(crate) const JOIN_SOURCESCHEMA_ARGUMENT_NAME: Name = name!("sourceSchema");
 pub(crate) const JOIN_INTERNALDEFINITIONS_ARGUMENT_NAME: Name = name!("internalDefinitions");
 /// The first join version carrying GraphQL Federation (composite schemas) metadata.
 pub(crate) const COMPOSITE_SCHEMAS_JOIN_VERSION: Version = Version { major: 0, minor: 6 };
@@ -540,6 +541,14 @@ impl JoinSpecDefinition {
             },
         ];
         if self.supports_composite_schemas() {
+            args.push(DirectiveArgumentSpecification {
+                base_spec: ArgumentSpecification {
+                    name: JOIN_SOURCESCHEMA_ARGUMENT_NAME,
+                    get_type: |_, _| Ok(ty!(Boolean)),
+                    default_value: None,
+                },
+                composition_strategy: None,
+            });
             args.push(DirectiveArgumentSpecification {
                 base_spec: ArgumentSpecification {
                     name: JOIN_INTERNALDEFINITIONS_ARGUMENT_NAME,
@@ -1188,6 +1197,14 @@ impl JoinSpecDefinition {
                     value: Node::new(Value::String(subgraph.url.clone())),
                 }));
                 if self.supports_composite_schemas()
+                    && subgraph.source_schema().is_some_and(|s| s.is_source_schema)
+                {
+                    graph_directive.arguments.push(Node::new(Argument {
+                        name: JOIN_SOURCESCHEMA_ARGUMENT_NAME,
+                        value: Node::new(Value::Boolean(true)),
+                    }));
+                }
+                if self.supports_composite_schemas()
                     && let Some(internal_definitions) = subgraph
                         .source_schema()
                         .and_then(|s| s.removed.internal_definitions.as_deref())
@@ -1383,7 +1400,7 @@ impl SpecDefinition for JoinSpecDefinition {
 ///  - 0.5: adds the `contextArguments` argument to `@join_field` for setting context.
 ///  - 0.6: the version used with federation 3.0. Adds GraphQL Federation (composite schemas)
 ///    metadata: the `lookup`, `lookupArguments` and `requireArguments` arguments to `@join__field`, and
-///    `internalDefinitions` to `@join__graph`.
+///    `sourceSchema` and `internalDefinitions` to `@join__graph`.
 pub(crate) static JOIN_VERSIONS: LazyLock<SpecDefinitions<JoinSpecDefinition>> =
     LazyLock::new(|| {
         let mut definitions = SpecDefinitions::new(Identity::join_identity());

@@ -922,7 +922,8 @@ impl Subgraph<Validated> {
         let to_error = |err| SubgraphError::new_without_locations(self.name.clone(), err);
         let mut schema = self.state.schema.schema().clone().into_inner();
         let mut keys_changed = false;
-        if metadata.is_composite_schema() {
+        let is_source_schema = metadata.is_composite_schema();
+        if is_source_schema {
             keys_changed = crate::composite_schemas::normalize::normalize_keys(
                 &self.state.schema,
                 &mut schema,
@@ -948,6 +949,7 @@ impl Subgraph<Validated> {
         self.state.source_schema = Some(Arc::new(NormalizedSourceSchema {
             names,
             removed: removed.unwrap_or_default(),
+            is_source_schema,
         }));
         Ok(self)
     }

@@ -304,4 +304,7 @@ fn internal_field(
 pub(crate) struct NormalizedSourceSchema {
     pub(crate) names: CompositeNames,
     pub(crate) removed: RemovedElements,
+    /// Whether the subgraph was a source schema before normalizing. Its metadata no longer says
+    /// so when every lookup was `@internal` and has been removed.
+    pub(crate) is_source_schema: bool,
 }
