@@ -990,7 +990,13 @@ impl TransitionPathWithLazyIndirectPaths {
                                 } else {
                                     "interface"
                                 };
-                            let explanation = if key_resolvables.is_empty() {
+                            let explanation = if metadata.is_composite_schema() {
+                                // GraphQL Federation: keys are resolvable exactly when a lookup
+                                // recalls the entity by them.
+                                format!(
+                                    "no @lookup field in subgraph \"{subgraph}\" resolves {kind_of_type} \"{tail_type_pos}\"",
+                                )
+                            } else if key_resolvables.is_empty() {
                                 format!(
                                     "{kind_of_type} \"{tail_type_pos}\" has no @key defined in subgraph \"{subgraph}\"",
                                 )
