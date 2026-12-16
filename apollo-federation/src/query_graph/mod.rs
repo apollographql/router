@@ -601,32 +601,6 @@ impl QueryGraph {
         self.subgraphs_by_name.iter()
     }
 
-    /// The error for an operation with no plan, when the supergraph has source schemas. A query
-    /// graph built for query planning has no key edges into source schemas, so a plan that needs
-    /// an entity fetch through a lookup is missing rather than broken.
-    pub(crate) fn no_plan_without_lookups_error(&self) -> Option<FederationError> {
-        let source_schemas: Vec<String> = self
-            .subgraphs()
-            .filter(|(_, schema)| schema.is_source_schema())
-            .map(|(name, _)| format!("`{name}`"))
-            .collect();
-        if source_schemas.is_empty() {
-            return None;
-        }
-        Some(
-            SingleFederationError::UnsupportedFeature {
-                message: format!(
-                    "No plan avoids fetching entities from the GraphQL Federation source schemas \
-                     {}: query planning does not support fetching entities through @lookup \
-                     fields yet",
-                    source_schemas.join(", ")
-                ),
-                kind: crate::error::UnsupportedFeatureKind::Lookup,
-            }
-            .into(),
-        )
-    }
-
     /// Returns the node indices whose name matches the given type name.
     pub(crate) fn nodes_for_type(
         &self,

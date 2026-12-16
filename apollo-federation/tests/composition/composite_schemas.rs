@@ -4093,82 +4093,31 @@ mod unsupported {
         type Product @key(fields: "sku") { sku: String! @external reviewCount: Int! }
     "#;
 
-    /// The subgraphs a plan for `operation` fetches from, or the planning error, from the legacy
-    /// planner and then the incremental one.
-    fn plan_both(sources: &[(&str, &str)], operation: &str) -> [Result<Vec<String>, String>; 2] {
+    /// The error creating each planner for the composed sources, the legacy planner and then the
+    /// incremental one.
+    fn planner_errors(sources: &[(&str, &str)]) -> [String; 2] {
         let supergraph = compose_sources(sources).expect("composes");
         let sdl = print_sdl(supergraph.schema().schema());
         let supergraph = apollo_federation::Supergraph::new(&sdl).expect("supergraph");
         [false, true].map(|incremental| {
             let mut config = QueryPlannerConfig::default();
             config.incremental_planner.enabled = incremental;
-            let planner = QueryPlanner::new(&supergraph, config).expect("planner");
-            let document = apollo_compiler::ExecutableDocument::parse_and_validate(
-                planner.api_schema().schema(),
-                operation,
-                "op.graphql",
-            )
-            .expect("valid operation");
-            planner
-                .build_query_plan(&document, None, Default::default())
-                .map(|plan| {
-                    plan.to_string()
-                        .lines()
-                        .filter_map(|line| line.trim().strip_prefix("Fetch(service: \""))
-                        .filter_map(|line| line.split('"').next())
-                        .map(str::to_string)
-                        .collect()
-                })
-                .map_err(|error| error.to_string())
+            match QueryPlanner::new(&supergraph, config) {
+                Ok(_) => panic!("expected the planner to be rejected"),
+                Err(error) => error.to_string(),
+            }
         })
     }
 
     #[test]
-    fn entity_fetch_into_a_source_schema_is_unsupported() {
-        let error = Err(
-            "No plan avoids fetching entities from the GraphQL Federation source schemas \
-             `products`, `reviews`: query planning does not support fetching entities through \
-             @lookup fields yet"
-                .to_string(),
-        );
+    fn source_schemas_cannot_be_planned() {
+        let error = "Query planning does not support the GraphQL Federation directives \
+                     (@lookup, @internal, @is, @require) yet. Subgraphs applying them: \
+                     `products`, `reviews`";
         assert_eq!(
-            plan_both(
-                &[("products", PRODUCTS), ("reviews", REVIEWS)],
-                "{ topProducts { reviewCount } }"
-            ),
-            [error.clone(), error]
+            planner_errors(&[("products", PRODUCTS), ("reviews", REVIEWS)]),
+            [error, error]
         );
-    }
-
-    const INVENTORY: &str = r#"
-        extend schema
-          @link(url: "https://specs.apollo.dev/federation/v2.11", import: ["@key", "@shareable"])
-        type Product @key(fields: "id") { id: ID! reviewCount: Int! @shareable rating: Int! @shareable }
-    "#;
-    const REVIEWS_BY_ID: &str = r#"
-        type Query { reviewsProductById(id: ID!): Product @lookup @internal }
-        type Product @key(fields: "id") { id: ID! reviewCount: Int! @shareable rating: Int! @shareable }
-    "#;
-
-    #[test]
-    fn entity_fetches_avoid_source_schemas_when_another_subgraph_can_resolve_them() {
-        let expected = Ok(vec!["products".to_string(), "inventory".to_string()]);
-        // Planners break ties between equally good routes by subgraph name, so the source schema
-        // is named both before and after the Fed 2 subgraph.
-        for reviews in ["areviews", "reviews"] {
-            assert_eq!(
-                plan_both(
-                    &[
-                        ("products", PRODUCTS),
-                        ("inventory", INVENTORY),
-                        (reviews, REVIEWS_BY_ID)
-                    ],
-                    "{ topProducts { reviewCount rating } }"
-                ),
-                [expected.clone(), expected.clone()],
-                "source schema named {reviews}"
-            );
-        }
     }
 
     #[test]
