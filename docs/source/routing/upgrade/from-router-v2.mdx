@@ -588,6 +588,7 @@ GraphOS Router 3.0 preview enables the new [incremental query planner] by defaul
 GraphOS Router v3.0 follows the September 2026 version of the GraphQL specification by default. The September 2025 specification closes several gaps in validation in particular.
 
 - Default values for arguments in GraphQL schemas are now validated against their type.
+- Input object default values must not form a cycle, such as `input A { a: A = {} }`.
 - `@deprecated(reason: null)` is no longer allowed in GraphQL schemas.
 - `@deprecated` must not appear on required arguments or input object fields (non-null with no default value).
 - If an object or interface field is marked `@deprecated`, the interface field it implements must also be deprecated.
