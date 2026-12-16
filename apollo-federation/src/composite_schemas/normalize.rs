@@ -23,7 +23,7 @@ use super::lookups::collect_lookups;
 use crate::bail;
 use crate::error::FederationError;
 use crate::error::MultipleFederationErrors;
-use crate::error::SingleFederationError;
+use crate::internal_error;
 use crate::operation::FieldSetDisplay;
 use crate::operation::SelectionSet;
 use crate::schema::ValidFederationSchema;
@@ -79,7 +79,6 @@ fn recalled_keys_by_type(
 ) -> Result<RecalledKeys, FederationError> {
     let mut recalled = RecalledKeys::default();
     let mut errors = Vec::new();
-    let mut reported: IndexSet<(Name, String)> = IndexSet::default();
     for lookup in collect_lookups(schema.schema(), &names.lookup, &names.is) {
         let mut lookup_keys: IndexMap<Name, Keys> = IndexMap::default();
         let keys = match lookup.keys(schema.schema()) {
@@ -90,23 +89,18 @@ fn recalled_keys_by_type(
             }
         };
         for LookupKey { concrete_type, key } in keys {
-            match parse_field_set(schema, concrete_type.clone(), &key, true) {
-                Ok(parsed) => {
-                    lookup_keys
-                        .entry(concrete_type)
-                        .or_default()
-                        .insert(Arc::new(parsed));
-                }
-                Err(_) if !reported.insert((concrete_type.clone(), key.clone())) => {}
-                Err(_) => errors.push(SingleFederationError::KeyInvalidFields {
-                    application: format!("@key(fields: \"{key}\")"),
-                    message: format!(
-                        "the key implied by a @lookup field is not a valid key of \"{concrete_type}\" \
-                         in this source schema; its fields must be plain values of the entity"
-                    ),
-                    target_type: concrete_type,
-                }),
-            }
+            // Source validation rejects every map whose key would not parse.
+            let parsed =
+                parse_field_set(schema, concrete_type.clone(), &key, true).map_err(|error| {
+                    internal_error!(
+                        "the key \"{key}\" implied by a @lookup field does not parse for \
+                     \"{concrete_type}\": {error}"
+                    )
+                })?;
+            lookup_keys
+                .entry(concrete_type)
+                .or_default()
+                .insert(Arc::new(parsed));
         }
         let returned = lookup.return_type();
         if matches!(

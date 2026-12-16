@@ -2372,22 +2372,40 @@ mod key_resolvability {
     }
 
     #[test]
-    fn implied_key_that_is_not_a_valid_key_is_an_error() {
-        // Mapped implicitly, by name, `owner` selects an object without a subselection. An
-        // explicit `@is(field: "owner")` is reported by `IS_INVALID_FIELDS` instead. A source
-        // schema cannot declare the field `@external`, so the message must not suggest it.
-        let sources = [(
-            "a",
-            r#"
-            type Query { product(owner: OwnerInput!): Product @lookup }
-            input OwnerInput { id: ID! }
-            type Product @key(fields: "id") { id: ID! owner: User }
-            type User { id: ID! }
-            "#,
-        )];
-        assert_error_codes(&sources, &["KEY_INVALID_FIELDS"]);
-        let (_, message) = errors(&sources).remove(0);
-        assert!(!message.contains("@external"), "{message}");
+    fn implicit_mapping_must_match_the_argument_type() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { product(id: Int!): Product @lookup }
+                type Product @key(fields: "id") { id: ID! }
+                "#,
+            )],
+            &["IS_INVALID_FIELDS"],
+        );
+    }
+
+    #[test]
+    fn implicit_mapping_is_validated_like_an_is_map() {
+        // Without `@is`, `owner` maps to the field of its name, as `@is(field: "owner")` would,
+        // and selecting an object without a subselection is not a valid key.
+        assert_errors(
+            &[(
+                "a",
+                r#"
+                type Query { product(owner: OwnerInput!): Product @lookup }
+                input OwnerInput { id: ID! }
+                type Product @key(fields: "id") { id: ID! owner: User }
+                type User { id: ID! }
+                "#,
+            )],
+            &[(
+                "IS_INVALID_FIELDS",
+                "[a] The argument \"Query.product(owner:)\" of the @lookup field has no @is and \
+                 maps to the field of its name, \"owner\", which is invalid: path \"owner\" must \
+                 end at a scalar or enum field, but selects a value of type \"User\".",
+            )],
+        );
     }
 
     #[test]
@@ -2667,7 +2685,7 @@ mod stable_key_arguments {
                     "#,
                 ),
             ],
-            &["REQUIRED_ARGUMENT_MISSING_IN_SOME_SUBGRAPH"],
+            &["IS_INVALID_FIELDS"],
         );
     }
 
