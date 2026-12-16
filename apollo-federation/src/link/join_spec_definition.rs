@@ -1196,18 +1196,15 @@ impl JoinSpecDefinition {
                     name: JOIN_URL_ARGUMENT_NAME,
                     value: Node::new(Value::String(subgraph.url.clone())),
                 }));
-                if self.supports_composite_schemas()
-                    && subgraph.source_schema().is_some_and(|s| s.is_source_schema)
-                {
+                if subgraph.source_schema().is_some_and(|s| s.is_source_schema) {
                     graph_directive.arguments.push(Node::new(Argument {
                         name: JOIN_SOURCESCHEMA_ARGUMENT_NAME,
                         value: Node::new(Value::Boolean(true)),
                     }));
                 }
-                if self.supports_composite_schemas()
-                    && let Some(internal_definitions) = subgraph
-                        .source_schema()
-                        .and_then(|s| s.removed.internal_definitions.as_deref())
+                if let Some(internal_definitions) = subgraph
+                    .source_schema()
+                    .and_then(|s| s.removed.internal_definitions.as_deref())
                 {
                     graph_directive.arguments.push(Node::new(Argument {
                         name: JOIN_INTERNALDEFINITIONS_ARGUMENT_NAME,
