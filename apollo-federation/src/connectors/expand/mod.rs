@@ -151,7 +151,7 @@ pub fn expand_connectors_with_options(
                 "Subgraph `{name}` is a GraphQL Federation source schema: connectors cannot be \
                  expanded in a supergraph with source schemas yet"
             ),
-            kind: UnsupportedFeatureKind::Lookup,
+            kind: UnsupportedFeatureKind::GraphQLFederation,
         }
         .into());
     }

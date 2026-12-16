@@ -24,6 +24,7 @@ use crate::Supergraph;
 use crate::bail;
 use crate::error::FederationError;
 use crate::error::SingleFederationError;
+use crate::error::UnsupportedFeatureKind;
 use crate::internal_error;
 use crate::operation::NormalizedDefer;
 use crate::operation::Operation;
@@ -391,6 +392,33 @@ pub struct QueryPlanner {
     abstract_types_with_inconsistent_runtime_types: IndexSet<Name>,
 }
 
+/// Neither planner can fetch entities through `@lookup` fields or supply `@require` arguments
+/// yet, so a plan through a subgraph applying them would be wrong or fail at runtime.
+fn reject_graphql_federation_directives(query_graph: &QueryGraph) -> Result<(), FederationError> {
+    let subgraphs: Vec<String> = query_graph
+        .subgraphs()
+        .filter(|(_, schema)| {
+            schema
+                .subgraph_metadata()
+                .is_some_and(|metadata| metadata.uses_composite_directives())
+        })
+        .map(|(name, _)| format!("`{name}`"))
+        .sorted()
+        .collect();
+    if subgraphs.is_empty() {
+        return Ok(());
+    }
+    Err(SingleFederationError::UnsupportedFeature {
+        message: format!(
+            "Query planning does not support the GraphQL Federation directives (@lookup, \
+             @internal, @is, @require) yet. Subgraphs applying them: {}",
+            subgraphs.join(", ")
+        ),
+        kind: UnsupportedFeatureKind::GraphQLFederation,
+    }
+    .into())
+}
+
 impl QueryPlanner {
     #[cfg_attr(
         feature = "snapshot_tracing",
@@ -417,6 +445,7 @@ impl QueryPlanner {
             Some(true),
             Some(true),
         )?;
+        reject_graphql_federation_directives(&query_graph)?;
 
         let interface_types_with_interface_objects = supergraph
             .schema
@@ -998,17 +1027,15 @@ fn compute_root_parallel_best_plan_for_mutation(
         .min_by(|a, b| a.cost.total_cmp(&b.cost))
         .map(Ok)
         .unwrap_or_else(|| {
-            if !parameters.disabled_subgraphs.is_empty() {
-                // If subgraphs were disabled, this could be expected, and we indicate this in
-                // the error accordingly.
-                Err(SingleFederationError::NoPlanFoundWithDisabledSubgraphs.into())
-            } else if let Some(error) = parameters.federated_query_graph.no_plan_without_lookups_error() {
-                Err(error)
-            } else {
+            if parameters.disabled_subgraphs.is_empty() {
                 Err(FederationError::internal(format!(
                     "Was not able to plan {} starting from a single subgraph: This shouldn't have happened.",
                     parameters.operation,
                 )))
+            } else {
+                // If subgraphs were disabled, this could be expected, and we indicate this in
+                // the error accordingly.
+                Err(SingleFederationError::NoPlanFoundWithDisabledSubgraphs.into())
             }
         })
     )?
