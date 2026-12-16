@@ -609,6 +609,7 @@ fn extract_subgraphs_from_fed_2_supergraph(
             &mut subgraph.schema,
             FieldSetValidation::Validate,
         )?;
+        composite::check_source_schema_marker(subgraph, federation_spec_definition, is_composite)?;
         add_federation_operations(subgraph, federation_spec_definition, !is_composite)?;
         remove_unused_types_from_subgraph(&mut subgraph.schema)?;
         for definition in all_executable_directive_definitions.iter() {

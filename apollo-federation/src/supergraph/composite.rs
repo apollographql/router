@@ -2,10 +2,9 @@
 //!
 //! Composition records source-schema metadata in join v0.6 (see
 //! [`crate::composite_schemas::internal`] and the merger): `@join__field(lookup:, lookupArguments:,
-//! requireArguments:)` and `@join__graph(internalDefinitions:)`. Extraction turns it back into
-//! `@lookup`, `@is` and `@require` applications on the extracted subgraph, and restores the
-//! `@internal` elements, so that the query planner reads lookups from the extracted subgraph
-//! exactly as it reads `@key`.
+//! requireArguments:)` and `@join__graph(sourceSchema:, internalDefinitions:)`. Extraction turns it
+//! back into `@lookup`, `@is` and `@require` applications on the extracted subgraph, restores the
+//! `@internal` elements, and leaves `_entities` out of source schemas.
 
 use std::fmt::Display;
 
@@ -44,8 +43,7 @@ use crate::schema::position::ObjectTypeDefinitionPosition;
 /// internal definitions, if any.
 pub(super) type CompositeGraphs = IndexMap<Name, Option<String>>;
 
-/// Find the source-schema graphs of a supergraph: those with internal definitions, or whose
-/// fields carry lookup metadata.
+/// Find the graphs that `@join__graph(sourceSchema: true)` marks as source schemas.
 pub(super) fn composite_graphs(
     supergraph_schema: &FederationSchema,
     join_spec_definition: &JoinSpecDefinition,
@@ -60,35 +58,49 @@ pub(super) fn composite_graphs(
         .values
         .iter()
     {
-        if let Some(application) = value.directives.get(&graph_directive.name)
-            && let Some(sdl) = join_spec_definition
-                .graph_directive_arguments(application)?
-                .internal_definitions
-        {
-            graphs.insert(value_name.clone(), Some(sdl.to_string()));
-        }
-    }
-    let field_directive = &join_spec_definition
-        .field_directive_definition(supergraph_schema)?
-        .name;
-    for ty in supergraph_schema.schema().types.values() {
-        let fields: Vec<&Node<FieldDefinition>> = match ty {
-            ExtendedType::Object(object) => object.fields.values().collect(),
-            ExtendedType::Interface(interface) => interface.fields.values().collect(),
-            _ => continue,
+        let Some(application) = value.directives.get(&graph_directive.name) else {
+            continue;
         };
-        for field in fields {
-            for application in field.directives.get_all(field_directive) {
-                let arguments = join_spec_definition.field_directive_arguments(application)?;
-                if (arguments.lookup || !arguments.require_arguments.is_empty())
-                    && let Some(graph) = arguments.graph
-                {
-                    graphs.entry(graph).or_insert(None);
-                }
+        let arguments = join_spec_definition.graph_directive_arguments(application)?;
+        let internal_definitions = arguments.internal_definitions.map(str::to_string);
+        if arguments.source_schema {
+            graphs.insert(value_name.clone(), internal_definitions);
+        } else if internal_definitions.is_some() {
+            // Validation only allows `@internal` on lookups and the paths leading to them.
+            return Err(SingleFederationError::InvalidFederationSupergraph {
+                message: format!(
+                    "@join__graph records internal definitions for subgraph \"{}\", but does \
+                     not mark it as a source schema",
+                    arguments.name
+                ),
             }
+            .into());
         }
     }
     Ok(graphs)
+}
+
+/// Check that a graph is marked as a source schema exactly when its extracted subgraph applies
+/// `@lookup` or `@require`, since only a source schema loses `_entities`.
+pub(super) fn check_source_schema_marker(
+    subgraph: &FederationSubgraph,
+    federation_spec_definition: &FederationSpecDefinition,
+    is_marked: bool,
+) -> Result<(), FederationError> {
+    let is_source_schema =
+        crate::composite_schemas::is_composite_schema(&subgraph.schema, federation_spec_definition);
+    let message = match (is_marked, is_source_schema) {
+        (false, true) => format!(
+            "subgraph \"{}\" applies @lookup or @require, but @join__graph does not mark it as a source schema",
+            subgraph.name
+        ),
+        (true, false) => format!(
+            "@join__graph marks subgraph \"{}\" as a source schema, but it applies neither @lookup nor @require",
+            subgraph.name
+        ),
+        _ => return Ok(()),
+    };
+    Err(SingleFederationError::InvalidFederationSupergraph { message }.into())
 }
 
 fn directive_name(

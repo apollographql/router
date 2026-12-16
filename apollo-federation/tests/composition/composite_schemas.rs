@@ -3350,6 +3350,34 @@ mod extraction {
     use super::*;
 
     #[test]
+    fn only_source_schemas_lose_entities() {
+        let supergraph = compose_sources(&[
+            ("products", PRODUCTS),
+            ("shipping", SHIPPING),
+            ("weights", WEIGHTS),
+        ])
+        .expect("composes");
+        let subgraphs =
+            super::super::test_helpers::extract_subgraphs_from_supergraph_result(&supergraph)
+                .expect("extracts");
+        let has_entities: Vec<(String, bool)> = subgraphs
+            .into_iter()
+            .map(|(name, subgraph)| {
+                let types = &subgraph.schema.schema().types;
+                (name.to_string(), types.contains_key("_Entity"))
+            })
+            .collect();
+        assert_eq!(
+            has_entities,
+            [
+                ("products".to_string(), false),
+                ("shipping".to_string(), false),
+                ("weights".to_string(), true),
+            ]
+        );
+    }
+
+    #[test]
     fn lookup_arguments_dropped_by_merging_are_restored() {
         // `sku` is only in "a", so merging drops it from the supergraph field. The lookup in "a"
         // still takes it.
@@ -3849,6 +3877,45 @@ mod malformed_metadata {
         apollo_federation::Supergraph::new(&supergraph_sdl())
             .and_then(|supergraph| supergraph.extract_subgraphs())
             .expect("extracts");
+    }
+
+    #[test]
+    fn lookups_in_a_graph_not_marked_as_a_source_schema() {
+        assert_invalid(
+            &[(
+                r#"url: "http://b", sourceSchema: true"#,
+                r#"url: "http://b""#,
+            )],
+            r#"subgraph "b" applies @lookup or @require, but @join__graph does not mark it as a source schema"#,
+        );
+    }
+
+    #[test]
+    fn source_schema_marker_on_a_graph_without_lookups() {
+        let sdl = print_sdl(
+            compose_sources(&[("products", PRODUCTS), ("weights", WEIGHTS)])
+                .expect("composes")
+                .schema()
+                .schema(),
+        );
+        let from = r#"url: "http://weights")"#;
+        assert!(sdl.contains(from), "{sdl}");
+        let sdl = sdl.replacen(from, r#"url: "http://weights", sourceSchema: true)"#, 1);
+        let errors: Vec<(String, String)> = apollo_federation::Supergraph::new(&sdl)
+            .and_then(|supergraph| supergraph.extract_subgraphs())
+            .expect_err("extraction fails")
+            .into_errors()
+            .into_iter()
+            .map(|e| (e.code().definition().code().to_string(), e.to_string()))
+            .collect();
+        assert_eq!(
+            errors,
+            [(
+                "INVALID_FEDERATION_SUPERGRAPH".to_string(),
+                r#"@join__graph marks subgraph "weights" as a source schema, but it applies neither @lookup nor @require"#
+                    .to_string()
+            )]
+        );
     }
 
     #[test]
