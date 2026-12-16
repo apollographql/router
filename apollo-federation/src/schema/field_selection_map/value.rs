@@ -255,7 +255,7 @@ impl Collector<'_> {
             if let Some(type_condition) = &segment.type_condition {
                 text = Some(inline_fragment(type_condition, text.as_deref()));
             }
-            let field = segment.field.to_string();
+            let field = field_text(&segment.field, &segment.arguments);
             text = Some(match text {
                 Some(selection) => format!("{field} {{ {selection} }}"),
                 None => field,
@@ -276,7 +276,9 @@ impl Collector<'_> {
             .fold(vec![String::new()], |combinations, selected| {
                 let options = match selected {
                     SelectedObjectField::Labeled(_, value) => self.value(value, at_root),
-                    SelectedObjectField::Shorthand(name, _) => vec![name.to_string()],
+                    SelectedObjectField::Shorthand(name, arguments) => {
+                        vec![field_text(name, arguments)]
+                    }
                 };
                 cross_product(&combinations, &options, self.limit).unwrap_or_else(|| {
                     self.exceeded.set(true);
@@ -312,6 +314,20 @@ pub(crate) fn cross_product(
             })
             .collect(),
     )
+}
+
+/// A field with the arguments the selection map gives it, as they would be written in a field set.
+/// A `@require` map may read a field with arguments, so dropping them would select a different
+/// (or an invalid) field.
+fn field_text(name: &Name, arguments: &[Node<ast::Argument>]) -> String {
+    if arguments.is_empty() {
+        return name.to_string();
+    }
+    let arguments: Vec<String> = arguments
+        .iter()
+        .map(|a| format!("{}: {}", a.name, a.value))
+        .collect();
+    format!("{name}({})", arguments.join(", "))
 }
 
 fn inline_fragment(type_condition: &Name, selection: Option<&str>) -> String {
