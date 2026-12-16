@@ -1349,10 +1349,24 @@ where
         /* Resolve all other conditions */
 
         debug_span!("Checking conditions {conditions} on edge {edge_weight}");
+        // A GraphQL Federation requirement is fetched from source schemas other than the one
+        // declaring it, at every level of its selection map, so it cannot route back into it.
+        let excluded_destinations = match &edge_weight.transition {
+            QueryGraphEdgeTransition::FieldCollection { source, .. }
+                if self
+                    .graph
+                    .schema_by_source(source)?
+                    .subgraph_metadata()
+                    .is_some_and(|metadata| metadata.is_composite_schema()) =>
+            {
+                excluded_destinations.add_excluded(source)
+            }
+            _ => excluded_destinations.clone(),
+        };
         let mut resolution = condition_resolver.resolve(
             edge,
             context,
-            excluded_destinations,
+            &excluded_destinations,
             excluded_conditions,
             None,
         )?;
