@@ -18,7 +18,6 @@ use tracing::instrument;
 use tracing::trace;
 
 use crate::bail;
-use crate::composite_schemas::internal::NormalizedSourceSchema;
 use crate::error::CompositionError;
 use crate::error::FederationError;
 use crate::error::HasLocations;
@@ -1027,7 +1026,9 @@ impl Merger {
 
             let subgraph = &self.subgraphs[idx];
 
-            let composite = self.extract_composite_field_metadata(idx, &source, &field_def);
+            let composite = self
+                .composite_field_metadata(idx, &source)
+                .unwrap_or_default();
             let external = source
                 .try_into()
                 .is_ok_and(|pos| self.is_field_external(idx, &pos));
@@ -1219,126 +1220,75 @@ impl Merger {
         sources.iter().any(|(&idx, source)| {
             source
                 .as_ref()
-                .is_some_and(|source| self.has_composite_field_metadata(idx, source))
+                .is_some_and(|source| self.composite_field_metadata(idx, source).is_some())
         })
     }
 
-    /// Whether a field of a GraphQL Federation source schema carries metadata recorded on
-    /// `@join__field`: it is a `@lookup` (only lookup arguments can have `@is`), or had `@require`
-    /// arguments.
-    fn has_composite_field_metadata(&self, idx: usize, source: &DirectiveTargetPosition) -> bool {
-        let Some((source_schema, key)) = self.composite_field(idx, source) else {
-            return false;
-        };
-        source_schema.removed.require_arguments.contains_key(&key)
-            || self.subgraphs[idx]
-                .schema()
-                .schema()
-                .type_field(&key.0, &key.1)
-                .is_ok_and(|field| field.directives.has(&source_schema.names.lookup))
-    }
-
-    /// The source schema of subgraph `idx` and the `(type, field)` of `source`, when that field
-    /// can carry GraphQL Federation metadata on `@join__field`.
-    fn composite_field(
+    /// The GraphQL Federation metadata of a source-schema field, for `@join__field`: whether it is
+    /// a `@lookup` and its arguments, and the `@require` arguments removed before merging. `None`
+    /// when there is none.
+    fn composite_field_metadata(
         &self,
         idx: usize,
         source: &DirectiveTargetPosition,
-    ) -> Option<(&NormalizedSourceSchema, (Name, Name))> {
-        if !self.join_spec_definition.supports_composite_schemas() {
-            return None;
-        }
+    ) -> Option<CompositeFieldMetadata> {
         let source_schema = self.subgraphs[idx].source_schema()?;
-        let key = match source {
-            DirectiveTargetPosition::ObjectField(pos) => {
-                (pos.type_name.clone(), pos.field_name.clone())
-            }
-            DirectiveTargetPosition::InterfaceField(pos) => {
-                (pos.type_name.clone(), pos.field_name.clone())
-            }
+        let (type_name, field_name) = match source {
+            DirectiveTargetPosition::ObjectField(pos) => (&pos.type_name, &pos.field_name),
+            DirectiveTargetPosition::InterfaceField(pos) => (&pos.type_name, &pos.field_name),
             _ => return None,
         };
-        Some((source_schema, key))
-    }
-
-    /// The GraphQL Federation metadata of a source-schema field, for `@join__field`.
-    fn extract_composite_field_metadata(
-        &self,
-        idx: usize,
-        source: &DirectiveTargetPosition,
-        field: &JoinableField,
-    ) -> CompositeFieldMetadata {
-        let mut metadata = CompositeFieldMetadata::default();
-        let Some((source_schema, key)) = self.composite_field(idx, source) else {
-            return metadata;
-        };
         let names = &source_schema.names;
-        metadata.lookup = field.directives().has(&names.lookup);
+        let lookup = self.subgraphs[idx]
+            .schema()
+            .schema()
+            .type_field(type_name, field_name)
+            .ok()
+            .filter(|field| field.directives.has(&names.lookup));
+        let require = source_schema
+            .removed
+            .require_arguments
+            .get(&(type_name.clone(), field_name.clone()));
+        if lookup.is_none() && require.is_none() {
+            return None;
+        }
         let selection = |directive: &Node<Directive>| {
             directive
                 .specified_argument_by_name(&FEDERATION_FIELD_ARGUMENT_NAME)
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
         };
-        let record = |argument: &InputValueDefinition, selection: Option<String>| {
-            let mut fields = vec![
-                (
-                    JOIN_NAME_ARGUMENT_NAME,
-                    Node::new(Value::String(argument.name.to_string())),
-                ),
-                (
-                    JOIN_TYPE_ARGUMENT_NAME,
-                    Node::new(Value::String(argument.ty.to_string())),
-                ),
-            ];
-            if let Some(selection) = selection {
-                fields.push((
-                    JOIN_SELECTION_ARGUMENT_NAME,
-                    Node::new(Value::String(selection)),
-                ));
-            }
-            if let Some(default) = &argument.default_value {
-                fields.push((
-                    JOIN_DEFAULT_ARGUMENT_NAME,
-                    Node::new(Value::String(default.serialize().no_indent().to_string())),
-                ));
-            }
-            Node::new(Value::Object(fields))
-        };
         // Every argument of a lookup is recorded, not only those with `@is`: merging drops an
-        // argument that another graph's field lacks, and extraction must put it back.
-        let lookup_arguments: Vec<_> = if metadata.lookup {
-            field
-                .arguments()
-                .iter()
-                .map(|argument| {
-                    record(
-                        argument,
-                        argument.directives.get(&names.is).and_then(selection),
-                    )
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let require_arguments: Vec<_> = source_schema
-            .removed
-            .require_arguments
-            .get(&key)
-            .into_iter()
-            .flatten()
+        // argument that another graph's field lacks, and extraction must put it back. Lookup
+        // arguments cannot have defaults, so only `@require` arguments record one.
+        let lookup_arguments: Vec<_> = lookup
+            .iter()
+            .flat_map(|field| field.arguments.iter())
             .map(|argument| {
-                record(
+                join_argument(
                     argument,
-                    argument.directives.get(&names.require).and_then(selection),
+                    argument.directives.get(&names.is).and_then(selection),
+                    None,
                 )
             })
             .collect();
-        metadata.lookup_arguments =
-            (!lookup_arguments.is_empty()).then(|| Value::List(lookup_arguments));
-        metadata.require_arguments =
-            (!require_arguments.is_empty()).then(|| Value::List(require_arguments));
-        metadata
+        let require_arguments: Vec<_> = require
+            .into_iter()
+            .flatten()
+            .map(|argument| {
+                join_argument(
+                    argument,
+                    argument.directives.get(&names.require).and_then(selection),
+                    argument.default_value.as_deref(),
+                )
+            })
+            .collect();
+        Some(CompositeFieldMetadata {
+            lookup: lookup.is_some(),
+            lookup_arguments: (!lookup_arguments.is_empty()).then(|| Value::List(lookup_arguments)),
+            require_arguments: (!require_arguments.is_empty())
+                .then(|| Value::List(require_arguments)),
+        })
     }
 
     fn extract_context_arguments(
@@ -1429,6 +1379,37 @@ impl Merger {
                 .to_string(),
         )
     }
+}
+
+/// One argument recorded in `lookupArguments` or `requireArguments` of `@join__field`.
+fn join_argument(
+    argument: &InputValueDefinition,
+    selection: Option<String>,
+    default: Option<&Value>,
+) -> Node<Value> {
+    let mut fields = vec![
+        (
+            JOIN_NAME_ARGUMENT_NAME,
+            Node::new(Value::String(argument.name.to_string())),
+        ),
+        (
+            JOIN_TYPE_ARGUMENT_NAME,
+            Node::new(Value::String(argument.ty.to_string())),
+        ),
+    ];
+    if let Some(selection) = selection {
+        fields.push((
+            JOIN_SELECTION_ARGUMENT_NAME,
+            Node::new(Value::String(selection)),
+        ));
+    }
+    if let Some(default) = default {
+        fields.push((
+            JOIN_DEFAULT_ARGUMENT_NAME,
+            Node::new(Value::String(default.serialize().no_indent().to_string())),
+        ));
+    }
+    Node::new(Value::Object(fields))
 }
 
 /// The GraphQL Federation metadata of one subgraph's field, as `@join__field` arguments.
