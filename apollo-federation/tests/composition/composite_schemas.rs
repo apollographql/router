@@ -2372,6 +2372,25 @@ mod key_resolvability {
     }
 
     #[test]
+    fn implied_key_that_is_not_a_valid_key_is_an_error() {
+        // Mapped implicitly, by name, `owner` selects an object without a subselection. An
+        // explicit `@is(field: "owner")` is reported by `IS_INVALID_FIELDS` instead. A source
+        // schema cannot declare the field `@external`, so the message must not suggest it.
+        let sources = [(
+            "a",
+            r#"
+            type Query { product(owner: OwnerInput!): Product @lookup }
+            input OwnerInput { id: ID! }
+            type Product @key(fields: "id") { id: ID! owner: User }
+            type User { id: ID! }
+            "#,
+        )];
+        assert_error_codes(&sources, &["KEY_INVALID_FIELDS"]);
+        let (_, message) = errors(&sources).remove(0);
+        assert!(!message.contains("@external"), "{message}");
+    }
+
+    #[test]
     fn interface_key_is_recalled_by_a_lookup_of_an_interface_it_implements() {
         let supergraph = compose_sources(&[(
             "a",
@@ -2835,7 +2854,7 @@ mod stable_key_arguments {
             type Query {
               product(k: K! @is(field: "dimension.{ size: width | height }")): Product @lookup
             }
-            input K @oneOf { size: Int }
+            input K { size: Int }
             type Product @key(fields: "dimension { width }") { id: ID! dimension: Dimension! }
             type Dimension { width: Int! height: Int! }
             "#,
@@ -2870,12 +2889,38 @@ mod stable_key_arguments {
         assert_error_codes(&[("a", &sdl)], &["LOOKUP_TOO_MANY_KEYS"]);
     }
 
+    /// One `@oneOf` argument of a lookup with `n` alternatives, so `n` keys.
+    fn lookup_with_one_argument_of(n: usize) -> String {
+        let alternatives: Vec<String> = (0..n).map(|i| format!("{{ x{i}: a{i} }}")).collect();
+        let inputs: String = (0..n).map(|i| format!("x{i}: Int ")).collect();
+        let fields: String = (0..n).map(|i| format!("a{i}: Int ")).collect();
+        format!(
+            "type Query {{ product(k: K! @is(field: \"{}\")): Product @lookup }}
+             input K @oneOf {{ {inputs} }}
+             type Product {{ id: ID! {fields} }}",
+            alternatives.join(" | ")
+        )
+    }
+
     #[test]
     fn lookup_at_the_key_limit_composes() {
-        // 2^6 = 64 keys.
-        let sdl = lookup_with_alternatives(6);
+        let sdl = lookup_with_one_argument_of(100);
         let supergraph = compose_sources(&[("a", &sdl)]).expect("composes");
-        assert_eq!(join_types(&supergraph, "Product").len(), 64);
+        assert_eq!(join_types(&supergraph, "Product").len(), 100);
+    }
+
+    #[test]
+    fn lookup_over_the_key_limit_is_an_error() {
+        let sdl = lookup_with_one_argument_of(101);
+        assert_errors(
+            &[("a", &sdl)],
+            &[(
+                "LOOKUP_TOO_MANY_KEYS",
+                "[a] The @lookup field \"Query.product\" recalls \"Product\" by more than 100 keys. \
+                 The alternatives of its @is maps multiply, so reduce the number of @oneOf \
+                 alternatives.",
+            )],
+        );
     }
 
     #[test]

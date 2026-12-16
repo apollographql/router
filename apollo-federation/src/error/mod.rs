@@ -2642,7 +2642,7 @@ static LOOKUP_RETURNS_LIST: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
 static LOOKUP_TOO_MANY_KEYS: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
     ErrorCodeDefinition::new(
         "LOOKUP_TOO_MANY_KEYS".to_owned(),
-        "A `@lookup` field recalls an entity by too many distinct keys.".to_owned(),
+        "A `@lookup` field recalls an entity by too many keys.".to_owned(),
         Some(ErrorCodeMetadata {
             added_in: "3.0.0",
             replaces: &[],

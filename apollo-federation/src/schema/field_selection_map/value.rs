@@ -1,11 +1,11 @@
 //! Analysis of a `FieldSelectionMap` against one concrete root type.
 //!
-//! Used by `LOOKUP_KEY_MISSING_FOR_TYPE` ([`is_mappable`]) to check that a lookup argument maps to
-//! fields of every possible type, and by composition ([`selections_for_type`]) to turn a lookup's
-//! arguments into the _stable key_ it recalls the entity by.
+//! [`map_fields`] checks that a lookup argument maps to fields of every possible type
+//! (`LOOKUP_KEY_MISSING_FOR_TYPE`) and reports the fields it references, which are restricted like
+//! the fields of a `@key`. Composition uses [`selections_for_type`] to turn a lookup's arguments
+//! into the _stable keys_ it recalls the entity by.
 
 use std::cell::Cell;
-use std::cell::RefCell;
 
 use apollo_compiler::Name;
 use apollo_compiler::Node;
@@ -32,33 +32,6 @@ pub(crate) enum Unmappable {
     MissingField { type_name: Name, field: Name },
 }
 
-/// `IsArgumentMappable` (spec §4 "Lookup Key Missing For Type"): some top-level alternative of
-/// `value` admits `concrete`, and every field it references, at every level, is defined for
-/// `concrete` in `schema`.
-#[cfg(test)]
-pub(crate) fn is_mappable(value: &SelectedValue, schema: &Schema, concrete: &Name) -> bool {
-    check_mappable(value, schema, concrete).is_ok()
-}
-
-/// [`is_mappable`], with the reason when it is not: the first undefined field of an applicable
-/// alternative, or [`Unmappable::NotAdmitted`] when no alternative applies.
-pub(crate) fn check_mappable(
-    value: &SelectedValue,
-    schema: &Schema,
-    concrete: &Name,
-) -> Result<(), Unmappable> {
-    if !matches!(schema.types.get(concrete), Some(ExtendedType::Object(_))) {
-        return Err(Unmappable::NotAdmitted);
-    }
-    Mappability {
-        schema,
-        concrete,
-        every_alternative: false,
-        referenced: RefCell::default(),
-    }
-    .value(value, concrete, true)
-}
-
 /// What a referenced field looks like, which restricts it as part of a _stable key_.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ReferencedField {
@@ -69,40 +42,52 @@ pub(crate) struct ReferencedField {
     pub(crate) abstract_type: bool,
 }
 
-/// The fields, as `(type, field)` pairs, that every applicable alternative of `value` references
-/// for the concrete root type `concrete`. Every alternative of a `@oneOf` input is a _stable key_
-/// of its own, so none is skipped.
-pub(crate) fn referenced_fields(
-    value: &SelectedValue,
-    schema: &Schema,
-    concrete: &Name,
-) -> IndexMap<(Name, Name), ReferencedField> {
-    let mappability = Mappability {
+/// A selection map walked for one concrete root type.
+pub(crate) struct MappedFields {
+    /// `IsArgumentMappable` (spec §4 "Lookup Key Missing For Type"): some top-level alternative
+    /// admits the concrete type, and every field it references, at every level, is defined. When
+    /// not, the first undefined field of an applicable alternative, or
+    /// [`Unmappable::NotAdmitted`] when no alternative applies.
+    pub(crate) mappable: Result<(), Unmappable>,
+    /// The fields, as `(type, field)` pairs, that the applicable alternatives reference. Every
+    /// alternative of a `@oneOf` input is a _stable key_ of its own, so all of them are walked.
+    pub(crate) referenced: IndexMap<(Name, Name), ReferencedField>,
+}
+
+/// Walks every alternative of `value` that applies to the concrete root type `concrete`.
+pub(crate) fn map_fields(value: &SelectedValue, schema: &Schema, concrete: &Name) -> MappedFields {
+    let mut mappability = Mappability {
         schema,
         concrete,
-        every_alternative: true,
-        referenced: RefCell::default(),
+        referenced: IndexMap::default(),
     };
-    // Fields that are not defined are reported by `LOOKUP_KEY_MISSING_FOR_TYPE`.
-    let _ = mappability.value(value, concrete, true);
-    mappability.referenced.into_inner()
+    let mappable = if matches!(schema.types.get(concrete), Some(ExtendedType::Object(_))) {
+        mappability.value(value, concrete, true)
+    } else {
+        Err(Unmappable::NotAdmitted)
+    };
+    MappedFields {
+        mappable,
+        referenced: mappability.referenced,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn is_mappable(value: &SelectedValue, schema: &Schema, concrete: &Name) -> bool {
+    map_fields(value, schema, concrete).mappable.is_ok()
 }
 
 struct Mappability<'a> {
     schema: &'a Schema,
     concrete: &'a Name,
-    /// Whether to walk every applicable root alternative instead of stopping at the first one
-    /// that is defined.
-    every_alternative: bool,
-    /// The fields referenced so far.
-    referenced: RefCell<IndexMap<(Name, Name), ReferencedField>>,
+    referenced: IndexMap<(Name, Name), ReferencedField>,
 }
 
-impl Mappability<'_> {
+impl<'a> Mappability<'a> {
     /// At the root, type conditions select among alternatives, so one applicable, defined
     /// alternative is enough. Below a path the runtime type is unknown statically, so every
     /// alternative must be defined.
-    fn value(&self, value: &SelectedValue, ty: &Name, at_root: bool) -> Result<(), Unmappable> {
+    fn value(&mut self, value: &SelectedValue, ty: &Name, at_root: bool) -> Result<(), Unmappable> {
         if !at_root {
             return value
                 .alternatives
@@ -114,8 +99,7 @@ impl Mappability<'_> {
         let mut mapped = false;
         for entry in &value.alternatives {
             match self.entry(entry, ty, true) {
-                Ok(()) if self.every_alternative => mapped = true,
-                Ok(()) => return Ok(()),
+                Ok(()) => mapped = true,
                 Err(missing @ Unmappable::MissingField { .. }) => {
                     if error == Unmappable::NotAdmitted {
                         error = missing;
@@ -128,7 +112,7 @@ impl Mappability<'_> {
     }
 
     fn entry(
-        &self,
+        &mut self,
         entry: &SelectedValueEntry,
         ty: &Name,
         at_root: bool,
@@ -150,7 +134,7 @@ impl Mappability<'_> {
     /// The named type a path selects from `ty`. Fails if a field along it is not defined or a
     /// root type condition excludes the concrete type. A nested type condition switches to its
     /// type.
-    fn path(&self, path: &Path, ty: &Name, at_root: bool) -> Result<Name, Unmappable> {
+    fn path(&mut self, path: &Path, ty: &Name, at_root: bool) -> Result<Name, Unmappable> {
         let mut current = ty.clone();
         if let Some(type_condition) = &path.type_condition {
             if at_root {
@@ -172,19 +156,19 @@ impl Mappability<'_> {
     }
 
     fn field(
-        &self,
+        &mut self,
         type_name: &Name,
         field: &Name,
         supplied: &[Node<ast::Argument>],
-    ) -> Result<&Node<apollo_compiler::schema::FieldDefinition>, Unmappable> {
+    ) -> Result<&'a Node<apollo_compiler::schema::FieldDefinition>, Unmappable> {
         let definition = field_in_schema(self.schema, type_name, field).ok_or_else(|| {
             Unmappable::MissingField {
                 type_name: type_name.clone(),
                 field: field.clone(),
             }
         })?;
-        let mut referenced = self.referenced.borrow_mut();
-        let entry = referenced
+        let entry = self
+            .referenced
             .entry((type_name.clone(), field.clone()))
             .or_default();
         entry.declares_arguments |= supplied.is_empty() && !definition.arguments.is_empty();
@@ -196,7 +180,7 @@ impl Mappability<'_> {
     }
 
     fn object(
-        &self,
+        &mut self,
         object: &SelectedObjectValue,
         ty: &Name,
         at_root: bool,
@@ -209,7 +193,7 @@ impl Mappability<'_> {
         })
     }
 
-    fn list(&self, list: &SelectedListValue, ty: &Name) -> Result<(), Unmappable> {
+    fn list(&mut self, list: &SelectedListValue, ty: &Name) -> Result<(), Unmappable> {
         match list {
             SelectedListValue::Value(value) => self.value(value, ty, false),
             SelectedListValue::List(inner) => self.list(inner, ty),
