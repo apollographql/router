@@ -2537,11 +2537,13 @@ mod composition_output {
                 r#"
                 type Query {
                   productById(id: ID!): Product @lookup
+                  productBySku(sku: String!): Product @lookup @internal
                   topProducts: [Product!]!
                 }
-                type Product @key(fields: "id") @key(fields: "sku") {
+                type Product @key(fields: "id") @key(fields: "sku") @key(fields: "upc") {
                   id: ID!
                   sku: String!
+                  upc: String!
                   name: String!
                   dimension: Dimension!
                 }
@@ -2558,7 +2560,7 @@ mod composition_output {
                   productBySku(key: String! @is(field: "sku")): Product @lookup
                 }
                 type Product @key(fields: "sku") {
-                  sku: String! @external
+                  sku: String!
                   reviewCount: Int!
                   shippingEstimate(
                     zip: String!
@@ -4724,6 +4726,231 @@ cannot be satisfied by the subgraphs because:
         .expect("composes");
     }
 
+    /// `weight` is inaccessible, so no query reads it directly: the `@require` is the only thing
+    /// that needs it.
+    const INVENTORY_WITHOUT_LOOKUP: &str = r#"
+        type Query { stock(id: ID!): Stock @lookup }
+        type Stock @key(fields: "id") { id: ID! }
+        type Product @key(fields: "id") { id: ID! weight: Int @inaccessible }
+    "#;
+
+    #[track_caller]
+    fn assert_unsatisfied_requirement(sources: &[(&str, &str)], field: &str) {
+        let errors = errors(sources);
+        let codes: Vec<&str> = errors.iter().map(|(c, _)| c.as_str()).collect();
+        assert!(
+            !codes.is_empty() && codes.iter().all(|c| *c == "SATISFIABILITY_ERROR"),
+            "{errors:#?}"
+        );
+        let unsatisfied = format!("cannot satisfy @require conditions on field \"{field}\"");
+        assert!(
+            errors.iter().all(|(_, m)| m.contains(&unsatisfied)),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn unsatisfiable_requirement() {
+        // No lookup can enter `inventory`, where `weight` lives.
+        assert_unsatisfied_requirement(
+            &[
+                ("products", PRODUCTS),
+                (
+                    "shipping",
+                    r#"
+                    type Query { productById(id: ID!): Product @lookup @internal }
+                    type Product @key(fields: "id") {
+                      id: ID!
+                      cost(weight: Int @require(field: "weight")): Int
+                    }
+                    "#,
+                ),
+                ("inventory", INVENTORY_WITHOUT_LOOKUP),
+            ],
+            "Product.cost",
+        );
+    }
+
+    #[test]
+    fn unsatisfiable_requirement_points_at_an_external_key_field() {
+        // `reviews` cannot resolve its own `sku`, so it cannot use the key to reach `products`.
+        let errors = errors(&[
+            (
+                "products",
+                r#"
+                type Query {
+                  productById(id: ID!): Product @lookup
+                  productBySku(sku: String!): Product @lookup @internal
+                  topProducts: [Product!]!
+                }
+                type Product @key(fields: "id") @key(fields: "sku") { id: ID! sku: String! weight: Int }
+                "#,
+            ),
+            (
+                "reviews",
+                r#"
+                type Query { productBySku(sku: String! @is(field: "sku")): Product @lookup @internal }
+                type Product @key(fields: "sku") {
+                  sku: String! @external
+                  estimate(weight: Int @require(field: "weight")): Int
+                }
+                "#,
+            ),
+        ]);
+        assert!(
+            errors.iter().any(|(_, m)| m.contains(
+                "cannot satisfy @require conditions on field \"Product.estimate\" (please ensure \
+                 that this is not due to key field \"sku\" being accidentally marked @external)"
+            )),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn requirement_with_arguments() {
+        compose_sources(&[
+            ("products", PRODUCTS),
+            (
+                "shipping",
+                r#"
+                type Query { productById(id: ID!): Product @lookup @internal }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  cost(weight: Float @require(field: "weight(unit: IMPERIAL)")): Int
+                }
+                "#,
+            ),
+            (
+                "inventory",
+                r#"
+                type Query { productById(id: ID!): Product @lookup @internal }
+                type Product @key(fields: "id") { id: ID! weight(unit: WeightUnit!): Float }
+                enum WeightUnit { METRIC IMPERIAL }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+
+    const SHIPPING_BY_LOCATION: &str = r#"
+        type Query { productById(id: ID!): Product @lookup @internal }
+        input Location @oneOf { zip: String city: String }
+        type Product @key(fields: "id") {
+          id: ID!
+          cost(location: Location @require(field: "{ zip } | { city }")): Int
+        }
+    "#;
+
+    #[test]
+    fn requirement_with_one_satisfiable_alternative() {
+        // `city` cannot be fetched, but `zip` is enough to supply the argument.
+        compose_sources(&[
+            ("products", PRODUCTS),
+            ("shipping", SHIPPING_BY_LOCATION),
+            (
+                "geo",
+                r#"
+                type Query { productById(id: ID!): Product @lookup @internal }
+                type Product @key(fields: "id") { id: ID! zip: String }
+                "#,
+            ),
+            (
+                "cities",
+                r#"
+                type Query { stock(id: ID!): Stock @lookup }
+                type Stock @key(fields: "id") { id: ID! }
+                type Product @key(fields: "id") { id: ID! city: String @inaccessible }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
+    fn requirement_without_satisfiable_alternative() {
+        assert_unsatisfied_requirement(
+            &[
+                ("products", PRODUCTS),
+                ("shipping", SHIPPING_BY_LOCATION),
+                (
+                    "geo",
+                    r#"
+                    type Query { stock(id: ID!): Stock @lookup }
+                    type Stock @key(fields: "id") { id: ID! }
+                    type Product @key(fields: "id") {
+                      id: ID!
+                      zip: String @inaccessible
+                      city: String @inaccessible
+                    }
+                    "#,
+                ),
+            ],
+            "Product.cost",
+        );
+    }
+
+    /// A `shipping` schema whose `cost` has two `@require` arguments, each with `n` alternatives,
+    /// and an `inventory` schema with every field they read.
+    fn requirements_with_alternatives(n: usize) -> [(&'static str, String); 2] {
+        let fields: Vec<String> = (0..n).map(|i| format!("f{i}: Int")).collect();
+        let fields = fields.join(" ");
+        let map: Vec<String> = (0..n).map(|i| format!("{{ f{i} }}")).collect();
+        let map = map.join(" | ");
+        [
+            (
+                "shipping",
+                format!(
+                    r#"
+                    type Query {{ productById(id: ID!): Product @lookup @internal }}
+                    input Choice @oneOf {{ {fields} }}
+                    type Product @key(fields: "id") {{
+                      id: ID!
+                      cost(a: Choice @require(field: "{map}"), b: Choice @require(field: "{map}")): Int
+                    }}
+                    "#
+                ),
+            ),
+            (
+                "inventory",
+                format!(
+                    r#"
+                    type Query {{ productById(id: ID!): Product @lookup @internal }}
+                    type Product @key(fields: "id") {{ id: ID! {fields} }}
+                    "#
+                ),
+            ),
+        ]
+    }
+
+    #[test]
+    fn requirements_at_the_alternatives_limit_compose() {
+        let [shipping, inventory] = requirements_with_alternatives(10);
+        compose_sources(&[
+            ("products", PRODUCTS),
+            (shipping.0, &shipping.1),
+            (inventory.0, &inventory.1),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
+    fn requirements_over_the_alternatives_limit_are_an_error() {
+        let [shipping, inventory] = requirements_with_alternatives(11);
+        assert_errors(
+            &[
+                ("products", PRODUCTS),
+                (shipping.0, &shipping.1),
+                (inventory.0, &inventory.1),
+            ],
+            &[(
+                "REQUIRE_INVALID_USAGE",
+                "The @require arguments of field \"Product.cost\" can be supplied in more than 100 \
+                 ways. The alternatives of their selection maps multiply, so reduce the number of \
+                 @oneOf alternatives.",
+            )],
+        );
+    }
+
     #[test]
     fn provides_of_a_federation_subgraph_next_to_source_schemas() {
         // `reviews` is a federation subgraph, so its `@provides` still makes `User.name`
@@ -4751,6 +4978,31 @@ cannot be satisfied by the subgraphs because:
                 )
                 type Query { users: [User] }
                 type User @key(fields: "id", resolvable: false) { id: ID! name: String! @shareable }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
+    fn satisfiable_requirement() {
+        compose_sources(&[
+            ("products", PRODUCTS),
+            (
+                "shipping",
+                r#"
+                type Query { productById(id: ID!): Product @lookup @internal }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  cost(weight: Int @require(field: "weight")): Int
+                }
+                "#,
+            ),
+            (
+                "inventory",
+                r#"
+                type Query { productById(id: ID!): Product @lookup @internal }
+                type Product @key(fields: "id") { id: ID! weight: Int }
                 "#,
             ),
         ])
