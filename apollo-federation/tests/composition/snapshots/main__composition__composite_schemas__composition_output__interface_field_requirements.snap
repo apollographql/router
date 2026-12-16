@@ -1,5 +1,6 @@
 ---
 source: apollo-federation/tests/composition/composite_schemas.rs
+assertion_line: 2290
 expression: composition_summary(&supergraph)
 ---
 # Supergraph
@@ -26,8 +27,8 @@ type User implements Account @join__implements(graph: ACCOUNTS, interface: "Acco
 }
 
 enum join__Graph {
-  ACCOUNTS @join__graph(name: "accounts", url: "http://accounts")
-  USERS @join__graph(name: "users", url: "http://users")
+  ACCOUNTS @join__graph(name: "accounts", url: "http://accounts", sourceSchema: true)
+  USERS @join__graph(name: "users", url: "http://users", sourceSchema: true)
 }
 
 # API schema

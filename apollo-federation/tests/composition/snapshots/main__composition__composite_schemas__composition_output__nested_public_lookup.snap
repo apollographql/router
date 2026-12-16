@@ -1,5 +1,6 @@
 ---
 source: apollo-federation/tests/composition/composite_schemas.rs
+assertion_line: 2345
 expression: composition_summary(&supergraph)
 ---
 # Supergraph
@@ -21,7 +22,7 @@ type Query @join__type(graph: A) {
 }
 
 enum join__Graph {
-  A @join__graph(name: "a", url: "http://a")
+  A @join__graph(name: "a", url: "http://a", sourceSchema: true)
 }
 
 # API schema

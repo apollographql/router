@@ -1,5 +1,6 @@
 ---
 source: apollo-federation/tests/composition/composite_schemas.rs
+assertion_line: 2261
 expression: composition_summary(&supergraph)
 ---
 # Supergraph
@@ -28,8 +29,8 @@ type Query @join__type(graph: PRODUCTS) @join__type(graph: REVIEWS) {
 }
 
 enum join__Graph {
-  PRODUCTS @join__graph(name: "products", url: "http://products")
-  REVIEWS @join__graph(name: "reviews", url: "http://reviews", internalDefinitions: "type InternalLookups {\n  productBySku(\n    key: String! @is(field: \"sku\"),\n  ): Product @lookup\n}\n\nextend type Query {\n  lookups: InternalLookups!\n}\n\ninput DimensionInput {\n  size: Int!\n  weight: Int!\n}\n")
+  PRODUCTS @join__graph(name: "products", url: "http://products", sourceSchema: true)
+  REVIEWS @join__graph(name: "reviews", url: "http://reviews", sourceSchema: true, internalDefinitions: "type InternalLookups {\n  productBySku(\n    key: String! @is(field: \"sku\"),\n  ): Product @lookup\n}\n\nextend type Query {\n  lookups: InternalLookups!\n}\n\ninput DimensionInput {\n  size: Int!\n  weight: Int!\n}\n")
 }
 
 # API schema
