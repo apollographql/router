@@ -3,6 +3,7 @@
 //! search with checkpoint / undo-log rollback.
 
 pub(crate) mod batch;
+mod batch_plan;
 pub(crate) mod plan_builder;
 pub(crate) mod selection_builder;
 
@@ -410,7 +411,6 @@ pub(crate) struct FetchGraph {
     /// incrementally as nodes and edges are added or rolled back.
     running_cost: QueryPlanCost,
     batches: Vec<Batch>,
-    batching: bool,
 }
 
 impl FetchGraph {
@@ -421,7 +421,6 @@ impl FetchGraph {
             undo_log: Vec::new(),
             running_cost: 0.0,
             batches: Vec::new(),
-            batching: false,
         }
     }
 
@@ -495,9 +494,7 @@ impl FetchGraph {
             }
         }
         #[cfg(debug_assertions)]
-        if self.batching {
-            self.check_batches();
-        }
+        self.check_batches();
     }
 
     /// Add a `FetchNode`, logging for rollback. The node claims its reuse
@@ -714,9 +711,7 @@ impl FetchGraph {
         let parent_depth = self.graph[parent].pipeline_depth;
         self.raise_depth(child, parent_depth + 1);
         #[cfg(debug_assertions)]
-        if self.batching {
-            self.check_batches();
-        }
+        self.check_batches();
         id
     }
 
@@ -762,7 +757,7 @@ impl FetchGraph {
                 .edges_directed(node, Direction::Outgoing)
                 .next()
                 .is_none();
-        (self.batching && !unbatchable_leaf).then_some(fetch.pipeline_depth)
+        (!unbatchable_leaf).then_some(fetch.pipeline_depth)
     }
 
     fn restore_depths_from(&mut self, node: NodeIndex) {
@@ -1152,7 +1147,7 @@ impl FetchGraph {
     #[allow(clippy::type_complexity)]
     pub(crate) fn merge_sibling_entities(&mut self) {
         // Group by (subgraph, defer scope, condition-stripped merge_at,
-        // connector, and pipeline depth when batching). Leaves that cannot
+        // connector, and pipeline depth). Leaves that cannot
         // batch merge across depths, since moving one deeper delays nothing.
         // Nodes from different defer scopes never merge: the survivor keeps
         // one defer_ref, which would move the other scope's data into the
@@ -1235,10 +1230,8 @@ impl FetchGraph {
                 }
             }
         }
-        if self.batching {
-            self.leave_batches_unless_batchable();
-            self.running_cost = self.recount_cost();
-        }
+        self.leave_batches_unless_batchable();
+        self.running_cost = self.recount_cost();
     }
 
     /// Bucket a merge set into merge-compatible subsets. Nodes are
@@ -1548,9 +1541,7 @@ impl FetchGraph {
             }
             self.graph.remove_node(merged);
         }
-        if self.batching {
-            self.restore_depths_from(survivor);
-        }
+        self.restore_depths_from(survivor);
     }
 }
 
@@ -2250,6 +2241,7 @@ mod tests {
         g.add_dependency(root, e2, vec![user_input("id")]);
         g.add_dependency(other, e2, vec![user_input("upc")]);
 
+        g.delay_into_batches();
         g.merge_sibling_entities();
 
         assert_eq!(g.node_count(), 3);
