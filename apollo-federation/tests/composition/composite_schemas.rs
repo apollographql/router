@@ -71,6 +71,12 @@ const PRODUCTS: &str = r#"
     }
 "#;
 
+const WEIGHTS: &str = r#"
+    extend schema @link(url: "https://specs.apollo.dev/federation/v2.11", import: ["@key"])
+    type Query { products: [Product] }
+    type Product @key(fields: "id") { id: ID! weight: Int }
+"#;
+
 mod detection {
     use super::*;
 
@@ -146,25 +152,26 @@ mod detection {
     }
 
     #[test]
-    fn schema_without_lookup_stays_federation_1() {
-        // `@require` alone does not make a source schema: read as Fed 1, it is an unknown
-        // directive (a source schema would accept it).
-        let errors = errors(&[(
-            "a",
-            r#"
-            type Query { t: T }
-            type T @key(fields: "id") {
-              id: ID!
-              f(x: Int @require(field: "x")): Int
-            }
-            "#,
-        )]);
-        assert!(
-            errors
-                .iter()
-                .any(|(code, message)| code == "INVALID_GRAPHQL"
-                    && message.contains("cannot find directive `@require`")),
-            "{errors:#?}"
+    fn require_without_lookup_makes_a_source_schema() {
+        // Read as Fed 1, `@require` would be an unknown directive. As a source schema, it is
+        // rejected for having no lookup to supply it.
+        assert_errors(
+            &[(
+                "a",
+                r#"
+                type Query { t: T }
+                type T @key(fields: "id") {
+                  id: ID!
+                  x: Int
+                  f(x: Int @require(field: "x")): Int
+                }
+                "#,
+            )],
+            &[(
+                "REQUIRE_INVALID_USAGE",
+                "[a] The @require directive on \"T.f(x:)\" is not allowed: requirements are \
+                 supplied when calling a @lookup field, and the schema has none.",
+            )],
         );
     }
 
@@ -1352,19 +1359,65 @@ mod carve_outs {
     }
 
     #[test]
-    fn linked_subgraph_without_lookup_can_use_requires_and_resolvable() {
-        // `@require` alone does not make a source schema, so `@requires` and
-        // `@key(resolvable:)` stay available.
-        compose_sources(&[
-            (
+    fn linked_subgraph_with_require_cannot_use_requires_or_resolvable() {
+        assert_error_codes(
+            &[(
                 "a",
                 r#"
-                extend schema @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@key", "@require", "@requires", "@external"])
-                type Query { t: T }
+                extend schema @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@key", "@lookup", "@require", "@requires", "@external"])
+                type Query { t: T tById(id: ID!): T @lookup }
                 type T @key(fields: "id") {
                   id: ID!
                   x: Int @external
                   f(x: Int @require(field: "x")): Int
+                  g: Int @requires(fields: "x")
+                }
+                type Other @key(fields: "id", resolvable: false) { id: ID! }
+                "#,
+            )],
+            &[
+                "REQUIRES_IN_SOURCE_SCHEMA",
+                "KEY_RESOLVABLE_IN_SOURCE_SCHEMA",
+            ],
+        );
+    }
+
+    #[test]
+    fn linked_require_without_lookup_is_rejected() {
+        assert_errors(
+            &[
+                ("shipping", SHIPPING_WITHOUT_LOOKUP),
+                ("weights", super::WEIGHTS),
+            ],
+            &[(
+                "REQUIRE_INVALID_USAGE",
+                "[shipping] The @require directive on \"Product.shippingEstimate(weight:)\" is not \
+                 allowed: requirements are supplied when calling a @lookup field, and the schema \
+                 has none.",
+            )],
+        );
+    }
+
+    const SHIPPING_WITHOUT_LOOKUP: &str = r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@key", "@require"])
+        type Product @key(fields: "id") {
+          id: ID!
+          shippingEstimate(weight: Int @require(field: "weight")): Int
+        }
+    "#;
+
+    #[test]
+    fn linked_subgraph_without_lookup_or_require_can_use_requires_and_resolvable() {
+        compose_sources(&[
+            (
+                "a",
+                r#"
+                extend schema @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@key", "@requires", "@external"])
+                type Query { t: T }
+                type T @key(fields: "id") {
+                  id: ID!
+                  x: Int @external
                   g: Int @requires(fields: "x")
                 }
                 type Other @key(fields: "id", resolvable: false) { id: ID! }

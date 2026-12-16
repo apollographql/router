@@ -61,8 +61,8 @@ fn linked_subgraph_applying_require_is_rejected_when_the_gate_is_closed() {
         (
             "a",
             r#"
-            extend schema @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@key", "@require"])
-            type Query { t: T }
+            extend schema @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@key", "@lookup", "@require"])
+            type Query { t: T tById(id: ID!): T @lookup }
             type T @key(fields: "id") {
               id: ID!
               f(x: Int @require(field: "x")): Int
