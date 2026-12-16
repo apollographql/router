@@ -7929,3 +7929,79 @@ fn requires_split_group_after_chained_hop_routes_missing_exit_key() {
     let from_identity = BTreeSet::from([("identity".to_string(), "{ upc }".to_string())]);
     assert_eq!(keys, vec![from_identity.clone(), from_identity]);
 }
+
+fn connector_fetch_services(subgraph: &str, query: &str) -> Vec<String> {
+    let subgraph =
+        crate::subgraph::typestate::Subgraph::parse("connector", "http://connector", subgraph)
+            .expect("subgraph parses");
+    let supergraph =
+        crate::composition::compose(vec![subgraph], Default::default()).expect("composes");
+    let plan = build_plan_with_router_specs(&supergraph.schema().schema().to_string(), query);
+    collect_fetches(&plan)
+        .iter()
+        .map(|fetch| fetch.subgraph_name.to_string())
+        .collect()
+}
+
+const CONNECT_LINKS: &str = r#"
+  extend schema
+    @link(url: "https://specs.apollo.dev/federation/v2.13", import: ["@key"])
+    @link(url: "https://specs.apollo.dev/connect/v0.4", import: ["@source", "@connect"])
+    @source(name: "api", http: {baseURL: "http://connector.api"})
+"#;
+
+#[test]
+fn connector_root_field_sharing_a_name_with_its_child_serves_mapped_fields() {
+    let root_connector = format!(
+        r#"{CONNECT_LINKS}
+        type Query {{
+          owner: Product @connect(source: "api", http: {{GET: "/product"}}, selection: "id owner {{ id org {{ id }} }} name")
+        }}
+        type Product {{ id: ID owner: User name: String }}
+        type User {{ id: ID org: Org! }}
+        type Org @key(fields: "id") @connect(source: "api", http: {{GET: "/orgs/{{$this.id}}"}}, selection: "id rank") {{
+          id: ID
+          rank: Int
+        }}"#
+    );
+    assert_eq!(
+        connector_fetch_services(&root_connector, "{ owner { name } }"),
+        ["connector_Query_owner_0"],
+    );
+
+    let entity_connector_as_root_field = format!(
+        r#"{CONNECT_LINKS}
+        type Query {{
+          product(id: ID!): Product @connect(source: "api", http: {{GET: "/products/{{$args.id}}"}}, selection: "id product {{ id }} name", entity: true)
+        }}
+        type Product @key(fields: "id") {{ id: ID product: Variant name: String }}
+        type Variant {{ id: ID }}"#
+    );
+    assert_eq!(
+        connector_fetch_services(
+            &entity_connector_as_root_field,
+            r#"{ product(id: "1") { name } }"#
+        ),
+        ["connector_Query_product_0"],
+    );
+}
+
+#[test]
+fn connector_root_field_sharing_a_name_with_its_child_reroutes_unmapped_field() {
+    let subgraph = format!(
+        r#"{CONNECT_LINKS}
+        type Query {{
+          owner: Product @connect(source: "api", http: {{GET: "/product"}}, selection: "id owner {{ id email }}")
+        }}
+        type Product @key(fields: "id") @connect(source: "api", http: {{GET: "/products/{{$this.id}}"}}, selection: "id email") {{
+          id: ID
+          owner: User
+          email: String
+        }}
+        type User {{ id: ID email: String }}"#
+    );
+    assert_eq!(
+        connector_fetch_services(&subgraph, "{ owner { email } }"),
+        ["connector_Query_owner_0", "connector_Product_0"],
+    );
+}

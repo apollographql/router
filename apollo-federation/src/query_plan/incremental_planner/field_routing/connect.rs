@@ -315,8 +315,11 @@ impl FieldRoutingSearchSpace {
                     // sub-selections of the committed field (e.g.
                     // newsletterSubscriptions). Drill into the field's
                     // sub-shape so the partition checks the right level.
-                    let effective_shape = fields
-                        .get(field_sel.field.name().as_str())
+                    // A connector entered directly already describes the
+                    // committed field's own output.
+                    let effective_shape = choice
+                        .connector_key_conditions()
+                        .and_then(|_| fields.get(field_sel.field.name().as_str()))
                         .filter(|child_shape| object_fields(child_shape).is_some())
                         .unwrap_or(shape);
                     self.partition_connector_selections(
