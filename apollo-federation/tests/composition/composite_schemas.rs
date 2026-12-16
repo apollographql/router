@@ -4263,3 +4263,86 @@ mod unsupported {
         );
     }
 }
+
+mod satisfiability {
+    use super::*;
+
+    #[test]
+    fn provides_of_a_federation_subgraph_next_to_source_schemas() {
+        // `reviews` is a federation subgraph, so its `@provides` still makes `User.name`
+        // reachable, even though `users` cannot be entered.
+        compose_sources(&[
+            ("products", PRODUCTS),
+            (
+                "reviews",
+                r#"
+                extend schema @link(
+                  url: "https://specs.apollo.dev/federation/v2.11"
+                  import: ["@key", "@provides", "@external"]
+                )
+                type Query { reviews: [Review!]! }
+                type Review @key(fields: "id") { id: ID! author: User! @provides(fields: "name") }
+                type User @key(fields: "id", resolvable: false) { id: ID! name: String! @external }
+                "#,
+            ),
+            (
+                "users",
+                r#"
+                extend schema @link(
+                  url: "https://specs.apollo.dev/federation/v2.11"
+                  import: ["@key", "@shareable"]
+                )
+                type Query { users: [User] }
+                type User @key(fields: "id", resolvable: false) { id: ID! name: String! @shareable }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
+    fn provides_is_not_a_requirement_for_source_schemas() {
+        // `Review.author.name` is only reachable through the `@provides`: `users` has no lookup.
+        let errors = errors(&[
+            (
+                "reviews",
+                r#"
+                type Query { reviews: [Review!]! reviewById(id: ID!): Review @lookup }
+                type Review @key(fields: "id") { id: ID! author: User! @provides(fields: "name") }
+                type User @key(fields: "id") { id: ID! name: String! @external }
+                "#,
+            ),
+            (
+                "users",
+                r#"
+                type Query { thing(id: ID!): Thing @lookup }
+                type Thing @key(fields: "id") { id: ID! }
+                type User @key(fields: "id") { id: ID! name: String! @shareable }
+                "#,
+            ),
+        ]);
+        let codes: Vec<&str> = errors.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(codes, ["SATISFIABILITY_ERROR"], "{errors:#?}");
+        assert!(errors[0].1.contains("name"), "{errors:#?}");
+
+        // Control: once `users` can recall `User`, the same graph composes.
+        compose_sources(&[
+            (
+                "reviews",
+                r#"
+                type Query { reviews: [Review!]! reviewById(id: ID!): Review @lookup }
+                type Review @key(fields: "id") { id: ID! author: User! @provides(fields: "name") }
+                type User @key(fields: "id") { id: ID! name: String! @external }
+                "#,
+            ),
+            (
+                "users",
+                r#"
+                type Query { userById(id: ID!): User @lookup }
+                type User @key(fields: "id") { id: ID! name: String! @shareable }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+}
