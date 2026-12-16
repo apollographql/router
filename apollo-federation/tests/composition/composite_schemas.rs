@@ -4678,6 +4678,47 @@ mod satisfiability {
     use super::*;
 
     #[test]
+    fn entity_without_lookup_is_not_reachable() {
+        // `reviews` declares `@key(fields: "id")` but no lookup recalls `Product` there, so the key is
+        // identity only and `reviewCount` cannot be reached.
+        let errors = errors(&[
+            ("products", PRODUCTS),
+            (
+                "reviews",
+                r#"
+                type Query { review(id: ID!): Review @lookup }
+                type Review @key(fields: "id") { id: ID! }
+                type Product @key(fields: "id") { id: ID! reviewCount: Int! }
+                "#,
+            ),
+        ]);
+        let codes: Vec<&str> = errors.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(codes, ["SATISFIABILITY_ERROR"], "{errors:#?}");
+        assert!(errors[0].1.contains("reviewCount"), "{errors:#?}");
+        assert!(
+            errors[0]
+                .1
+                .contains("no @lookup field in subgraph \"reviews\" resolves type \"Product\""),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn entity_with_lookup_is_reachable() {
+        compose_sources(&[
+            ("products", PRODUCTS),
+            (
+                "reviews",
+                r#"
+                type Query { productById(id: ID!): Product @lookup @internal }
+                type Product @key(fields: "id") { id: ID! reviewCount: Int! }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
     fn provides_of_a_federation_subgraph_next_to_source_schemas() {
         // `reviews` is a federation subgraph, so its `@provides` still makes `User.name`
         // reachable, even though `users` cannot be entered.
