@@ -94,7 +94,7 @@ pub fn build_federated_query_graph(
                 )?
                 .build()
             })?;
-    FederatedQueryGraphBuilder::new(query_graph, supergraph_schema)?.build()
+    FederatedQueryGraphBuilder::new(query_graph, supergraph_schema, for_query_planning)?.build()
 }
 
 // PORT_NOTE: Corresponds to `buildSupergraphAPIQueryGraph` from JS.
@@ -1148,12 +1148,14 @@ struct FederatedQueryGraphBuilder {
     base: BaseQueryGraphBuilder,
     supergraph_schema: ValidFederationSchema,
     subgraphs: FederatedQueryGraphBuilderSubgraphs,
+    for_query_planning: bool,
 }
 
 impl FederatedQueryGraphBuilder {
     fn new(
         mut query_graph: QueryGraph,
         supergraph_schema: ValidFederationSchema,
+        for_query_planning: bool,
     ) -> Result<Self, FederationError> {
         query_graph.supergraph_schema = Some(supergraph_schema.clone());
         let base = BaseQueryGraphBuilder::new(
@@ -1169,6 +1171,7 @@ impl FederatedQueryGraphBuilder {
             base,
             supergraph_schema,
             subgraphs,
+            for_query_planning,
         })
     }
 
@@ -1304,6 +1307,13 @@ impl FederatedQueryGraphBuilder {
                 continue;
             };
             let schema = self.base.query_graph.schema_by_source(source)?;
+            // Source schemas resolve entities through lookups, which query planning cannot use
+            // yet, so planners must not pick a route through them over one that works. The
+            // satisfiability check keeps these edges because composition should still accept
+            // entities that only lookups can resolve.
+            if self.for_query_planning && schema.is_source_schema() {
+                continue;
+            }
             let directives = schema
                 .schema()
                 .types

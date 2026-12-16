@@ -265,8 +265,7 @@ fn run_bulb_and_finalize(
         return Err(crate::error::SingleFederationError::PlanningCancelled.into());
     }
 
-    let (mut result, stats) =
-        unwrap_plan(result, stats, !parameters.disabled_subgraphs.is_empty())?;
+    let (mut result, stats) = unwrap_plan(result, stats, parameters)?;
 
     debug!(
         pending_remaining = result.pending.len(),
@@ -439,13 +438,18 @@ fn root_field_owner(
 fn unwrap_plan(
     result: Option<PlanState>,
     stats: bulb_search::BulbStats,
-    has_disabled_subgraphs: bool,
+    parameters: &QueryPlanningParameters,
 ) -> Result<(PlanState, bulb_search::BulbStats), FederationError> {
     match result {
         Some(r) => Ok((r, stats)),
         None => {
-            if has_disabled_subgraphs {
+            if !parameters.disabled_subgraphs.is_empty() {
                 Err(crate::error::SingleFederationError::NoPlanFoundWithDisabledSubgraphs.into())
+            } else if let Some(error) = parameters
+                .federated_query_graph
+                .no_plan_without_lookups_error()
+            {
+                Err(error)
             } else {
                 Err(FederationError::internal(
                     "BULB planner could not find any complete plan",

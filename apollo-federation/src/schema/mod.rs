@@ -357,6 +357,12 @@ impl FederationSchema {
         }
     }
 
+    /// Whether this is a subgraph written as a GraphQL Federation source schema.
+    pub(crate) fn is_source_schema(&self) -> bool {
+        self.subgraph_metadata()
+            .is_some_and(|metadata| metadata.is_composite_schema())
+    }
+
     /// The `_Entity` type an entity fetch into this subgraph selects from. A GraphQL Federation
     /// source schema has none, since it resolves entities through `@lookup` fields, which query
     /// planning does not use yet.
@@ -367,10 +373,7 @@ impl FederationSchema {
         if let Some(entity_type) = self.entity_type()? {
             return Ok(entity_type);
         }
-        if self
-            .subgraph_metadata()
-            .is_some_and(|metadata| metadata.is_composite_schema())
-        {
+        if self.is_source_schema() {
             return Err(SingleFederationError::UnsupportedFeature {
                 message: format!(
                     "Subgraph `{subgraph_name}` is a GraphQL Federation source schema: query \
