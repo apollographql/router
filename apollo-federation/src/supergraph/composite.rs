@@ -22,6 +22,8 @@ use itertools::Itertools;
 
 use super::subgraph::FederationSubgraph;
 use crate::bail;
+use crate::composite_schemas::internal::ONE_OF_DIRECTIVE_NAME;
+use crate::composite_schemas::validation::is_federation_root_field;
 use crate::error::FederationError;
 use crate::error::SingleFederationError;
 use crate::link::federation_spec_definition::FEDERATION_FIELD_ARGUMENT_NAME;
@@ -207,10 +209,15 @@ fn restore_lookup_arguments(
     // Rebuilt in the graph's order, as the merged field may lack some of them.
     let mut merged = std::mem::take(&mut subgraph_field.arguments);
     for recorded in lookup_arguments {
-        let mut argument = match merged.iter().position(|a| a.name == recorded.name) {
-            Some(index) => merged.remove(index),
-            None => recorded_argument(recorded, schema)?,
-        };
+        let mut argument = recorded_argument(recorded, schema)?;
+        // Merging may have changed the type of an argument every graph has, so only its
+        // description and directives come from the merged field.
+        if let Some(index) = merged.iter().position(|a| a.name == recorded.name) {
+            let merged = merged.remove(index);
+            let argument = argument.make_mut();
+            argument.description = merged.description.clone();
+            argument.directives = merged.directives.clone();
+        }
         if let Some(selection) = recorded.selection {
             argument.make_mut().directives.push(selection_map_directive(
                 is.clone(),
@@ -274,6 +281,9 @@ fn recorded_argument(
     let [field] = input.fields.as_slice() else {
         return Err(invalid("type or default value"));
     };
+    if !field.directives.is_empty() {
+        return Err(invalid("type or default value"));
+    }
     let is_input_type = matches!(
         schema.schema().types.get(field.ty.inner_named_type()),
         Some(ExtendedType::Scalar(_) | ExtendedType::Enum(_) | ExtendedType::InputObject(_))
@@ -308,14 +318,14 @@ fn rename_directives(field: &FieldDefinition, renames: &[(Name, Name)]) -> Node<
         )
     };
     Node::new(FieldDefinition {
-        description: None,
+        description: field.description.clone(),
         name: field.name.clone(),
         arguments: field
             .arguments
             .iter()
             .map(|argument| {
                 Node::new(InputValueDefinition {
-                    description: None,
+                    description: argument.description.clone(),
                     name: argument.name.clone(),
                     ty: argument.ty.clone(),
                     default_value: argument.default_value.clone(),
@@ -355,8 +365,122 @@ fn parse_internal_definitions(
     subgraph_name: &str,
     sdl: &str,
 ) -> Result<ast::Document, FederationError> {
-    ast::Document::parse(sdl, "internal.graphql")
-        .map_err(|e| invalid_internal_definitions(subgraph_name, e.errors))
+    let document = ast::Document::parse(sdl, "internal.graphql")
+        .map_err(|e| invalid_internal_definitions(subgraph_name, e.errors))?;
+    check_internal_definitions(&document)
+        .map_err(|details| invalid_internal_definitions(subgraph_name, details))?;
+    Ok(document)
+}
+
+/// Composition records internal definitions with only `@lookup`, `@is`, `@require` and `@oneOf`,
+/// so anything else is a corrupted supergraph. Checking up front reports it as such, instead of
+/// as a failure to build or validate the extracted subgraph.
+fn check_internal_definitions(document: &ast::Document) -> Result<(), String> {
+    for definition in &document.definitions {
+        let (type_name, directives, fields) = match definition {
+            ast::Definition::ObjectTypeDefinition(object) => {
+                (&object.name, &object.directives, &object.fields)
+            }
+            ast::Definition::ObjectTypeExtension(object) => {
+                (&object.name, &object.directives, &object.fields)
+            }
+            ast::Definition::InputObjectTypeDefinition(input) => {
+                check_name(&input.name)?;
+                check_directives(
+                    input.name.as_str(),
+                    &input.directives,
+                    &[ONE_OF_DIRECTIVE_NAME],
+                )?;
+                for field in &input.fields {
+                    check_name(&field.name)?;
+                    check_directives(
+                        &format!("{}.{}", input.name, field.name),
+                        &field.directives,
+                        &[],
+                    )?;
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        check_name(type_name)?;
+        check_directives(type_name.as_str(), directives, &[])?;
+        for field in fields {
+            check_name(&field.name)?;
+            if is_federation_root_field(&field.name) {
+                return Err(format!(
+                    "field \"{type_name}.{}\" is reserved for federation",
+                    field.name
+                ));
+            }
+            let coordinate = format!("{type_name}.{}", field.name);
+            check_directives(
+                &coordinate,
+                &field.directives,
+                &[FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC],
+            )?;
+            for argument in &field.arguments {
+                let coordinate = format!("{coordinate}({}:)", argument.name);
+                check_directives(
+                    &coordinate,
+                    &argument.directives,
+                    &[
+                        FEDERATION_IS_DIRECTIVE_NAME_IN_SPEC,
+                        FEDERATION_REQUIRE_DIRECTIVE_NAME_IN_SPEC,
+                    ],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_name(name: &Name) -> Result<(), String> {
+    if name.starts_with("__") {
+        return Err(format!("name \"{name}\" is reserved"));
+    }
+    Ok(())
+}
+
+/// Only `allowed` directives may appear on `coordinate`. `@is` and `@require` take a selection
+/// map, the others no arguments.
+fn check_directives(
+    coordinate: &str,
+    directives: &ast::DirectiveList,
+    allowed: &[Name],
+) -> Result<(), String> {
+    for directive in directives.iter() {
+        let takes_selection = directive.name == FEDERATION_IS_DIRECTIVE_NAME_IN_SPEC
+            || directive.name == FEDERATION_REQUIRE_DIRECTIVE_NAME_IN_SPEC;
+        if !allowed.contains(&directive.name) {
+            return Err(format!(
+                "directive @{} on \"{coordinate}\" is not allowed",
+                directive.name
+            ));
+        }
+        if !takes_selection {
+            if !directive.arguments.is_empty() {
+                return Err(format!(
+                    "directive @{} on \"{coordinate}\" takes no arguments",
+                    directive.name
+                ));
+            }
+            continue;
+        }
+        let selection = match directive.arguments.as_slice() {
+            [argument] if argument.name == FEDERATION_FIELD_ARGUMENT_NAME => {
+                argument.value.as_str()
+            }
+            _ => None,
+        };
+        if !selection.is_some_and(|selection| field_selection_map::parse(selection).is_ok()) {
+            return Err(format!(
+                "@{} on \"{coordinate}\" has no valid selection map in its \"field\" argument",
+                directive.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// First phase of restoring a graph's `@internal` elements: add the types (internal object types
@@ -384,7 +508,9 @@ pub(super) fn add_internal_types(
             ));
         }
         let result = match definition {
-            ast::Definition::ObjectTypeDefinition(_) => ensure_object(schema, name),
+            ast::Definition::ObjectTypeDefinition(object) => {
+                ensure_object(schema, name, object.description.clone())
+            }
             _ => InputObjectTypeDefinitionPosition {
                 type_name: name.clone(),
             }
@@ -402,7 +528,7 @@ pub(super) fn add_internal_types(
             .insert(
                 schema,
                 Node::new(InputObjectType {
-                    description: None,
+                    description: input.description.clone(),
                     name: input.name.clone(),
                     directives: input.directives.iter().cloned().collect(),
                     fields: input
@@ -418,7 +544,11 @@ pub(super) fn add_internal_types(
     Ok(())
 }
 
-fn ensure_object(schema: &mut FederationSchema, name: &Name) -> Result<(), FederationError> {
+fn ensure_object(
+    schema: &mut FederationSchema,
+    name: &Name,
+    description: Option<Node<str>>,
+) -> Result<(), FederationError> {
     if schema.schema().types.contains_key(name) {
         return Ok(());
     }
@@ -427,7 +557,7 @@ fn ensure_object(schema: &mut FederationSchema, name: &Name) -> Result<(), Feder
     position.insert(
         schema,
         Node::new(ObjectType {
-            description: None,
+            description,
             name: name.clone(),
             implements_interfaces: Default::default(),
             directives: Default::default(),
@@ -464,6 +594,14 @@ pub(super) fn add_internal_definitions(
                 object.implements_interfaces.as_slice(),
             ),
             ast::Definition::ObjectTypeExtension(object) => {
+                // Internal fields of a public type extend it. The query root is added to the
+                // extracted subgraph even when it has only internal fields.
+                if object.name != "Query" && !schema.schema().types.contains_key(&object.name) {
+                    return Err(invalid_internal_definitions(
+                        subgraph_name,
+                        format!("type \"{}\" is extended but not defined", object.name),
+                    ));
+                }
                 (&object.name, &object.fields, [].as_slice())
             }
             // Added by `add_internal_types`.
@@ -475,7 +613,7 @@ pub(super) fn add_internal_definitions(
                 ));
             }
         };
-        ensure_object(schema, type_name)
+        ensure_object(schema, type_name, None)
             .map_err(|e| invalid_internal_definition(subgraph_name, e))?;
         let position = ObjectTypeDefinitionPosition::new(type_name.clone());
         for interface in interfaces {

@@ -3418,6 +3418,67 @@ mod extraction {
     }
 
     #[test]
+    fn lookup_argument_keeps_its_recorded_type() {
+        // Merging makes the shared argument `ID!`, but "b" declares it nullable.
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { product(id: ID! @is(field: "id")): Product @lookup @shareable }
+                type Product @key(fields: "id") { id: ID! }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { product(id: ID @is(field: "id")): Product @lookup @shareable }
+                type Product @key(fields: "id") { id: ID! }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        assert_eq!(
+            extracted_field(&supergraph, "a", "Query", "product"),
+            r#"product(
+  id: ID! @federation__is(field: "id"),
+): Product @shareable @federation__lookup"#
+        );
+        assert_eq!(
+            extracted_field(&supergraph, "b", "Query", "product"),
+            r#"product(
+  id: ID @federation__is(field: "id"),
+): Product @shareable @federation__lookup"#
+        );
+    }
+
+    #[test]
+    fn internal_definitions_keep_their_descriptions() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { lookups: Lookups! @internal topProducts: [Product] }
+            "lookups doc"
+            type Lookups @internal {
+              "lookup doc"
+              productByKey("argument doc" key: KeyInput! @is(field: "{ id }")): Product @lookup
+            }
+            "input doc"
+            input KeyInput @internal { "input field doc" id: ID! }
+            type Product @key(fields: "id") { id: ID! }
+            "#,
+        )])
+        .expect("composes");
+        let lookups = extracted_type(&supergraph, "a", "Lookups");
+        for description in ["lookups doc", "lookup doc", "argument doc"] {
+            assert!(lookups.contains(description), "{lookups}");
+        }
+        let input = extracted_type(&supergraph, "a", "KeyInput");
+        for description in ["input doc", "input field doc"] {
+            assert!(input.contains(description), "{input}");
+        }
+    }
+
+    #[test]
     fn require_argument_default_value_is_restored() {
         let supergraph = compose_sources(&[
             (
@@ -3986,6 +4047,74 @@ mod malformed_metadata {
                 r#"by: In! @is(field: \"{ id }\"),\n    by: In!,\n"#,
             )],
             r#"invalid @join__graph(internalDefinitions:) for subgraph "a": argument "Query.byInternal(by:)" is defined more than once"#,
+        );
+    }
+
+    #[test]
+    fn require_argument_default_with_a_directive() {
+        assert_invalid(
+            &[(r#"default: "3""#, r#"default: "3 @foo""#)],
+            r#"invalid type or default value for argument "w" in @join__field"#,
+        );
+    }
+
+    #[test]
+    fn internal_is_with_an_invalid_selection() {
+        assert_invalid(
+            &[(r#"@is(field: \"{ id }\")"#, r#"@is(field: \"{{{{\")"#)],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": @is on "Query.byInternal(by:)" has no valid selection map in its "field" argument"#,
+        );
+    }
+
+    #[test]
+    fn internal_is_without_a_selection() {
+        assert_invalid(
+            &[(r#"@is(field: \"{ id }\")"#, r#"@is"#)],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": @is on "Query.byInternal(by:)" has no valid selection map in its "field" argument"#,
+        );
+    }
+
+    #[test]
+    fn internal_field_with_another_directive() {
+        assert_invalid(
+            &[(
+                r#"): Product @lookup\n}"#,
+                r#"): Product @lookup @deprecated(reason: 1)\n}"#,
+            )],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": directive @deprecated on "Query.byInternal" is not allowed"#,
+        );
+    }
+
+    #[test]
+    fn internal_federation_root_field() {
+        assert_invalid(
+            &[(
+                r#"extend type Query {\n"#,
+                r#"extend type Query {\n  _service: Int\n"#,
+            )],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": field "Query._service" is reserved for federation"#,
+        );
+    }
+
+    #[test]
+    fn internal_type_with_a_reserved_name() {
+        assert_invalid(
+            &[(
+                r#"input In {"#,
+                r#"type __Foo {\n  f: Int\n}\n\ninput In {"#,
+            )],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": name "__Foo" is reserved"#,
+        );
+    }
+
+    #[test]
+    fn internal_extension_of_a_missing_type() {
+        assert_invalid(
+            &[(
+                r#"input In {"#,
+                r#"extend type Mutation {\n  m: Int\n}\n\ninput In {"#,
+            )],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": type "Mutation" is extended but not defined"#,
         );
     }
 
