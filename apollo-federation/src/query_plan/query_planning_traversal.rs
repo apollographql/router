@@ -539,14 +539,20 @@ impl<'a: 'b, 'b> QueryPlanningTraversal<'a, 'b> {
             // validated), but can happen when computing sub-plans for a key condition and when
             // computing a top-level plan for a mutation field on a specific subgraph.
             return if self.is_top_level && self.root_kind != SchemaRootDefinitionKind::Mutation {
-                if self.parameters.disabled_subgraphs.is_empty() {
-                    Err(FederationError::internal(format!(
-                        "Was not able to find any options for {selection}: This shouldn't have happened.",
-                    )))
-                } else {
+                if !self.parameters.disabled_subgraphs.is_empty() {
                     // If subgraphs were disabled, this could be expected, and we indicate this in
                     // the error accordingly.
                     Err(SingleFederationError::NoPlanFoundWithDisabledSubgraphs.into())
+                } else if let Some(error) = self
+                    .parameters
+                    .federated_query_graph
+                    .no_plan_without_lookups_error()
+                {
+                    Err(error)
+                } else {
+                    Err(FederationError::internal(format!(
+                        "Was not able to find any options for {selection}: This shouldn't have happened.",
+                    )))
                 }
             } else {
                 // Indicate to the caller that query planning should terminate with no plan.

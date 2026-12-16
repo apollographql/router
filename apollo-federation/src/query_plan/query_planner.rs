@@ -998,15 +998,17 @@ fn compute_root_parallel_best_plan_for_mutation(
         .min_by(|a, b| a.cost.total_cmp(&b.cost))
         .map(Ok)
         .unwrap_or_else(|| {
-            if parameters.disabled_subgraphs.is_empty() {
+            if !parameters.disabled_subgraphs.is_empty() {
+                // If subgraphs were disabled, this could be expected, and we indicate this in
+                // the error accordingly.
+                Err(SingleFederationError::NoPlanFoundWithDisabledSubgraphs.into())
+            } else if let Some(error) = parameters.federated_query_graph.no_plan_without_lookups_error() {
+                Err(error)
+            } else {
                 Err(FederationError::internal(format!(
                     "Was not able to plan {} starting from a single subgraph: This shouldn't have happened.",
                     parameters.operation,
                 )))
-            } else {
-                // If subgraphs were disabled, this could be expected, and we indicate this in
-                // the error accordingly.
-                Err(SingleFederationError::NoPlanFoundWithDisabledSubgraphs.into())
             }
         })
     )?
