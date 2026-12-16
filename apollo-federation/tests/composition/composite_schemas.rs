@@ -699,6 +699,84 @@ mod require_validation {
     }
 
     #[test]
+    fn require_invalid_usage_outside_entities() {
+        let errors = errors(&[
+            (
+                "a",
+                r#"
+                type Query {
+                  productById(id: ID!): Product @lookup
+                  greeting(name: String @require(field: "defaultName")): String
+                }
+                type Mutation { rename(name: String @require(field: "currentName")): String }
+                type Product @key(fields: "id") { id: ID! shipping: Shipping }
+                type Shipping { cost(weight: Int @require(field: "weight")): Int }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productByIdInB(id: ID!): Product @lookup defaultName: String }
+                type Mutation { currentName: String }
+                type Product @key(fields: "id") { id: ID! shipping: Shipping @shareable }
+                type Shipping { weight: Int }
+                "#,
+            ),
+        ]);
+        let errors: Vec<(&str, &str)> = errors
+            .iter()
+            .map(|(code, message)| (code.as_str(), message.as_str()))
+            .collect();
+        let not_an_entity = |argument: &str, type_name: &str| {
+            format!(
+                "[a] The @require directive on \"{argument}\" is not allowed: a requirement is \
+                 fetched for an entity, and \"{type_name}\" is not an entity in this schema (it \
+                 declares no @key, no @lookup returns it, and it is not an interface implemented \
+                 only by entities)."
+            )
+        };
+        assert_eq!(
+            errors,
+            [
+                (
+                    "REQUIRE_INVALID_USAGE",
+                    not_an_entity("Query.greeting(name:)", "Query").as_str()
+                ),
+                (
+                    "REQUIRE_INVALID_USAGE",
+                    not_an_entity("Mutation.rename(name:)", "Mutation").as_str()
+                ),
+                (
+                    "REQUIRE_INVALID_USAGE",
+                    not_an_entity("Shipping.cost(weight:)", "Shipping").as_str()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn require_on_an_entity_recalled_only_by_a_lookup() {
+        // `Product` declares no `@key`, but the lookup makes it an entity.
+        compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                type Product { id: ID! cost(weight: Int @require(field: "weight")): Int }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productByIdInB(id: ID!): Product @lookup }
+                type Product @key(fields: "id") { id: ID! weight: Int }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
     fn require_inconsistent_on_implementation() {
         assert_error_codes(
             &[(
@@ -726,7 +804,7 @@ mod require_validation {
                 "a",
                 r#"
                 type Query { accountById(id: ID!): Account @lookup }
-                interface Node {
+                interface Node @key(fields: "id") {
                   id: ID!
                   displayName(locale: String @require(field: "preferredLocale")): String
                 }
