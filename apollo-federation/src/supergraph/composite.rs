@@ -42,8 +42,8 @@ use crate::schema::position::ObjectFieldDefinitionPosition;
 use crate::schema::position::ObjectTypeDefinitionPosition;
 
 /// The graphs (by `join__Graph` value) that are GraphQL Federation source schemas, with their
-/// internal definitions, if any.
-pub(super) type CompositeGraphs = IndexMap<Name, Option<String>>;
+/// internal definitions, if any, parsed and checked.
+pub(super) type CompositeGraphs = IndexMap<Name, Option<ast::Document>>;
 
 /// Find the graphs that `@join__graph(sourceSchema: true)` marks as source schemas.
 pub(super) fn composite_graphs(
@@ -64,10 +64,13 @@ pub(super) fn composite_graphs(
             continue;
         };
         let arguments = join_spec_definition.graph_directive_arguments(application)?;
-        let internal_definitions = arguments.internal_definitions.map(str::to_string);
         if arguments.source_schema {
+            let internal_definitions = arguments
+                .internal_definitions
+                .map(|sdl| parse_internal_definitions(arguments.name, sdl))
+                .transpose()?;
             graphs.insert(value_name.clone(), internal_definitions);
-        } else if internal_definitions.is_some() {
+        } else if arguments.internal_definitions.is_some() {
             // Validation only allows `@internal` on lookups and the paths leading to them.
             return Err(SingleFederationError::InvalidFederationSupergraph {
                 message: format!(
@@ -266,36 +269,25 @@ fn recorded_argument(
             recorded.name
         ))
     };
-    // Parsed as an input field, since apollo-compiler has no parser for a lone value. A single
-    // definition with a single field rules out a type or default that closes the wrapper early.
-    let sdl = match recorded.default {
-        Some(default) => format!("input T {{ f: {} = {default} }}", recorded.type_),
-        None => format!("input T {{ f: {} }}", recorded.type_),
-    };
-    let document = ast::Document::parse(sdl, "argument.graphql")
-        .map_err(|_| invalid("type or default value"))?;
-    let [ast::Definition::InputObjectTypeDefinition(input)] = document.definitions.as_slice()
-    else {
-        return Err(invalid("type or default value"));
-    };
-    let [field] = input.fields.as_slice() else {
-        return Err(invalid("type or default value"));
-    };
-    if !field.directives.is_empty() {
-        return Err(invalid("type or default value"));
+    let invalid_type = || invalid(&format!("type \"{}\"", recorded.type_));
+    let ty = ast::Type::parse(recorded.type_, "type.graphql").map_err(|_| invalid_type())?;
+    // The parser stops after the type, so anything following it is rejected here.
+    let written: String = recorded.type_.split_whitespace().collect();
+    if ty.to_string() != written {
+        return Err(invalid_type());
     }
     let is_input_type = matches!(
-        schema.schema().types.get(field.ty.inner_named_type()),
+        schema.schema().types.get(ty.inner_named_type()),
         Some(ExtendedType::Scalar(_) | ExtendedType::Enum(_) | ExtendedType::InputObject(_))
     );
     if !is_input_type {
-        return Err(invalid(&format!("type \"{}\"", recorded.type_)));
+        return Err(invalid_type());
     }
     Ok(Node::new(InputValueDefinition {
         description: None,
         name: Name::new(recorded.name).map_err(|_| invalid("name"))?,
-        ty: field.ty.clone(),
-        default_value: field.default_value.clone(),
+        ty: Node::new(ty),
+        default_value: recorded.default.cloned().map(Node::new),
         directives: Default::default(),
     }))
 }
@@ -487,9 +479,8 @@ fn check_directives(
 /// empty, internal input types complete), before any field referencing them is extracted.
 pub(super) fn add_internal_types(
     subgraph: &mut FederationSubgraph,
-    sdl: &str,
+    document: &ast::Document,
 ) -> Result<(), FederationError> {
-    let document = parse_internal_definitions(&subgraph.name, sdl)?;
     let subgraph_name = &subgraph.name;
     let schema = &mut subgraph.schema;
     // Internal types are not extracted from the supergraph: the graph does not contribute them to
@@ -571,10 +562,9 @@ fn ensure_object(
 /// and extracted by now.
 pub(super) fn add_internal_definitions(
     subgraph: &mut FederationSubgraph,
-    sdl: &str,
+    document: &ast::Document,
     federation_spec_definition: &FederationSpecDefinition,
 ) -> Result<(), FederationError> {
-    let document = parse_internal_definitions(&subgraph.name, sdl)?;
     let subgraph_name = &subgraph.name;
     let schema = &mut subgraph.schema;
     let renames: Vec<(Name, Name)> = [

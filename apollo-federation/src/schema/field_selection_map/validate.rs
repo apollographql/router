@@ -129,9 +129,21 @@ pub(crate) fn possible_types(schema: &Schema, type_name: &Name) -> IndexSet<Name
     }
 }
 
+/// Where the input side of a selection map finds its types: the argument type, and the input
+/// object and enum types inside it.
+pub(crate) trait InputSchema {
+    fn input_type(&self, name: &Name) -> Option<&ExtendedType>;
+}
+
+impl InputSchema for Schema {
+    fn input_type(&self, name: &Name) -> Option<&ExtendedType> {
+        self.types.get(name)
+    }
+}
+
 struct Validator<'a> {
     output: &'a dyn OutputSchema,
-    input: &'a Schema,
+    input: &'a dyn InputSchema,
     errors: Vec<FieldSelectionMapValidationError>,
 }
 
@@ -140,7 +152,7 @@ pub(crate) fn validate(
     value: &SelectedValue,
     output: &dyn OutputSchema,
     output_root: &Name,
-    input: &Schema,
+    input: &dyn InputSchema,
     expected: &ast::Type,
 ) -> Vec<FieldSelectionMapValidationError> {
     let mut validator = Validator {
@@ -385,7 +397,7 @@ impl Validator<'_> {
             return;
         }
         let input_type_name = expected.inner_named_type();
-        let Some(ExtendedType::InputObject(input_object)) = self.input.types.get(input_type_name)
+        let Some(ExtendedType::InputObject(input_object)) = self.input.input_type(input_type_name)
         else {
             self.error(format!(
                 "a selected object value requires an input object type, but the expected type is \
@@ -508,7 +520,11 @@ impl Validator<'_> {
 }
 
 /// Whether a constant value literal coerces to `ty` in `schema` (GraphQL input coercion).
-pub(crate) fn const_value_coercible(schema: &Schema, value: &ast::Value, ty: &ast::Type) -> bool {
+pub(crate) fn const_value_coercible(
+    schema: &dyn InputSchema,
+    value: &ast::Value,
+    ty: &ast::Type,
+) -> bool {
     if let ast::Value::Null = value {
         return !ty.is_non_null();
     }
@@ -521,7 +537,7 @@ pub(crate) fn const_value_coercible(schema: &Schema, value: &ast::Value, ty: &as
             other => const_value_coercible(schema, other, item),
         },
         ast::Type::Named(name) | ast::Type::NonNullNamed(name) => {
-            match (schema.types.get(name), value) {
+            match (schema.input_type(name), value) {
                 (Some(ExtendedType::Enum(enum_)), ast::Value::Enum(value)) => {
                     enum_.values.contains_key(value)
                 }

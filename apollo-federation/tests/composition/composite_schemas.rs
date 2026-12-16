@@ -3357,6 +3357,45 @@ mod extraction {
     }
 
     #[test]
+    fn require_argument_default_is_recorded_as_a_value() {
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                input Dims { w: Int u: Unit }
+                enum Unit { KG LB }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  price(dims: Dims = { w: 1, u: LB } @require(field: "{ w: weight }")): Int
+                }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productByIdInB(id: ID!): Product @lookup }
+                input Dims { w: Int u: Unit }
+                enum Unit { KG LB }
+                type Product @key(fields: "id") { id: ID! weight: Int }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        let sdl = print_sdl(supergraph.schema().schema());
+        assert!(sdl.contains("default: {w: 1, u: LB}}"), "{sdl}");
+        assert_eq!(
+            extracted_field(&supergraph, "a", "Product", "price"),
+            r#"price(
+  dims: Dims = {
+    w: 1,
+    u: LB,
+  } @federation__require(field: "{ w: weight }"),
+): Int"#
+        );
+    }
+
+    #[test]
     fn require_argument_default_value_is_restored() {
         let supergraph = compose_sources(&[
             (
@@ -3875,15 +3914,7 @@ mod malformed_metadata {
                 r#"type: "Int", selection: "weight""#,
                 r#"type: "Int } input X { y: Int", selection: "weight""#,
             )],
-            r#"invalid type or default value for argument "w" in @join__field"#,
-        );
-    }
-
-    #[test]
-    fn require_argument_default_with_trailing_definitions() {
-        assert_invalid(
-            &[(r#"default: "3""#, r#"default: "3 } input X { y: Int""#)],
-            r#"invalid type or default value for argument "w" in @join__field"#,
+            r#"invalid type "Int } input X { y: Int" for argument "w" in @join__field"#,
         );
     }
 
@@ -3925,14 +3956,6 @@ mod malformed_metadata {
                 r#"by: In! @is(field: \"{ id }\"),\n    by: In!,\n"#,
             )],
             r#"invalid @join__graph(internalDefinitions:) for subgraph "a": argument "Query.byInternal(by:)" is defined more than once"#,
-        );
-    }
-
-    #[test]
-    fn require_argument_default_with_a_directive() {
-        assert_invalid(
-            &[(r#"default: "3""#, r#"default: "3 @foo""#)],
-            r#"invalid type or default value for argument "w" in @join__field"#,
         );
     }
 
