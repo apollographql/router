@@ -165,15 +165,17 @@ pub(crate) fn lookup_reachable_types(schema: &Schema) -> IndexSet<Name> {
 struct SourceSchemaValidator<'a> {
     schema: &'a Schema,
     names: &'a CompositeNames,
-    /// Whether the schema applies `@lookup`. Only source schemas are barred from `@requires`,
-    /// `@key(resolvable:)` and `@context`/`@fromContext`.
+    /// Whether the schema applies `@lookup` or `@require`. Only source schemas are barred from
+    /// `@requires`, `@key(resolvable:)` and `@context`/`@fromContext`.
     is_source_schema: bool,
+    /// `@require` arguments are supplied through lookups, so it needs at least one.
+    applies_lookup: bool,
     errors: MultipleFederationErrors,
     hints: Vec<CompositionHint>,
 }
 
 /// Validate the GraphQL Federation directives of a subgraph that applies any of them, and, for a
-/// source schema (one that applies `@lookup`), the federation directives it cannot use. Returns
+/// source schema (one that applies `@lookup` or `@require`), the federation directives it cannot use. Returns
 /// the hints (warnings) raised; errors are returned as a `FederationError`. Subgraphs that apply
 /// none of these directives are not affected.
 pub(crate) fn validate_source_schema(
@@ -192,6 +194,7 @@ pub(crate) fn validate_source_schema(
         schema: schema.schema(),
         names: &names,
         is_source_schema: metadata.is_composite_schema(),
+        applies_lookup: super::applies_any(schema, std::slice::from_ref(&names.lookup)),
         errors: MultipleFederationErrors { errors: Vec::new() },
         hints: Vec::new(),
     };
@@ -480,6 +483,15 @@ impl SourceSchemaValidator<'_> {
                             "The @{} directive on \"{argument_coordinate}\" is not allowed: \
                              the field \"{coordinate}\" is @{}, directly or through its type.",
                             self.names.require, self.names.external
+                        ),
+                    });
+                }
+                if !self.applies_lookup {
+                    self.error(SingleFederationError::RequireInvalidUsage {
+                        message: format!(
+                            "The @require directive on \"{argument_coordinate}\" is not allowed: \
+                             requirements are supplied when calling a @lookup field, and the \
+                             schema has none."
                         ),
                     });
                 }

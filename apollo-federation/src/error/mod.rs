@@ -2778,7 +2778,9 @@ static REQUIRE_INVALID_FIELD_TYPE: LazyLock<ErrorCodeDefinition> = LazyLock::new
 static REQUIRE_INVALID_USAGE: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
     ErrorCodeDefinition::new(
         "REQUIRE_INVALID_USAGE".to_owned(),
-        "A `@require` directive is applied to an argument of a `@lookup` field.".to_owned(),
+        "A `@require` directive is applied to an argument of a `@lookup` field, or in a schema \
+         without `@lookup` fields."
+            .to_owned(),
         Some(ErrorCodeMetadata {
             added_in: "3.0.0",
             replaces: &[],
