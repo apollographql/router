@@ -92,6 +92,9 @@ pub(crate) const JOIN_DIRECTIVE_GRAPHS_ARGUMENT_NAME: Name = name!("graphs");
 pub(crate) struct GraphDirectiveArguments<'doc> {
     pub(crate) name: &'doc str,
     pub(crate) url: &'doc str,
+    /// Whether the graph is a GraphQL Federation source schema (join v0.6+). It resolves entities
+    /// only through its lookups, so it has no `_entities` field.
+    pub(crate) source_schema: bool,
     /// SDL of the graph's `@internal` elements (join v0.6+), which are not part of the merged
     /// schema but are needed to plan entity lookups.
     pub(crate) internal_definitions: Option<&'doc str>,
@@ -365,6 +368,11 @@ impl JoinSpecDefinition {
         Ok(GraphDirectiveArguments {
             name: directive_required_string_argument(application, &JOIN_NAME_ARGUMENT_NAME)?,
             url: directive_required_string_argument(application, &JOIN_URL_ARGUMENT_NAME)?,
+            source_schema: directive_optional_boolean_argument(
+                application,
+                &JOIN_SOURCESCHEMA_ARGUMENT_NAME,
+            )?
+            .unwrap_or(false),
             internal_definitions: directive_optional_string_argument(
                 application,
                 &JOIN_INTERNALDEFINITIONS_ARGUMENT_NAME,
