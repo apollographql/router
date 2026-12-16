@@ -30,7 +30,7 @@ use crate::link::federation_spec_definition::FEDERATION_IS_DIRECTIVE_NAME_IN_SPE
 use crate::link::federation_spec_definition::FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::federation_spec_definition::FEDERATION_REQUIRE_DIRECTIVE_NAME_IN_SPEC;
 
-const ONE_OF_DIRECTIVE_NAME: Name = name!("oneOf");
+pub(crate) const ONE_OF_DIRECTIVE_NAME: Name = name!("oneOf");
 
 /// The elements [`remove_internal_elements`] took out of a source schema.
 #[derive(Debug, Clone, Default)]
@@ -151,7 +151,7 @@ pub(crate) fn remove_internal_elements(
 /// The definition recorded for an internal object type removed from the schema.
 fn internal_object(object: &ObjectType, names: &CompositeNames) -> ast::Definition {
     ast::Definition::ObjectTypeDefinition(Node::new(ast::ObjectTypeDefinition {
-        description: None,
+        description: object.description.clone(),
         name: object.name.clone(),
         implements_interfaces: object
             .implements_interfaces
@@ -170,7 +170,7 @@ fn internal_object(object: &ObjectType, names: &CompositeNames) -> ast::Definiti
 /// The definition recorded for an internal input object type removed from the schema.
 fn internal_input(name: Name, input: &InputObjectType) -> ast::Definition {
     ast::Definition::InputObjectTypeDefinition(Node::new(ast::InputObjectTypeDefinition {
-        description: None,
+        description: input.description.clone(),
         name,
         // `@oneOf` decides whether an `@is` map with alternatives is valid.
         directives: input
@@ -184,7 +184,7 @@ fn internal_input(name: Name, input: &InputObjectType) -> ast::Definition {
             .values()
             .map(|field| {
                 Node::new(ast::InputValueDefinition {
-                    description: None,
+                    description: field.description.clone(),
                     name: field.name.clone(),
                     ty: field.ty.clone(),
                     default_value: field.default_value.clone(),
@@ -269,14 +269,14 @@ fn internal_field(
         )
     };
     Node::new(ast::FieldDefinition {
-        description: None,
+        description: field.description.clone(),
         name: field.name.clone(),
         arguments: field
             .arguments
             .iter()
             .map(|argument| {
                 Node::new(ast::InputValueDefinition {
-                    description: None,
+                    description: argument.description.clone(),
                     name: argument.name.clone(),
                     ty: argument.ty.clone(),
                     default_value: argument.default_value.clone(),
