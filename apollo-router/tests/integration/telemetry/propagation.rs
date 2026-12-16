@@ -32,7 +32,7 @@ async fn test_trace_id_via_header() -> Result<(), BoxError> {
 
     make_call(&mut router, trace_id).await;
     router
-        .wait_for_log_message(&format!("\"id_from_header\": \"{trace_id}\""))
+        .wait_for_log_message(&format!("id_from_header={trace_id}"))
         .await;
 
     router.graceful_shutdown().await;
