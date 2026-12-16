@@ -35,10 +35,10 @@ pub(crate) const ONE_OF_DIRECTIVE_NAME: Name = name!("oneOf");
 /// The elements [`remove_internal_elements`] took out of a source schema.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RemovedElements {
-    /// SDL of the internal types, fields and input types. Only the directives the planner reads
-    /// are kept (`@lookup`, `@is`, `@require`, and `@oneOf` on input types), under their
-    /// specification names.
-    pub(crate) internal_definitions: Option<String>,
+    /// The internal types, fields and input types, recorded as SDL. Only the directives the
+    /// planner reads are kept (`@lookup`, `@is`, `@require`, and `@oneOf` on input types), under
+    /// their specification names.
+    pub(crate) internal_definitions: Option<ast::Document>,
     /// The `@require` arguments removed from public fields, by parent type and field name, with
     /// directive names as in the source schema.
     pub(crate) require_arguments: IndexMap<(Name, Name), Vec<Node<ast::InputValueDefinition>>>,
@@ -144,7 +144,7 @@ pub(crate) fn remove_internal_elements(
     if !changed {
         return None;
     }
-    removed.internal_definitions = (!document.definitions.is_empty()).then(|| document.to_string());
+    removed.internal_definitions = (!document.definitions.is_empty()).then_some(document);
     Some(removed)
 }
 

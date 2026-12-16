@@ -7,12 +7,11 @@
 //! schema can therefore be invalid once restored. Public default values get the same check from
 //! the validation of the merged schema.
 
-use std::borrow::Cow;
-
 use apollo_compiler::Name;
 use apollo_compiler::Node;
 use apollo_compiler::Schema;
 use apollo_compiler::ast;
+use apollo_compiler::collections::IndexMap;
 use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::schema::InputObjectType;
 
@@ -29,6 +28,7 @@ use crate::link::federation_spec_definition::FEDERATION_FIELD_ARGUMENT_NAME;
 use crate::link::federation_spec_definition::FEDERATION_IS_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::federation_spec_definition::FEDERATION_REQUIRE_DIRECTIVE_NAME_IN_SPEC;
 use crate::schema::field_selection_map;
+use crate::schema::field_selection_map::validate::InputSchema;
 use crate::schema::field_selection_map::validate::const_value_coercible;
 use crate::schema::field_selection_map::validate::validate;
 use crate::subgraph::typestate::Subgraph;
@@ -44,7 +44,11 @@ pub(crate) fn validate_restored_elements(
         let Some(source_schema) = subgraph.source_schema() else {
             continue;
         };
-        let internal = internal_definitions(source_schema)?;
+        let internal = source_schema
+            .removed
+            .internal_definitions
+            .clone()
+            .unwrap_or_default();
         // Extraction restores internal input types from their own definitions, even when another
         // subgraph has a public input type of the same name.
         let restored_inputs: Vec<&Node<ast::InputObjectTypeDefinition>> = internal
@@ -55,7 +59,7 @@ pub(crate) fn validate_restored_elements(
                 _ => None,
             })
             .collect();
-        let input = with_restored_inputs(merged, &restored_inputs);
+        let input = RestoredInputs::new(merged, &restored_inputs);
         validate_default_values(subgraph, source_schema, &restored_inputs, &input, errors);
         for map in restored_maps(subgraph, source_schema, &internal) {
             validate_map(&map, subgraph, &outputs, &input, errors)?;
@@ -64,49 +68,51 @@ pub(crate) fn validate_restored_elements(
     Ok(())
 }
 
-fn internal_definitions(
-    source_schema: &NormalizedSourceSchema,
-) -> Result<ast::Document, FederationError> {
-    let Some(sdl) = &source_schema.removed.internal_definitions else {
-        return Ok(ast::Document::new());
-    };
-    ast::Document::parse(sdl, "internal.graphql")
-        .map_err(|e| internal_error!("invalid internal definitions: {}", e.errors))
+/// The merged schema's input types, with the internal input types extraction restores for one
+/// graph from their own definitions taking the place of any merged type of the same name.
+struct RestoredInputs<'a> {
+    merged: &'a Schema,
+    restored: IndexMap<Name, ExtendedType>,
 }
 
-/// The merged schema, with the internal input types extraction restores from their own
-/// definitions.
-fn with_restored_inputs<'a>(
-    merged: &'a Schema,
-    restored_inputs: &[&Node<ast::InputObjectTypeDefinition>],
-) -> Cow<'a, Schema> {
-    if restored_inputs.is_empty() {
-        return Cow::Borrowed(merged);
+impl<'a> RestoredInputs<'a> {
+    fn new(merged: &'a Schema, restored_inputs: &[&Node<ast::InputObjectTypeDefinition>]) -> Self {
+        let restored = restored_inputs
+            .iter()
+            .map(|input| {
+                let restored = InputObjectType {
+                    description: None,
+                    name: input.name.clone(),
+                    directives: input.directives.iter().cloned().collect(),
+                    fields: input
+                        .fields
+                        .iter()
+                        .map(|field| (field.name.clone(), Node::new((**field).clone())))
+                        .collect(),
+                };
+                (
+                    input.name.clone(),
+                    ExtendedType::InputObject(Node::new(restored)),
+                )
+            })
+            .collect();
+        Self { merged, restored }
     }
-    let mut schema = merged.clone();
-    for input in restored_inputs {
-        schema.types.insert(
-            input.name.clone(),
-            ExtendedType::InputObject(Node::new(InputObjectType {
-                description: None,
-                name: input.name.clone(),
-                directives: input.directives.iter().cloned().collect(),
-                fields: input
-                    .fields
-                    .iter()
-                    .map(|field| (field.name.clone(), Node::new((**field).clone())))
-                    .collect(),
-            })),
-        );
+}
+
+impl InputSchema for RestoredInputs<'_> {
+    fn input_type(&self, name: &Name) -> Option<&ExtendedType> {
+        self.restored
+            .get(name)
+            .or_else(|| self.merged.types.get(name))
     }
-    Cow::Owned(schema)
 }
 
 fn validate_default_values(
     subgraph: &Subgraph<Validated>,
     source_schema: &NormalizedSourceSchema,
     restored_inputs: &[&Node<ast::InputObjectTypeDefinition>],
-    input: &Schema,
+    input: &dyn InputSchema,
     errors: &mut Vec<CompositionError>,
 ) {
     let message = |definition: &ast::InputValueDefinition, coordinate: String| {
@@ -248,7 +254,7 @@ fn validate_map(
     map: &RestoredMap<'_>,
     subgraph: &Subgraph<Validated>,
     outputs: &MapOutputs<'_>,
-    input: &Schema,
+    input: &dyn InputSchema,
     errors: &mut Vec<CompositionError>,
 ) -> Result<(), FederationError> {
     // Maps were validated against each source schema before merging.
