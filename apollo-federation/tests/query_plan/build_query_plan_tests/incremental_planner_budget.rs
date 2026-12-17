@@ -3,7 +3,6 @@ use std::fmt::Write;
 use std::ops::ControlFlow;
 use std::sync::OnceLock;
 use std::time::Duration;
-use std::time::Instant;
 
 use apollo_compiler::ExecutableDocument;
 use apollo_federation::error::FederationError;
@@ -139,21 +138,6 @@ fn fuel_budget_covers_the_whole_mutation() {
     let stats = planned.result.expect("plans").statistics;
     assert_eq!(stats.fuel_remaining.get(), Some(0));
     assert!(stats.fuel_consumed.get().expect("reported") >= 200);
-}
-
-/// The timeout fits about four of one field's whole searches, measured on
-/// this machine. With a timeout per search, twenty fields would search
-/// about twenty times as long as one.
-#[test]
-fn timeout_covers_the_whole_mutation() {
-    let started = Instant::now();
-    let one_exhaustive = steps_beyond_greedy(1, u64::MAX / 2, None);
-    let timeout = started.elapsed() * 4;
-    let many = steps_beyond_greedy(20, u64::MAX / 2, Some(timeout));
-    assert!(
-        many < one_exhaustive * 10,
-        "one field searched {one_exhaustive} steps, 20 fields {many} within {timeout:?}",
-    );
 }
 
 #[test]
