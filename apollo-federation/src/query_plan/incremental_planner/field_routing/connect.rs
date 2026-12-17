@@ -25,6 +25,7 @@ use super::routing::IntermediateKeyHop;
 use super::routing::RoutingChoice;
 use super::state::PendingSelection;
 use super::state::PlanState;
+use crate::connectors::Connector;
 use crate::connectors::ConnectorPosition;
 use crate::connectors::EntityResolver;
 use crate::connectors::index::IndexedConnector;
@@ -310,16 +311,14 @@ impl FieldRoutingSearchSpace {
                 .and_then(|shape| Some((shape, object_fields(shape)?)));
             let kept = match &output {
                 Some((shape, fields)) => {
-                    // Entity-resolver connectors describe the entity-level
-                    // output (e.g. User), but we are partitioning the
-                    // sub-selections of the committed field (e.g.
-                    // newsletterSubscriptions). Drill into the field's
-                    // sub-shape so the partition checks the right level.
-                    // A connector entered directly already describes the
-                    // committed field's own output.
-                    let effective_shape = choice
-                        .connector_key_conditions()
-                        .and_then(|_| fields.get(field_sel.field.name().as_str()))
+                    // We are partitioning the sub-selections of the
+                    // committed field (e.g. newsletterSubscriptions). A
+                    // shape that describes the entity (e.g. User) holds
+                    // them one level down, under the field's sub-shape.
+                    let entered_through_key = choice.connector_key_conditions().is_some();
+                    let effective_shape = (!describes_own_field(connector, entered_through_key))
+                        .then(|| fields.get(field_sel.field.name().as_str()))
+                        .flatten()
                         .filter(|child_shape| object_fields(child_shape).is_some())
                         .unwrap_or(shape);
                     self.partition_connector_selections(
@@ -729,15 +728,12 @@ impl FieldRoutingSearchSpace {
             OpPathElement::Field(field) => Some(field),
             OpPathElement::InlineFragment(_) => None,
         });
-        // A root connector, or a field-level entity resolver, describes the
-        // value of its own field, which is the first field on the path.
-        // Type-level and `entity: true` resolvers describe the entity.
-        let describes_own_field =
-            matches!(
-                node.kind,
-                FetchGroupKind::Root { .. } | FetchGroupKind::RootHop { .. }
-            ) || matches!(connector.entity_resolver, Some(EntityResolver::Implicit));
-        if describes_own_field && path_fields.next().is_none() {
+        // The own field is the first field on the path.
+        let entered_through_key = !matches!(
+            node.kind,
+            FetchGroupKind::Root { .. } | FetchGroupKind::RootHop { .. }
+        );
+        if describes_own_field(connector, entered_through_key) && path_fields.next().is_none() {
             // The path stops at the own field's parent.
             let ConnectorPosition::Field(pos) = &connector.id.directive else {
                 return None;
@@ -987,4 +983,12 @@ impl FieldRoutingSearchSpace {
             })
             .or_else(|| source_nodes.first().copied())
     }
+}
+
+/// Whether the connector's `selection` describes the value of its own field.
+/// That holds for a connector entered directly, and for a field-level entity
+/// resolver. Type-level and `entity: true` resolvers entered through a key
+/// describe the entity.
+fn describes_own_field(connector: &Connector, entered_through_key: bool) -> bool {
+    !entered_through_key || matches!(connector.entity_resolver, Some(EntityResolver::Implicit))
 }

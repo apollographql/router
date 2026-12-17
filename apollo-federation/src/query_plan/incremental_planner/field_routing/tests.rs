@@ -7952,7 +7952,7 @@ const CONNECT_LINKS: &str = r#"
 
 #[test]
 fn connector_root_field_sharing_a_name_with_its_child_serves_mapped_fields() {
-    let root_connector = format!(
+    let subgraph = format!(
         r#"{CONNECT_LINKS}
         type Query {{
           owner: Product @connect(source: "api", http: {{GET: "/product"}}, selection: "id owner {{ id org {{ id }} }} name")
@@ -7965,11 +7965,14 @@ fn connector_root_field_sharing_a_name_with_its_child_serves_mapped_fields() {
         }}"#
     );
     assert_eq!(
-        connector_fetch_services(&root_connector, "{ owner { name } }"),
+        connector_fetch_services(&subgraph, "{ owner { name } }"),
         ["connector_Query_owner_0"],
     );
+}
 
-    let entity_connector_as_root_field = format!(
+#[test]
+fn entity_connector_as_root_field_sharing_a_name_with_its_child_serves_mapped_fields() {
+    let subgraph = format!(
         r#"{CONNECT_LINKS}
         type Query {{
           product(id: ID!): Product @connect(source: "api", http: {{GET: "/products/{{$args.id}}"}}, selection: "id product {{ id }} name", entity: true)
@@ -7978,11 +7981,28 @@ fn connector_root_field_sharing_a_name_with_its_child_serves_mapped_fields() {
         type Variant {{ id: ID }}"#
     );
     assert_eq!(
-        connector_fetch_services(
-            &entity_connector_as_root_field,
-            r#"{ product(id: "1") { name } }"#
-        ),
+        connector_fetch_services(&subgraph, r#"{ product(id: "1") { name } }"#),
         ["connector_Query_product_0"],
+    );
+}
+
+#[test]
+fn implicit_resolver_sharing_a_name_with_its_child_serves_mapped_fields() {
+    let subgraph = format!(
+        r#"{CONNECT_LINKS}
+        type Query {{
+          products: [Product] @connect(source: "api", http: {{GET: "/products"}}, selection: "id")
+        }}
+        type Product @key(fields: "id") {{
+          id: ID
+          owner: User @connect(source: "api", http: {{GET: "/products/{{$this.id}}/owner"}}, selection: "id owner {{ id }} name")
+        }}
+        type User {{ id: ID owner: Thing name: String }}
+        type Thing {{ id: ID }}"#
+    );
+    assert_eq!(
+        connector_fetch_services(&subgraph, "{ products { owner { name } } }"),
+        ["connector_Query_products_0", "connector_Product_owner_0"],
     );
 }
 
