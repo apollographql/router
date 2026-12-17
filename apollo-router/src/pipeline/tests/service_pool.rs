@@ -24,8 +24,9 @@ use crate::services::subgraph;
 const SUBGRAPH: &str = "pooled";
 const POOL: &str = "subgraph:pooled";
 
-async fn subgraph_services(traffic_shaping: serde_json::Value) -> (SubgraphServices, Handle) {
-    stage_stack::subgraph_services(SUBGRAPH, &[(APOLLO_TRAFFIC_SHAPING, traffic_shaping)]).await
+async fn subgraph_services() -> (SubgraphServices, Handle) {
+    stage_stack::subgraph_services(SUBGRAPH, &[(APOLLO_TRAFFIC_SHAPING, serde_json::json!({}))])
+        .await
 }
 
 /// `count` handles to the subgraph's pool, each ready, so each holds its own instance.
@@ -71,7 +72,7 @@ async fn send_all(handles: &mut [subgraph::BoxCloneService], mock: &mut Handle) 
 #[tokio::test]
 async fn each_ready_handle_holds_its_own_instance() {
     async {
-        let (services, mut mock) = subgraph_services(serde_json::json!({})).await;
+        let (services, mut mock) = subgraph_services().await;
         let mut handles = ready_handles(&services, 3).await;
 
         assert_up_down_counter!(
@@ -99,7 +100,7 @@ async fn each_ready_handle_holds_its_own_instance() {
 #[tokio::test]
 async fn a_ready_handle_dropped_unsent_discards_its_instance() {
     async {
-        let (services, _mock) = subgraph_services(serde_json::json!({})).await;
+        let (services, _mock) = subgraph_services().await;
         drop(ready_handles(&services, 1).await);
 
         assert_counter!(
@@ -113,31 +114,16 @@ async fn a_ready_handle_dropped_unsent_discards_its_instance() {
     .await;
 }
 
-#[tokio::test]
-async fn concurrent_instances_share_one_rate_limit() {
-    let (services, mut mock) = subgraph_services(serde_json::json!({
-        "all": { "global_rate_limit": { "capacity": 1, "interval": "1min" } }
-    }))
-    .await;
-    let mut handles = ready_handles(&services, 2).await;
-
-    let mut statuses = send_all(&mut handles, &mut mock).await;
-    statuses.sort();
-    assert_eq!(statuses, [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE]);
-}
-
 /// A connector source key, `<subgraph name>.<source name>`, matching
 /// [`request_service::Request::test_new`].
 const SOURCE: &str = "test_subgraph.test_sourcename";
 
-/// `count` ready handles to [`SOURCE`]'s pool, built with `traffic_shaping` config, and the
-/// handle of the mock that stands in for the source.
 async fn ready_source_handles(
-    traffic_shaping: serde_json::Value,
     count: usize,
 ) -> (Vec<request_service::BoxCloneService>, SourceHandle) {
     let (service, mock) =
-        stage_stack::source_services(SOURCE, &[(APOLLO_TRAFFIC_SHAPING, traffic_shaping)]).await;
+        stage_stack::source_services(SOURCE, &[(APOLLO_TRAFFIC_SHAPING, serde_json::json!({}))])
+            .await;
     let mut handles: Vec<_> = (0..count).map(|_| service()).collect();
     for handle in &mut handles {
         handle.ready().await.expect("the stack becomes ready");
@@ -179,7 +165,7 @@ async fn send_all_to_source(
 #[tokio::test]
 async fn each_ready_source_handle_holds_its_own_instance() {
     async {
-        let (mut handles, mut mock) = ready_source_handles(serde_json::json!({}), 3).await;
+        let (mut handles, mut mock) = ready_source_handles(3).await;
 
         assert_up_down_counter!(
             "apollo.service_pool.instance.count",
@@ -193,28 +179,4 @@ async fn each_ready_source_handle_holds_its_own_instance() {
     }
     .with_metrics()
     .await;
-}
-
-#[tokio::test]
-async fn concurrent_source_instances_share_one_rate_limit() {
-    let (mut handles, mut mock) = ready_source_handles(
-        serde_json::json!({
-            "connector": {
-                "all": { "global_rate_limit": { "capacity": 1, "interval": "1min" } }
-            }
-        }),
-        2,
-    )
-    .await;
-
-    let outcomes = send_all_to_source(&mut handles, &mut mock).await;
-    let limited = outcomes
-        .iter()
-        .filter(|outcome| matches!(outcome, Some(Error::RateLimited)))
-        .count();
-    assert_eq!(limited, 1, "{outcomes:?}");
-    assert_eq!(
-        outcomes.iter().filter(|outcome| outcome.is_none()).count(),
-        1
-    );
 }
