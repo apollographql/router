@@ -129,21 +129,9 @@ pub(crate) fn possible_types(schema: &Schema, type_name: &Name) -> IndexSet<Name
     }
 }
 
-/// How the nullability of a selected field must relate to the input type it fills.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Nullability {
-    /// A requirement may be nullable or not, whatever the field's nullability.
-    Relaxed,
-    /// A lookup argument stands for a key field. Several keys often make each key field nullable
-    /// while a lookup requires its argument, so a nullable field may fill a non-null argument. A
-    /// nullable argument for a non-null key field would hide that the key always has a value.
-    Key,
-}
-
 struct Validator<'a> {
     output: &'a dyn OutputSchema,
     input: &'a Schema,
-    nullability: Nullability,
     errors: Vec<FieldSelectionMapValidationError>,
 }
 
@@ -154,12 +142,10 @@ pub(crate) fn validate(
     output_root: &Name,
     input: &Schema,
     expected: &ast::Type,
-    nullability: Nullability,
 ) -> Vec<FieldSelectionMapValidationError> {
     let mut validator = Validator {
         output,
         input,
-        nullability,
         errors: Vec::new(),
     };
     validator.value(value, output_root, expected);
@@ -227,16 +213,9 @@ impl Validator<'_> {
                     return;
                 }
                 if !self.matches(&selected, expected) {
-                    let rule = match self.nullability {
-                        Nullability::Relaxed => "",
-                        Nullability::Key => {
-                            " (a lookup argument must have the type of its key field, and may \
-                             only be non-null where the field is nullable)"
-                        }
-                    };
                     self.error(format!(
                         "path \"{path}\" selects a value of type \"{selected}\", which does not \
-                         match the expected type \"{expected}\"{rule}"
+                         match the expected type \"{expected}\""
                     ));
                 }
             }
@@ -296,7 +275,7 @@ impl Validator<'_> {
                 ));
                 return None;
             };
-            for &(definition, field_schema, require) in &definitions {
+            for (definition, field_schema, require) in definitions {
                 self.arguments(
                     field_schema,
                     require,
@@ -305,20 +284,7 @@ impl Validator<'_> {
                     &segment.arguments,
                 );
             }
-            // The schema declaring the argument resolves what it defines itself, so its own
-            // definition gives the type.
-            let local = definitions
-                .iter()
-                .find(|(_, field_schema, _)| std::ptr::eq(*field_schema, self.input));
-            let ty = match local {
-                Some((definition, _, _)) => definition.ty.clone(),
-                None => definitions
-                    .iter()
-                    .skip(1)
-                    .fold(field.ty.clone(), |merged, (definition, _, _)| {
-                        least_restrictive(&merged, &definition.ty)
-                    }),
-            };
+            let ty = field.ty.clone();
             let mut named = ty.inner_named_type().clone();
             if let Some(type_condition) = &segment.type_condition {
                 named = self.narrow(&named, type_condition)?;
@@ -443,13 +409,7 @@ impl Validator<'_> {
                 ));
                 continue;
             };
-            // GraphQL makes every field of a `@oneOf` input nullable, but the field an alternative
-            // selects is always given a value.
-            let input_field_type = if is_one_of {
-                input_field.ty.as_ref().clone().non_null()
-            } else {
-                input_field.ty.as_ref().clone()
-            };
+            let input_field_type = input_field.ty.as_ref().clone();
             match field {
                 SelectedObjectField::Labeled(_, value) => {
                     self.value(value, output_type, &input_field_type)
@@ -530,12 +490,11 @@ impl Validator<'_> {
     }
 
     /// Whether a selected output value of type `output` can fill an input of type `expected`.
-    /// The named types and list depths must be identical, without coercion, so that a key or a
-    /// requirement has one type across source schemas.
+    /// The named types and list depths must be identical, without coercion, so a key or a
+    /// requirement has one type across source schemas. Nullability is not compared: a nullable
+    /// output may feed a non-null input (the executor then skips the value), matching the
+    /// specification's examples.
     fn matches(&self, output: &ast::Type, expected: &ast::Type) -> bool {
-        if self.nullability == Nullability::Key && output.is_non_null() && !expected.is_non_null() {
-            return false;
-        }
         match (output, expected) {
             (
                 ast::Type::List(o) | ast::Type::NonNullList(o),
@@ -547,24 +506,6 @@ impl Validator<'_> {
             ) => o == e,
             _ => false,
         }
-    }
-}
-
-/// Composition merges an output field into the type that is nullable wherever any of its
-/// definitions is, so a field defined in several source schemas is validated with that type.
-/// Definitions that differ otherwise fail to merge, and the first one is kept.
-fn least_restrictive(merged: &ast::Type, other: &ast::Type) -> ast::Type {
-    let ty = match (merged, other) {
-        (
-            ast::Type::List(m) | ast::Type::NonNullList(m),
-            ast::Type::List(o) | ast::Type::NonNullList(o),
-        ) => least_restrictive(m, o).list(),
-        _ => merged.clone().nullable(),
-    };
-    if merged.is_non_null() && other.is_non_null() {
-        ty.non_null()
-    } else {
-        ty
     }
 }
 

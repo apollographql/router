@@ -3,7 +3,6 @@ use apollo_compiler::name;
 
 use super::SelectedValue;
 use super::parse;
-use super::validate::Nullability;
 use super::validate::SingleSchemaOutput;
 use super::validate::has_arguments;
 use super::validate::validate;
@@ -216,7 +215,6 @@ fn errors_with_type(
         &apollo_compiler::Name::new(root).expect("root type should be a valid name"),
         schema,
         &expected,
-        Nullability::Relaxed,
     )
     .into_iter()
     .map(|e| e.message)
