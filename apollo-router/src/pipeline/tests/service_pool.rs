@@ -113,6 +113,19 @@ async fn a_ready_handle_dropped_unsent_discards_its_instance() {
     .await;
 }
 
+#[tokio::test]
+async fn concurrent_instances_share_one_rate_limit() {
+    let (services, mut mock) = subgraph_services(serde_json::json!({
+        "all": { "global_rate_limit": { "capacity": 1, "interval": "1min" } }
+    }))
+    .await;
+    let mut handles = ready_handles(&services, 2).await;
+
+    let mut statuses = send_all(&mut handles, &mut mock).await;
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE]);
+}
+
 /// A connector source key, `<subgraph name>.<source name>`, matching
 /// [`request_service::Request::test_new`].
 const SOURCE: &str = "test_subgraph.test_sourcename";
@@ -180,4 +193,28 @@ async fn each_ready_source_handle_holds_its_own_instance() {
     }
     .with_metrics()
     .await;
+}
+
+#[tokio::test]
+async fn concurrent_source_instances_share_one_rate_limit() {
+    let (mut handles, mut mock) = ready_source_handles(
+        serde_json::json!({
+            "connector": {
+                "all": { "global_rate_limit": { "capacity": 1, "interval": "1min" } }
+            }
+        }),
+        2,
+    )
+    .await;
+
+    let outcomes = send_all_to_source(&mut handles, &mut mock).await;
+    let limited = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, Some(Error::RateLimited)))
+        .count();
+    assert_eq!(limited, 1, "{outcomes:?}");
+    assert_eq!(
+        outcomes.iter().filter(|outcome| outcome.is_none()).count(),
+        1
+    );
 }

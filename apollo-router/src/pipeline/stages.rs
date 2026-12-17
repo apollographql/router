@@ -353,7 +353,7 @@ pub(crate) fn build_connector_request_services(
 ) -> ConnectorRequestServices {
     let mut map = HashMap::with_capacity(connector_http_services.len());
     for (source, http_client) in connector_http_services.into_iter() {
-        // [`build_subgraph_service`] explains the boxes.
+        // [`wrap_subgraph_service`] explains the boxes.
         let service = pooled_layer(format!("connector_source:{source}")).layer(
             ServiceBuilder::new()
                 .layer(box_clone_layer())
