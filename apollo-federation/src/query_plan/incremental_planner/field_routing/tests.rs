@@ -3261,6 +3261,7 @@ fn plan_from_subgraph_root(
         &selection_set,
         SchemaRootDefinitionKind::Query,
         &mut naming,
+        &mut super::super::BulbBudget::new(&Default::default()),
         false,
     );
     (result, statistics)
@@ -7952,4 +7953,137 @@ fn each_repeated_mutation_response_key_is_fetched_once() {
         .filter(|plan| plan.matches("createUser(").count() != 1)
         .collect();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn try_plan_with_router_specs(
+    schema: &str,
+    query: &str,
+    config: QueryPlannerConfig,
+) -> Result<crate::query_plan::QueryPlan, FederationError> {
+    let supergraph = Supergraph::new_with_router_specs(schema).expect("supergraph parse");
+    let planner = QueryPlanner::new(&supergraph, config).expect("planner creation");
+    let document = apollo_compiler::ExecutableDocument::parse_and_validate(
+        planner.api_schema().schema(),
+        query,
+        "test.graphql",
+    )
+    .expect("query parse");
+    planner.build_query_plan(&document, None, Default::default())
+}
+
+fn compose_supergraph_sdl(subgraphs: &[(&str, &str)]) -> String {
+    let parsed = subgraphs
+        .iter()
+        .map(|(name, sdl)| {
+            crate::subgraph::typestate::Subgraph::parse(name, &format!("http://{name}"), sdl)
+                .unwrap_or_else(|e| panic!("{name} parses: {e}"))
+        })
+        .collect();
+    let supergraph = crate::composition::compose(parsed, Default::default())
+        .unwrap_or_else(|e| panic!("composes: {e:?}"));
+    supergraph.schema().schema().to_string()
+}
+
+const FED_LINK: &str = r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@key", "@shareable"])"#;
+
+/// Root fields alternate between subgraphs a and d, so each runs its own
+/// search. The searches share one fuel budget.
+#[test]
+fn mutation_fields_share_one_fuel_budget() {
+    let a = format!(
+        r#"{FED_LINK}
+          type Query {{ q: Int }}
+          type Mutation {{ m1: User m3: User }}
+          type User @key(fields: "id") {{ id: ID! }}
+        "#
+    );
+    let b = format!(
+        r#"{FED_LINK}
+          type User @key(fields: "id") {{ id: ID! profile: Profile @shareable }}
+          type Profile @key(fields: "id") {{ id: ID! }}
+        "#
+    );
+    let c = format!(
+        r#"{FED_LINK}
+          type User @key(fields: "id") {{ id: ID! profile: Profile @shareable }}
+          type Profile @key(fields: "id") {{ id: ID! detail: String }}
+        "#
+    );
+    let d = format!(
+        r#"{FED_LINK}
+          type Mutation {{ n: User }}
+          type User @key(fields: "id") {{ id: ID! }}
+        "#
+    );
+    let supergraph = compose_supergraph_sdl(&[
+        ("a", a.as_str()),
+        ("b", b.as_str()),
+        ("c", c.as_str()),
+        ("d", d.as_str()),
+    ]);
+    let config = |fuel| QueryPlannerConfig {
+        incremental_planner: IncrementalPlannerConfig {
+            enabled: true,
+            beam_width: 4,
+            fuel,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let plan =
+        |query, fuel| try_plan_with_router_specs(&supergraph, query, config(fuel)).expect("plans");
+    let fetches_to_b = |plan: &crate::query_plan::QueryPlan| {
+        collect_fetches(plan)
+            .iter()
+            .filter(|fetch| &*fetch.subgraph_name == "b")
+            .count()
+    };
+    let fuel_consumed = |plan: &crate::query_plan::QueryPlan| {
+        plan.statistics
+            .fuel_consumed
+            .get()
+            .expect("fuel consumed is reported")
+    };
+
+    let one = "mutation { m1 { profile { detail } } }";
+    let three =
+        "mutation { m1 { profile { detail } } n { profile { detail } } m3 { profile { detail } } }";
+
+    let greedy = plan(one, 0);
+    assert_eq!(
+        fetches_to_b(&greedy),
+        1,
+        "greedy detours through b:\n{greedy}"
+    );
+
+    let optimized = plan(one, 100_000);
+    assert_eq!(
+        fetches_to_b(&optimized),
+        0,
+        "fuel removes the detour:\n{optimized}"
+    );
+    let one_field_fuel = fuel_consumed(&optimized) + 1;
+    let budgeted = plan(one, one_field_fuel);
+    assert_eq!(
+        fetches_to_b(&budgeted),
+        0,
+        "the budget is enough to optimize one field:\n{budgeted}"
+    );
+
+    let limited = plan(three, one_field_fuel);
+    assert!(
+        fetches_to_b(&limited) >= 1,
+        "a budget one field exhausts ({one_field_fuel}) cannot also optimize the other two:\n{limited}",
+    );
+
+    let each_alone: u64 = [
+        "mutation { m1 { profile { detail } } }",
+        "mutation { n { profile { detail } } }",
+        "mutation { m3 { profile { detail } } }",
+    ]
+    .into_iter()
+    .map(|op| fuel_consumed(&plan(op, 100_000)))
+    .sum();
+    let all = plan(three, 100_000);
+    assert_eq!(fuel_consumed(&all), each_alone);
 }

@@ -283,13 +283,13 @@ pub struct QueryPlanningStatistics {
     /// `best_plan_cost` can be NaN, if the cost is not computed or irrelevant.
     #[serde(deserialize_with = "deserialize_f64_nullable")]
     pub best_plan_cost: f64,
-    /// Incremental planner fuel spent improving on the first complete plan.
-    /// Mutations run one search per group of root fields and report the search
-    /// that spent the most. `None` when the incremental planner is disabled.
+    /// Incremental planner fuel spent improving on the first complete plan,
+    /// summed over the operation's searches. `None` when the incremental
+    /// planner is disabled.
     #[serde(default, skip_serializing_if = "cell_is_none")]
     pub fuel_consumed: Cell<Option<u64>>,
-    /// Fuel left in the search reported by `fuel_consumed`. `Some(0)` means
-    /// the budget ran out.
+    /// Fuel left after the operation's searches. `Some(0)` means the budget
+    /// ran out.
     #[serde(default, skip_serializing_if = "cell_is_none")]
     pub fuel_remaining: Cell<Option<u64>>,
     /// `non_local_selections_count` can be `None`, if
@@ -1032,6 +1032,9 @@ fn compute_plan_internal(
         let mut naming = crate::query_plan::incremental_planner::OperationNaming::new(
             parameters.config.generate_query_fragments,
         );
+        let mut budget = crate::query_plan::incremental_planner::BulbBudget::new(
+            &parameters.config.incremental_planner,
+        );
         let mut plans: Vec<Option<PlanNode>> = Vec::new();
         for group in
             crate::query_plan::incremental_planner::mutation_root_groups(parameters, has_defers)?
@@ -1041,6 +1044,7 @@ fn compute_plan_internal(
                 &group,
                 root_kind,
                 &mut naming,
+                &mut budget,
                 has_defers,
             )?;
             plans.push(bulb.plan);
@@ -1097,6 +1101,9 @@ fn compute_plan_internal(
             &selection_set,
             root_kind,
             &mut naming,
+            &mut crate::query_plan::incremental_planner::BulbBudget::new(
+                &parameters.config.incremental_planner,
+            ),
             has_defers,
         )?;
         (bulb.plan, vec![], None, bulb.cost)

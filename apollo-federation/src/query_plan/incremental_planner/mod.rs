@@ -39,6 +39,7 @@ pub mod shared_path;
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bulb_search::BulbConfig;
 use bulb_search::BulbTermination;
@@ -64,6 +65,7 @@ use crate::operation::SelectionSet;
 use crate::query_graph::QueryGraphNodeType;
 use crate::query_plan::PlanNode;
 use crate::query_plan::QueryPlanCost;
+use crate::query_plan::query_planner::IncrementalPlannerConfig;
 use crate::query_plan::query_planner::SubgraphOperationCompression;
 use crate::query_plan::query_planning_traversal::QueryPlanningParameters;
 use crate::schema::position::CompositeTypeDefinitionPosition;
@@ -101,6 +103,23 @@ impl OperationNaming {
     }
 }
 
+/// Fuel and deadline shared by every search of one operation.
+pub(crate) struct BulbBudget {
+    fuel: u64,
+    deadline: Option<Instant>,
+    started: bool,
+}
+
+impl BulbBudget {
+    pub(crate) fn new(config: &IncrementalPlannerConfig) -> Self {
+        Self {
+            fuel: config.fuel,
+            deadline: config.timeout.map(|timeout| Instant::now() + timeout),
+            started: false,
+        }
+    }
+}
+
 /// Entry point for the field-routing BULB planner: drives query planning
 /// field-by-field via BULB on the `FieldRoutingSearchSpace`.
 #[tracing::instrument(level = "debug", skip_all, name = "build_bulb_plan")]
@@ -109,6 +128,7 @@ pub(crate) fn build_bulb_plan(
     selection_set: &SelectionSet,
     root_kind: SchemaRootDefinitionKind,
     naming: &mut OperationNaming,
+    budget: &mut BulbBudget,
     has_defers: bool,
 ) -> Result<BulbPlan, FederationError> {
     debug!(
@@ -168,6 +188,7 @@ pub(crate) fn build_bulb_plan(
         selection_set,
         initial,
         naming,
+        budget,
         has_defers,
     )
 }
@@ -180,12 +201,15 @@ fn run_bulb_and_finalize(
     selection_set: &SelectionSet,
     initial: PlanState,
     naming: &mut OperationNaming,
+    budget: &mut BulbBudget,
     has_defers: bool,
 ) -> Result<BulbPlan, FederationError> {
     let config = BulbConfig {
         beam_width: parameters.config.incremental_planner.beam_width,
-        fuel: parameters.config.incremental_planner.fuel,
-        timeout: parameters.config.incremental_planner.timeout,
+        fuel: budget.fuel,
+        timeout: budget
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now())),
     };
 
     debug!(
@@ -195,13 +219,33 @@ fn run_bulb_and_finalize(
         "starting BULB search",
     );
 
-    let fuel = config.fuel;
-    let (result, stats) = bulb_search(
+    // A later search can start too close to the shared deadline to find a
+    // first plan. It then gets the configured timeout for one, as the first
+    // search did.
+    let retry = (budget.started && budget.deadline.is_some()).then(|| initial.clone());
+    budget.started = true;
+    let (mut result, mut stats) = bulb_search(
         search_space,
         initial,
         config,
         parameters.check_for_cooperative_cancellation,
     );
+    if let Some(initial) = retry
+        && result.is_none()
+        && stats.termination == BulbTermination::TimedOut
+    {
+        let first_plan_only = BulbConfig {
+            beam_width: parameters.config.incremental_planner.beam_width,
+            fuel: 0,
+            timeout: parameters.config.incremental_planner.timeout,
+        };
+        (result, stats) = bulb_search(
+            search_space,
+            initial,
+            first_plan_only,
+            parameters.check_for_cooperative_cancellation,
+        );
+    }
 
     // Accumulate: mutation planning runs one search per group of root fields and
     // the statistics span the whole operation. `evaluated_plan_count` counts
@@ -213,16 +257,13 @@ fn run_bulb_and_finalize(
     evaluated.set(evaluated.get() + stats.evaluated_plans);
     let evaluated_paths = &parameters.statistics.evaluated_plan_paths;
     evaluated_paths.set(evaluated_paths.get() + stats.expansions);
-    // Every search shares one budget, so the search that consumed the most
-    // is also the one closest to running out.
+    // The searches of one operation draw on one budget, so each spends what
+    // the previous ones left.
     if let Some(consumed) = stats.fuel_consumed() {
+        budget.fuel = budget.fuel.saturating_sub(consumed);
         let fuel_consumed = &parameters.statistics.fuel_consumed;
-        let consumed = fuel_consumed.get().map_or(consumed, |c| c.max(consumed));
-        fuel_consumed.set(Some(consumed));
-        parameters
-            .statistics
-            .fuel_remaining
-            .set(Some(fuel.saturating_sub(consumed)));
+        fuel_consumed.set(Some(fuel_consumed.get().unwrap_or(0) + consumed));
+        parameters.statistics.fuel_remaining.set(Some(budget.fuel));
     }
 
     if matches!(stats.termination, BulbTermination::Cancelled) {
