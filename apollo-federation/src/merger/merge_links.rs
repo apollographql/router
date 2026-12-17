@@ -319,14 +319,19 @@ impl Merger {
             let Some(links_metadata) = self.merged.metadata() else {
                 bail!("Missing links metadata in supergraph schema");
             };
-            let feature = links_metadata.for_identity(&spec_in_supergraph.url().identity);
+            // A spec whose `@link` could not be added has already been reported as an error, for
+            // example when it imports a directive under a name another spec already uses.
+            let Some(feature) = links_metadata.for_identity(&spec_in_supergraph.url().identity)
+            else {
+                continue;
+            };
             for supergraph_core_directive in directives {
                 let arguments_merger = if let Some(merger_factory) = supergraph_core_directive
                     .composition_spec
                     .argument_merger
                     .as_ref()
                 {
-                    Some(merger_factory(&self.merged, feature.as_ref())?)
+                    Some(merger_factory(&self.merged, Some(&feature))?)
                 } else {
                     None
                 };
