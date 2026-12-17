@@ -511,6 +511,44 @@ fn test_insert_accepts_non_ascii_values() {
     assert_eq!(headers["x-body"].as_bytes(), "Jaén".as_bytes());
 }
 
+#[test]
+fn test_insert_from_body_values() {
+    let inserts: Vec<Insert> = serde_json::from_value(serde_json::json!([
+        { "name": "x-missing", "path": "$.variables.missing", "default": "fallback" },
+        { "name": "x-null", "path": "$.variables.nothing", "default": "fallback" },
+        { "name": "x-missing-no-default", "path": "$.variables.missing" },
+        { "name": "x-number", "path": "$.variables.count", "default": "fallback" },
+        { "name": "x-object", "path": "$.variables.object", "default": "fallback" },
+    ]))
+    .expect("valid insert rules");
+    let rules = HeaderRules::new(inserts.into_iter().map(Operation::Insert).collect());
+    let mut request = example_request();
+    request.supergraph_request = Arc::new(
+        http::Request::builder()
+            .body(
+                Request::builder()
+                    .query("query")
+                    .variables(
+                        json!({ "nothing": null, "count": 42, "object": { "a": 1 } })
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    )
+                    .build(),
+            )
+            .unwrap(),
+    );
+
+    rules.modify_subgraph_request(&mut request);
+
+    let headers = request.subgraph_request.headers();
+    assert_eq!(headers["x-missing"], "fallback");
+    assert_eq!(headers["x-null"], "fallback");
+    assert!(!headers.contains_key("x-missing-no-default"));
+    assert_eq!(headers["x-number"], "42");
+    assert_eq!(headers["x-object"], r#"{"a":1}"#);
+}
+
 #[tokio::test]
 async fn test_insert_from_context() -> Result<(), BoxError> {
     let (mock, mut handle) = tower_test::mock::pair::<SubgraphRequest, SubgraphResponse>();
