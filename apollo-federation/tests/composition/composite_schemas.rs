@@ -71,6 +71,12 @@ const PRODUCTS: &str = r#"
     }
 "#;
 
+const WEIGHTS: &str = r#"
+    extend schema @link(url: "https://specs.apollo.dev/federation/v2.11", import: ["@key"])
+    type Query { products: [Product] }
+    type Product @key(fields: "id") { id: ID! weight: Int }
+"#;
+
 mod detection {
     use super::*;
 
@@ -146,25 +152,26 @@ mod detection {
     }
 
     #[test]
-    fn schema_without_lookup_stays_federation_1() {
-        // `@require` alone does not make a source schema: read as Fed 1, it is an unknown
-        // directive (a source schema would accept it).
-        let errors = errors(&[(
-            "a",
-            r#"
-            type Query { t: T }
-            type T @key(fields: "id") {
-              id: ID!
-              f(x: Int @require(field: "x")): Int
-            }
-            "#,
-        )]);
-        assert!(
-            errors
-                .iter()
-                .any(|(code, message)| code == "INVALID_GRAPHQL"
-                    && message.contains("cannot find directive `@require`")),
-            "{errors:#?}"
+    fn require_without_lookup_makes_a_source_schema() {
+        // Read as Fed 1, `@require` would be an unknown directive. As a source schema, it is
+        // rejected for having no lookup to supply it.
+        assert_errors(
+            &[(
+                "a",
+                r#"
+                type Query { t: T }
+                type T @key(fields: "id") {
+                  id: ID!
+                  x: Int
+                  f(x: Int @require(field: "x")): Int
+                }
+                "#,
+            )],
+            &[(
+                "REQUIRE_INVALID_USAGE",
+                "[a] The @require directive on \"T.f(x:)\" is not allowed: requirements are \
+                 supplied when calling a @lookup field, and the schema has none.",
+            )],
         );
     }
 
@@ -334,6 +341,46 @@ mod lookup_validation {
             )],
             &["LOOKUP_MUST_HAVE_ARGUMENTS"],
         );
+    }
+
+    #[test]
+    fn lookup_argument_with_a_default_value_is_rejected() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { product(id: ID!, locale: String = "en"): Product @lookup }
+                type Product @key(fields: "id") { id: ID! locale: String }
+                "#,
+            )],
+            &["LOOKUP_ARGUMENT_HAS_DEFAULT_VALUE"],
+        );
+    }
+
+    #[test]
+    fn lookup_argument_with_is_and_a_default_value_is_rejected() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { product(key: String! = "x" @is(field: "sku")): Product @lookup }
+                type Product @key(fields: "sku") { sku: String! }
+                "#,
+            )],
+            &["LOOKUP_ARGUMENT_HAS_DEFAULT_VALUE"],
+        );
+    }
+
+    #[test]
+    fn nullable_lookup_argument_without_a_default_value_is_allowed() {
+        compose_sources(&[(
+            "a",
+            r#"
+            type Query { product(id: ID!, categoryId: Int): Product @lookup }
+            type Product @key(fields: "id categoryId") { id: ID! categoryId: Int }
+            "#,
+        )])
+        .expect("composes");
     }
 
     #[test]
@@ -601,6 +648,78 @@ mod is_validation {
             // The argumented field is also not mappable as a plain key field.
             &["IS_FIELDS_HAS_ARGUMENTS"],
         );
+    }
+
+    #[test]
+    fn is_named_type_must_match_the_key_field() {
+        // An `Int` key coerces to `ID`, but the argument must still declare the key's type.
+        assert_errors(
+            &[(
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                type Product @key(fields: "id") { id: Int! name: String }
+                "#,
+            )],
+            &[(
+                "IS_INVALID_FIELDS",
+                "[a] The argument \"Query.productById(id:)\" of the @lookup field has no @is and \
+                 maps to the field of its name, \"id\", which is invalid: path \"id\" selects a \
+                 value of type \"Int!\", which does not match the expected type \"ID!\".",
+            )],
+        );
+    }
+
+    #[test]
+    fn is_int_key_does_not_map_to_a_float_argument() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { productBySku(sku: Float! @is(field: "sku")): Product @lookup }
+                type Product @key(fields: "sku") { sku: Int! }
+                "#,
+            )],
+            &["IS_INVALID_FIELDS"],
+        );
+    }
+
+    #[test]
+    fn is_nullable_argument_maps_to_a_non_null_key_field() {
+        // Nullability is not compared, so the argument's type only has to name the key's type.
+        compose_sources(&[(
+            "a",
+            r#"
+            type Query {
+              productById(id: ID @is(field: "id")): Product @lookup
+              productByTags(tags: [String]!): Product @lookup
+            }
+            type Product @key(fields: "id") @key(fields: "tags") { id: ID! tags: [String!]! }
+            "#,
+        )])
+        .expect("composes");
+    }
+
+    #[test]
+    fn is_non_null_argument_maps_to_a_nullable_key_field() {
+        // With several keys, each key field is often nullable, while the lookup recalling an
+        // entity by one of them requires its argument.
+        compose_sources(&[(
+            "a",
+            r#"
+            type Query {
+              productById(id: ID!): Product @lookup
+              productBySku(sku: String! @is(field: "sku")): Product @lookup
+              productByTags(tags: [String!]!): Product @lookup
+            }
+            type Product @key(fields: "id") @key(fields: "sku") @key(fields: "tags") {
+              id: ID!
+              sku: String
+              tags: [String]
+            }
+            "#,
+        )])
+        .expect("composes");
     }
 }
 
@@ -1312,19 +1431,65 @@ mod carve_outs {
     }
 
     #[test]
-    fn linked_subgraph_without_lookup_can_use_requires_and_resolvable() {
-        // `@require` alone does not make a source schema, so `@requires` and
-        // `@key(resolvable:)` stay available.
-        compose_sources(&[
-            (
+    fn linked_subgraph_with_require_cannot_use_requires_or_resolvable() {
+        assert_error_codes(
+            &[(
                 "a",
                 r#"
-                extend schema @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@key", "@require", "@requires", "@external"])
-                type Query { t: T }
+                extend schema @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@key", "@lookup", "@require", "@requires", "@external"])
+                type Query { t: T tById(id: ID!): T @lookup }
                 type T @key(fields: "id") {
                   id: ID!
                   x: Int @external
                   f(x: Int @require(field: "x")): Int
+                  g: Int @requires(fields: "x")
+                }
+                type Other @key(fields: "id", resolvable: false) { id: ID! }
+                "#,
+            )],
+            &[
+                "REQUIRES_IN_SOURCE_SCHEMA",
+                "KEY_RESOLVABLE_IN_SOURCE_SCHEMA",
+            ],
+        );
+    }
+
+    #[test]
+    fn linked_require_without_lookup_is_rejected() {
+        assert_errors(
+            &[
+                ("shipping", SHIPPING_WITHOUT_LOOKUP),
+                ("weights", super::WEIGHTS),
+            ],
+            &[(
+                "REQUIRE_INVALID_USAGE",
+                "[shipping] The @require directive on \"Product.shippingEstimate(weight:)\" is not \
+                 allowed: requirements are supplied when calling a @lookup field, and the schema \
+                 has none.",
+            )],
+        );
+    }
+
+    const SHIPPING_WITHOUT_LOOKUP: &str = r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@key", "@require"])
+        type Product @key(fields: "id") {
+          id: ID!
+          shippingEstimate(weight: Int @require(field: "weight")): Int
+        }
+    "#;
+
+    #[test]
+    fn linked_subgraph_without_lookup_or_require_can_use_requires_and_resolvable() {
+        compose_sources(&[
+            (
+                "a",
+                r#"
+                extend schema @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@key", "@requires", "@external"])
+                type Query { t: T }
+                type T @key(fields: "id") {
+                  id: ID!
+                  x: Int @external
                   g: Int @requires(fields: "x")
                 }
                 type Other @key(fields: "id", resolvable: false) { id: ID! }
@@ -1509,6 +1674,56 @@ mod cross_schema_validation {
                     r#"
                     type Query { bookByIdInB(id: ID!): Book @lookup }
                     type Book @key(fields: "id") { id: ID! size: Int @shareable weight: Int }
+                    "#,
+                ),
+            ],
+            &["REQUIRE_INVALID_FIELDS"],
+        );
+    }
+
+    #[test]
+    fn require_nullable_argument_maps_to_a_non_null_field() {
+        compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { bookById(id: ID!): Book @lookup }
+                type Book @key(fields: "id") {
+                  id: ID!
+                  pages(pageSize: Int @require(field: "size")): Int
+                }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { bookByIdInB(id: ID!): Book @lookup }
+                type Book @key(fields: "id") { id: ID! size: Int! }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
+    fn require_named_type_must_match_the_field() {
+        assert_error_codes(
+            &[
+                (
+                    "a",
+                    r#"
+                    type Query { bookById(id: ID!): Book @lookup }
+                    type Book @key(fields: "id") {
+                      id: ID!
+                      pages(size: Float @require(field: "size")): Int
+                    }
+                    "#,
+                ),
+                (
+                    "b",
+                    r#"
+                    type Query { bookByIdInB(id: ID!): Book @lookup }
+                    type Book @key(fields: "id") { id: ID! size: Int }
                     "#,
                 ),
             ],
@@ -2279,19 +2494,40 @@ mod key_resolvability {
     }
 
     #[test]
-    fn implied_key_that_is_not_a_valid_key_is_an_error() {
-        // `id` cannot be selected without its required argument. A source schema cannot declare
-        // the field `@external`, so the message must not suggest it.
-        let sources = [(
-            "a",
-            r#"
-            type Query { product(id: ID!): Product @lookup }
-            type Product { id(version: Int!): ID! }
-            "#,
-        )];
-        assert_error_codes(&sources, &["KEY_INVALID_FIELDS"]);
-        let (_, message) = errors(&sources).remove(0);
-        assert!(!message.contains("@external"), "{message}");
+    fn implicit_mapping_must_match_the_argument_type() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { product(id: Int!): Product @lookup }
+                type Product @key(fields: "id") { id: ID! }
+                "#,
+            )],
+            &["IS_INVALID_FIELDS"],
+        );
+    }
+
+    #[test]
+    fn implicit_mapping_is_validated_like_an_is_map() {
+        // Without `@is`, `owner` maps to the field of its name, as `@is(field: "owner")` would,
+        // and selecting an object without a subselection is not a valid key.
+        assert_errors(
+            &[(
+                "a",
+                r#"
+                type Query { product(owner: OwnerInput!): Product @lookup }
+                input OwnerInput { id: ID! }
+                type Product @key(fields: "id") { id: ID! owner: User }
+                type User { id: ID! }
+                "#,
+            )],
+            &[(
+                "IS_INVALID_FIELDS",
+                "[a] The argument \"Query.product(owner:)\" of the @lookup field has no @is and \
+                 maps to the field of its name, \"owner\", which is invalid: path \"owner\" must \
+                 end at a scalar or enum field, but selects a value of type \"User\".",
+            )],
+        );
     }
 
     #[test]
@@ -2430,5 +2666,415 @@ mod key_resolvability {
             join_types(&supergraph, "Product"),
             [r#"@join__type(graph: A, key: "id dimension { width height }")"#]
         );
+    }
+}
+
+mod stable_key_arguments {
+    use super::*;
+
+    #[test]
+    fn is_field_declaring_an_optional_argument_is_rejected() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { productById(id: ID! @is(field: "id")): Product @lookup }
+                type Product { id(scope: String): ID! name: String }
+                "#,
+            )],
+            &["IS_FIELDS_HAS_ARGUMENTS"],
+        );
+    }
+
+    #[test]
+    fn implicit_is_field_declaring_an_optional_argument_is_rejected() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                type Product { id(scope: String): ID! name: String }
+                "#,
+            )],
+            &["IS_FIELDS_HAS_ARGUMENTS"],
+        );
+    }
+
+    #[test]
+    fn every_alternative_of_an_is_map_is_checked() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { product(by: ProductBy! @is(field: "{ id } | { sku }")): Product @lookup }
+                input ProductBy @oneOf { id: ID sku: String }
+                type Product { id: ID! sku(format: String): String }
+                "#,
+            )],
+            &["IS_FIELDS_HAS_ARGUMENTS"],
+        );
+    }
+
+    #[test]
+    fn key_field_declaring_an_optional_argument_is_rejected() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                type Product @key(fields: "id name") { id: ID! name(format: String = "short"): String }
+                "#,
+            )],
+            &["KEY_FIELDS_HAS_ARGS"],
+        );
+    }
+
+    /// The merged field only keeps arguments every source schema declares, so the executor never
+    /// supplies one to a key field.
+    #[track_caller]
+    fn assert_no_arguments(supergraph: &Supergraph<Satisfiable>, type_name: &str, field: &str) {
+        let field = supergraph
+            .schema()
+            .schema()
+            .type_field(type_name, field)
+            .expect("field is in the supergraph");
+        assert!(field.arguments.is_empty(), "{field}");
+    }
+
+    #[test]
+    fn key_field_declaring_an_optional_argument_in_another_schema_is_allowed() {
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                type Product @key(fields: "id name") { id: ID! name: String }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { topProducts: [Product] product(id: ID!): Product @lookup }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  name(format: String = "short"): String @shareable
+                }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        assert_no_arguments(&supergraph, "Product", "name");
+    }
+
+    #[test]
+    fn lookup_field_declaring_an_optional_argument_in_another_schema_is_allowed() {
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                type Product { id: ID! sku: ID! @shareable name: String }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { topProducts: [Product] productBySku(sku: ID!): Product @lookup }
+                type Product { sku: ID! @shareable id(scope: String): ID! @shareable price: Float }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        assert_no_arguments(&supergraph, "Product", "id");
+    }
+
+    #[test]
+    fn key_field_declaring_a_required_argument_in_another_schema_is_rejected() {
+        assert_error_codes(
+            &[
+                (
+                    "a",
+                    r#"
+                    type Query { productById(id: ID!): Product @lookup }
+                    type Product { id: ID! name: String }
+                    "#,
+                ),
+                (
+                    "b",
+                    r#"
+                    type Query { topProducts: [Product] }
+                    type Product { id(scope: String!): ID! price: Float }
+                    "#,
+                ),
+            ],
+            &["IS_INVALID_FIELDS"],
+        );
+    }
+
+    #[test]
+    fn is_field_declaring_arguments_is_reported_next_to_a_field_given_arguments() {
+        assert_errors(
+            &[(
+                "a",
+                r#"
+                type Query { product(key: Key! @is(field: "{ a: a(x: 1) b: b }")): Product @lookup }
+                input Key { a: ID! b: ID! }
+                type Product { a(x: Int): ID! b(y: Int): ID! }
+                "#,
+            )],
+            &[
+                (
+                    "IS_FIELDS_HAS_ARGUMENTS",
+                    "[a] The @is directive on \"Query.product(key:)\" selects fields with \
+                     arguments; an @is selection map must consist of plain field paths.",
+                ),
+                (
+                    "IS_FIELDS_HAS_ARGUMENTS",
+                    "[a] The argument \"Query.product(key:)\" of the @lookup field maps to \
+                     \"Product.b\", which declares arguments; a field that is part of a stable \
+                     key must not declare any arguments.",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn arguments_on_a_field_outside_every_key_are_allowed() {
+        compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                type Product @key(fields: "id") { id: ID! name: String }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { product(id: ID!): Product @lookup }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  price(currency: String = "USD"): Float
+                }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
+    fn is_through_an_interface_field_is_rejected() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { productByOwner(owner: ID! @is(field: "owner.id")): Product @lookup }
+                type Product { id: ID! owner: Owner }
+                interface Owner { id: ID! }
+                type User implements Owner { id: ID! }
+                "#,
+            )],
+            &["IS_FIELDS_SELECT_INVALID_TYPE"],
+        );
+    }
+
+    #[test]
+    fn is_through_a_union_field_with_a_type_condition_is_rejected() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query {
+                  reviewByIsbn(key: ReviewKey! @is(field: "{ isbn: media<Book>.isbn }")): Review @lookup
+                }
+                input ReviewKey @oneOf { isbn: String }
+                type Review { id: ID! media: Media }
+                union Media = Book | Movie
+                type Book { isbn: String! }
+                type Movie { upc: String! }
+                "#,
+            )],
+            &["IS_FIELDS_SELECT_INVALID_TYPE"],
+        );
+    }
+
+    #[test]
+    fn is_through_a_list_of_an_interface_field_is_rejected() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { productByOwners(owners: [ID!]! @is(field: "owners[id]")): Product @lookup }
+                type Product { id: ID! owners: [Owner!]! }
+                interface Owner { id: ID! }
+                type User implements Owner { id: ID! }
+                "#,
+            )],
+            &["IS_FIELDS_SELECT_INVALID_TYPE"],
+        );
+    }
+
+    #[test]
+    fn is_through_an_object_field_is_allowed() {
+        compose_sources(&[(
+            "a",
+            r#"
+            type Query { productByOwner(owner: ID! @is(field: "owner.id")): Product @lookup }
+            type Product { id: ID! owner: User }
+            type User { id: ID! }
+            "#,
+        )])
+        .expect("composes");
+    }
+
+    #[test]
+    fn is_with_a_type_condition_on_the_return_type_is_allowed() {
+        compose_sources(&[(
+            "a",
+            r#"
+            type Query {
+              mediaByKey(key: MediaKey! @is(field: "{ isbn: <Book>.isbn } | { upc: <Movie>.upc }")): Media @lookup
+            }
+            input MediaKey @oneOf { isbn: String upc: String }
+            interface Media { id: ID! }
+            type Book implements Media { id: ID! isbn: String! }
+            type Movie implements Media { id: ID! upc: String! }
+            "#,
+        )])
+        .expect("composes");
+    }
+
+    #[test]
+    fn require_through_an_interface_field_is_allowed() {
+        compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  delivery(ownerId: ID! @require(field: "owner.id")): String
+                }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { product(id: ID!): Product @lookup }
+                type Product @key(fields: "id") { id: ID! owner: Owner }
+                interface Owner { id: ID! }
+                type User implements Owner { id: ID! }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
+    fn list_field_can_be_a_key() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { productByTags(tags: [String!]!): Product @lookup }
+            type Product @key(fields: "tags") { id: ID! tags: [String!]! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [r#"@join__type(graph: A, key: "tags")"#]
+        );
+    }
+
+    #[test]
+    fn every_alternative_below_a_path_recalls_a_key() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query {
+              product(k: K! @is(field: "dimension.{ size: width | height }")): Product @lookup
+            }
+            input K { size: Int }
+            type Product @key(fields: "dimension { width }") { id: ID! dimension: Dimension! }
+            type Dimension { width: Int! height: Int! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "dimension { width }")"#,
+                r#"@join__type(graph: A, key: "dimension { height }")"#,
+            ]
+        );
+    }
+
+    /// `n` arguments of a lookup, each with two alternatives, so `2^n` keys.
+    fn lookup_with_alternatives(n: usize) -> String {
+        let arguments: Vec<String> = (0..n)
+            .map(|i| format!("k{i}: K! @is(field: \"{{ x: a{i} }} | {{ y: b{i} }}\")"))
+            .collect();
+        let fields: String = (0..n).map(|i| format!("a{i}: Int b{i}: Int ")).collect();
+        format!(
+            "type Query {{ product({}): Product @lookup }}
+             input K @oneOf {{ x: Int y: Int }}
+             type Product {{ id: ID! {fields} }}",
+            arguments.join(", ")
+        )
+    }
+
+    #[test]
+    fn lookup_with_too_many_keys_is_an_error() {
+        let sdl = lookup_with_alternatives(14);
+        assert_error_codes(&[("a", &sdl)], &["LOOKUP_TOO_MANY_KEYS"]);
+    }
+
+    /// One `@oneOf` argument of a lookup with `n` alternatives, so `n` keys.
+    fn lookup_with_one_argument_of(n: usize) -> String {
+        let alternatives: Vec<String> = (0..n).map(|i| format!("{{ x{i}: a{i} }}")).collect();
+        let inputs: String = (0..n).map(|i| format!("x{i}: Int ")).collect();
+        let fields: String = (0..n).map(|i| format!("a{i}: Int ")).collect();
+        format!(
+            "type Query {{ product(k: K! @is(field: \"{}\")): Product @lookup }}
+             input K @oneOf {{ {inputs} }}
+             type Product {{ id: ID! {fields} }}",
+            alternatives.join(" | ")
+        )
+    }
+
+    #[test]
+    fn lookup_at_the_key_limit_composes() {
+        let sdl = lookup_with_one_argument_of(100);
+        let supergraph = compose_sources(&[("a", &sdl)]).expect("composes");
+        assert_eq!(join_types(&supergraph, "Product").len(), 100);
+    }
+
+    #[test]
+    fn lookup_over_the_key_limit_is_an_error() {
+        let sdl = lookup_with_one_argument_of(101);
+        assert_errors(
+            &[("a", &sdl)],
+            &[(
+                "LOOKUP_TOO_MANY_KEYS",
+                "[a] The @lookup field \"Query.product\" recalls \"Product\" by more than 100 keys. \
+                 The alternatives of its @is maps multiply, so reduce the number of @oneOf \
+                 alternatives.",
+            )],
+        );
+    }
+
+    #[test]
+    fn alternatives_nested_in_one_map_are_limited_too() {
+        let fields: Vec<String> = (0..14).map(|i| format!("f{i}: a{i} | b{i}")).collect();
+        let inputs: Vec<String> = (0..14).map(|i| format!("f{i}: Int")).collect();
+        let columns: String = (0..14).map(|i| format!("a{i}: Int b{i}: Int ")).collect();
+        let sdl = format!(
+            "type Query {{ product(k: K! @is(field: \"{{ {} }}\")): Product @lookup }}
+             input K {{ {} }}
+             type Product {{ id: ID! {columns} }}",
+            fields.join(", "),
+            inputs.join(" ")
+        );
+        assert_error_codes(&[("a", &sdl)], &["LOOKUP_TOO_MANY_KEYS"]);
     }
 }

@@ -66,11 +66,12 @@ pub(crate) fn composite_directive_names(
 }
 
 /// Whether an (expanded) subgraph schema is a GraphQL Federation source schema: it links a
-/// federation version defining the dialect's directives and applies `@lookup`.
+/// federation version defining the dialect's directives and applies `@lookup` or `@require`.
 ///
 /// A source schema resolves entities through its lookups, so it cannot use `@requires`,
-/// `@key(resolvable:)` or `@context`/`@fromContext`. A subgraph that links federation v3.0
-/// without applying `@lookup` is not a source schema.
+/// `@key(resolvable:)` or `@context`/`@fromContext`. `@require` makes a source schema too, since
+/// its arguments are supplied when calling a lookup and `_entities` has no way to pass them. A
+/// subgraph that links federation v3.0 without applying either is not a source schema.
 pub(crate) fn is_composite_schema(
     schema: &FederationSchema,
     federation_spec: &FederationSpecDefinition,
@@ -81,8 +82,13 @@ pub(crate) fn is_composite_schema(
     let Some(link) = federation_spec.link_in_schema(schema) else {
         return false;
     };
-    let lookup = link.directive_name_in_schema(&FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC);
-    applies_any(schema, std::slice::from_ref(&lookup))
+    applies_any(
+        schema,
+        &[
+            link.directive_name_in_schema(&FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC),
+            link.directive_name_in_schema(&FEDERATION_REQUIRE_DIRECTIVE_NAME_IN_SPEC),
+        ],
+    )
 }
 
 /// Whether an (expanded) subgraph schema applies any of the GraphQL Federation directives

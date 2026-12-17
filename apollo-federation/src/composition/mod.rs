@@ -197,8 +197,9 @@ pub fn merge_subgraphs(
             return Err(CompositionFailure::from_errors(errors));
         }
     }
-    // `@internal` elements and `@require` arguments are local to their source schema and are not
-    // merged.
+    // Source schemas are rewritten into the shape the merger expects: their `@key` resolvability
+    // follows their lookups, and `@internal` elements and `@require` arguments, which are local to
+    // the source schema, are not merged.
     let mut errors = Vec::new();
     let subgraphs: Vec<Subgraph<Validated>> = subgraphs
         .into_iter()

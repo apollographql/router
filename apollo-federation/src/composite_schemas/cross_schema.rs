@@ -274,6 +274,41 @@ fn member<'a>(subgraph: &'a Subgraph<Validated>) -> Member<'a> {
     }
 }
 
+/// A lookup argument without `@is` maps to the field of its name, which is held to the same rules
+/// as an explicit map. It applies to each possible type of the lookup on its own, as
+/// `LOOKUP_KEY_MISSING_FOR_TYPE` does, so it is validated against each of them.
+fn validate_implicit_map(
+    coordinate: &ArgumentCoordinate<'_>,
+    names: &CompositeNames,
+    output: &impl OutputSchema,
+    schema: &Schema,
+    report: &mut impl FnMut(SingleFederationError),
+) {
+    let argument = coordinate.argument;
+    if !coordinate.field.directives.has(&names.lookup)
+        || argument.directives.has(&names.is)
+        || argument.directives.has(&names.require)
+    {
+        return;
+    }
+    let map = SelectedValue::field(argument.name.clone());
+    let mut messages: IndexSet<String> = IndexSet::default();
+    for concrete in possible_types(schema, coordinate.field.ty.inner_named_type()) {
+        for error in validate(&map, output, &concrete, schema, &argument.ty) {
+            messages.insert(error.message);
+        }
+    }
+    for message in messages {
+        report(SingleFederationError::IsInvalidFields {
+            message: format!(
+                "The argument \"{coordinate}\" of the @lookup field has no @is and maps to the \
+                 field of its name, \"{}\", which is invalid: {message}.",
+                argument.name
+            ),
+        });
+    }
+}
+
 /// Validate every `@is` and `@require` selection map of every subgraph that applies the GraphQL
 /// Federation directives against the other subgraphs.
 pub(crate) fn validate_selection_maps(subgraphs: &[Subgraph<Validated>]) -> Vec<CompositionError> {
@@ -339,6 +374,7 @@ pub(crate) fn validate_selection_maps(subgraphs: &[Subgraph<Validated>]) -> Vec<
                             });
                         }
                     }
+                    validate_implicit_map(&coordinate, &names, &is_output, schema, &mut report);
                     if let Some(require) = argument.directives.get(&names.require) {
                         let Ok(map) = parse_field_selection_map_argument(
                             require,

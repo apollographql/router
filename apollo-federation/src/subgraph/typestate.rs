@@ -911,13 +911,12 @@ impl Subgraph<Validated> {
         let mut schema = self.state.schema.schema().clone().into_inner();
         let mut keys_changed = false;
         if metadata.is_composite_schema() {
-            let rewritten = crate::composite_schemas::normalize::derive_key_resolvability(
+            keys_changed = crate::composite_schemas::normalize::normalize_keys(
                 &self.state.schema,
+                &mut schema,
                 &names,
             )
             .map_err(to_error)?;
-            keys_changed = !rewritten.is_empty();
-            crate::composite_schemas::normalize::apply_rewritten_keys(&mut schema, rewritten);
         }
         let removed = crate::composite_schemas::internal::remove_internal_elements(
             &mut schema,
