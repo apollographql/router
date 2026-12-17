@@ -255,26 +255,6 @@ fn mutation_produces_sequential_plan() {
     );
 }
 
-#[test]
-fn mutation_multiple_fields_are_not_merged() {
-    let plan_str = plan_query(
-        SCHEMA,
-        r#"mutation { createUser(name: "Alice") { id name } updateUser(id: "1", name: "Bob") { id name } }"#,
-    );
-    assert!(
-        plan_str.contains("Sequence"),
-        "Same-subgraph mutation fields get one fetch each, in sequence: {plan_str}"
-    );
-    assert!(
-        plan_str.contains("createUser"),
-        "Plan should contain createUser: {plan_str}"
-    );
-    assert!(
-        plan_str.contains("updateUser"),
-        "Plan should contain updateUser: {plan_str}"
-    );
-}
-
 /// Repro for the "local edge suppresses a required key hop" gap: `profile`
 /// is shareable in A and B, but A's copy of `Profile` lacks `detail` and
 /// `Profile` has no key, so once `profile` is routed to A, `detail` is
@@ -7928,4 +7908,48 @@ fn requires_split_group_after_chained_hop_routes_missing_exit_key() {
     );
     let from_identity = BTreeSet::from([("identity".to_string(), "{ upc }".to_string())]);
     assert_eq!(keys, vec![from_identity.clone(), from_identity]);
+}
+
+#[test]
+fn conditional_repeat_of_a_mutation_field_is_fetched_once() {
+    let schema = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/query_plan/supergraphs/inc_mutation_consecutive_same_subgraph_fields_share_a_fetch.graphql"
+    ));
+    let query = r#"mutation($include: Boolean!) {
+        createUser(name: "Alice") { id }
+        ... @include(if: $include) { createUser(name: "Alice") { name } }
+    }"#;
+    for config in [QueryPlannerConfig::default(), default_config()] {
+        let incremental = config.incremental_planner.enabled;
+        let plan = plan_query_with_options(schema, query, config, Default::default());
+        assert_eq!(
+            plan.matches("Fetch(service:").count(),
+            1,
+            "incremental={incremental}\n{plan}"
+        );
+    }
+}
+
+#[test]
+fn each_repeated_mutation_response_key_is_fetched_once() {
+    let schema = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/query_plan/supergraphs/inc_mutation_consecutive_same_subgraph_fields_share_a_fetch.graphql"
+    ));
+    let queries = [
+        r#"mutation { createUser(name: "Alice") { id } createUser(name: "Alice") { name } }"#,
+        r#"mutation { createUser(name: "Alice") { id } ... on Mutation { createUser(name: "Alice") { name } } }"#,
+        r#"mutation { createUser(name: "Alice") { id } ...F } fragment F on Mutation { createUser(name: "Alice") { name } }"#,
+        r#"mutation($skip: Boolean!) { createUser(name: "Alice") { id } ... @skip(if: $skip) { createUser(name: "Alice") { name } } }"#,
+        r#"mutation($include: Boolean!) { createUser(name: "Alice") { id } createUser(name: "Alice") @include(if: $include) { name } }"#,
+        r#"mutation($include: Boolean!) { ... @include(if: $include) { createUser(name: "Alice") { id } } ... @include(if: $include) { createUser(name: "Alice") { name } } }"#,
+        r#"mutation($include: Boolean!) { a: createUser(name: "Alice") { id } ... @include(if: $include) { a: createUser(name: "Alice") { name email } } }"#,
+    ];
+    let failures: Vec<_> = queries
+        .into_iter()
+        .map(|query| plan_query_with_options(schema, query, default_config(), Default::default()))
+        .filter(|plan| plan.matches("createUser(").count() != 1)
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

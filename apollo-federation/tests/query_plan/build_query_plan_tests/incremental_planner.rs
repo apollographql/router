@@ -619,13 +619,11 @@ fn inc_mutation_produces_sequential_plan() {
     );
 }
 
-/// Top-level mutation fields each get their own fetch, even when they
-/// resolve in the same subgraph. Unlike the legacy planner, which
-/// coalesces contiguous same-subgraph root fields into one fetch, this
-/// planner intentionally keeps one fetch per field: each field is its own
-/// search, and per-field fetches keep serial execution boundaries explicit.
+/// Consecutive top-level mutation fields resolved by one subgraph share one
+/// root fetch in document order, as with the legacy planner. Their entity
+/// hops follow that fetch.
 #[test]
-fn inc_mutation_multiple_fields_are_not_merged() {
+fn inc_mutation_consecutive_same_subgraph_fields_share_a_fetch() {
     let planner = planner!(
         config = incremental_config(),
         a: r#"
@@ -657,10 +655,12 @@ fn inc_mutation_multiple_fields_are_not_merged() {
             createUser(name: "Alice") {
               id
               name
+              email
             }
             updateUser(id: "1", name: "Bob") {
               id
               name
+              email
             }
           }
         "#,
@@ -670,15 +670,174 @@ fn inc_mutation_multiple_fields_are_not_merged() {
             Fetch(service: "a") {
               {
                 createUser(name: "Alice") {
+                  __typename
                   name
+                  id
+                }
+                updateUser(id: "1", name: "Bob") {
+                  __typename
+                  name
+                  id
+                }
+              }
+            },
+            Flatten {
+              "updateUser", "createUser" => Fetch(service: "b") {
+                {
+                  ... on User {
+                    __typename
+                    id
+                  }
+                } =>
+                {
+                  ... on User {
+                    email
+                  }
+                }
+              },
+            },
+          },
+        }
+        "###
+    );
+}
+
+/// A routing decision under an earlier root field must not let a later root
+/// field of the same fetch commit first.
+#[test]
+fn inc_mutation_root_fields_keep_document_order_around_nested_decisions() {
+    let planner = planner!(
+        config = incremental_config(),
+        a: r#"
+          type Query { q: Int }
+          type Mutation { m1: User m2: User m3: Int }
+          type User @key(fields: "id") { id: ID! }
+        "#,
+        b: r#"
+          type User @key(fields: "id") { id: ID! profile: Profile @shareable }
+          type Profile @key(fields: "id") { id: ID! }
+        "#,
+        c: r#"
+          type User @key(fields: "id") { id: ID! profile: Profile @shareable }
+          type Profile @key(fields: "id") { id: ID! detail: String }
+        "#,
+    );
+    assert_plan!(
+        &planner,
+        "mutation { m1 { profile { id } } m3 m2 { profile { detail } } }",
+        @r###"
+        QueryPlan {
+          Sequence {
+            Fetch(service: "a") {
+              {
+                m1 {
+                  __typename
+                  id
+                }
+                m3
+                m2 {
+                  __typename
+                  id
+                }
+              }
+            },
+            Flatten {
+              "m2" => Fetch(service: "c") {
+                {
+                  ... on User {
+                    __typename
+                    id
+                  }
+                } =>
+                {
+                  ... on User {
+                    profile {
+                      detail
+                    }
+                  }
+                }
+              },
+              "m1" => Fetch(service: "c") {
+                {
+                  ... on User {
+                    __typename
+                    id
+                  }
+                } =>
+                {
+                  ... on User {
+                    profile {
+                      id
+                    }
+                  }
+                }
+              },
+            },
+          },
+        }
+        "###
+    );
+}
+
+/// Fields guarded by their own `@include`/`@skip` keep the guard in the
+/// shared fetch, so the subgraph decides which mutations run. A response
+/// name already in the fetch starts a new one, keeping document order.
+#[test]
+fn inc_mutation_fields_with_their_own_conditions_share_a_fetch() {
+    let planner = planner!(
+        config = incremental_config(),
+        a: r#"
+          type Query { q: Int }
+          type Mutation { m1: Item m2: Item m3: Int }
+          type Item { id: ID! }
+        "#,
+    );
+    assert_plan!(
+        &planner,
+        r#"mutation($x: Boolean!, $y: Boolean!) {
+          m1 @include(if: $x) { id }
+          m2 @skip(if: $y) { id }
+          m3 @include(if: $x)
+        }"#,
+        @r###"
+        QueryPlan {
+          Fetch(service: "a") {
+            {
+              m1 @include(if: $x) {
+                id
+              }
+              m2 @skip(if: $y) {
+                id
+              }
+              m3 @include(if: $x)
+            }
+          },
+        }
+        "###
+    );
+    assert_plan!(
+        &planner,
+        r#"mutation($x: Boolean!) {
+          m1 @skip(if: $x) { id }
+          m2 { id }
+          m1 { id }
+        }"#,
+        @r###"
+        QueryPlan {
+          Sequence {
+            Fetch(service: "a") {
+              {
+                m1 @skip(if: $x) {
+                  id
+                }
+                m2 {
                   id
                 }
               }
             },
             Fetch(service: "a") {
               {
-                updateUser(id: "1", name: "Bob") {
-                  name
+                m1 {
                   id
                 }
               }
@@ -689,8 +848,7 @@ fn inc_mutation_multiple_fields_are_not_merged() {
     );
 }
 
-/// The one-fetch-per-field shape is order-preserving by construction:
-/// same-subgraph fields interleaved with another subgraph's field stay
+/// Same-subgraph fields interleaved with another subgraph's field stay
 /// three separate fetches in document order.
 #[test]
 fn inc_mutation_interleaved_subgraph_fields_stay_in_document_order() {
@@ -1482,8 +1640,9 @@ fn inc_defer_cross_subgraph_produces_deferred_entity_fetch() {
     );
 }
 
-/// Mutation planning runs one search per top-level field; the statistics
-/// must accumulate across those searches rather than keep only the last.
+/// Mutation planning runs one search per group of same-subgraph root fields;
+/// the statistics must accumulate across those searches rather than keep
+/// only the last.
 #[test]
 fn inc_mutation_statistics_accumulate_across_fields() {
     let config = incremental_config_with_fuel(0);
@@ -1496,6 +1655,10 @@ fn inc_mutation_statistics_accumulate_across_fields() {
 
           type Mutation {
             m1: Int
+          }
+        "#,
+        b: r#"
+          type Mutation {
             m2: Int
           }
         "#,

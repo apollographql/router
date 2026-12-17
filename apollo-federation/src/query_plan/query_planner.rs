@@ -284,8 +284,8 @@ pub struct QueryPlanningStatistics {
     #[serde(deserialize_with = "deserialize_f64_nullable")]
     pub best_plan_cost: f64,
     /// Incremental planner fuel spent improving on the first complete plan.
-    /// Mutations run one search per top-level field and report the search that
-    /// spent the most. `None` when the incremental planner is disabled.
+    /// Mutations run one search per group of root fields and report the search
+    /// that spent the most. `None` when the incremental planner is disabled.
     #[serde(default, skip_serializing_if = "cell_is_none")]
     pub fuel_consumed: Cell<Option<u64>>,
     /// Fuel left in the search reported by `fuel_consumed`. `Some(0)` means
@@ -1026,22 +1026,19 @@ fn compute_plan_internal(
         == SchemaRootDefinitionKind::Mutation
         && use_incremental
     {
-        // BULB planner: plan each top-level mutation field independently,
-        // then sequence the results. One naming state spans all fields so
+        // BULB planner: plan each group of root fields separately, then
+        // sequence the results. One naming state spans all groups so
         // generated subgraph operation names stay unique across the plan.
         let mut naming = crate::query_plan::incremental_planner::OperationNaming::new(
             parameters.config.generate_query_fragments,
         );
         let mut plans: Vec<Option<PlanNode>> = Vec::new();
-        for field_selection in parameters
-            .operation
-            .selection_set
-            .clone()
-            .split_top_level_fields()
+        for group in
+            crate::query_plan::incremental_planner::mutation_root_groups(parameters, has_defers)?
         {
             let bulb = crate::query_plan::incremental_planner::build_bulb_plan(
                 parameters,
-                &field_selection,
+                &group,
                 root_kind,
                 &mut naming,
                 has_defers,

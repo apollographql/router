@@ -396,7 +396,9 @@ impl FieldRoutingSearchSpace {
                     Some(options) => options.len() <= 1,
                     None => self.cached_routing_options(entry)?.len() <= 1,
                 };
-            if liftable {
+            // Mutation root fields stay in document order: the root fetch
+            // lists them in the order they are committed.
+            if liftable && self.root_may_duplicate(entry.query_graph_node)? {
                 state.lift_pending(index);
                 *lift_scan_floor = index;
                 return Ok(true);

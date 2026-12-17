@@ -37,6 +37,9 @@ pub(crate) mod fetch_graph;
 pub(crate) mod field_routing;
 pub mod shared_path;
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use bulb_search::BulbConfig;
 use bulb_search::BulbTermination;
 use bulb_search::bulb_search;
@@ -45,9 +48,18 @@ use field_routing::FieldRoutingSearchSpace;
 use field_routing::state::PendingSelection;
 use field_routing::state::PlanState;
 use petgraph::graph::NodeIndex;
+use petgraph::visit::EdgeRef;
 use tracing::debug;
 
 use crate::error::FederationError;
+use crate::operation::DirectiveList;
+use crate::operation::Field;
+use crate::operation::FieldSelection;
+use crate::operation::HasSelectionKey;
+use crate::operation::InlineFragment;
+use crate::operation::InlineFragmentSelection;
+use crate::operation::Selection;
+use crate::operation::SelectionId;
 use crate::operation::SelectionSet;
 use crate::query_graph::QueryGraphNodeType;
 use crate::query_plan::PlanNode;
@@ -65,10 +77,10 @@ pub(crate) struct BulbPlan {
 }
 
 /// Subgraph operation naming state spanning one whole query plan. Mutation
-/// planning runs one BULB search per top-level field; sharing this across
+/// planning runs one BULB search per group of root fields; sharing this across
 /// those searches keeps generated operation names (`{name}__{subgraph}__{n}`)
 /// and fetch ids (referenced by deferred blocks' `depends`) unique per plan
-/// instead of restarting the counters per field.
+/// instead of restarting the counters per search.
 pub(crate) struct OperationNaming {
     compression: SubgraphOperationCompression,
     counter: u32,
@@ -124,7 +136,7 @@ pub(crate) fn build_bulb_plan(
         caches: field_routing::PlannerCaches::new(),
         disabled_subgraphs: parameters.disabled_subgraphs.clone(),
         // The whole operation, not just this search's selections: mutation
-        // planning runs one search per top-level field.
+        // planning runs one search per group of root fields.
         response_keys: field_routing::response_keys::OperationResponseKeys::new(
             &parameters.operation.selection_set,
             supergraph_schema,
@@ -155,7 +167,6 @@ pub(crate) fn build_bulb_plan(
         parameters,
         selection_set,
         initial,
-        root_kind,
         naming,
         has_defers,
     )
@@ -168,7 +179,6 @@ fn run_bulb_and_finalize(
     parameters: &QueryPlanningParameters,
     selection_set: &SelectionSet,
     initial: PlanState,
-    root_kind: SchemaRootDefinitionKind,
     naming: &mut OperationNaming,
     has_defers: bool,
 ) -> Result<BulbPlan, FederationError> {
@@ -193,7 +203,7 @@ fn run_bulb_and_finalize(
         parameters.check_for_cooperative_cancellation,
     );
 
-    // Accumulate: mutation planning runs one search per top-level field and
+    // Accumulate: mutation planning runs one search per group of root fields and
     // the statistics span the whole operation. `evaluated_plan_count` counts
     // terminal candidates; `evaluated_plan_paths` counts decision points
     // expanded and scored, the beam-search analog of the exhaustive
@@ -258,7 +268,7 @@ fn run_bulb_and_finalize(
     result.graph.merge_and_batch();
 
     // Build DeferInfo from the selection set actually being planned (already
-    // typename-restored): for mutations that is a single top-level field
+    // typename-restored): for mutations that is one group of root fields
     // split from the operation, so each sequential step only sees its own
     // defer blocks.
     let defer_info = has_defers
@@ -268,7 +278,7 @@ fn run_bulb_and_finalize(
     let mut build_ctx = fetch_graph::plan_builder::PlanBuildContext {
         supergraph_schema: &parameters.supergraph_schema,
         query_graph: &parameters.federated_query_graph,
-        root_kind,
+        root_kind: parameters.operation.root_kind,
         variable_definitions: &parameters.operation.variables,
         operation_directives: &parameters.operation.directives,
         operation_name: &parameters.operation.name,
@@ -290,6 +300,163 @@ fn run_bulb_and_finalize(
     naming.fetch_id_counter = build_ctx.fetch_id_counter;
 
     Ok(BulbPlan { plan, cost })
+}
+
+/// Root fields of a mutation, split into groups planned by one search each.
+/// Mutation root fields execute serially in document order, so the groups
+/// keep that order and their fetches run one after another. Consecutive
+/// unconditional fields that a single GraphQL subgraph resolves share a
+/// group, and a guarded repeat of one of them folds into it. Any other field
+/// is its own group.
+pub(crate) fn mutation_root_groups(
+    parameters: &QueryPlanningParameters,
+    has_defers: bool,
+) -> Result<Vec<SelectionSet>, FederationError> {
+    // With subgraphs disabled, a group could tie a field that cannot plan to
+    // the routing choices of the fields before it.
+    let grouping = !has_defers && parameters.disabled_subgraphs.is_empty();
+    let mut groups: Vec<SelectionSet> = Vec::new();
+    let mut open_owner = None;
+    let mut open_names = HashSet::new();
+    for split in parameters
+        .operation
+        .selection_set
+        .clone()
+        .split_top_level_fields()
+    {
+        let root = grouping.then(|| root_field(&split)).flatten();
+        let owner = match &root {
+            Some((field, _)) => root_field_owner(parameters, &field.field)?,
+            None => None,
+        };
+        let name = root
+            .as_ref()
+            .map(|(field, _)| field.field.response_name().clone());
+        let unconditional = root
+            .as_ref()
+            .is_some_and(|(_, guards)| guards.iter().all(|d| d.is_empty()));
+        let own_guards_only = root
+            .as_ref()
+            .is_some_and(|(_, guards)| guarded_only_on_the_field(guards));
+        let unguarded = root
+            .filter(|_| !unconditional)
+            .and_then(|(field, guards)| guards_moved_to_children(field, guards));
+        let joins = owner.is_some() && owner == open_owner;
+        let repeat = unguarded.filter(|field| {
+            joins
+                && groups
+                    .last()
+                    .is_some_and(|group| group.selections.contains_key(field.key()))
+        });
+        let new_name = name.as_ref().is_some_and(|name| !open_names.contains(name));
+        match (groups.last_mut(), repeat) {
+            (Some(group), Some(repeat)) => group.add_local_selection(&repeat)?,
+            (Some(group), None) if joins && own_guards_only && new_name => {
+                group.add_local_selection_set(&split)?;
+                open_names.extend(name);
+            }
+            _ => {
+                open_owner = owner.filter(|_| own_guards_only);
+                open_names = name.into_iter().collect();
+                groups.push(split);
+            }
+        }
+    }
+    Ok(groups)
+}
+
+/// The field of a split root selection, with the directives of each
+/// fragment around it and then its own.
+fn root_field(split: &SelectionSet) -> Option<(&FieldSelection, Vec<DirectiveList>)> {
+    let mut guards = Vec::new();
+    let mut selection = split.selections.values().next()?;
+    loop {
+        match selection {
+            Selection::Field(field) => {
+                guards.push(field.field.directives.clone());
+                return Some((field, guards));
+            }
+            Selection::InlineFragment(fragment) => {
+                guards.push(fragment.inline_fragment.directives.clone());
+                selection = fragment.selection_set.selections.values().next()?;
+            }
+        }
+    }
+}
+
+/// Whether the only guards are `@include`/`@skip` on the field itself. Those
+/// stay on the field inside the shared fetch, so the subgraph applies them.
+fn guarded_only_on_the_field(guards: &[DirectiveList]) -> bool {
+    let Some((own, fragments)) = guards.split_last() else {
+        return false;
+    };
+    fragments.iter().all(|directives| directives.is_empty())
+        && own
+            .iter()
+            .all(|directive| directive.name == "include" || directive.name == "skip")
+}
+
+/// The field without its `@include`/`@skip` guards, which wrap its
+/// sub-selections instead. Merged into an earlier unconditional selection
+/// of the same response key, the mutation then runs once.
+fn guards_moved_to_children(
+    field: &FieldSelection,
+    guards: Vec<DirectiveList>,
+) -> Option<Selection> {
+    let only_conditions = guards
+        .iter()
+        .flat_map(|directives| directives.iter())
+        .all(|directive| directive.name == "include" || directive.name == "skip");
+    if !only_conditions {
+        return None;
+    }
+    let mut sub_selections = field.selection_set.clone();
+    for directives in guards.into_iter().rev().filter(|d| !d.is_empty()) {
+        let Some(inner) = sub_selections else { break };
+        let guard = InlineFragment {
+            schema: inner.schema.clone(),
+            parent_type_position: inner.type_position.clone(),
+            type_condition_position: None,
+            directives,
+            selection_id: SelectionId::new(),
+        };
+        let wrapped = InlineFragmentSelection::new(guard, inner);
+        sub_selections = Some(SelectionSet::from_selection(
+            wrapped.selection_set.type_position.clone(),
+            Selection::InlineFragment(Arc::new(wrapped)),
+        ));
+    }
+    let unguarded = field.field.with_updated_directives(DirectiveList::new());
+    Some(Selection::from_field(unguarded, sub_selections))
+}
+
+/// The subgraph a root field must be fetched from, when exactly one
+/// non-connector subgraph can resolve it.
+fn root_field_owner(
+    parameters: &QueryPlanningParameters,
+    field: &Field,
+) -> Result<Option<Arc<str>>, FederationError> {
+    if parameters
+        .connector_index
+        .by_field(field.field_position.type_name(), field.name())
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let graph = &parameters.federated_query_graph;
+    let mut owner = None;
+    for edge in graph.subgraph_entering_transitions(parameters.head) {
+        if graph
+            .edge_for_field(edge.target(), field, &parameters.override_conditions)
+            .is_some()
+        {
+            if owner.is_some() {
+                return Ok(None);
+            }
+            owner = Some(graph.node_weight(edge.target())?.source.clone());
+        }
+    }
+    Ok(owner.filter(|owner| !parameters.connector_index.is_connector_subgraph(owner)))
 }
 
 /// Unwrap an `Option<PlanState>`, returning an appropriate error when
