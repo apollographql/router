@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
@@ -96,8 +97,7 @@ impl HeaderRules {
     }
 
     fn apply<'a>(&'a self, inputs: &RuleInputs<'a>, headers: &mut HeaderMap) {
-        // A request propagates few headers, so a linear scan costs less than hashing them.
-        let mut already_propagated = Vec::new();
+        let mut already_propagated = HashSet::new();
         for operation in &self.operations {
             match operation {
                 Operation::Insert(insert) => insert.apply(inputs, headers),
@@ -281,7 +281,7 @@ impl Propagate {
     fn apply<'a>(
         &'a self,
         inputs: &RuleInputs<'a>,
-        already_propagated: &mut Vec<&'a HeaderName>,
+        already_propagated: &mut HashSet<&'a HeaderName>,
         headers: &mut HeaderMap,
     ) {
         match self {
@@ -291,7 +291,7 @@ impl Propagate {
                 default,
             } => {
                 let target = rename.as_ref().unwrap_or(named);
-                if already_propagated.contains(&target) {
+                if already_propagated.contains(target) {
                     return;
                 }
                 clear_original_header(inputs, target, headers);
@@ -305,7 +305,7 @@ impl Propagate {
                 } else {
                     return;
                 }
-                already_propagated.push(target);
+                already_propagated.insert(target);
             }
             Propagate::Matching { matching } => {
                 let matched = inputs
@@ -316,14 +316,14 @@ impl Propagate {
                     })
                     .chunk_by(|(name, _)| *name);
                 for (name, values) in &matched {
-                    if already_propagated.contains(&name) {
+                    if already_propagated.contains(name) {
                         continue;
                     }
                     clear_original_header(inputs, name, headers);
                     for (_, value) in values {
                         headers.append(name, value.clone());
                     }
-                    already_propagated.push(name);
+                    already_propagated.insert(name);
                 }
             }
         }
