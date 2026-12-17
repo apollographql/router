@@ -97,6 +97,27 @@ async fn timeout_is_answered_with_gateway_timeout() {
     assert!(handle.next_request().await.is_some());
 }
 
+#[rstest::rstest]
+#[case::shaped(serde_json::json!({ "all": {} }))]
+#[case::rate_limited(serde_json::json!({
+    "all": { "global_rate_limit": { "capacity": 10, "interval": "1s" } }
+}))]
+#[tokio::test(start_paused = true)]
+async fn shaped_subgraph_waits_for_an_unready_service(#[case] traffic_shaping: serde_json::Value) {
+    let (mut service, mut handle) = subgraph_service(traffic_shaping).await;
+    handle.allow(0);
+
+    let (response, ()) = tokio::join!(send(&mut service), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        handle.allow(1);
+        // Bounded, so a request rejected before reaching the subgraph fails the assertion below
+        // instead of hanging the test.
+        let _ = tokio::time::timeout(Duration::from_secs(5), answer_next(&mut handle)).await;
+    });
+    assert_eq!(response.response.status(), StatusCode::OK);
+    assert!(response.response.body().errors.is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn subgraph_without_shaping_config_is_not_shaped() {
     let (mut service, mut handle) = subgraph_service(serde_json::json!({})).await;

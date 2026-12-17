@@ -23,7 +23,6 @@ use http::HeaderValue;
 use http::header::CONTENT_ENCODING;
 use tokio::sync::Semaphore;
 use tower::BoxError;
-use tower::load_shed::LoadShedLayer;
 use tower::util::MapRequestLayer;
 use tower::util::option_layer;
 
@@ -40,10 +39,7 @@ use crate::configuration::shared::DnsResolutionStrategy;
 use crate::configuration::shared::default_pool_idle_timeout;
 use crate::configuration::shared::without_default;
 use crate::graphql;
-use crate::layers::DEFAULT_BUFFER_SIZE;
 use crate::layers::OptionLayer;
-use crate::layers::unconstrained_buffer::UnconstrainedBufferLayer;
-use crate::pipeline::HttpClientTarget;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginPrivate;
 use crate::services::SubgraphRequest;
@@ -465,11 +461,9 @@ impl TrafficShaping {
 /// A target with no traffic shaping configuration, neither its own block nor `all`, gets an
 /// identity layer from every constructor. The layers go in this order, from the outside in:
 ///
-/// 1. admission: a buffer, error responses, load shedding and rate limit (the stage places the
-///    buffer itself)
+/// 1. admission: a buffer, error responses and rate limit (the stage places the buffer itself)
 /// 2. timeout, which answers its own errors
 /// 3. compression
-/// 4. backpressure buffer
 ///
 /// Subgraph deduplication is placed separately, beneath every plugin hook, so its key covers the
 /// headers the hooks add. Each request joined to a fetch is still bounded by its own timeout. The
@@ -489,18 +483,6 @@ impl TrafficShaping {
         )
     }
 
-    /// Returns a layer that rejects a request to `target` when the service beneath it is not
-    /// ready, instead of waiting.
-    pub(crate) fn load_shed_layer(&self, target: &HttpClientTarget) -> OptionLayer<LoadShedLayer> {
-        let shaped = match target {
-            HttpClientTarget::Subgraph(name) => self.subgraph_shaping(name).is_some(),
-            HttpClientTarget::ConnectorSource(source) => {
-                self.connector_source_shaping(source).is_some()
-            }
-        };
-        option_layer(shaped.then(LoadShedLayer::new))
-    }
-
     pub(crate) fn subgraph_rate_limit_layer(
         &self,
         name: &str,
@@ -516,7 +498,7 @@ impl TrafficShaping {
         self.rate_limit_sources.layer("connector", source)
     }
 
-    /// Returns a layer that answers quota and load-shed refusals for this subgraph with a `503`.
+    /// Returns a layer that answers rate limit refusals for this subgraph with a `503`.
     pub(crate) fn subgraph_error_response_layer(
         &self,
         name: &str,
@@ -577,19 +559,7 @@ impl TrafficShaping {
         )
     }
 
-    /// Returns the buffer beneath this subgraph's shaping layers, which gives the rate limit
-    /// and load shedding above it a backpressure surface.
-    pub(crate) fn subgraph_backpressure_buffer_layer(
-        &self,
-        name: &str,
-    ) -> OptionLayer<UnconstrainedBufferLayer<subgraph::Request>> {
-        option_layer(
-            self.subgraph_shaping(name)
-                .map(|_| UnconstrainedBufferLayer::new(DEFAULT_BUFFER_SIZE)),
-        )
-    }
-
-    /// Returns a layer that answers quota and load-shed refusals for this connector source.
+    /// Returns a layer that answers rate limit refusals for this connector source.
     pub(crate) fn connector_source_error_response_layer(
         &self,
         source: &str,
@@ -645,18 +615,6 @@ impl TrafficShaping {
                         req
                     })
                 }),
-        )
-    }
-
-    /// Returns the buffer beneath this connector source's shaping layers, which gives the rate
-    /// limit and load shedding above it a backpressure surface.
-    pub(crate) fn connector_source_backpressure_buffer_layer(
-        &self,
-        source: &str,
-    ) -> OptionLayer<UnconstrainedBufferLayer<connector::request_service::Request>> {
-        option_layer(
-            self.connector_source_shaping(source)
-                .map(|_| UnconstrainedBufferLayer::new(DEFAULT_BUFFER_SIZE)),
         )
     }
 }

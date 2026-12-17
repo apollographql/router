@@ -259,8 +259,6 @@ where
         + 'static,
     S::Future: Send + 'static,
 {
-    let target = HttpClientTarget::Subgraph(name.into());
-
     // The stack is boxed at three points, so no layer wraps a type that names the whole stack
     // beneath it; [`box_clone_layer`] explains why that matters. The trade-off is one boxed future
     // per box on every fetch. The outermost box sits *inside* the per-subgraph buffer, as in
@@ -275,14 +273,13 @@ where
         .apply_plugin_layer(plugins, Telemetry::instrument_subgraph_layer)
         .apply_plugin_layer(plugins, Telemetry::subgraph_ftv1_layer)
         // Traffic shaping runs outside every plugin hook and inside telemetry, which records
-        // what it rejects. The buffer polls downstream readiness unconstrained before load
-        // shedding. The timeout answers its own errors below admission.
+        // what it rejects. The buffer polls downstream readiness unconstrained. The timeout
+        // answers its own errors below admission.
         .buffered()
         .layer(box_clone_layer())
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_error_response_layer(name)
         })
-        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| t.load_shed_layer(&target))
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_rate_limit_layer(name)
         })
@@ -295,9 +292,6 @@ where
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| t.subgraph_timeout_layer(name))
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_compression_layer(name)
-        })
-        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-            t.subgraph_backpressure_buffer_layer(name)
         })
         .rust_plugins(plugins.clone(), |plugin, service| {
             plugin.subgraph_service(name, service)
@@ -339,7 +333,6 @@ pub(crate) fn build_connector_request_services(
 ) -> ConnectorRequestServices {
     let mut map = HashMap::with_capacity(connector_http_services.len());
     for (source, http_client) in connector_http_services.into_iter() {
-        let target = HttpClientTarget::ConnectorSource(source.as_str().into());
         // One buffer per connector source provides per-source backpressure and lets
         // every clone from [`ConnectorRequestServices::get`] share this stack. It mirrors
         // the per-subgraph buffer in [`build_subgraph_service`], whose comment explains the
@@ -357,9 +350,6 @@ pub(crate) fn build_connector_request_services(
                     t.connector_source_error_response_layer(&source)
                 })
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-                    t.load_shed_layer(&target)
-                })
-                .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
                     t.connector_source_rate_limit_layer(&source)
                 })
                 .layer(box_clone_layer())
@@ -374,9 +364,6 @@ pub(crate) fn build_connector_request_services(
                 })
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
                     t.connector_source_compression_layer(&source)
-                })
-                .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-                    t.connector_source_backpressure_buffer_layer(&source)
                 })
                 .rust_plugins(plugins.clone(), |plugin, service| {
                     plugin.connector_request_service(service, source.clone())

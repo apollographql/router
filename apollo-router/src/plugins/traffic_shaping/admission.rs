@@ -12,14 +12,15 @@
 //! the call fails, times out or is dropped, so a streaming body never holds it. With neither
 //! limit, readiness is left to the pipeline.
 //!
-//! The rate limiter reports a quota refusal as `Overloaded`, the error load shedding returns, so
-//! the Router and the outbound error responses answer both with one check. The Router also turns
+//! The rate limiter reports a quota refusal as tower's `Overloaded` error, which the Router and
+//! the outbound error responses each check for. The Router also turns
 //! a call that fails with `Elapsed` into a `504` and returns readiness errors unchanged.
 //!
-//! Outbound stages place, from the outside in, a buffer, the error responses, load shedding and
-//! the rate limit. The buffer polls downstream readiness unconstrained, so Tokio's cooperative
-//! scheduling is not mistaken for overload. The error responses sit above the two layers that
-//! refuse requests.
+//! Outbound stages place, from the outside in, a buffer, the error responses and the rate limit.
+//! The buffer polls downstream readiness unconstrained, so Tokio's cooperative scheduling is not
+//! mistaken for overload. The error responses sit above the rate limit, so they answer what it
+//! refuses. The rate limit refuses only when called, so a request waits for the service beneath
+//! it to be ready.
 
 use std::collections::HashMap;
 use std::sync::Arc;
