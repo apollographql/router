@@ -55,11 +55,7 @@ use crate::error::FederationError;
 use crate::operation::DirectiveList;
 use crate::operation::Field;
 use crate::operation::FieldSelection;
-use crate::operation::HasSelectionKey;
-use crate::operation::InlineFragment;
-use crate::operation::InlineFragmentSelection;
 use crate::operation::Selection;
-use crate::operation::SelectionId;
 use crate::operation::SelectionSet;
 use crate::query_graph::QueryGraphNodeType;
 use crate::query_plan::PlanNode;
@@ -345,10 +341,10 @@ fn run_bulb_and_finalize(
 /// Root fields of a mutation, split into groups planned by one search each.
 /// Mutation root fields execute serially in document order, so the groups
 /// keep that order and their fetches run one after another. Consecutive
-/// fields that a single GraphQL subgraph resolves share a group when they
-/// are unconditional or guarded only on the field itself, and a repeat
-/// guarded through a fragment folds into an earlier unconditional one. Any
-/// other field is its own group.
+/// fields that a single GraphQL subgraph resolves share a group when only
+/// `@include`/`@skip` guard them. The fetch keeps those guards as written,
+/// so the subgraph merges repeated response keys as GraphQL execution does.
+/// Any other field is its own group.
 pub(crate) fn mutation_root_groups(
     parameters: &QueryPlanningParameters,
     has_defers: bool,
@@ -364,34 +360,17 @@ pub(crate) fn mutation_root_groups(
         .clone()
         .split_top_level_fields()
     {
-        let root = grouping.then(|| root_field(&split)).flatten();
-        let owner = match &root {
-            Some((field, _)) => root_field_owner(parameters, &field.field)?,
-            None => None,
-        };
-        let unconditional = root
-            .as_ref()
-            .is_some_and(|(_, guards)| guards.iter().all(|d| d.is_empty()));
-        let own_guards_only = root
-            .as_ref()
-            .is_some_and(|(_, guards)| guarded_only_on_the_field(guards));
-        let unguarded = root
-            .filter(|_| !unconditional)
-            .and_then(|(field, guards)| guards_moved_to_children(field, guards));
-        let joins = owner.is_some() && owner == open_owner;
-        let repeat = unguarded.filter(|field| {
-            joins
-                && groups
-                    .last()
-                    .is_some_and(|group| group.selections.contains_key(field.key()))
-        });
-        match (groups.last_mut(), repeat) {
-            (Some(group), Some(repeat)) => group.add_local_selection(&repeat)?,
-            (Some(group), None) if joins && own_guards_only => {
-                group.add_local_selection_set(&split)?
+        let owner = match grouping.then(|| root_field(&split)).flatten() {
+            Some((field, guards)) if guarded_only_by_conditions(&guards) => {
+                root_field_owner(parameters, &field.field)?
             }
+            _ => None,
+        };
+        let joins = owner.is_some() && owner == open_owner;
+        match groups.last_mut() {
+            Some(group) if joins => group.add_local_selection_set(&split)?,
             _ => {
-                open_owner = owner.filter(|_| own_guards_only);
+                open_owner = owner;
                 groups.push(split);
             }
         }
@@ -418,50 +397,12 @@ fn root_field(split: &SelectionSet) -> Option<(&FieldSelection, Vec<DirectiveLis
     }
 }
 
-/// Whether the only guards are `@include`/`@skip` on the field itself. Those
-/// stay on the field inside the shared fetch, so the subgraph applies them.
-fn guarded_only_on_the_field(guards: &[DirectiveList]) -> bool {
-    let Some((own, fragments)) = guards.split_last() else {
-        return false;
-    };
-    fragments.iter().all(|directives| directives.is_empty())
-        && own
-            .iter()
-            .all(|directive| directive.name == "include" || directive.name == "skip")
-}
-
-/// The field without its `@include`/`@skip` guards, which wrap its
-/// sub-selections instead. Merged into an earlier unconditional selection
-/// of the same response key, the mutation then runs once.
-fn guards_moved_to_children(
-    field: &FieldSelection,
-    guards: Vec<DirectiveList>,
-) -> Option<Selection> {
-    let only_conditions = guards
+/// Whether every directive around and on the field is `@include` or `@skip`.
+fn guarded_only_by_conditions(guards: &[DirectiveList]) -> bool {
+    guards
         .iter()
         .flat_map(|directives| directives.iter())
-        .all(|directive| directive.name == "include" || directive.name == "skip");
-    if !only_conditions {
-        return None;
-    }
-    let mut sub_selections = field.selection_set.clone();
-    for directives in guards.into_iter().rev().filter(|d| !d.is_empty()) {
-        let Some(inner) = sub_selections else { break };
-        let guard = InlineFragment {
-            schema: inner.schema.clone(),
-            parent_type_position: inner.type_position.clone(),
-            type_condition_position: None,
-            directives,
-            selection_id: SelectionId::new(),
-        };
-        let wrapped = InlineFragmentSelection::new(guard, inner);
-        sub_selections = Some(SelectionSet::from_selection(
-            wrapped.selection_set.type_position.clone(),
-            Selection::InlineFragment(Arc::new(wrapped)),
-        ));
-    }
-    let unguarded = field.field.with_updated_directives(DirectiveList::new());
-    Some(Selection::from_field(unguarded, sub_selections))
+        .all(|directive| directive.name == "include" || directive.name == "skip")
 }
 
 /// The subgraph a root field must be fetched from, when exactly one

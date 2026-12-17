@@ -779,11 +779,11 @@ fn inc_mutation_root_fields_keep_document_order_around_nested_decisions() {
     );
 }
 
-/// Fields guarded by their own `@include`/`@skip` keep the guard in the
-/// shared fetch, so the subgraph decides which mutations run and merges
-/// repeated response names into one execution.
+/// Fields guarded by `@include`/`@skip`, on the field or a fragment around
+/// it, keep the guard in the shared fetch, so the subgraph decides which
+/// mutations run and merges repeated response names into one execution.
 #[test]
-fn inc_mutation_fields_with_their_own_conditions_share_a_fetch() {
+fn inc_mutation_fields_under_conditions_share_a_fetch() {
     let planner = planner!(
         config = incremental_config(),
         a: r#"
@@ -844,7 +844,7 @@ fn inc_mutation_fields_with_their_own_conditions_share_a_fetch() {
         &planner,
         r#"mutation($a: Boolean!, $b: Boolean!) {
           m1 @include(if: $a) { id }
-          m1 @skip(if: $b) { id }
+          ... @include(if: $b) { m1 { id } }
         }"#,
         @r###"
         QueryPlan {
@@ -853,8 +853,10 @@ fn inc_mutation_fields_with_their_own_conditions_share_a_fetch() {
               m1 @include(if: $a) {
                 id
               }
-              m1 @skip(if: $b) {
-                id
+              ... @include(if: $b) {
+                m1 {
+                  id
+                }
               }
             }
           },
@@ -872,6 +874,33 @@ fn inc_mutation_fields_with_their_own_conditions_share_a_fetch() {
           Fetch(service: "a") {
             {
               m1 @include(if: $x) {
+                id
+              }
+              m1 {
+                id
+              }
+            }
+          },
+        }
+        "###
+    );
+    assert_plan!(
+        &planner,
+        r#"mutation($x: Boolean!) {
+          ... @skip(if: $x) { m1 { id } }
+          m2 { id }
+          m1 { id }
+        }"#,
+        @r###"
+        QueryPlan {
+          Fetch(service: "a") {
+            {
+              ... @skip(if: $x) {
+                m1 {
+                  id
+                }
+              }
+              m2 {
                 id
               }
               m1 {

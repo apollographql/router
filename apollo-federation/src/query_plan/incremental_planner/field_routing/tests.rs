@@ -7980,7 +7980,12 @@ fn each_repeated_mutation_response_key_is_fetched_once() {
     let failures: Vec<_> = queries
         .into_iter()
         .map(|query| plan_query_with_options(schema, query, default_config(), Default::default()))
-        .filter(|plan| plan.matches("createUser(").count() != 1)
+        .filter(|plan| {
+            plan.split("Fetch(service:")
+                .filter(|fetch| fetch.contains("createUser("))
+                .count()
+                != 1
+        })
         .collect();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

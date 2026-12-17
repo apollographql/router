@@ -169,18 +169,3 @@ fn timeout_still_bounds_a_query_without_a_plan() {
     );
     assert!(planned.result.is_err());
 }
-
-/// The first occurrence of `c` is conditional, so when it runs it runs
-/// before `b`.
-#[test]
-fn conditional_first_repeat_keeps_document_order() {
-    let op = "mutation($x: Boolean!) { ... @skip(if: $x) { c: m { id } } b: m { id } c: m { id } }";
-    let plan = plan(&budget_planner(200, None), op, &[])
-        .result
-        .expect("plans")
-        .to_string();
-    assert!(
-        plan.find("c: m").expect("c") < plan.find("b: m").expect("b"),
-        "{plan}"
-    );
-}
