@@ -461,7 +461,7 @@ async fn basic_errors() {
         .mount(&mock_server)
         .await;
 
-    let response = execute(
+    let mut response = execute(
         STEEL_THREAD_SCHEMA,
         &mock_server.uri(),
         "{ users { id } posts { id user { name nickname } } }",
@@ -470,6 +470,19 @@ async fn basic_errors() {
         |_| {},
     )
     .await;
+
+    // The `user` and `nickname` fetches run in parallel, and errors arrive in the order the
+    // fetches finish.
+    response["errors"]
+        .as_array_mut()
+        .unwrap()
+        .sort_by_key(|error| {
+            let path = error["path"].as_array().unwrap();
+            path.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("/")
+        });
 
     insta::assert_json_snapshot!(response, @r#"
     {
@@ -486,22 +499,6 @@ async fn basic_errors() {
         ]
       },
       "errors": [
-        {
-          "message": "Request failed",
-          "path": [
-            "users"
-          ],
-          "extensions": {
-            "code": "CONNECTOR_FETCH",
-            "service": "connectors",
-            "connector": {
-              "coordinate": "connectors:Query.users[0]"
-            },
-            "http": {
-              "status": 404
-            }
-          }
-        },
         {
           "message": "Request failed",
           "path": [
@@ -536,6 +533,22 @@ async fn basic_errors() {
             },
             "http": {
               "status": 400
+            }
+          }
+        },
+        {
+          "message": "Request failed",
+          "path": [
+            "users"
+          ],
+          "extensions": {
+            "code": "CONNECTOR_FETCH",
+            "service": "connectors",
+            "connector": {
+              "coordinate": "connectors:Query.users[0]"
+            },
+            "http": {
+              "status": 404
             }
           }
         }

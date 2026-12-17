@@ -16,9 +16,7 @@
 //! the outbound error responses each check for. The Router also turns
 //! a call that fails with `Elapsed` into a `504` and returns readiness errors unchanged.
 //!
-//! Outbound stages place, from the outside in, a buffer, the error responses and the rate limit.
-//! The buffer polls downstream readiness unconstrained, so Tokio's cooperative scheduling is not
-//! mistaken for overload. The error responses sit above the rate limit, so they answer what it
+//! Outbound stages place the error responses above the rate limit, so they answer what it
 //! refuses. The rate limit refuses only when called, so a request waits for the service beneath
 //! it to be ready.
 
