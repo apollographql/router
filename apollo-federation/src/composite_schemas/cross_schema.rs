@@ -43,6 +43,7 @@ use crate::link::spec_definition::SpecDefinition;
 use crate::schema::field_selection_map::SelectedObjectField;
 use crate::schema::field_selection_map::SelectedValue;
 use crate::schema::field_selection_map::SelectedValueEntry;
+use crate::schema::field_selection_map::validate::Nullability;
 use crate::schema::field_selection_map::validate::OutputSchema;
 use crate::schema::field_selection_map::validate::field_in_schema;
 use crate::schema::field_selection_map::validate::is_composite_in_schema;
@@ -294,7 +295,14 @@ fn validate_implicit_map(
     let map = SelectedValue::field(argument.name.clone());
     let mut messages: IndexSet<String> = IndexSet::default();
     for concrete in possible_types(schema, coordinate.field.ty.inner_named_type()) {
-        for error in validate(&map, output, &concrete, schema, &argument.ty) {
+        for error in validate(
+            &map,
+            output,
+            &concrete,
+            schema,
+            &argument.ty,
+            Nullability::Key,
+        ) {
             messages.insert(error.message);
         }
     }
@@ -364,7 +372,14 @@ pub(crate) fn validate_selection_maps(subgraphs: &[Subgraph<Validated>]) -> Vec<
                             continue;
                         };
                         let root = field.ty.inner_named_type();
-                        for error in validate(&map, &is_output, root, schema, &argument.ty) {
+                        for error in validate(
+                            &map,
+                            &is_output,
+                            root,
+                            schema,
+                            &argument.ty,
+                            Nullability::Key,
+                        ) {
                             report(SingleFederationError::IsInvalidFields {
                                 message: format!(
                                     "The @is directive on \"{coordinate}\" has an invalid field \
@@ -407,9 +422,14 @@ pub(crate) fn validate_selection_maps(subgraphs: &[Subgraph<Validated>]) -> Vec<
                         if !locally_declared.is_empty() {
                             continue;
                         }
-                        for error in
-                            validate(&map, &require_output, type_name, schema, &argument.ty)
-                        {
+                        for error in validate(
+                            &map,
+                            &require_output,
+                            type_name,
+                            schema,
+                            &argument.ty,
+                            Nullability::Relaxed,
+                        ) {
                             report(SingleFederationError::RequireInvalidFields {
                                 message: format!(
                                     "The @require directive on \"{coordinate}\" has an invalid field \

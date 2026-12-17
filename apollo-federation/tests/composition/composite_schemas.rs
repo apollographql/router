@@ -649,6 +649,129 @@ mod is_validation {
             &["IS_FIELDS_HAS_ARGUMENTS"],
         );
     }
+
+    #[test]
+    fn is_named_type_must_match_the_key_field() {
+        // An `Int` key coerces to `ID`, but the argument must still declare the key's type.
+        assert_errors(
+            &[(
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                type Product @key(fields: "id") { id: Int! name: String }
+                "#,
+            )],
+            &[(
+                "IS_INVALID_FIELDS",
+                "[a] The argument \"Query.productById(id:)\" of the @lookup field has no @is and \
+                 maps to the field of its name, \"id\", which is invalid: path \"id\" selects a \
+                 value of type \"Int!\", which does not match the expected type \"ID!\" (a lookup \
+                 argument must have the type of its key field, and may only be non-null where \
+                 the field is nullable).",
+            )],
+        );
+    }
+
+    #[test]
+    fn is_int_key_does_not_map_to_a_float_argument() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { productBySku(sku: Float! @is(field: "sku")): Product @lookup }
+                type Product @key(fields: "sku") { sku: Int! }
+                "#,
+            )],
+            &["IS_INVALID_FIELDS"],
+        );
+    }
+
+    #[test]
+    fn is_nullable_argument_does_not_map_to_a_non_null_key_field() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { productById(id: ID @is(field: "id")): Product @lookup }
+                type Product @key(fields: "id") { id: ID! }
+                "#,
+            )],
+            &["IS_INVALID_FIELDS"],
+        );
+    }
+
+    #[test]
+    fn is_nullable_input_field_does_not_map_to_a_non_null_key_field() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { product(key: Key! @is(field: "{ id locale }")): Product @lookup }
+                input Key { id: ID! locale: String }
+                type Product @key(fields: "id locale") { id: ID! locale: String! }
+                "#,
+            )],
+            &["IS_INVALID_FIELDS"],
+        );
+    }
+
+    #[test]
+    fn is_nullable_list_item_does_not_map_to_a_non_null_list_item() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { productByTags(tags: [String]! @is(field: "tags")): Product @lookup }
+                type Product @key(fields: "tags") { tags: [String!]! }
+                "#,
+            )],
+            &["IS_INVALID_FIELDS"],
+        );
+    }
+
+    #[test]
+    fn is_key_field_nullability_is_the_local_one() {
+        // The lookup's own schema resolves the key, so its definition of `id` decides, whatever
+        // the other schema declares and whichever schema is listed first.
+        let lookup = r#"
+            type Query { productById(id: ID @is(field: "id")): Product @lookup }
+            type Product @key(fields: "id") { id: ID! @shareable }
+        "#;
+        let other = r#"
+            type Query { productByIdInB(id: ID): Product @lookup }
+            type Product @key(fields: "id") { id: ID @shareable }
+        "#;
+        assert_error_codes(&[("a", lookup), ("b", other)], &["IS_INVALID_FIELDS"]);
+        assert_error_codes(&[("a", other), ("b", lookup)], &["IS_INVALID_FIELDS"]);
+        // A nullable local `id` admits a nullable argument, even where another schema's is not.
+        let non_null = r#"
+            type Query { productByIdInC(id: ID!): Product @lookup }
+            type Product @key(fields: "id") { id: ID! @shareable }
+        "#;
+        compose_sources(&[("a", non_null), ("b", other)]).expect("composes");
+    }
+
+    #[test]
+    fn is_non_null_argument_maps_to_a_nullable_key_field() {
+        // With several keys, each key field is often nullable, while the lookup recalling an
+        // entity by one of them requires its argument.
+        compose_sources(&[(
+            "a",
+            r#"
+            type Query {
+              productById(id: ID!): Product @lookup
+              productBySku(sku: String! @is(field: "sku")): Product @lookup
+              productByTags(tags: [String!]!): Product @lookup
+            }
+            type Product @key(fields: "id") @key(fields: "sku") @key(fields: "tags") {
+              id: ID!
+              sku: String
+              tags: [String]
+            }
+            "#,
+        )])
+        .expect("composes");
+    }
 }
 
 mod require_validation {
@@ -1602,6 +1725,57 @@ mod cross_schema_validation {
                     r#"
                     type Query { bookByIdInB(id: ID!): Book @lookup }
                     type Book @key(fields: "id") { id: ID! size: Int @shareable weight: Int }
+                    "#,
+                ),
+            ],
+            &["REQUIRE_INVALID_FIELDS"],
+        );
+    }
+
+    #[test]
+    fn require_nullable_argument_maps_to_a_non_null_field() {
+        // Unlike a lookup argument, a requirement may be nullable whatever the field's type.
+        compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { bookById(id: ID!): Book @lookup }
+                type Book @key(fields: "id") {
+                  id: ID!
+                  pages(pageSize: Int @require(field: "size")): Int
+                }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { bookByIdInB(id: ID!): Book @lookup }
+                type Book @key(fields: "id") { id: ID! size: Int! }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
+    fn require_named_type_must_match_the_field() {
+        assert_error_codes(
+            &[
+                (
+                    "a",
+                    r#"
+                    type Query { bookById(id: ID!): Book @lookup }
+                    type Book @key(fields: "id") {
+                      id: ID!
+                      pages(size: Float @require(field: "size")): Int
+                    }
+                    "#,
+                ),
+                (
+                    "b",
+                    r#"
+                    type Query { bookByIdInB(id: ID!): Book @lookup }
+                    type Book @key(fields: "id") { id: ID! size: Int }
                     "#,
                 ),
             ],
@@ -2872,7 +3046,7 @@ mod stable_key_arguments {
             type Query {
               product(k: K! @is(field: "dimension.{ size: width | height }")): Product @lookup
             }
-            input K { size: Int }
+            input K { size: Int! }
             type Product @key(fields: "dimension { width }") { id: ID! dimension: Dimension! }
             type Dimension { width: Int! height: Int! }
             "#,
