@@ -37,7 +37,6 @@ pub(crate) mod fetch_graph;
 pub(crate) mod field_routing;
 pub mod shared_path;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -103,7 +102,9 @@ impl OperationNaming {
     }
 }
 
-/// Fuel and deadline shared by every search of one operation.
+/// Fuel and deadline shared by every search of one operation. They bound
+/// optimization, not total planning time: a search that starts past the
+/// deadline still gets up to the configured timeout to find a first plan.
 pub(crate) struct BulbBudget {
     fuel: u64,
     deadline: Option<Instant>,
@@ -346,9 +347,10 @@ fn run_bulb_and_finalize(
 /// Root fields of a mutation, split into groups planned by one search each.
 /// Mutation root fields execute serially in document order, so the groups
 /// keep that order and their fetches run one after another. Consecutive
-/// unconditional fields that a single GraphQL subgraph resolves share a
-/// group, and a guarded repeat of one of them folds into it. Any other field
-/// is its own group.
+/// fields that a single GraphQL subgraph resolves share a group when they
+/// are unconditional or guarded only on the field itself, and a repeat
+/// guarded through a fragment folds into an earlier unconditional one. Any
+/// other field is its own group.
 pub(crate) fn mutation_root_groups(
     parameters: &QueryPlanningParameters,
     has_defers: bool,
@@ -358,7 +360,6 @@ pub(crate) fn mutation_root_groups(
     let grouping = !has_defers && parameters.disabled_subgraphs.is_empty();
     let mut groups: Vec<SelectionSet> = Vec::new();
     let mut open_owner = None;
-    let mut open_names = HashSet::new();
     for split in parameters
         .operation
         .selection_set
@@ -370,9 +371,6 @@ pub(crate) fn mutation_root_groups(
             Some((field, _)) => root_field_owner(parameters, &field.field)?,
             None => None,
         };
-        let name = root
-            .as_ref()
-            .map(|(field, _)| field.field.response_name().clone());
         let unconditional = root
             .as_ref()
             .is_some_and(|(_, guards)| guards.iter().all(|d| d.is_empty()));
@@ -389,16 +387,13 @@ pub(crate) fn mutation_root_groups(
                     .last()
                     .is_some_and(|group| group.selections.contains_key(field.key()))
         });
-        let new_name = name.as_ref().is_some_and(|name| !open_names.contains(name));
         match (groups.last_mut(), repeat) {
             (Some(group), Some(repeat)) => group.add_local_selection(&repeat)?,
-            (Some(group), None) if joins && own_guards_only && new_name => {
-                group.add_local_selection_set(&split)?;
-                open_names.extend(name);
+            (Some(group), None) if joins && own_guards_only => {
+                group.add_local_selection_set(&split)?
             }
             _ => {
                 open_owner = owner.filter(|_| own_guards_only);
-                open_names = name.into_iter().collect();
                 groups.push(split);
             }
         }

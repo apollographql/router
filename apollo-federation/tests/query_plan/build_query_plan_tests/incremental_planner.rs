@@ -780,8 +780,8 @@ fn inc_mutation_root_fields_keep_document_order_around_nested_decisions() {
 }
 
 /// Fields guarded by their own `@include`/`@skip` keep the guard in the
-/// shared fetch, so the subgraph decides which mutations run. A response
-/// name already in the fetch starts a new one, keeping document order.
+/// shared fetch, so the subgraph decides which mutations run and merges
+/// repeated response names into one execution.
 #[test]
 fn inc_mutation_fields_with_their_own_conditions_share_a_fetch() {
     let planner = planner!(
@@ -824,24 +824,60 @@ fn inc_mutation_fields_with_their_own_conditions_share_a_fetch() {
         }"#,
         @r###"
         QueryPlan {
-          Sequence {
-            Fetch(service: "a") {
-              {
-                m1 @skip(if: $x) {
-                  id
-                }
-                m2 {
-                  id
-                }
+          Fetch(service: "a") {
+            {
+              m1 @skip(if: $x) {
+                id
               }
-            },
-            Fetch(service: "a") {
-              {
-                m1 {
-                  id
-                }
+              m2 {
+                id
               }
-            },
+              m1 {
+                id
+              }
+            }
+          },
+        }
+        "###
+    );
+    assert_plan!(
+        &planner,
+        r#"mutation($a: Boolean!, $b: Boolean!) {
+          m1 @include(if: $a) { id }
+          m1 @skip(if: $b) { id }
+        }"#,
+        @r###"
+        QueryPlan {
+          Fetch(service: "a") {
+            {
+              m1 @include(if: $a) {
+                id
+              }
+              m1 @skip(if: $b) {
+                id
+              }
+            }
+          },
+        }
+        "###
+    );
+    assert_plan!(
+        &planner,
+        r#"mutation($x: Boolean!) {
+          m1 @include(if: $x) { id }
+          m1 { id }
+        }"#,
+        @r###"
+        QueryPlan {
+          Fetch(service: "a") {
+            {
+              m1 @include(if: $x) {
+                id
+              }
+              m1 {
+                id
+              }
+            }
           },
         }
         "###
