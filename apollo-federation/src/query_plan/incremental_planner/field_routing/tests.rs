@@ -3206,6 +3206,23 @@ fn plan_from_subgraph_root(
     Result<super::super::BulbPlan, FederationError>,
     crate::query_plan::query_planner::QueryPlanningStatistics,
 ) {
+    plan_with_budget(schema, Some(subgraph), query, default_config(), |config| {
+        super::super::BulbBudget::new(config)
+    })
+}
+
+/// Plans `query` from `subgraph`'s query root, or from the federated query
+/// root when `subgraph` is `None`, with the budget `budget` makes.
+fn plan_with_budget(
+    schema: &str,
+    subgraph: Option<&str>,
+    query: &str,
+    config: QueryPlannerConfig,
+    budget: impl FnOnce(&IncrementalPlannerConfig) -> super::super::BulbBudget,
+) -> (
+    Result<super::super::BulbPlan, FederationError>,
+    crate::query_plan::query_planner::QueryPlanningStatistics,
+) {
     use crate::query_plan::query_planning_traversal::QueryPlanningParameters;
     use crate::schema::position::SchemaRootDefinitionKind;
 
@@ -3223,11 +3240,14 @@ fn plan_from_subgraph_root(
         .expect("query graph"),
     );
     let statistics = crate::query_plan::query_planner::QueryPlanningStatistics::default();
-    let head = *query_graph
-        .root_kinds_to_nodes_by_source(subgraph)
-        .expect("subgraph root kinds")
+    let roots = match subgraph {
+        Some(subgraph) => query_graph.root_kinds_to_nodes_by_source(subgraph),
+        None => query_graph.root_kinds_to_nodes(),
+    };
+    let head = *roots
+        .expect("root kinds")
         .get(&SchemaRootDefinitionKind::Query)
-        .expect("subgraph query root");
+        .expect("query root");
 
     let operation =
         crate::operation::Operation::parse(supergraph.schema.clone(), query, "test.graphql")
@@ -3243,7 +3263,7 @@ fn plan_from_subgraph_root(
         head,
         head_must_be_root: true,
         abstract_types_with_inconsistent_runtime_types: Default::default(),
-        config: default_config(),
+        config,
         statistics: &statistics,
         override_conditions: crate::query_graph::OverrideConditions::new(
             &query_graph,
@@ -3255,16 +3275,26 @@ fn plan_from_subgraph_root(
         client_labels: Default::default(),
     };
 
+    let mut budget = budget(&parameters.config.incremental_planner);
     let mut naming = super::super::OperationNaming::new(false);
-    let result = super::super::build_bulb_plan(
-        &parameters,
-        &selection_set,
-        SchemaRootDefinitionKind::Query,
-        &mut naming,
-        &mut super::super::BulbBudget::new(&Default::default()),
-        false,
-    );
+    let result =
+        super::super::build_bulb_plan(&parameters, &selection_set, &mut naming, &mut budget, false);
     (result, statistics)
+}
+
+/// A later search that starts past the shared deadline still gets the
+/// configured timeout to find a first plan.
+#[test]
+fn search_past_the_shared_deadline_still_plans() {
+    let mut config = default_config();
+    config.incremental_planner.timeout = Some(std::time::Duration::from_secs(30));
+    let spent = |_: &_| super::super::BulbBudget {
+        fuel: 0,
+        deadline: Some(std::time::Instant::now()),
+        started: true,
+    };
+    let (result, _) = plan_with_budget(SCHEMA, None, "{ user { name email } }", config, spent);
+    result.expect("plans");
 }
 
 /// Planning from a concrete subgraph root type (a SchemaType head) seeds the

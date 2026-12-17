@@ -1042,7 +1042,6 @@ fn compute_plan_internal(
             let bulb = crate::query_plan::incremental_planner::build_bulb_plan(
                 parameters,
                 &group,
-                root_kind,
                 &mut naming,
                 &mut budget,
                 has_defers,
@@ -1099,7 +1098,6 @@ fn compute_plan_internal(
         let bulb = crate::query_plan::incremental_planner::build_bulb_plan(
             parameters,
             &selection_set,
-            root_kind,
             &mut naming,
             &mut crate::query_plan::incremental_planner::BulbBudget::new(
                 &parameters.config.incremental_planner,

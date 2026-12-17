@@ -68,7 +68,6 @@ use crate::query_plan::query_planner::IncrementalPlannerConfig;
 use crate::query_plan::query_planner::SubgraphOperationCompression;
 use crate::query_plan::query_planning_traversal::QueryPlanningParameters;
 use crate::schema::position::CompositeTypeDefinitionPosition;
-use crate::schema::position::SchemaRootDefinitionKind;
 
 /// The BULB planner's result: the materialized plan (None when the
 /// operation resolves to nothing) and its structural cost.
@@ -127,14 +126,13 @@ impl BulbBudget {
 pub(crate) fn build_bulb_plan(
     parameters: &QueryPlanningParameters,
     selection_set: &SelectionSet,
-    root_kind: SchemaRootDefinitionKind,
     naming: &mut OperationNaming,
     budget: &mut BulbBudget,
     has_defers: bool,
 ) -> Result<BulbPlan, FederationError> {
     debug!(
         selections = selection_set.selections.len(),
-        root_kind = ?root_kind,
+        root_kind = ?parameters.operation.root_kind,
         "entering build_bulb_plan",
     );
 
