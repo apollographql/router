@@ -62,7 +62,7 @@
 //! two phases, and the circuit sits between them:
 //!
 //! - **Admission** is the router deciding whether to send the fetch at all: traffic shaping's
-//!   rate limit and load shedding, and a connector's `max_requests`. Those layers sit above the
+//!   rate limit and a connector's `max_requests`. Those layers sit above the
 //!   circuit, so what they turn away never reaches it and is not recorded.
 //! - **Execution** is everything done to fulfil an admitted fetch: the target's timeout, every
 //!   plugin hook on the fetch's path (Rhai, coprocessors, the response cache, user plugins),

@@ -97,6 +97,27 @@ async fn timeout_is_answered_with_gateway_timeout() {
     assert!(handle.next_request().await.is_some());
 }
 
+#[rstest::rstest]
+#[case::shaped(serde_json::json!({ "all": {} }))]
+#[case::rate_limited(serde_json::json!({
+    "all": { "global_rate_limit": { "capacity": 10, "interval": "1s" } }
+}))]
+#[tokio::test(start_paused = true)]
+async fn shaped_subgraph_waits_for_an_unready_service(#[case] traffic_shaping: serde_json::Value) {
+    let (mut service, mut handle) = subgraph_service(traffic_shaping).await;
+    handle.allow(0);
+
+    let (response, ()) = tokio::join!(send(&mut service), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        handle.allow(1);
+        // Bounded, so a request rejected before reaching the subgraph fails the assertion below
+        // instead of hanging the test.
+        let _ = tokio::time::timeout(Duration::from_secs(5), answer_next(&mut handle)).await;
+    });
+    assert_eq!(response.response.status(), StatusCode::OK);
+    assert!(response.response.body().errors.is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn subgraph_without_shaping_config_is_not_shaped() {
     let (mut service, mut handle) = subgraph_service(serde_json::json!({})).await;
@@ -200,6 +221,31 @@ async fn clones_of_the_service_share_one_rate_limit() -> Result<(), BoxError> {
             "{name}"
         );
     }
+    assert_no_mock_calls(handle).await;
+    Ok(())
+}
+
+/// Two handles ready at once each hold their own instance from the subgraph's pool, so this
+/// checks that cloned instances share the limit, where sequential requests reuse one instance.
+#[tokio::test(start_paused = true)]
+async fn concurrent_instances_share_one_rate_limit() -> Result<(), BoxError> {
+    let (services, mut handle) = subgraph_services(serde_json::json!({
+        "all": { "global_rate_limit": { "capacity": 1, "interval": "1min" } }
+    }))
+    .await;
+    let mut first = services.get(SUBGRAPH).ok_or("missing subgraph service")?;
+    let mut second = services.get(SUBGRAPH).ok_or("missing subgraph service")?;
+    first.ready().await?;
+    second.ready().await?;
+
+    let (first, second, _) = tokio::join!(
+        first.call(SubgraphRequest::fake_builder().build()),
+        second.call(SubgraphRequest::fake_builder().build()),
+        answer_next(&mut handle),
+    );
+    let mut statuses = [first?.response.status(), second?.response.status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE]);
     assert_no_mock_calls(handle).await;
     Ok(())
 }
@@ -462,6 +508,36 @@ async fn clones_of_the_source_service_share_one_rate_limit() -> Result<(), BoxEr
             "{source}"
         );
     }
+    assert_no_mock_calls(handle).await;
+    Ok(())
+}
+
+/// Like [`concurrent_instances_share_one_rate_limit`], for a connector source's pool.
+#[tokio::test(start_paused = true)]
+async fn concurrent_source_instances_share_one_rate_limit() -> Result<(), BoxError> {
+    let (service, mut handle) = source_services(serde_json::json!({
+        "connector": { "all": { "global_rate_limit": { "capacity": 1, "interval": "1min" } } }
+    }))
+    .await;
+    let mut first = service();
+    let mut second = service();
+    first.ready().await?;
+    second.ready().await?;
+
+    let (first, second, _) = tokio::join!(
+        first.call(request_service::Request::test_new()),
+        second.call(request_service::Request::test_new()),
+        answer_next_source(&mut handle),
+    );
+    let mut limited = 0;
+    for response in [first?, second?] {
+        match response.transport_outcome {
+            request_service::TransportOutcome::Error(Error::RateLimited) => limited += 1,
+            request_service::TransportOutcome::Error(error) => return Err(error.into()),
+            _ => {}
+        }
+    }
+    assert_eq!(limited, 1);
     assert_no_mock_calls(handle).await;
     Ok(())
 }
