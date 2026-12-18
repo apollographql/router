@@ -879,3 +879,68 @@ fn no_empty_policy_on_interface_object_field_propagation() {
         .expect("Book should exist in supergraph");
     assert_snapshot!(book.to_string());
 }
+
+#[test]
+fn executable_directive_keeps_deprecated() {
+    let subgraph_a = ServiceDefinition {
+        name: "a",
+        type_defs: r#"
+            directive @trace @deprecated(reason: "old") on FIELD
+            type Query { a: String }
+        "#,
+    };
+    let subgraph_b = ServiceDefinition {
+        name: "b",
+        type_defs: r#"
+            directive @trace on FIELD
+            type Query { b: String }
+        "#,
+    };
+
+    let result =
+        compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]).expect("composition succeeds");
+    let definition = result
+        .schema()
+        .schema()
+        .directive_definitions
+        .get("trace")
+        .expect("supergraph defines @trace");
+    assert_eq!(
+        definition.to_string(),
+        r#"directive @trace @deprecated(reason: "old") on FIELD"#
+    );
+}
+
+#[test]
+fn executable_directive_hints_on_dropped_directives() {
+    let subgraph_a = ServiceDefinition {
+        name: "a",
+        type_defs: r#"
+            directive @meta on DIRECTIVE_DEFINITION
+            directive @trace @meta on FIELD
+            type Query { a: String }
+        "#,
+    };
+    let subgraph_b = ServiceDefinition {
+        name: "b",
+        type_defs: r#"
+            directive @trace on FIELD
+            type Query { b: String }
+        "#,
+    };
+
+    let result =
+        compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]).expect("composition succeeds");
+    let hints: Vec<_> = result
+        .hints()
+        .iter()
+        .map(|hint| (hint.definition.code(), hint.message.as_str()))
+        .collect();
+    assert_eq!(
+        hints,
+        vec![(
+            "DIRECTIVE_COMPOSITION_WARN",
+            r#"Directive "@meta" applied to the definition of "@trace" in subgraph "a" is not supported and will not be part of the supergraph."#,
+        )]
+    );
+}

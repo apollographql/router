@@ -43,9 +43,9 @@ enum link__Purpose {
 
 scalar join__FieldSet
 
-scalar federation__Scope
+scalar requiresScopes__Scope
 
-directive @requiresScopes(scopes: [[federation__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+directive @requiresScopes(scopes: [[requiresScopes__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
 
 
 enum join__Graph {

@@ -79,6 +79,7 @@ use crate::plugins::healthcheck::Config as HealthCheck;
 use crate::router_factory::RouterFactory;
 use crate::services::MULTIPART_DEFER_ACCEPT;
 use crate::services::MULTIPART_DEFER_CONTENT_TYPE;
+use crate::services::Plugins;
 use crate::services::RouterRequest;
 use crate::services::RouterResponse;
 use crate::services::SupergraphResponse;
@@ -141,6 +142,7 @@ type MockRouterServiceType = tower_test::mock::Mock<RouterRequest, RouterRespons
 #[derive(Clone)]
 struct TestRouterFactory {
     inner: MockRouterServiceType,
+    plugins: Arc<Plugins>,
 }
 
 impl RouterFactory for TestRouterFactory {
@@ -158,6 +160,10 @@ impl RouterFactory for TestRouterFactory {
             None,
             "dummy".to_string(),
         ))
+    }
+
+    fn plugins(&self) -> Arc<Plugins> {
+        self.plugins.clone()
     }
 }
 
@@ -185,6 +191,10 @@ impl RouterFactory for CountingRouterFactory {
             None,
             "dummy".to_string(),
         ))
+    }
+
+    fn plugins(&self) -> Arc<Plugins> {
+        Arc::new(Plugins::default())
     }
 }
 
@@ -327,6 +337,7 @@ async fn init(
         .create(
             TestRouterFactory {
                 inner: service.into_inner(),
+                plugins: Default::default(),
             },
             Arc::new(
                 Configuration::fake_builder()
@@ -376,6 +387,21 @@ async fn init(
 }
 
 pub(super) async fn init_with_config(
+    router_service: impl Service<
+        router::Request,
+        Response = router::Response,
+        Error = BoxError,
+        Future = BoxFuture<'static, router::ServiceResult>,
+    > + Send
+    + 'static,
+    conf: Arc<Configuration>,
+    web_endpoints: MultiMap<ListenAddr, Endpoint>,
+) -> Result<(HttpServerHandle, Client), ApolloRouterError> {
+    init_with_plugins(router_service, conf, web_endpoints, Default::default()).await
+}
+
+/// Like [`init_with_config`], with the plugin registry the server layers plugin endpoints from.
+pub(super) async fn init_with_plugins(
     mut router_service: impl Service<
         router::Request,
         Response = router::Response,
@@ -385,6 +411,7 @@ pub(super) async fn init_with_config(
     + 'static,
     conf: Arc<Configuration>,
     web_endpoints: MultiMap<ListenAddr, Endpoint>,
+    plugins: Arc<Plugins>,
 ) -> Result<(HttpServerHandle, Client), ApolloRouterError> {
     let server_factory = AxumHttpServerFactory::new();
     let (service, mut handle) = tower_test::mock::spawn();
@@ -404,6 +431,7 @@ pub(super) async fn init_with_config(
         .create(
             TestRouterFactory {
                 inner: service.into_inner(),
+                plugins,
             },
             conf,
             None,
@@ -462,6 +490,7 @@ async fn init_unix(
         .create(
             TestRouterFactory {
                 inner: service.into_inner(),
+                plugins: Default::default(),
             },
             Arc::new(
                 Configuration::fake_builder()
@@ -912,6 +941,96 @@ async fn bad_response() -> Result<(), ApolloRouterError> {
     server.shutdown().await?;
     crate::plugin::test::assert_no_mock_calls(supergraph_handle).await;
     Ok(())
+}
+
+#[tokio::test]
+async fn graphql_path_answers_other_methods_with_405() -> Result<(), ApolloRouterError> {
+    let (pipeline, handle) = tower_test::mock::pair::<router::Request, router::Response>();
+    let (server, client) = init(pipeline.boxed()).await;
+    let url = format!("{}/", server.graphql_listen_address().as_ref().unwrap());
+
+    let response = client
+        .put(url.as_str())
+        .body(json!({ "query": "query { __typename }" }).to_string())
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_header!(response, header::ALLOW, vec!["GET,HEAD,POST".to_string()]);
+    assert_header!(response, header::CONTENT_LENGTH, vec!["0".to_string()]);
+    assert!(response.bytes().await.unwrap().is_empty());
+    crate::plugin::test::assert_no_mock_calls(handle).await;
+
+    server.shutdown().await
+}
+
+#[tokio::test]
+async fn graphql_path_answers_head_without_a_body() -> Result<(), ApolloRouterError> {
+    let (pipeline, mut handle) = tower_test::mock::pair::<router::Request, router::Response>();
+    let driver = tokio::spawn(async move {
+        for method in [Method::GET, Method::HEAD] {
+            let (request, responder) = handle.next_request().await.unwrap();
+            assert_eq!(request.router_request.method(), method);
+            responder.send_response(
+                router::Response::fake_builder()
+                    .data(serde_json_bytes::json!({ "__typename": "Query" }))
+                    .context(request.context)
+                    .build()
+                    .unwrap(),
+            );
+        }
+    });
+    let (server, client) = init(pipeline.boxed()).await;
+    let url = format!("{}/", server.graphql_listen_address().as_ref().unwrap());
+
+    let get = client.get(url.as_str()).send().await.unwrap();
+    let expected = get.headers().get(header::CONTENT_LENGTH).cloned();
+    assert!(expected.is_some());
+    let head = client.head(url.as_str()).send().await.unwrap();
+
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(
+        head.headers().get(header::CONTENT_LENGTH).cloned(),
+        expected
+    );
+    assert!(head.bytes().await.unwrap().is_empty());
+    crate::plugin::test::await_mock_driver(driver).await;
+
+    server.shutdown().await
+}
+
+#[tokio::test]
+async fn graphql_path_sets_content_length_on_get() -> Result<(), ApolloRouterError> {
+    let (pipeline, mut handle) = tower_test::mock::pair::<router::Request, router::Response>();
+    let driver = tokio::spawn(async move {
+        let (request, responder) = handle.next_request().await.unwrap();
+        assert_eq!(request.router_request.method(), Method::GET);
+        responder.send_response(
+            router::Response::fake_builder()
+                .data(serde_json_bytes::json!({ "__typename": "Query" }))
+                .context(request.context)
+                .build()
+                .unwrap(),
+        );
+    });
+    let (server, client) = init(pipeline.boxed()).await;
+    let url = format!("{}/", server.graphql_listen_address().as_ref().unwrap());
+
+    let response = client
+        .get(url.as_str())
+        .query(&json!({ "query": "query { __typename }" }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_length = response.headers().get(header::CONTENT_LENGTH).cloned();
+    let body = response.bytes().await.unwrap();
+    assert_eq!(content_length, Some(HeaderValue::from(body.len())));
+    crate::plugin::test::await_mock_driver(driver).await;
+
+    server.shutdown().await
 }
 
 #[tokio::test]
@@ -2410,6 +2529,7 @@ async fn it_supports_server_restart() {
 
     let supergraph_service_factory = TestRouterFactory {
         inner: service.into_inner(),
+        plugins: Default::default(),
     };
 
     let (all_connections_stopped_sender, _) = mpsc::channel::<()>(1);

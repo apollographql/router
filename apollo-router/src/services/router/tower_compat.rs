@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use tower::BoxError;
 use tower::Service;
@@ -12,6 +13,7 @@ use tower::Service;
 use crate::services::SupergraphRequest;
 use crate::services::SupergraphResponse;
 use crate::services::layers::apq::APQExpander;
+use crate::services::layers::apq::ApqStep;
 
 pub(crate) struct APQCachingLayer {
     wrapped: Arc<APQExpander>,
@@ -60,15 +62,21 @@ where
     }
 
     fn call(&mut self, req: SupergraphRequest) -> Self::Future {
-        let inner = self.inner.clone();
-        let mut inner = std::mem::replace(&mut self.inner, inner);
-
-        let wrapped = self.wrapped.clone();
-        Box::pin(async move {
-            match wrapped.supergraph_request(req).await {
-                Ok(req) => inner.call(req).await,
-                Err(res) => Ok(res),
+        match self.wrapped.supergraph_request(req) {
+            ApqStep::Ready(Ok(req)) => self.inner.call(req).boxed(),
+            ApqStep::Ready(Err(res)) => std::future::ready(Ok(res)).boxed(),
+            ApqStep::Lookup(lookup) => {
+                // The cache read happens inside the future, so the future needs its own service.
+                let inner = self.inner.clone();
+                let mut inner = std::mem::replace(&mut self.inner, inner);
+                async move {
+                    match lookup.resolve().await {
+                        Ok(req) => inner.call(req).await,
+                        Err(res) => Ok(res),
+                    }
+                }
+                .boxed()
             }
-        })
+        }
     }
 }

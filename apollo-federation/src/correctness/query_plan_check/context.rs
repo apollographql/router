@@ -88,6 +88,7 @@ use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::FetchDataRewrite;
 use crate::query_plan::FetchNode;
 use crate::schema::ValidFederationSchema;
+use crate::utils::field_selections;
 
 //==================================================================================================
 // Completeness: dropping the synthetic arguments
@@ -124,10 +125,12 @@ pub(super) fn remove_context_arguments(
                 let mut copy = (*field).clone();
                 copy.arguments
                     .retain(|argument| !is_contextual(variables, argument));
-                copy.selection_set.selections = remove_context_arguments(
-                    variables,
-                    std::mem::take(&mut copy.selection_set.selections),
-                );
+                if let Some(selection_set) = &mut copy.selection_set {
+                    selection_set.selections = remove_context_arguments(
+                        variables,
+                        std::mem::take(&mut selection_set.selections),
+                    );
+                }
                 Selection::Field(Node::new(copy))
             }
             Selection::InlineFragment(fragment) => {
@@ -438,7 +441,7 @@ fn reached_under_key(
                     &child_type,
                     &carried.descend(level),
                     path,
-                    &field.selection_set.selections,
+                    field_selections(field),
                 ));
             }
             Selection::InlineFragment(fragment) => {
@@ -590,7 +593,8 @@ pub(super) fn check_context_rewrites(
     readable: &[Selection],
     fetch: &FetchNode,
 ) -> Result<(), ComparisonError> {
-    let mut variables = context_variables(&fetch.context_rewrites);
+    let context_rewrites = fetch.kind.context_rewrites();
+    let mut variables = context_variables(context_rewrites);
     // Several rewrites can bind one variable; the check is the same for each, so ask it once.
     variables.dedup();
     if variables.is_empty() {
@@ -600,7 +604,7 @@ pub(super) fn check_context_rewrites(
     // it can read. The two differ only inside a deferred block.
     let positions = path_conditions(schema, root_type, available, path);
     for variable in &variables {
-        let shared = context_shared_levels(path, &fetch.context_rewrites, variable);
+        let shared = context_shared_levels(path, context_rewrites, variable);
         for fetch_condition in &positions {
             for runtime_types in runtime_combinations(shared, &fetch_condition.type_levels()) {
                 let covers = context_value_clauses(
@@ -608,7 +612,7 @@ pub(super) fn check_context_rewrites(
                     root_type,
                     path,
                     readable,
-                    &fetch.context_rewrites,
+                    context_rewrites,
                     &runtime_types,
                     variable,
                 );

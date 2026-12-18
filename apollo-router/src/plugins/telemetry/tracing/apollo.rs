@@ -4,7 +4,7 @@ use tower::BoxError;
 
 use crate::plugins::telemetry::apollo::Config;
 use crate::plugins::telemetry::config::Conf;
-use crate::plugins::telemetry::metrics::BlockingSafeTokioRuntime;
+use crate::plugins::telemetry::metrics::TelemetryRuntime;
 use crate::plugins::telemetry::reload::tracing::TracingBuilder;
 use crate::plugins::telemetry::reload::tracing::TracingConfigurator;
 use crate::plugins::telemetry::tracing::NamedSpanExporter;
@@ -45,7 +45,7 @@ impl TracingConfigurator for Config {
         let named_exporter = NamedSpanExporter::new(exporter, "apollo");
         let batch_span_processor = BatchSpanProcessor::builder(
             named_exporter,
-            BlockingSafeTokioRuntime::new_for_tracing("apollo-tracing"),
+            TelemetryRuntime::new_for_tracing("apollo-tracing"),
         )
         .with_batch_config(self.tracing.batch_processor.clone().into())
         .build();

@@ -34,6 +34,7 @@ use bytes::Bytes;
 use http::header::ACCEPT;
 use http_body_util::BodyExt as _;
 use once_cell::sync::Lazy;
+use opentelemetry::trace::TraceId;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use prost::Message;
 use tokio::sync::Mutex;
@@ -82,12 +83,12 @@ async fn config(
     });
 
     let mut config: serde_json::Value = if batch {
-        serde_yaml::from_str(include_str!(
+        yaml_serde::from_str(include_str!(
             "fixtures/reports/apollo_reports_batch.router.yaml"
         ))
         .expect("apollo_reports.router.yaml was invalid")
     } else {
-        serde_yaml::from_str(include_str!("fixtures/reports/apollo_reports.router.yaml"))
+        yaml_serde::from_str(include_str!("fixtures/reports/apollo_reports.router.yaml"))
             .expect("apollo_reports.router.yaml was invalid")
     };
     config = jsonpath_lib::replace_with(config, "$.telemetry.apollo.endpoint", &mut |_| {
@@ -1025,15 +1026,29 @@ async fn test_condition_else() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_trace_id() {
+async fn test_trace_id() -> Result<(), tower::BoxError> {
     let request = supergraph::Request::fake_builder()
         .query("query{topProducts{name reviews {author{name}} reviews{author{name}}}}")
-        .build()
-        .unwrap();
-    let req: router::Request = request.try_into().expect("could not convert request");
+        .build()?;
+    let req: router::Request = request.try_into()?;
     let reports = Arc::new(Mutex::new(vec![]));
     let report = get_trace_report_with_subgraph_mock(reports, req).await;
+    let mut spans = report
+        .resource_spans
+        .iter()
+        .flat_map(|resource| &resource.scope_spans)
+        .flat_map(|scope| &scope.spans);
+    let first_span = spans
+        .next()
+        .ok_or("Apollo trace report must contain spans")?;
+    let trace_id = TraceId::from_bytes(first_span.trace_id.as_slice().try_into()?);
+    assert_ne!(trace_id, TraceId::INVALID);
+    assert!(
+        spans.all(|span| span.trace_id == trace_id.to_bytes()),
+        "Apollo spans from this request must share a trace ID"
+    );
     assert_report!(report);
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]

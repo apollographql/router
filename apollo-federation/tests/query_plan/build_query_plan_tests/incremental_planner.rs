@@ -10,6 +10,8 @@ use apollo_federation::query_plan::query_planner::QueryPlanIncrementalDeliveryCo
 use apollo_federation::query_plan::query_planner::QueryPlanOptions;
 use apollo_federation::query_plan::query_planner::QueryPlannerConfig;
 
+use crate::query_plan::build_query_plan_support::find_fetch_nodes_for_subgraph;
+
 fn incremental_config() -> QueryPlannerConfig {
     incremental_config_with_fuel(100_000)
 }
@@ -2406,38 +2408,34 @@ fn inc_requires_conflicting_arguments_splits_group() {
             }
           }
         },
-        Parallel {
-          Flatten(path: "t") {
-            Fetch(service: "Subgraph2") {
-              {
-                ... on T {
-                  __typename
-                  id
-                  __require_1_f: f
-                }
-              } =>
-              {
-                ... on T {
-                  b
-                }
+        Flatten {
+          "t" => Fetch(service: "Subgraph2") {
+            {
+              ... on T {
+                __typename
+                id
+                __require_1_f: f
               }
-            },
+            } =>
+            {
+              ... on T {
+                b
+              }
+            }
           },
-          Flatten(path: "t") {
-            Fetch(service: "Subgraph2") {
-              {
-                ... on T {
-                  __typename
-                  id
-                  __require_0_f: f
-                }
-              } =>
-              {
-                ... on T {
-                  a
-                }
+          "t" => Fetch(service: "Subgraph2") {
+            {
+              ... on T {
+                __typename
+                id
+                __require_0_f: f
               }
-            },
+            } =>
+            {
+              ... on T {
+                a
+              }
+            }
           },
         },
       },
@@ -3133,51 +3131,45 @@ fn inc_entity_fetches_under_union_members() {
             }
           }
         },
-        Parallel {
-          Flatten(path: "shelf.entries.@|[Book].item") {
-            Fetch(service: "inventory") {
-              {
-                ... on Item {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Item {
-                  pages
-                }
+        Flatten {
+          "shelf.entries.@|[Book].item" => Fetch(service: "inventory") {
+            {
+              ... on Item {
+                __typename
+                id
               }
-            },
+            } =>
+            {
+              ... on Item {
+                pages
+              }
+            }
           },
-          Flatten(path: "shelf.entries.@|[Film].item") {
-            Fetch(service: "inventory") {
-              {
-                ... on Item {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Item {
-                  minutes
-                }
+          "shelf.entries.@|[Film].item" => Fetch(service: "inventory") {
+            {
+              ... on Item {
+                __typename
+                id
               }
-            },
+            } =>
+            {
+              ... on Item {
+                minutes
+              }
+            }
           },
-          Flatten(path: "shelf.entries.@|[Album].item") {
-            Fetch(service: "inventory") {
-              {
-                ... on Item {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Item {
-                  tracks
-                }
+          "shelf.entries.@|[Album].item" => Fetch(service: "inventory") {
+            {
+              ... on Item {
+                __typename
+                id
               }
-            },
+            } =>
+            {
+              ... on Item {
+                tracks
+              }
+            }
           },
         },
       },
@@ -3221,51 +3213,45 @@ fn inc_entity_fetches_under_union_members() {
             }
           }
         },
-        Parallel {
-          Flatten(path: "shelf.entries.@|[Album].item") {
-            Fetch(service: "inventory") {
-              {
-                ... on Item {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Item {
-                  tracks
-                }
+        Flatten {
+          "shelf.entries.@|[Album].item" => Fetch(service: "inventory") {
+            {
+              ... on Item {
+                __typename
+                id
               }
-            },
+            } =>
+            {
+              ... on Item {
+                tracks
+              }
+            }
           },
-          Flatten(path: "shelf.entries.@|[Film].item") {
-            Fetch(service: "inventory") {
-              {
-                ... on Item {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Item {
-                  minutes
-                }
+          "shelf.entries.@|[Film].item" => Fetch(service: "inventory") {
+            {
+              ... on Item {
+                __typename
+                id
               }
-            },
+            } =>
+            {
+              ... on Item {
+                minutes
+              }
+            }
           },
-          Flatten(path: "shelf.entries.@|[Book].item") {
-            Fetch(service: "inventory") {
-              {
-                ... on Item {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Item {
-                  pages
-                }
+          "shelf.entries.@|[Book].item" => Fetch(service: "inventory") {
+            {
+              ... on Item {
+                __typename
+                id
               }
-            },
+            } =>
+            {
+              ... on Item {
+                pages
+              }
+            }
           },
         },
       },
@@ -3583,36 +3569,19 @@ fn inc_entity_fetches_under_union_members() {
             }
           }
         },
-        Parallel {
-          Flatten(path: "shelf.entries.@|[Film].parts.@|[Body].item") {
-            Fetch(service: "inventory") {
-              {
-                ... on Item {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Item {
-                  pages
-                }
+        Flatten {
+          "shelf.entries.@|[Film].parts.@|[Body].item", "shelf.entries.@|[Book].parts.@|[Front].item" => Fetch(service: "inventory") {
+            {
+              ... on Item {
+                __typename
+                id
               }
-            },
-          },
-          Flatten(path: "shelf.entries.@|[Book].parts.@|[Front].item") {
-            Fetch(service: "inventory") {
-              {
-                ... on Item {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Item {
-                  pages
-                }
+            } =>
+            {
+              ... on Item {
+                pages
               }
-            },
+            }
           },
         },
       },
@@ -3669,44 +3638,40 @@ fn inc_same_response_key_with_different_arguments_under_union_members() {
             }
           }
         },
-        Parallel {
-          Flatten(path: "blocks.@|[Listing].item") {
-            Fetch(service: "ratings") {
-              {
-                ... on Item {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Item {
-                  ratings(first: 2) {
-                    ... @include(if: $f) {
-                      total
-                    }
+        Flatten {
+          "blocks.@|[Listing].item" => Fetch(service: "ratings") {
+            {
+              ... on Item {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Item {
+                ratings(first: 2) {
+                  ... @include(if: $f) {
+                    total
                   }
                 }
               }
-            },
+            }
           },
-          Flatten(path: "blocks.@|[Summary].item") {
-            Fetch(service: "ratings") {
-              {
-                ... on Item {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on Item {
-                  ratings {
-                    ... @include(if: $f) {
-                      total
-                    }
+          "blocks.@|[Summary].item" => Fetch(service: "ratings") {
+            {
+              ... on Item {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Item {
+                ratings {
+                  ... @include(if: $f) {
+                    total
                   }
                 }
               }
-            },
+            }
           },
         },
       },
@@ -4236,7 +4201,12 @@ fn assert_no_self_dependent_deferred_blocks(defer: &DeferNode) {
 fn collect_fetch_ids(node: &PlanNode, ids: &mut Vec<String>) {
     match node {
         PlanNode::Fetch(fetch) => ids.extend(fetch.id.map(|id| id.to_string())),
-        PlanNode::Flatten(flatten) => collect_fetch_ids(&flatten.node, ids),
+        PlanNode::Flatten(flatten) => ids.extend(
+            flatten
+                .members
+                .iter()
+                .filter_map(|member| member.fetch.id.map(|id| id.to_string())),
+        ),
         PlanNode::Sequence(sequence) => sequence
             .nodes
             .iter()
@@ -4331,14 +4301,12 @@ fn context_rewrite_path_includes_typename_equals() {
     let Some(PlanNode::Flatten(node)) = node.nodes.get(1) else {
         panic!("expected flatten node at index 1");
     };
-    let PlanNode::Fetch(fetch) = &*node.node else {
-        panic!("expected fetch node inside flatten");
-    };
+    let (_, fetch) = node.single().expect("one fetch at one path");
 
     // The rewrite path must include the TypenameEquals guard:
     // [Parent, TypenameEquals("T"), Key("prop")], not [Parent, Key("prop")].
-    assert_eq!(fetch.context_rewrites.len(), 1);
-    let FetchDataRewrite::KeyRenamer(renamer) = &*fetch.context_rewrites[0] else {
+    assert_eq!(fetch.kind.context_rewrites().len(), 1);
+    let FetchDataRewrite::KeyRenamer(renamer) = &*fetch.kind.context_rewrites()[0] else {
         panic!("expected KeyRenamer");
     };
     assert_eq!(renamer.rename_key_to.as_str(), "contextualArgument_1_0");
@@ -4474,17 +4442,15 @@ fn inc_from_context_multi_hop_ancestor() {
     let Some(flatten) = last_flatten else {
         panic!("expected at least one flatten node");
     };
-    let PlanNode::Fetch(fetch) = &*flatten.node else {
-        panic!("expected fetch node inside flatten");
-    };
+    let (_, fetch) = flatten.single().expect("one fetch at one path");
 
     // The rewrite path should walk 2+ Parent elements back to the
     // grandparent A, with a TypenameEquals guard for A.
     assert!(
-        !fetch.context_rewrites.is_empty(),
+        !fetch.kind.context_rewrites().is_empty(),
         "context rewrites must be present on the deepest fetch"
     );
-    let FetchDataRewrite::KeyRenamer(renamer) = &*fetch.context_rewrites[0] else {
+    let FetchDataRewrite::KeyRenamer(renamer) = &*fetch.kind.context_rewrites()[0] else {
         panic!("expected KeyRenamer");
     };
 
@@ -4513,13 +4479,17 @@ fn context_rewrite_paths(plan: &QueryPlan) -> Vec<(String, Vec<FetchDataPathElem
     fn walk(node: &PlanNode, out: &mut Vec<(String, Vec<FetchDataPathElement>)>) {
         match node {
             PlanNode::Fetch(fetch) => {
-                for rewrite in &fetch.context_rewrites {
+                for rewrite in fetch.kind.context_rewrites() {
                     if let FetchDataRewrite::KeyRenamer(renamer) = &**rewrite {
                         out.push((renamer.rename_key_to.to_string(), renamer.path.clone()));
                     }
                 }
             }
-            PlanNode::Flatten(flatten) => walk(&flatten.node, out),
+            PlanNode::Flatten(flatten) => {
+                for member in &flatten.members {
+                    walk(&PlanNode::Fetch(Box::new(member.fetch.clone())), out);
+                }
+            }
             PlanNode::Sequence(seq) => seq.nodes.iter().for_each(|n| walk(n, out)),
             PlanNode::Parallel(par) => par.nodes.iter().for_each(|n| walk(n, out)),
             other => panic!("unexpected plan node in context test: {other:?}"),
@@ -5411,8 +5381,8 @@ fn inc_requires_hopped_and_local_conditions_share_one_input() {
                 __typename
                 id
                 a {
-                  x
                   y
+                  x
                 }
               }
             } =>
@@ -5837,8 +5807,8 @@ fn inc_requires_conditions_merge_in_either_order() {
                 __typename
                 id
                 a {
-                  x
                   y
+                  x
                 }
               }
             } =>
@@ -6247,36 +6217,26 @@ fn inc_requires_overlapping_conditions_fetch_count() {
             }
           },
         },
-        Parallel {
-          Flatten(path: "t.bar.@|[T]") {
-            Fetch(service: "s1") {
-              {
-                ... on T {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on T {
-                  name
-                }
+        Flatten(path: "t.bar.@|[T,U]") {
+          Fetch(service: "s4") {
+            {
+              ... on U {
+                __typename
+                id
               }
-            },
-          },
-          Flatten(path: "t.bar.@|[U]") {
-            Fetch(service: "s4") {
-              {
-                ... on U {
-                  __typename
-                  id
-                }
-              } =>
-              {
-                ... on U {
-                  name
-                }
+              ... on T {
+                __typename
+                id
               }
-            },
+            } =>
+            {
+              ... on U {
+                name
+              }
+              ... on T {
+                name
+              }
+            }
           },
         },
       },
@@ -6648,111 +6608,95 @@ fn inc_requires_aliases_only_colliding_conditions() {
             }
           }
         },
-        Parallel {
-          Sequence {
-            Flatten(path: "t.listing") {
-              Fetch(service: "S2") {
-                {
-                  ... on Listing {
-                    __typename
-                    id
-                  }
-                } =>
-                {
-                  ... on Listing {
-                    sku
-                  }
-                }
-              },
-            },
-            Flatten(path: "t") {
-              Fetch(service: "S3") {
-                {
-                  ... on T {
-                    __typename
-                    id
-                    listing {
-                      sku
-                    }
-                  }
-                } =>
-                {
-                  ... on T {
-                    price
-                  }
-                }
-              },
-            },
+        Flatten {
+          "t.listing" => Fetch(service: "S2") {
+            {
+              ... on Listing {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Listing {
+                sku
+              }
+            }
           },
-          Sequence {
-            Flatten(path: "t.__require_1_listing") {
-              Fetch(service: "S2") {
-                {
-                  ... on Listing {
-                    __typename
-                    id
-                  }
-                } =>
-                {
-                  ... on Listing {
-                    cost(currency: "EUR")
-                  }
-                }
-              },
-            },
-            Flatten(path: "t") {
-              Fetch(service: "S3") {
-                {
-                  ... on T {
-                    __typename
-                    id
-                    __require_1_listing: listing {
-                      cost
-                    }
-                  }
-                } =>
-                {
-                  ... on T {
-                    eur
-                  }
-                }
-              },
-            },
+          "t.__require_1_listing" => Fetch(service: "S2") {
+            {
+              ... on Listing {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Listing {
+                cost(currency: "EUR")
+              }
+            }
           },
-          Sequence {
-            Flatten(path: "t.__require_0_listing") {
-              Fetch(service: "S2") {
-                {
-                  ... on Listing {
-                    __typename
-                    id
-                  }
-                } =>
-                {
-                  ... on Listing {
-                    cost(currency: "USD")
-                  }
+          "t.__require_0_listing" => Fetch(service: "S2") {
+            {
+              ... on Listing {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Listing {
+                cost(currency: "USD")
+              }
+            }
+          },
+        },
+        Flatten {
+          "t" => Fetch(service: "S3") {
+            {
+              ... on T {
+                __typename
+                id
+                listing {
+                  sku
                 }
-              },
-            },
-            Flatten(path: "t") {
-              Fetch(service: "S3") {
-                {
-                  ... on T {
-                    __typename
-                    id
-                    __require_0_listing: listing {
-                      cost
-                    }
-                  }
-                } =>
-                {
-                  ... on T {
-                    usd
-                  }
+              }
+            } =>
+            {
+              ... on T {
+                price
+              }
+            }
+          },
+          "t" => Fetch(service: "S3") {
+            {
+              ... on T {
+                __typename
+                id
+                __require_1_listing: listing {
+                  cost
                 }
-              },
-            },
+              }
+            } =>
+            {
+              ... on T {
+                eur
+              }
+            }
+          },
+          "t" => Fetch(service: "S3") {
+            {
+              ... on T {
+                __typename
+                id
+                __require_0_listing: listing {
+                  cost
+                }
+              }
+            } =>
+            {
+              ... on T {
+                usd
+              }
+            }
           },
         },
       },
@@ -6786,111 +6730,95 @@ fn inc_requires_aliases_only_colliding_conditions() {
             }
           }
         },
-        Parallel {
-          Sequence {
-            Flatten(path: "t.__require_1_listing") {
-              Fetch(service: "S2") {
-                {
-                  ... on Listing {
-                    __typename
-                    id
-                  }
-                } =>
-                {
-                  ... on Listing {
-                    cost(currency: "EUR")
-                  }
-                }
-              },
-            },
-            Flatten(path: "t") {
-              Fetch(service: "S3") {
-                {
-                  ... on T {
-                    __typename
-                    id
-                    __require_1_listing: listing {
-                      cost
-                    }
-                  }
-                } =>
-                {
-                  ... on T {
-                    eur
-                  }
-                }
-              },
-            },
+        Flatten {
+          "t.__require_1_listing" => Fetch(service: "S2") {
+            {
+              ... on Listing {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Listing {
+                cost(currency: "EUR")
+              }
+            }
           },
-          Sequence {
-            Flatten(path: "t.__require_0_listing") {
-              Fetch(service: "S2") {
-                {
-                  ... on Listing {
-                    __typename
-                    id
-                  }
-                } =>
-                {
-                  ... on Listing {
-                    cost(currency: "USD")
-                  }
-                }
-              },
-            },
-            Flatten(path: "t") {
-              Fetch(service: "S3") {
-                {
-                  ... on T {
-                    __typename
-                    id
-                    __require_0_listing: listing {
-                      cost
-                    }
-                  }
-                } =>
-                {
-                  ... on T {
-                    usd
-                  }
-                }
-              },
-            },
+          "t.__require_0_listing" => Fetch(service: "S2") {
+            {
+              ... on Listing {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Listing {
+                cost(currency: "USD")
+              }
+            }
           },
-          Sequence {
-            Flatten(path: "t.listing") {
-              Fetch(service: "S2") {
-                {
-                  ... on Listing {
-                    __typename
-                    id
-                  }
-                } =>
-                {
-                  ... on Listing {
-                    sku
-                  }
+          "t.listing" => Fetch(service: "S2") {
+            {
+              ... on Listing {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Listing {
+                sku
+              }
+            }
+          },
+        },
+        Flatten {
+          "t" => Fetch(service: "S3") {
+            {
+              ... on T {
+                __typename
+                id
+                __require_1_listing: listing {
+                  cost
                 }
-              },
-            },
-            Flatten(path: "t") {
-              Fetch(service: "S3") {
-                {
-                  ... on T {
-                    __typename
-                    id
-                    listing {
-                      sku
-                    }
-                  }
-                } =>
-                {
-                  ... on T {
-                    price
-                  }
+              }
+            } =>
+            {
+              ... on T {
+                eur
+              }
+            }
+          },
+          "t" => Fetch(service: "S3") {
+            {
+              ... on T {
+                __typename
+                id
+                __require_0_listing: listing {
+                  cost
                 }
-              },
-            },
+              }
+            } =>
+            {
+              ... on T {
+                usd
+              }
+            }
+          },
+          "t" => Fetch(service: "S3") {
+            {
+              ... on T {
+                __typename
+                id
+                listing {
+                  sku
+                }
+              }
+            } =>
+            {
+              ... on T {
+                price
+              }
+            }
           },
         },
       },
@@ -7090,6 +7018,144 @@ fn inc_requires_alias_keeps_nested_key_fields() {
     // validate_correctness = false: the correctness checker rejects input
     // KeyRenamer rewrites, which this plan uses to rename an aliased
     // @requires condition back to its field name.
+    let plan = assert_plan!(
+        validate_correctness = false,
+        &planner,
+        "{ t { label note } }",
+        @r###"
+               QueryPlan {
+                 Sequence {
+                   Fetch(service: "S1") {
+                     {
+                       t {
+                         __typename
+                         id
+                         owner {
+                           id
+                         }
+                         __require_0_owner: owner {
+                           __typename
+                           id
+                         }
+                         __require_1_owner: owner {
+                           __typename
+                           id
+                         }
+                       }
+                     }
+                   },
+                   Flatten {
+                     "t.__require_1_owner" => Fetch(service: "S2") {
+                       {
+                         ... on Owner {
+                           __typename
+                           id
+                         }
+                       } =>
+                       {
+                         ... on Owner {
+                           tag(lang: "fr")
+                         }
+                       }
+                     },
+                     "t.__require_0_owner" => Fetch(service: "S2") {
+                       {
+                         ... on Owner {
+                           __typename
+                           id
+                         }
+                       } =>
+                       {
+                         ... on Owner {
+                           tag(lang: "en")
+                         }
+                       }
+                     },
+                   },
+                   Flatten {
+                     "t" => Fetch(service: "S3") {
+                       {
+                         ... on T {
+                           __typename
+                           id
+                           owner {
+                             id
+                           }
+                           __require_1_owner: owner {
+                             id
+                             tag
+                           }
+                         }
+                       } =>
+                       {
+                         ... on T {
+                           note
+                         }
+                       }
+                     },
+                     "t" => Fetch(service: "S3") {
+                       {
+                         ... on T {
+                           __typename
+                           id
+                           owner {
+                             id
+                           }
+                           __require_0_owner: owner {
+                             id
+                             tag
+                           }
+                         }
+                       } =>
+                       {
+                         ... on T {
+                           label
+                         }
+                       }
+                     },
+                   },
+                 },
+               }
+               "###
+    );
+    // The rename rides on both parts of each split input but applies once.
+    for fetch in find_fetch_nodes_for_subgraph("S3", &plan) {
+        let selection = fetch.kind.entity_selection().expect("an entity fetch");
+        assert_eq!(selection.input_rewrites.len(), 1);
+    }
+}
+
+/// Like `inc_requires_alias_keeps_nested_key_fields`, but S1 has no `owner`,
+/// so the key's `owner { id }` is routed from S4 when the conditions are
+/// aliased. The aliases must still carry it.
+#[test]
+fn inc_requires_alias_keeps_routed_nested_key_fields() {
+    let planner = planner!(
+        config = incremental_config(),
+        S1: r#"
+          type Query { t: T }
+          type T @key(fields: "id") { id: ID! }
+        "#,
+        S2: r#"
+          type Owner @key(fields: "id") { id: ID! tag(lang: String): String }
+        "#,
+        S3: r#"
+          type T @key(fields: "id owner { id }") {
+            id: ID!
+            owner: Owner
+            label: String @requires(fields: "owner { tag(lang: \"en\") }")
+            note: String @requires(fields: "owner { tag(lang: \"fr\") }")
+          }
+          type Owner @key(fields: "id") { id: ID! tag(lang: String): String @external }
+        "#,
+        S4: r#"
+          type T @key(fields: "id") { id: ID! owner: Owner @shareable }
+          type Owner @key(fields: "id") { id: ID! }
+        "#,
+    );
+    // validate_correctness = false: the correctness checker rejects input
+    // KeyRenamer rewrites, which this plan uses to rename an aliased
+    // @requires condition back to its field name.
     assert_plan!(
         validate_correctness = false,
         &planner,
@@ -7102,98 +7168,102 @@ fn inc_requires_alias_keeps_nested_key_fields() {
             t {
               __typename
               id
-              owner {
-                id
-              }
-              __require_0_owner: owner {
-                __typename
-                id
-              }
-              __require_1_owner: owner {
-                __typename
-                id
-              }
             }
           }
         },
-        Parallel {
-          Sequence {
-            Flatten(path: "t.__require_1_owner") {
-              Fetch(service: "S2") {
-                {
-                  ... on Owner {
-                    __typename
-                    id
-                  }
-                } =>
-                {
-                  ... on Owner {
-                    tag(lang: "fr")
-                  }
+        Flatten(path: "t") {
+          Fetch(service: "S4") {
+            {
+              ... on T {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on T {
+                __require_0_owner: owner {
+                  __typename
+                  id
                 }
-              },
-            },
-            Flatten(path: "t") {
-              Fetch(service: "S3") {
-                {
-                  ... on T {
-                    __typename
-                    id
-                    owner {
-                      id
-                    }
-                    __require_1_owner: owner {
-                      tag
-                      id
-                    }
-                  }
-                } =>
-                {
-                  ... on T {
-                    note
-                  }
+                owner {
+                  id
                 }
-              },
-            },
+                __require_1_owner: owner {
+                  __typename
+                  id
+                }
+              }
+            }
           },
-          Sequence {
-            Flatten(path: "t.__require_0_owner") {
-              Fetch(service: "S2") {
-                {
-                  ... on Owner {
-                    __typename
-                    id
-                  }
-                } =>
-                {
-                  ... on Owner {
-                    tag(lang: "en")
-                  }
+        },
+        Flatten {
+          "t.__require_1_owner" => Fetch(service: "S2") {
+            {
+              ... on Owner {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Owner {
+                tag(lang: "fr")
+              }
+            }
+          },
+          "t.__require_0_owner" => Fetch(service: "S2") {
+            {
+              ... on Owner {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Owner {
+                tag(lang: "en")
+              }
+            }
+          },
+        },
+        Flatten {
+          "t" => Fetch(service: "S3") {
+            {
+              ... on T {
+                __typename
+                id
+                __require_1_owner: owner {
+                  id
+                  tag
                 }
-              },
-            },
-            Flatten(path: "t") {
-              Fetch(service: "S3") {
-                {
-                  ... on T {
-                    __typename
-                    id
-                    owner {
-                      id
-                    }
-                    __require_0_owner: owner {
-                      tag
-                      id
-                    }
-                  }
-                } =>
-                {
-                  ... on T {
-                    label
-                  }
+                owner {
+                  id
                 }
-              },
-            },
+              }
+            } =>
+            {
+              ... on T {
+                note
+              }
+            }
+          },
+          "t" => Fetch(service: "S3") {
+            {
+              ... on T {
+                __typename
+                id
+                __require_0_owner: owner {
+                  id
+                  tag
+                }
+                owner {
+                  id
+                }
+              }
+            } =>
+            {
+              ... on T {
+                label
+              }
+            }
           },
         },
       },
@@ -8266,5 +8336,1036 @@ fn inc_literal_conditions_are_kept_when_hoisting_variable_conditions() {
           },
         }
         "###
+    );
+}
+
+#[rstest::rstest]
+#[case::complementary_branches(
+    "path_conditions_complementary_branches",
+    r#"
+      query Test($branch: Boolean!, $enabled: Boolean!) {
+        foo {
+          bar
+          ... @include(if: $branch) { t { f1 @include(if: $enabled) } }
+          ... @skip(if: $branch) { t { f1 @include(if: $enabled) } }
+        }
+      }
+    "#
+)]
+#[case::contradictory_conditions(
+    "path_conditions_contradictory_conditions",
+    r#"
+      query Test($enabled: Boolean!) {
+        foo {
+          bar
+          ... @skip(if: $enabled) { t { f1 @include(if: $enabled) } }
+        }
+      }
+    "#
+)]
+#[case::single_branch(
+    "path_conditions_single_branch",
+    r#"
+      query Test($enabled: Boolean!) {
+        foo { bar t { f1 @include(if: $enabled) } }
+      }
+    "#
+)]
+#[case::ancestor_condition(
+    "path_conditions_ancestor_condition",
+    r#"
+      query Test($ancestor: Boolean!, $enabled: Boolean!) {
+        foo {
+          bar
+          ... @skip(if: $ancestor) { t { f1 @include(if: $enabled) } }
+        }
+      }
+    "#
+)]
+#[case::field_ancestor_condition(
+    "path_conditions_field_ancestor_condition",
+    r#"
+      query Test($ancestor: Boolean!, $enabled: Boolean!) {
+        foo @skip(if: $ancestor) { bar t { f1 @include(if: $enabled) } }
+      }
+    "#
+)]
+#[case::unconditional_sibling(
+    "path_conditions_unconditional_sibling",
+    r#"
+      query Test($ancestor: Boolean!) {
+        foo {
+          t { always: f1 }
+          ... @skip(if: $ancestor) { t { conditional: f1 } }
+        }
+      }
+    "#
+)]
+fn inc_preserves_path_conditions(#[case] name: &str, #[case] operation: &str) {
+    let supergraph = apollo_federation::Supergraph::new_with_router_specs(include_str!(
+        "../supergraphs/test_if_directives_at_the_operation_level_are_passed_down_to_subgraph_queries.graphql"
+    ))
+    .unwrap();
+    let planner = apollo_federation::query_plan::query_planner::QueryPlanner::new(
+        &supergraph,
+        incremental_config(),
+    )
+    .unwrap();
+    let document = apollo_compiler::ExecutableDocument::parse_and_validate(
+        planner.api_schema().schema(),
+        operation,
+        "operation.graphql",
+    )
+    .unwrap();
+    let plan = planner
+        .build_query_plan(&document, None, Default::default())
+        .unwrap();
+    apollo_federation::correctness::check_plan(
+        planner.api_schema(),
+        planner.supergraph_schema(),
+        planner.subgraph_schemas(),
+        &document,
+        &plan,
+    )
+    .unwrap();
+    insta::assert_snapshot!(name, plan);
+}
+
+#[test]
+fn inc_inputs_keep_path_conditions_on_mutation() {
+    let planner = planner!(
+        config = incremental_config(),
+        Subgraph1: r#"
+        type Query {
+          t: T!
+        }
+        type Mutation {
+          m: T!
+          p: P @provides(fields: "a")
+        }
+        type T @key(fields: "id") @context(name: "context") {
+          id: ID!
+          u: U!
+          prop: String!
+          remote: String! @external
+        }
+        type U @key(fields: "id") {
+          id: ID!
+          local(a: String @fromContext(field: "$context { prop }")): Int!
+          routed(a: String @fromContext(field: "$context { remote }")): Int!
+        }
+        type P @key(fields: "k") {
+          k: ID!
+          a: String @external
+          r: String @requires(fields: "a")
+        }
+        "#,
+        Subgraph2: r#"
+        type Query {
+          a: Int!
+        }
+        type T @key(fields: "id") {
+          id: ID!
+          remote: String!
+        }
+        type U @key(fields: "id") {
+          id: ID!
+        }
+        type P @key(fields: "k") {
+          k: ID!
+          a: String @shareable
+        }
+        "#,
+    );
+    assert_plan!(
+        &planner,
+        r#"
+        mutation Test($s: Boolean!) {
+          ... @skip(if: $s) {
+            m {
+              u {
+                local
+              }
+            }
+          }
+        }
+        "#,
+        @r###"
+    QueryPlan {
+      Sequence {
+        Skip(if: $s) {
+          Fetch(service: "Subgraph1") {
+            {
+              m {
+                u {
+                  __typename
+                  id
+                }
+                prop
+              }
+            }
+          },
+        },
+        Skip(if: $s) {
+          Flatten(path: "m.u") {
+            Fetch(service: "Subgraph1") {
+              {
+                ... on U {
+                  __typename
+                  id
+                }
+              } =>
+              {
+                ... on U {
+                  local(a: $contextualArgument_1_0)
+                }
+              }
+            },
+          },
+        },
+      },
+    }
+    "###
+    );
+    assert_plan!(
+        &planner,
+        r#"
+        mutation Test($s: Boolean!) {
+          ... @skip(if: $s) {
+            m {
+              u {
+                routed
+              }
+            }
+          }
+        }
+        "#,
+        @r###"
+    QueryPlan {
+      Sequence {
+        Skip(if: $s) {
+          Fetch(service: "Subgraph1") {
+            {
+              m {
+                __typename
+                u {
+                  __typename
+                  id
+                }
+                id
+              }
+            }
+          },
+        },
+        Skip(if: $s) {
+          Flatten(path: "m") {
+            Fetch(service: "Subgraph2") {
+              {
+                ... on T {
+                  __typename
+                  id
+                }
+              } =>
+              {
+                ... on T {
+                  remote
+                }
+              }
+            },
+          },
+        },
+        Skip(if: $s) {
+          Flatten(path: "m.u") {
+            Fetch(service: "Subgraph1") {
+              {
+                ... on U {
+                  __typename
+                  id
+                }
+              } =>
+              {
+                ... on U {
+                  routed(a: $contextualArgument_1_1)
+                }
+              }
+            },
+          },
+        },
+      },
+    }
+    "###
+    );
+    assert_plan!(
+        &planner,
+        r#"
+        mutation Test($s: Boolean!) {
+          ... @skip(if: $s) {
+            p {
+              r
+            }
+          }
+        }
+        "#,
+        @r###"
+    QueryPlan {
+      Skip(if: $s) {
+        Fetch(service: "Subgraph1") {
+          {
+            p {
+              a
+              r
+            }
+          }
+        },
+      },
+    }
+    "###
+    );
+}
+
+#[test]
+fn inc_batches_fetches_that_start_together() {
+    let planner = planner!(
+        config = incremental_config(),
+        catalog: r#"
+          type Query {
+            books: [Book]
+            nested: Query @shareable
+            item: Item
+            shelf: Shelf
+            featured: Box
+          }
+
+          type Book {
+            item: Item
+          }
+
+          type Item @key(fields: "id") {
+            id: ID!
+          }
+
+          type Shelf @key(fields: "id") {
+            id: ID!
+            size: Int @shareable
+            volume: Volume @shareable
+          }
+
+          type Volume @key(fields: "id") {
+            id: ID!
+          }
+
+          type Box @key(fields: "id") {
+            id: ID!
+          }
+        "#,
+        films: r#"
+          type Query {
+            films: [Film]
+          }
+
+          type Film {
+            item: Item
+          }
+
+          type Item @key(fields: "id") {
+            id: ID!
+          }
+        "#,
+        inventory: r#"
+          type Query {
+            stockCount: Int
+          }
+
+          type Shelf @key(fields: "id") @context(name: "shelf") {
+            id: ID!
+            size: Int @shareable
+            volume: Volume @shareable
+          }
+
+          type Item @key(fields: "id") {
+            id: ID!
+            stock: Int
+          }
+
+          type Volume @key(fields: "id") {
+            id: ID!
+            pages(size: Int @fromContext(field: "$shelf { size }")): Int
+          }
+
+          type Box @key(fields: "id") {
+            id: ID!
+            stock: Int
+          }
+        "#,
+    );
+
+    assert_plan!(
+        &planner,
+        r#"
+          { books { item { stock } } films { item { stock } } }
+        "#,
+        @r###"
+    QueryPlan {
+      Sequence {
+        Parallel {
+          Fetch(service: "films") {
+            {
+              films {
+                item {
+                  __typename
+                  id
+                }
+              }
+            }
+          },
+          Fetch(service: "catalog") {
+            {
+              books {
+                item {
+                  __typename
+                  id
+                }
+              }
+            }
+          },
+        },
+        Flatten {
+          "films.@.item", "books.@.item" => Fetch(service: "inventory") {
+            {
+              ... on Item {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Item {
+                stock
+              }
+            }
+          },
+        },
+      },
+    }
+    "###
+    );
+
+    assert_plan!(
+        &planner,
+        r#"
+          { nested { stockCount } item { stock } }
+        "#,
+        @r###"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "catalog") {
+          {
+            nested {
+              __typename
+            }
+            item {
+              __typename
+              id
+            }
+          }
+        },
+        Flatten {
+          "item" => Fetch(service: "inventory") {
+            {
+              ... on Item {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Item {
+                stock
+              }
+            }
+          },
+          "nested" => Fetch(service: "inventory") {
+            {
+              stockCount
+            }
+          },
+        },
+      },
+    }
+    "###
+    );
+
+    assert_plan!(
+        &planner,
+        r#"
+          { nested { stockCount } other: nested { nested { stockCount } } }
+        "#,
+        @r###"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "catalog") {
+          {
+            nested {
+              __typename
+            }
+            other: nested {
+              nested {
+                __typename
+              }
+            }
+          }
+        },
+        Flatten {
+          "other.nested" => Fetch(service: "inventory") {
+            {
+              stockCount
+            }
+          },
+          "nested" => Fetch(service: "inventory") {
+            {
+              stockCount
+            }
+          },
+        },
+      },
+    }
+    "###
+    );
+
+    let plan = assert_plan!(
+        &planner,
+        r#"
+          { shelf { volume { pages } } featured { stock } }
+        "#,
+        @r###"
+               QueryPlan {
+                 Sequence {
+                   Fetch(service: "catalog") {
+                     {
+                       featured {
+                         __typename
+                         id
+                       }
+                       shelf {
+                         volume {
+                           __typename
+                           id
+                         }
+                         size
+                       }
+                     }
+                   },
+                   Flatten {
+                     "shelf.volume" => Fetch(service: "inventory") {
+                       {
+                         ... on Volume {
+                           __typename
+                           id
+                         }
+                       } =>
+                       {
+                         ... on Volume {
+                           pages(size: $contextualArgument_3_0)
+                         }
+                       }
+                     },
+                     "featured" => Fetch(service: "inventory") {
+                       {
+                         ... on Box {
+                           __typename
+                           id
+                         }
+                       } =>
+                       {
+                         ... on Box {
+                           stock
+                         }
+                       }
+                     },
+                   },
+                 },
+               }
+               "###
+    );
+    insta::assert_snapshot!(batch_operations(&plan), @r###"
+    query($representations: [_Any!]!, $contextualArgument_3_0: Int) { _entities(representations: $representations) { ... on Volume { pages(size: $contextualArgument_3_0) } } }
+    query($representations: [_Any!]!) { _entities(representations: $representations) { ... on Box { stock } } }
+    "###);
+    assert_eq!(plan.statistics.best_plan_cost, 101_716.0);
+}
+
+fn batch_operations(plan: &QueryPlan) -> String {
+    let Some(TopLevelPlanNode::Sequence(sequence)) = &plan.node else {
+        panic!("expected a sequence");
+    };
+    let PlanNode::Flatten(flatten) = &sequence.nodes[1] else {
+        panic!("expected entity fetches sent together after the root fetch");
+    };
+    assert!(flatten.single().is_none());
+    let operations: Vec<String> = flatten
+        .members
+        .iter()
+        .map(|member| member.fetch.operation_document.as_serialized().to_string())
+        .collect();
+    operations.join("\n")
+}
+
+#[test]
+fn inc_batches_fetches_under_the_same_conditions() {
+    let planner = planner!(
+        config = incremental_defer_config(),
+        catalog: r#"
+          type Query {
+            entries: [Entry]
+          }
+
+          type Item @key(fields: "id") {
+            id: ID!
+          }
+
+          union Entry = Book | Film
+
+          type Book {
+            item: Item
+          }
+
+          type Film {
+            item: Item
+          }
+        "#,
+        inventory: r#"
+          type Item @key(fields: "id") @key(fields: "sku") {
+            id: ID!
+            sku: ID!
+            pages: Int!
+            minutes: Int!
+          }
+        "#,
+        warehouse: r#"
+          type Item @key(fields: "sku") {
+            sku: ID!
+            stockLevel: Int
+          }
+        "#,
+    );
+
+    assert_plan!(
+        &planner,
+        r#"
+          query($withFilms: Boolean!) {
+            entries {
+              ... on Book { item { pages } }
+              ... on Film { item { minutes @include(if: $withFilms) } }
+            }
+          }
+        "#,
+        @r###"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "catalog") {
+          {
+            entries {
+              __typename
+              ... on Book {
+                item {
+                  __typename
+                  id
+                }
+              }
+              ... on Film {
+                item {
+                  ... @include(if: $withFilms) {
+                    __typename
+                    id
+                  }
+                }
+              }
+            }
+          }
+        },
+        Parallel {
+          Include(if: $withFilms) {
+            Flatten(path: "entries.@|[Film].item") {
+              Fetch(service: "inventory") {
+                {
+                  ... on Item {
+                    __typename
+                    id
+                  }
+                } =>
+                {
+                  ... on Item {
+                    minutes
+                  }
+                }
+              },
+            },
+          },
+          Flatten(path: "entries.@|[Book].item") {
+            Fetch(service: "inventory") {
+              {
+                ... on Item {
+                  __typename
+                  id
+                }
+              } =>
+              {
+                ... on Item {
+                  pages
+                }
+              }
+            },
+          },
+        },
+      },
+    }
+    "###
+    );
+
+    assert_plan!(
+        &planner,
+        r#"
+          query($withItems: Boolean!) {
+            entries {
+              ... on Book { item { pages @include(if: $withItems) } }
+              ... on Film { item { minutes @include(if: $withItems) } }
+            }
+          }
+        "#,
+        @r###"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "catalog") {
+          {
+            entries {
+              __typename
+              ... on Book {
+                item {
+                  ... @include(if: $withItems) {
+                    __typename
+                    id
+                  }
+                }
+              }
+              ... on Film {
+                item {
+                  ... @include(if: $withItems) {
+                    __typename
+                    id
+                  }
+                }
+              }
+            }
+          }
+        },
+        Include(if: $withItems) {
+          Flatten {
+            "entries.@|[Film].item" => Fetch(service: "inventory") {
+              {
+                ... on Item {
+                  __typename
+                  id
+                }
+              } =>
+              {
+                ... on Item {
+                  minutes
+                }
+              }
+            },
+            "entries.@|[Book].item" => Fetch(service: "inventory") {
+              {
+                ... on Item {
+                  __typename
+                  id
+                }
+              } =>
+              {
+                ... on Item {
+                  pages
+                }
+              }
+            },
+          },
+        },
+      },
+    }
+    "###
+    );
+
+    assert_plan!(
+        &planner,
+        r#"
+          {
+            entries {
+              ... on Book { item { pages } }
+              ... on Film { item { minutes ... @defer { stockLevel } } }
+            }
+          }
+        "#,
+        @r###"
+    QueryPlan {
+      Defer {
+        Primary {
+          { entries { ... on Book { item { pages } } ... on Film { item { minutes } } } }:
+          Sequence {
+            Fetch(service: "catalog", id: 0) {
+              {
+                entries {
+                  __typename
+                  ... on Book {
+                    item {
+                      __typename
+                      id
+                    }
+                  }
+                  ... on Film {
+                    item {
+                      __typename
+                      id
+                    }
+                  }
+                }
+              }
+            },
+            Parallel {
+              Flatten(path: "entries.@|[Film].item") {
+                Fetch(service: "inventory", id: 1) {
+                  {
+                    ... on Item {
+                      __typename
+                      id
+                    }
+                  } =>
+                  {
+                    ... on Item {
+                      minutes
+                      sku
+                    }
+                  }
+                },
+              },
+              Flatten(path: "entries.@|[Book].item") {
+                Fetch(service: "inventory") {
+                  {
+                    ... on Item {
+                      __typename
+                      id
+                    }
+                  } =>
+                  {
+                    ... on Item {
+                      pages
+                    }
+                  }
+                },
+              },
+            },
+          },
+        }, [
+          Deferred(depends: [1, 0], path: "entries/... on Film/item") {
+            { stockLevel }:
+            Flatten(path: "entries.@|[Film].item") {
+              Fetch(service: "warehouse") {
+                {
+                  ... on Item {
+                    __typename
+                    sku
+                  }
+                } =>
+                {
+                  ... on Item {
+                    stockLevel
+                  }
+                }
+              },
+            },
+          },
+        ]
+      },
+    }
+    "###
+    );
+
+    let document = apollo_compiler::ExecutableDocument::parse_and_validate(
+        planner.api_schema().schema(),
+        r#"
+          query($withBooks: Boolean!, $withFilms: Boolean!) {
+            entries {
+              ... on Book { item { pages @include(if: $withBooks) } }
+              ... on Film { item { pages @include(if: $withFilms) } }
+            }
+          }
+        "#,
+        "test.graphql",
+    )
+    .expect("valid graphql document");
+    let plan = planner
+        .build_query_plan(&document, None, Default::default())
+        .expect("query plans");
+    insta::assert_snapshot!(plan, @r###"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "catalog") {
+          {
+            entries {
+              __typename
+              ... on Book {
+                item {
+                  ... @include(if: $withBooks) {
+                    __typename
+                    id
+                  }
+                }
+              }
+              ... on Film {
+                item {
+                  ... @include(if: $withFilms) {
+                    __typename
+                    id
+                  }
+                }
+              }
+            }
+          }
+        },
+        Flatten(path: "entries.@|[Book,Film].item") {
+          Fetch(service: "inventory") {
+            {
+              ... on Item @include(if: $withBooks) {
+                __typename
+                id
+              }
+              ... on Item @include(if: $withFilms) {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on Item {
+                pages @include(if: $withBooks)
+                pages @include(if: $withFilms)
+              }
+            }
+          },
+        },
+      },
+    }
+    "###);
+}
+
+#[test]
+fn inc_a_gated_batch_mate_does_not_wait_on_its_mates() {
+    let planner = planner!(
+        config = incremental_config(),
+        a: r#"
+          type Query {
+            t: T
+          }
+
+          type T @key(fields: "id") {
+            id: ID!
+          }
+        "#,
+        b: r#"
+          type T @key(fields: "id") {
+            id: ID!
+            u: U
+          }
+
+          type U @key(fields: "id") {
+            id: ID!
+          }
+        "#,
+        c: r#"
+          type T @key(fields: "id") {
+            id: ID!
+            x: Int
+          }
+
+          type U @key(fields: "id") {
+            id: ID!
+            y: Int
+          }
+        "#,
+    );
+    assert_plan!(
+        &planner,
+        r#"
+          query($c: Boolean!) {
+            t {
+              x @include(if: $c)
+              u {
+                y
+              }
+            }
+          }
+        "#,
+        @r###"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "a") {
+          {
+            t {
+              __typename
+              id
+            }
+          }
+        },
+        Parallel {
+          Sequence {
+            Flatten(path: "t") {
+              Fetch(service: "b") {
+                {
+                  ... on T {
+                    __typename
+                    id
+                  }
+                } =>
+                {
+                  ... on T {
+                    u {
+                      __typename
+                      id
+                    }
+                  }
+                }
+              },
+            },
+            Flatten(path: "t.u") {
+              Fetch(service: "c") {
+                {
+                  ... on U {
+                    __typename
+                    id
+                  }
+                } =>
+                {
+                  ... on U {
+                    y
+                  }
+                }
+              },
+            },
+          },
+          Include(if: $c) {
+            Flatten(path: "t") {
+              Fetch(service: "c") {
+                {
+                  ... on T {
+                    __typename
+                    id
+                  }
+                } =>
+                {
+                  ... on T {
+                    x
+                  }
+                }
+              },
+            },
+          },
+        },
+      },
+    }
+    "###
     );
 }

@@ -1,4 +1,3 @@
-use apollo_compiler::parser::Parser;
 use insta::assert_json_snapshot;
 use serde_json_bytes::json;
 use test_log::test;
@@ -1267,11 +1266,7 @@ fn reformat_response_expected_types() {
                 "b": null,
                 "e": null,
                 "u": null,
-                // FIXME(@goto-bus-stop): this should be null, but we do not
-                // validate ID values today
-                "id": {
-                    "test": "test",
-                },
+                "id": null,
                 "l": null
             },
         }})
@@ -1294,6 +1289,11 @@ fn reformat_response_expected_types() {
             {
                 "message": "Invalid value found for the type Boolean",
                 "path": ["get", "b"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["get", "id"],
                 "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
             },
         /* FIXME(@TylerBloom): This, per the spec, *is* expected. However, persently, the router
@@ -1608,38 +1608,99 @@ fn reformat_response_expected_id() {
             "g": ["s"],
         }))
         .expected(json!({
-            // Note technically IDs should always be represented as a String in JSON,
-            // though the value returned from a field can be either Int or String.
-            // We do not coerce the acceptable types to strings today.
+            // IDs are serialized as strings, though a field can return either an Int or a String.
             "a": "1234",
             "b": "ABCD",
-            "c": 1234,
-            // FIXME(@goto-bus-stop): We should coerce this to string "1234" (without .0),
-            // but we don't do so today
-            "d": 1234.0,
-            // FIXME(@goto-bus-stop): We should null out all these values,
-            // but we don't validate IDs today
-            "e": false,
-            "f": 1234.5678,
-            "g": ["s"],
+            "c": "1234",
+            "d": "1234",
+            "e": null,
+            "f": null,
+            "g": null,
         }))
         .expected_errors(json!([
-            // FIXME(@goto-bus-stop): we should expect these errors:
-            // {
-            //     "message": "Invalid value found for field Query.e",
-            //     "path": ["e"],
-            //     "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
-            // },
-            // {
-            //     "message": "Invalid value found for field Query.f",
-            //     "path": ["f"],
-            //     "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
-            // },
-            // {
-            //     "message": "Invalid value found for field Query.g",
-            //     "path": ["g"],
-            //     "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
-            // },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["e"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["f"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["g"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+        ]))
+        .test();
+}
+
+#[test]
+fn reformat_response_id_numbers() {
+    // Parsed from a string because `json!` cannot hold integers beyond u64.
+    let response: serde_json_bytes::Value = serde_json::from_str(
+        r#"{
+            "negative": -5,
+            "max_u64": 18446744073709551615,
+            "below_2_53": 9007199254740991.0,
+            "at_2_53": 9007199254740993.0,
+            "beyond_u64": 123456789012345678901234567890,
+            "huge": 1e300,
+            "negative_zero": -0.0,
+            "mixed": [1, "s", true, -5]
+        }"#,
+    )
+    .expect("parse response");
+    FormatTest::builder()
+        .schema(
+            r#"
+            type Query {
+                negative: ID
+                max_u64: ID
+                below_2_53: ID
+                at_2_53: ID
+                beyond_u64: ID
+                huge: ID
+                negative_zero: ID
+                mixed: [ID]
+            }
+            "#,
+        )
+        .query("{ negative max_u64 below_2_53 at_2_53 beyond_u64 huge negative_zero mixed }")
+        .response(response)
+        .expected(json!({
+            "negative": "-5",
+            "max_u64": "18446744073709551615",
+            "below_2_53": "9007199254740991",
+            "at_2_53": null,
+            "beyond_u64": null,
+            "huge": null,
+            "negative_zero": "0",
+            "mixed": ["1", "s", null, "-5"],
+        }))
+        .expected_errors(json!([
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["at_2_53"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["beyond_u64"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["huge"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["mixed", 2],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
         ]))
         .test();
 }
@@ -5707,33 +5768,6 @@ fn it_statically_skips() {
 }
 
 #[test]
-fn it_should_fail_with_empty_selection_set() {
-    let schema = with_supergraph_boilerplate(
-        "type Query {
-        product: Product
-    }
-
-    type Product {
-        id: String!
-        name: String
-    }",
-        "Query",
-    );
-    let schema = Schema::parse(&schema, &Default::default()).expect("could not parse schema");
-
-    let _query_error = Query::parse(
-        "query  {
-            product {
-            }
-        }",
-        None,
-        &schema,
-        &Default::default(),
-    )
-    .expect_err("should not parse query");
-}
-
-#[test]
 fn skip() {
     let schema = "type Query {
         get: Product
@@ -7765,6 +7799,7 @@ const AUTHENTICATED_INTERFACE_SCHEMA: &str = r#"
 
     type Query @join__type(graph: TEST) {
         thing: Thing
+        concreteFoo: Foo
     }
 
     interface Thing @join__type(graph: TEST) {
@@ -7778,6 +7813,7 @@ const AUTHENTICATED_INTERFACE_SCHEMA: &str = r#"
         inline: String
         spread: String
         secret: String @authenticated
+        required: String! @authenticated
     }
 "#;
 
@@ -7823,7 +7859,11 @@ async fn authorization_filtered_query(query_str: &str) -> (Arc<Query>, Arc<Schem
 
 /// Formats `data` through [`Query::format_response_filtered_then_original`] and returns
 /// the resulting `thing` object.
-fn format_filtered_then_original(query: &Query, schema: &Schema, data: Value) -> Value {
+fn format_filtered_then_original(
+    query: &Query,
+    schema: &Schema,
+    data: Value,
+) -> crate::graphql::Response {
     let mut response = crate::graphql::Response::builder().data(data).build();
 
     query.format_response_filtered_then_original(
@@ -7835,12 +7875,6 @@ fn format_filtered_then_original(query: &Query, schema: &Schema, data: Value) ->
     );
 
     response
-        .data
-        .as_ref()
-        .unwrap()
-        .get("thing")
-        .unwrap()
-        .clone()
 }
 
 /// Double-applying response formatting on an abstract type should apply the
@@ -7858,11 +7892,13 @@ async fn filtered_inline_fragment_on_abstract_type() {
         authorization_filtered_query("{ thing { id ... on Foo { inline secret } } }").await;
 
     // What the subgraph returns for the filtered plan: `secret` was never requested.
-    let thing = format_filtered_then_original(
+    let response = format_filtered_then_original(
         &query,
         &schema,
         json! {{ "thing": { "__typename": "Foo", "id": "1", "inline": "inline" } }},
     );
+
+    let thing = response.data.as_ref().unwrap().get("thing").unwrap();
 
     assert_eq!(thing.get("inline"), Some(&json!("inline")));
 }
@@ -7876,148 +7912,28 @@ async fn filtered_fragment_spread_on_abstract_type() {
     )
     .await;
 
-    let thing = format_filtered_then_original(
+    let response = format_filtered_then_original(
         &query,
         &schema,
         json! {{ "thing": { "__typename": "Foo", "id": "1", "spread": "spread" } }},
     );
 
+    let thing = response.data.as_ref().unwrap().get("thing").unwrap();
+
     assert_eq!(thing.get("spread"), Some(&json!("spread")));
 }
 
-#[test]
-fn filtered_defer_fragment() {
-    let config = Configuration::default();
-    let schema = Schema::parse(
-        r#"
-        schema
-            @link(url: "https://specs.apollo.dev/link/v1.0")
-            @link(url: "https://specs.apollo.dev/join/v0.3", for: EXECUTION)
-        {
-            query: Query
-        }
-        directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-        directive @join__graph(name: String!, url: String!) on ENUM_VALUE
-        directive @join__type(graph: join__Graph!, key: join__FieldSet, extension: Boolean! = false, resolvable: Boolean! = true, isInterfaceObject: Boolean! = false) repeatable on OBJECT | INTERFACE | UNION | ENUM | INPUT_OBJECT | SCALAR
-
-        scalar join__FieldSet
-        scalar link__Import
-
-        enum link__Purpose {
-          SECURITY
-          EXECUTION
-        }
-        enum join__Graph {
-            TEST @join__graph(name: "test", url: "http://localhost:4001/graphql")
-        }
-
-        type Query @join__type(graph: TEST) {
-            a: A
-        }
-
-        type A {
-            b: String
-            c: String!
-        }
-        "#,
-        &Default::default(),
+#[tokio::test]
+async fn filtered_defer_fragment() {
+    // `required` is authenticated, so filtering drops it, but it's in a `@defer` so it shouldn't
+    // null-propagate up to `thing`.
+    let (query, schema) = authorization_filtered_query(
+        r#"{ concreteFoo { id ... @defer(label: "A") { required } } }"#,
     )
-    .unwrap();
-    let query = r#"{
-        a {
-          b
-          ... @defer(label: "A") {
-            c
-          }
-        }
-      }"#;
+    .await;
 
-    let filtered_query = "{
-        a {
-          b
-        }
-      }";
-
-    let ast = Parser::new()
-        .parse_ast(filtered_query, "filtered_query.graphql")
-        .unwrap();
-    let doc = ast.to_executable(schema.supergraph_schema()).unwrap();
-    let (fragments, operation, defer_stats, schema_aware_hash) =
-        Query::extract_query_information(&schema, filtered_query, &doc, None).unwrap();
-
-    let subselections = crate::spec::query::subselections::collect_subselections(
-        &config,
-        &operation,
-        &fragments.map,
-        &defer_stats,
-    )
-    .unwrap();
-    let mut query = Query {
-        string: query.to_string(),
-        fragments,
-        operation,
-        filtered_query: None,
-        subselections,
-        defer_stats,
-        is_original: true,
-        unauthorized: UnauthorizedPaths::default(),
-        schema_aware_hash,
-    };
-
-    let ast = Parser::new()
-        .parse_ast(filtered_query, "filtered_query.graphql")
-        .unwrap();
-    let doc = ast.to_executable(schema.supergraph_schema()).unwrap();
-    let (fragments, operation, defer_stats, schema_aware_hash) =
-        Query::extract_query_information(&schema, filtered_query, &doc, None).unwrap();
-
-    let subselections = crate::spec::query::subselections::collect_subselections(
-        &config,
-        &operation,
-        &fragments.map,
-        &defer_stats,
-    )
-    .unwrap();
-
-    let filtered = Query {
-        string: filtered_query.to_string(),
-        fragments,
-        operation,
-        filtered_query: None,
-        subselections,
-        defer_stats,
-        is_original: false,
-        unauthorized: UnauthorizedPaths::default(),
-        schema_aware_hash,
-    };
-
-    query.filtered_query = Some(Arc::new(filtered));
-
-    let mut response = crate::graphql::Response::builder()
-        .data(json! {{
-            "a": {
-                "b": "b",
-              }
-        }})
-        .build();
-
-    query.filtered_query.as_ref().unwrap().format_response(
-        &mut response,
-        &Object::new(),
-        schema.api_schema(),
-        BooleanValues { bits: 0 },
-        true,
-    );
-
-    assert_json_snapshot!(response);
-
-    query.format_response(
-        &mut response,
-        &Object::new(),
-        schema.api_schema(),
-        BooleanValues { bits: 0 },
-        true,
-    );
+    let response =
+        format_filtered_then_original(&query, &schema, json! {{ "concreteFoo": { "id": "1" } }});
 
     assert_json_snapshot!(response);
 }

@@ -2,7 +2,7 @@
 
 [router](https://github.com/apollographql/router) Rust Graph Routing runtime for Apollo Federation
 
-![Version: 3.0.0-preview.0](https://img.shields.io/badge/Version-3.0.0--preview.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: v3.0.0-preview.0](https://img.shields.io/badge/AppVersion-v3.0.0--preview.0-informational?style=flat-square)
+![Version: 3.0.0-preview.1](https://img.shields.io/badge/Version-3.0.0--preview.1-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: v3.0.0-preview.1](https://img.shields.io/badge/AppVersion-v3.0.0--preview.1-informational?style=flat-square)
 
 ## Prerequisites
 
@@ -11,7 +11,7 @@
 ## Get Repo Info
 
 ```console
-helm pull oci://ghcr.io/apollographql/helm-charts/router --version 3.0.0-preview.0
+helm pull oci://ghcr.io/apollographql/helm-charts/router --version 3.0.0-preview.1
 ```
 
 ## Install Chart
@@ -19,7 +19,7 @@ helm pull oci://ghcr.io/apollographql/helm-charts/router --version 3.0.0-preview
 **Important:** only helm3 is supported
 
 ```console
-helm upgrade --install [RELEASE_NAME] oci://ghcr.io/apollographql/helm-charts/router --version 3.0.0-preview.0 --values my-values.yaml
+helm upgrade --install [RELEASE_NAME] oci://ghcr.io/apollographql/helm-charts/router --version 3.0.0-preview.1 --values my-values.yaml
 ```
 
 _See [configuration](#configuration) below._
@@ -49,6 +49,7 @@ helm show values oci://ghcr.io/apollographql/helm-charts/router
 | extraContainers | list | `[]` | An array of extra containers to include in the router pod Example: extraContainers:   - name: coprocessor     image: acme/coprocessor:1.0     ports:       - containerPort: 4001 |
 | extraEnvVars | list | `[]` |  |
 | extraEnvVarsCM | string | `""` |  |
+| extraEnvVarsMap | object | `{}` |  |
 | extraEnvVarsSecret | string | `""` |  |
 | extraLabels | object | `{}` | A map of extra labels to apply to the resources created by this chart Example: extraLabels:   label_one_name: "label_one_value"   label_two_name: "label_two_value" |
 | extraVolumeMounts | list | `[]` |  |

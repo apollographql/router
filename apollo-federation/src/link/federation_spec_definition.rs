@@ -44,6 +44,7 @@ use crate::schema::type_and_directive_specification::TypeAndDirectiveSpecificati
 
 pub(crate) const FEDERATION_ANY_TYPE_NAME_IN_SPEC: Name = name!("_Any");
 pub(crate) const FEDERATION_CACHE_TAG_DIRECTIVE_NAME_IN_SPEC: Name = name!("cacheTag");
+pub(crate) const FEDERATION_CONTACT_DIRECTIVE_NAME_IN_SPEC: Name = name!("contact");
 pub(crate) const FEDERATION_ENTITY_TYPE_NAME_IN_SPEC: Name = name!("_Entity");
 pub(crate) const FEDERATION_SERVICE_TYPE_NAME_IN_SPEC: Name = name!("_Service");
 pub(crate) const FEDERATION_KEY_DIRECTIVE_NAME_IN_SPEC: Name = name!("key");
@@ -59,8 +60,19 @@ pub(crate) const FEDERATION_FROM_CONTEXT_DIRECTIVE_NAME_IN_SPEC: Name = name!("f
 pub(crate) const FEDERATION_TAG_DIRECTIVE_NAME_IN_SPEC: Name = name!("tag");
 pub(crate) const FEDERATION_COMPOSEDIRECTIVE_DIRECTIVE_NAME_IN_SPEC: Name =
     name!("composeDirective");
+// GraphQL Federation (composite schemas) source-schema directives, added in federation v3.0.
+pub(crate) const COMPOSITE_SCHEMAS_FEDERATION_VERSION: Version = Version { major: 3, minor: 0 };
+pub(crate) const FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC: Name = name!("lookup");
+pub(crate) const FEDERATION_INTERNAL_DIRECTIVE_NAME_IN_SPEC: Name = name!("internal");
+pub(crate) const FEDERATION_IS_DIRECTIVE_NAME_IN_SPEC: Name = name!("is");
+pub(crate) const FEDERATION_REQUIRE_DIRECTIVE_NAME_IN_SPEC: Name = name!("require");
+pub(crate) const FEDERATION_FIELD_SELECTION_MAP_TYPE_NAME_IN_SPEC: Name =
+    name!("FieldSelectionMap");
 
 pub(crate) const FEDERATION_FIELDSET_TYPE_NAME_IN_SPEC: Name = name!("FieldSet");
+/// The name GraphQL Federation (composite schemas) source schemas use for `FieldSet`, the type of
+/// the `fields:` argument of `@key`, `@provides` and `@requires`. Accepted on federation v3.0+.
+pub(crate) const FIELD_SELECTION_SET_TYPE_NAME: Name = name!("FieldSelectionSet");
 pub(crate) const FEDERATION_FIELDS_ARGUMENT_NAME: Name = name!("fields");
 pub(crate) const FEDERATION_FORMAT_ARGUMENT_NAME: Name = name!("format");
 pub(crate) const FEDERATION_RESOLVABLE_ARGUMENT_NAME: Name = name!("resolvable");
@@ -74,6 +86,8 @@ pub(crate) const FEDERATION_TYPE_ARGUMENT_NAME: Name = name!("type");
 pub(crate) const FEDERATION_GRAPH_ARGUMENT_NAME: Name = name!("graph");
 pub(crate) const FEDERATION_NAME_ARGUMENT_NAME: Name = name!("name");
 pub(crate) const FEDERATION_FIELD_ARGUMENT_NAME: Name = name!("field");
+pub(crate) const FEDERATION_URL_ARGUMENT_NAME: Name = name!("url");
+pub(crate) const FEDERATION_DESCRIPTION_ARGUMENT_NAME: Name = name!("description");
 
 pub(crate) const FEDERATION_OPERATION_TYPES: [Name; 3] = [
     FEDERATION_ANY_TYPE_NAME_IN_SPEC,
@@ -938,6 +952,56 @@ impl FederationSpecDefinition {
         )
     }
 
+    /// `directive @lookup on FIELD_DEFINITION`
+    fn lookup_directive_specification() -> DirectiveSpecification {
+        DirectiveSpecification::new(
+            FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC,
+            &[],
+            false,
+            &[DirectiveLocation::FieldDefinition],
+            None,
+        )
+    }
+
+    /// `directive @internal on OBJECT | INPUT_OBJECT | FIELD_DEFINITION`
+    fn internal_directive_specification() -> DirectiveSpecification {
+        DirectiveSpecification::new(
+            FEDERATION_INTERNAL_DIRECTIVE_NAME_IN_SPEC,
+            &[],
+            false,
+            &[
+                DirectiveLocation::Object,
+                DirectiveLocation::InputObject,
+                DirectiveLocation::FieldDefinition,
+            ],
+            None,
+        )
+    }
+
+    /// `directive @is(field: FieldSelectionMap!) on ARGUMENT_DEFINITION` and
+    /// `directive @require(field: FieldSelectionMap!) on ARGUMENT_DEFINITION`
+    fn field_selection_map_directive_specification(name: Name) -> DirectiveSpecification {
+        DirectiveSpecification::new(
+            name,
+            &[DirectiveArgumentSpecification {
+                base_spec: ArgumentSpecification {
+                    name: FEDERATION_FIELD_ARGUMENT_NAME,
+                    get_type: |schema, _| field_selection_map_type(schema),
+                    default_value: None,
+                },
+                composition_strategy: None,
+            }],
+            false,
+            &[DirectiveLocation::ArgumentDefinition],
+            None,
+        )
+    }
+
+    /// Whether this version defines the GraphQL Federation source-schema directives.
+    pub(crate) fn supports_composite_schemas(&self) -> bool {
+        *self.version() >= COMPOSITE_SCHEMAS_FEDERATION_VERSION
+    }
+
     fn cache_tag_directive_specification() -> DirectiveSpecification {
         DirectiveSpecification::new(
             FEDERATION_CACHE_TAG_DIRECTIVE_NAME_IN_SPEC,
@@ -963,6 +1027,88 @@ impl FederationSpecDefinition {
             }),
         )
     }
+
+    /// `directive @contact(name: String!, url: String, description: String) on SCHEMA`
+    ///
+    /// Subgraph ownership metadata for GraphOS. Without composition options it never reaches the
+    /// supergraph.
+    fn contact_directive_specification() -> DirectiveSpecification {
+        DirectiveSpecification::new(
+            FEDERATION_CONTACT_DIRECTIVE_NAME_IN_SPEC,
+            &[
+                DirectiveArgumentSpecification {
+                    base_spec: ArgumentSpecification {
+                        name: FEDERATION_NAME_ARGUMENT_NAME,
+                        get_type: |_, _| Ok(ty!(String!)),
+                        default_value: None,
+                    },
+                    composition_strategy: None,
+                },
+                DirectiveArgumentSpecification {
+                    base_spec: ArgumentSpecification {
+                        name: FEDERATION_URL_ARGUMENT_NAME,
+                        get_type: |_, _| Ok(ty!(String)),
+                        default_value: None,
+                    },
+                    composition_strategy: None,
+                },
+                DirectiveArgumentSpecification {
+                    base_spec: ArgumentSpecification {
+                        name: FEDERATION_DESCRIPTION_ARGUMENT_NAME,
+                        get_type: |_, _| Ok(ty!(String)),
+                        default_value: None,
+                    },
+                    composition_strategy: None,
+                },
+            ],
+            false,
+            &[DirectiveLocation::Schema],
+            None,
+        )
+    }
+}
+
+/// On federation v3.0+, importing `FieldSelectionSet` imports `FieldSet` under that name.
+///
+/// `FieldSelectionSet` is what GraphQL Federation source schemas call `FieldSet`. Mapping the
+/// import to `{ name: "FieldSet", as: "FieldSelectionSet" }` keeps it a single federation type, so
+/// `@key(fields: FieldSelectionSet!)` matches the spec definition and the type isn't merged into the
+/// supergraph. An explicit alias (`{ name: "FieldSelectionSet", as: "Foo" }`) is kept.
+///
+/// Since both names refer to the same type, importing both `FieldSet` and `FieldSelectionSet` is a
+/// `FIELD_SELECTION_SET_CONFLICT` error.
+pub(crate) fn normalize_field_selection_set_imports(
+    url: &Url,
+    imports: &mut [link::Import],
+) -> Result<(), FederationError> {
+    if url.identity != Identity::federation_identity()
+        || url.version < (Version { major: 3, minor: 0 })
+    {
+        return Ok(());
+    }
+    let imports_type = |name: &Name| {
+        imports
+            .iter()
+            .any(|import| !import.is_directive && import.element == *name)
+    };
+    if imports_type(&FIELD_SELECTION_SET_TYPE_NAME)
+        && imports_type(&FEDERATION_FIELDSET_TYPE_NAME_IN_SPEC)
+    {
+        return Err(SingleFederationError::FieldSelectionSetConflict {
+            message: format!(
+                r#"Cannot import both "{FEDERATION_FIELDSET_TYPE_NAME_IN_SPEC}" and "{FIELD_SELECTION_SET_TYPE_NAME}" from feature "{}": "{FIELD_SELECTION_SET_TYPE_NAME}" is another name for "{FEDERATION_FIELDSET_TYPE_NAME_IN_SPEC}". Please remove one of these imports."#,
+                url.identity
+            ),
+        }
+        .into());
+    }
+    for import in imports {
+        if !import.is_directive && import.element == FIELD_SELECTION_SET_TYPE_NAME {
+            import.alias.get_or_insert(FIELD_SELECTION_SET_TYPE_NAME);
+            import.element = FEDERATION_FIELDSET_TYPE_NAME_IN_SPEC;
+        }
+    }
+    Ok(())
 }
 
 fn field_set_type(schema: &FederationSchema) -> Result<Type, FederationError> {
@@ -971,6 +1117,12 @@ fn field_set_type(schema: &FederationSchema) -> Result<Type, FederationError> {
     schema
         .field_set_type()
         .map(|pos| Type::non_null(Type::Named(pos.type_name)))
+}
+
+fn field_selection_map_type(schema: &FederationSchema) -> Result<Type, FederationError> {
+    let name =
+        schema.federation_type_name_in_schema(FEDERATION_FIELD_SELECTION_MAP_TYPE_NAME_IN_SPEC)?;
+    Ok(Type::non_null(Type::Named(name)))
 }
 
 impl SpecDefinition for FederationSpecDefinition {
@@ -1060,6 +1212,26 @@ impl SpecDefinition for FederationSpecDefinition {
             specs.push(Box::new(Self::cache_tag_directive_specification()));
         }
 
+        if *self.version()
+            >= (Version {
+                major: 2,
+                minor: 16,
+            })
+        {
+            specs.push(Box::new(Self::contact_directive_specification()));
+        }
+
+        if *self.version() >= (Version { major: 3, minor: 0 }) {
+            specs.push(Box::new(Self::lookup_directive_specification()));
+            specs.push(Box::new(Self::internal_directive_specification()));
+            specs.push(Box::new(Self::field_selection_map_directive_specification(
+                FEDERATION_IS_DIRECTIVE_NAME_IN_SPEC,
+            )));
+            specs.push(Box::new(Self::field_selection_map_directive_specification(
+                FEDERATION_REQUIRE_DIRECTIVE_NAME_IN_SPEC,
+            )));
+        }
+
         specs
     }
 
@@ -1087,6 +1259,12 @@ impl SpecDefinition for FederationSpecDefinition {
                 ContextSpecDefinition::new(self.version().clone(), Version { major: 2, minor: 8 })
                     .type_specs(),
             );
+        }
+
+        if *self.version() >= (Version { major: 3, minor: 0 }) {
+            type_specs.push(Box::new(ScalarTypeSpecification {
+                name: FEDERATION_FIELD_SELECTION_MAP_TYPE_NAME_IN_SPEC,
+            }));
         }
         type_specs
     }
@@ -1172,6 +1350,10 @@ pub(crate) static FEDERATION_VERSIONS: LazyLock<SpecDefinitions<FederationSpecDe
         definitions.add(FederationSpecDefinition::new(Version {
             major: 2,
             minor: 15,
+        }));
+        definitions.add(FederationSpecDefinition::new(Version {
+            major: 2,
+            minor: 16,
         }));
         definitions.add(FederationSpecDefinition::new(Version {
             major: 3,

@@ -85,7 +85,9 @@ fn first_shape(
     let locations = input_shape.locations().cloned().chain(location);
 
     match input_shape.case() {
-        ShapeCase::String(Some(value)) => Shape::string_value(&value[0..1], locations),
+        ShapeCase::String(Some(value)) => value.chars().next().map_or_else(Shape::none, |first| {
+            Shape::string_value(&value[..first.len_utf8()], locations)
+        }),
         ShapeCase::String(None) => Shape::string(locations),
         ShapeCase::Array { prefix, tail } => {
             if let Some(first) = prefix.first() {
@@ -114,7 +116,9 @@ fn first_shape(
 #[cfg(test)]
 mod tests {
     use serde_json_bytes::json;
+    use strum::IntoEnumIterator;
 
+    use crate::connectors::ConnectSpec;
     use crate::selection;
 
     #[test]
@@ -136,5 +140,24 @@ mod tests {
             selection!("$->first").apply_to(&json!("hello")),
             (Some(json!("h")), vec![]),
         );
+    }
+
+    #[test]
+    fn first_shape_of_string_literal_uses_first_char() {
+        for spec in ConnectSpec::iter().filter(|spec| *spec >= ConnectSpec::V0_3) {
+            for (source, expected) in [
+                ("$('hello')->first", "\"h\""),
+                // Byte index 1 is inside the two-byte "é".
+                ("$('é🙂')->first", "\"é\""),
+                ("$('🙂')->first", "\"🙂\""),
+                ("$('')->first", "None"),
+            ] {
+                assert_eq!(
+                    selection!(source, spec).shape().pretty_print(),
+                    expected,
+                    "{spec:?}: {source}",
+                );
+            }
+        }
     }
 }

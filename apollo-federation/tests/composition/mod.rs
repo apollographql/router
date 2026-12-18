@@ -1,6 +1,7 @@
 mod compose_auth;
 mod compose_basic;
 mod compose_cache_tag;
+mod compose_contact;
 mod compose_directive;
 mod compose_directive_sharing;
 mod compose_fed1_subgraphs;
@@ -13,6 +14,7 @@ mod compose_type_merging;
 mod compose_types;
 mod compose_upgrade_subgraphs;
 mod compose_validation;
+mod composite_schemas;
 mod connectors;
 mod demand_control;
 mod directive_argument_merge_strategies;
@@ -22,6 +24,7 @@ mod hints;
 mod override_directive;
 mod subscription;
 mod supergraph_reversibility;
+mod supergraph_spec_links;
 mod validation_errors;
 
 pub(crate) mod test_helpers {

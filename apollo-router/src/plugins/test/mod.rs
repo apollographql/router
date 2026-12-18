@@ -12,7 +12,6 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::task::Poll;
 
-use apollo_compiler::validation::Valid;
 use pin_project_lite::pin_project;
 use serde::Deserialize;
 use serde::Serialize;
@@ -27,6 +26,7 @@ use crate::plugin;
 use crate::plugin::DynPlugin;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginPrivate;
+use crate::plugin::PluginState;
 use crate::plugins::subscription::notification::Notify;
 use crate::query_planner::QueryPlannerService;
 use crate::services::execution;
@@ -35,7 +35,6 @@ use crate::services::router;
 use crate::services::subgraph;
 use crate::services::supergraph;
 use crate::spec::Schema;
-use crate::uplink::license_enforcement::LicenseState;
 
 /// Test harness for plugins
 /// The difference between this and the regular TestHarness is that this is more suited for unit testing.
@@ -78,6 +77,7 @@ use crate::uplink::license_enforcement::LicenseState;
 ///
 pub(crate) struct PluginTestHarness<T: Into<Box<dyn DynPlugin>>> {
     plugin: Box<dyn DynPlugin>,
+    state: PluginState,
     phantom: std::marker::PhantomData<T>,
 }
 
@@ -94,7 +94,7 @@ impl<T: Into<Box<dyn DynPlugin + 'static>> + 'static> PluginTestHarness<T> {
     pub(crate) async fn new<'a, 'b>(
         config: Option<&'b str>,
         schema: Option<&'a str>,
-        license: Option<LicenseState>,
+        previous_state: Option<PluginState>,
     ) -> Result<Self, BoxError> {
         let factory = crate::plugin::plugins()
             .find(|factory| factory.type_id == TypeId::of::<T>())
@@ -119,38 +119,47 @@ impl<T: Into<Box<dyn DynPlugin + 'static>> + 'static> PluginTestHarness<T> {
             .clone()
             .filter(|_| name == "telemetry");
 
-        let (supergraph_sdl, parsed_schema, subgraph_schemas) = if let Some(schema) = schema {
+        let plugin_init = if let Some(schema) = schema {
             let schema = Schema::parse(schema, &config).unwrap();
-            let sdl = schema.raw_sdl.clone();
-            let supergraph = schema.supergraph_schema().clone();
             let qp_arc = QueryPlannerService::create_planner(&schema, &config).unwrap();
             let subgraph_schemas = crate::query_planner::build_subgraph_schemas(&qp_arc);
-            (sdl, supergraph, subgraph_schemas)
+            PluginInit::router_builder()
+                .config(config_for_plugin.clone())
+                .schema(&schema)
+                .subgraph_schemas(subgraph_schemas)
+                .notify(Notify::default())
+                .and_full_config(full_config)
+                .build()
         } else {
-            (
-                "".to_string().into(),
-                Valid::assume_valid(apollo_compiler::Schema::new()),
-                Default::default(),
-            )
+            PluginInit::fake_builder()
+                .config(config_for_plugin.clone())
+                .supergraph_schema_id(Schema::schema_id("").into_inner())
+                .notify(Notify::default())
+                .and_full_config(full_config)
+                .build()
         };
-
-        let plugin_init = PluginInit::builder()
-            .config(config_for_plugin.clone())
-            .supergraph_schema_id(crate::spec::Schema::schema_id(&supergraph_sdl).into_inner())
-            .supergraph_sdl(supergraph_sdl)
-            .supergraph_schema(Arc::new(parsed_schema))
-            .subgraph_schemas(subgraph_schemas)
-            .notify(Notify::default())
-            .license(Arc::new(license.unwrap_or_default()))
-            .full_config(full_config)
-            .build();
-
-        let plugin = factory.create_instance(plugin_init).await?;
+        let plugin_init =
+            plugin_init.try_map_config(|config| factory.parse_config_value(config))?;
+        let (plugin, state) = factory
+            .create_from_config(plugin_init, previous_state.as_ref())
+            .await?;
 
         Ok(Self {
             plugin,
+            state,
             phantom: Default::default(),
         })
+    }
+
+    /// The plugin's state. Pass it as `previous_state` to build the plugin as a reload would.
+    ///
+    /// # Panics
+    /// Panics when `S` isn't the plugin's own state type.
+    pub(crate) fn state<S: Send + Sync + 'static>(&self) -> Arc<S> {
+        self.state
+            .clone()
+            .downcast()
+            .expect("a plugin's state is always built as its own State type")
     }
 
     pub(crate) fn router_service<F>(

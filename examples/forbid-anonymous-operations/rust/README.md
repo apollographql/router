@@ -18,7 +18,7 @@ cargo run -- -s ../../graphql/supergraph.graphql -c ./router.yaml
         service: router::BoxCloneService,
     ) -> router::BoxCloneService {
         ServiceBuilder::new()
-            .checkpoint_async(...) // Validation happens here
+            .checkpoint(...) // Validation happens here
             .service(service)
             .boxed_clone()
     }

@@ -31,6 +31,7 @@ use crate::connectors::runtime::key::ResponseKey;
 use crate::connectors::runtime::mapping::Problem;
 use crate::connectors::runtime::mapping::aggregate_apply_to_errors;
 use crate::connectors::runtime::responses::DeserializeError::ContentDecoding;
+use crate::utils::field_selections;
 
 const ENTITIES: &str = "_entities";
 const TYPENAME: &str = "__typename";
@@ -296,7 +297,12 @@ impl<'a> GraphQLDataMapper<'a> {
                                 let output_field_name = field.alias.as_ref().unwrap_or(&field.name);
                                 new_map.insert(
                                     output_field_name.to_string(),
-                                    self.map_data(field_value, &field.selection_set),
+                                    match &field.selection_set {
+                                        Some(selection_set) => {
+                                            self.map_data(field_value, selection_set)
+                                        }
+                                        None => field_value.clone(),
+                                    },
                                 );
                             } else if field.name == TYPENAME {
                                 // __typename is an intrinsic field that always
@@ -924,10 +930,10 @@ impl MappedResponse {
                                     // __typename resolves to the return type (e.g.
                                     // "UserMutations") rather than the root operation
                                     // type (e.g. "Mutation").
-                                    new_sub.ty = field.selection_set.ty.clone();
+                                    new_sub.ty = field.ty().inner_named_type().clone();
                                     new_sub
                                         .selections
-                                        .extend(field.selection_set.selections.iter().cloned());
+                                        .extend(field_selections(field).iter().cloned());
                                 }
                             }
                         }
@@ -939,7 +945,7 @@ impl MappedResponse {
                                 if let Selection::Field(field) = selection
                                     && field.name.as_str() == "_entities"
                                 {
-                                    for ent_sel in field.selection_set.selections.iter() {
+                                    for ent_sel in field_selections(field) {
                                         // Selection::InlineFragment is what we
                                         // actually expect, but we could handle
                                         // ::Field and ::FragmentSpread too if
@@ -953,11 +959,7 @@ impl MappedResponse {
                                                         && field.name.as_str() == field_str
                                                     {
                                                         new_sub.selections.extend(
-                                                            field
-                                                                .selection_set
-                                                                .selections
-                                                                .iter()
-                                                                .cloned(),
+                                                            field_selections(field).iter().cloned(),
                                                         );
                                                     }
                                                 }
@@ -966,11 +968,7 @@ impl MappedResponse {
                                             Selection::Field(field) => {
                                                 if field.name.as_str() == field_str {
                                                     new_sub.selections.extend(
-                                                        field
-                                                            .selection_set
-                                                            .selections
-                                                            .iter()
-                                                            .cloned(),
+                                                        field_selections(field).iter().cloned(),
                                                     );
                                                 }
                                             }
@@ -987,9 +985,7 @@ impl MappedResponse {
                                                             && field.name.as_str() == field_str
                                                         {
                                                             new_sub.selections.extend(
-                                                                field
-                                                                    .selection_set
-                                                                    .selections
+                                                                field_selections(field)
                                                                     .iter()
                                                                     .cloned(),
                                                             );
@@ -1010,7 +1006,7 @@ impl MappedResponse {
                                 {
                                     new_sub
                                         .selections
-                                        .extend(field.selection_set.selections.iter().cloned());
+                                        .extend(field_selections(field).iter().cloned());
                                 }
                             }
                         }
@@ -1026,7 +1022,7 @@ impl MappedResponse {
                                 {
                                     new_sub
                                         .selections
-                                        .extend(field.selection_set.selections.iter().cloned());
+                                        .extend(field_selections(field).iter().cloned());
                                 }
                             }
                         }

@@ -10,8 +10,8 @@ traffic_shaping:
     experimental_http2_keep_alive_interval: null
     experimental_http2_keep_alive_timeout: null
     global_rate_limit:
-      capacity: 1
-      interval: 30s
+      capacity: 10
+      interval: 5s
     timeout: null
   connector:
     all:
@@ -21,16 +21,19 @@ traffic_shaping:
       experimental_http2_keep_alive_interval: null
       experimental_http2_keep_alive_timeout: null
       global_rate_limit:
-        capacity: 1
-        interval: 30s
+        capacity: 10
+        interval: 5s
       timeout: null
-    sources: {}
-  deduplicate_variables: null
+    sources:
+      "connectors.jsonPlaceholder":
+        global_rate_limit:
+          capacity: 20
+          interval: 5s
   router:
-    concurrency_limit: 0
+    concurrency_limit: 100
     global_rate_limit:
-      capacity: 1
-      interval: 30s
+      capacity: 10
+      interval: 5s
     timeout: null
   subgraphs: {}
 ```

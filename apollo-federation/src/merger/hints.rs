@@ -43,6 +43,8 @@ pub enum HintCode {
     ImplicitlyUpgradedFederationVersion,
     ContextualArgumentNotContextualInAllSubgraphs,
     InterfaceKeyMissingImplementationType,
+    LookupReturnsNonNullableType,
+    ImplicitlyCoercedAccessControlArgument,
 }
 
 impl HintCode {
@@ -111,6 +113,10 @@ impl HintCode {
             HintCode::InterfaceKeyMissingImplementationType => {
                 &INTERFACE_KEY_MISSING_IMPLEMENTATION_TYPE
             }
+            HintCode::LookupReturnsNonNullableType => &LOOKUP_RETURNS_NON_NULLABLE_TYPE,
+            HintCode::ImplicitlyCoercedAccessControlArgument => {
+                &IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT
+            }
         }
     }
 
@@ -148,6 +154,16 @@ fn connectors_hint_definition(code: ConnectorsCode) -> &'static HintCodeDefiniti
         .get(&code)
         .unwrap_or(&UNKNOWN_CONNECTORS_HINT)
 }
+
+pub(crate) static LOOKUP_RETURNS_NON_NULLABLE_TYPE: LazyLock<HintCodeDefinition> = LazyLock::new(
+    || {
+        HintCodeDefinition::new(
+            "LOOKUP_RETURNS_NON_NULLABLE_TYPE",
+            HintLevel::Warn,
+            "A `@lookup` field returns a non-nullable type; lookups should return nullable types so a missing entity resolves to null",
+        )
+    },
+);
 
 pub(crate) static INCONSISTENT_BUT_COMPATIBLE_FIELD_TYPE: LazyLock<HintCodeDefinition> =
     LazyLock::new(|| {
@@ -425,6 +441,15 @@ pub(crate) static INTERFACE_KEY_MISSING_IMPLEMENTATION_TYPE: LazyLock<HintCodeDe
             "INTERFACE_KEY_MISSING_IMPLEMENTATION_TYPE",
             HintLevel::Warn,
             "Interface key missing implementation type",
+        )
+    });
+
+pub(crate) static IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT: LazyLock<HintCodeDefinition> =
+    LazyLock::new(|| {
+        HintCodeDefinition::new(
+            "IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT",
+            HintLevel::Warn,
+            "An access control directive argument is not a list of lists and has been coerced into one",
         )
     });
 

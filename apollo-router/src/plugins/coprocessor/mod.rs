@@ -28,9 +28,10 @@ use tower::timeout::TimeoutLayer;
 use tower::util::MapFutureLayer;
 
 use crate::Context;
-use crate::configuration::shared::Client;
+use crate::configuration::shared::HttpClientConfig;
 use crate::error::Error;
 use crate::graphql;
+use crate::http_ext::header_value_from_str;
 use crate::json_ext::Value;
 use crate::layers::ServiceBuilderExt;
 use crate::layers::async_checkpoint::AsyncCheckpointLayer;
@@ -53,6 +54,8 @@ use crate::services::http::HttpResponse;
 use crate::services::router;
 use crate::services::router::body::RouterBody;
 use crate::services::subgraph;
+use crate::uplink::license_enforcement::AllowedFeature;
+use crate::uplink::license_enforcement::LicensedSetting;
 
 #[cfg(test)]
 mod test;
@@ -187,8 +190,19 @@ type HTTPClientService = tower::timeout::Timeout<crate::services::http::HttpClie
 #[async_trait::async_trait]
 impl PluginPrivate for CoprocessorPlugin<HTTPClientService> {
     type Config = Conf;
+    type State = ();
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+    fn licensed_features(
+        _config: &Self::Config,
+        _supergraph: &apollo_federation::Supergraph,
+    ) -> Vec<LicensedSetting> {
+        vec![LicensedSetting {
+            feature: AllowedFeature::Coprocessors,
+            path: "coprocessor",
+        }]
+    }
+
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError> {
         let client_config = init.config.client.clone().unwrap_or_default();
 
         // Validate all coprocessor URLs
@@ -493,7 +507,7 @@ struct Conf {
     /// The url you'd like to offload processing to (can be overridden per-stage). Supports HTTP/HTTPS (http://127.0.0.1:8081/urlpath) and Unix Domain Socket (unix:///path/to/socket) URLs
     #[config(required)]
     url: String,
-    client: Option<Client>,
+    client: Option<HttpClientConfig>,
     /// The timeout for external requests
     #[schemars(with = "String", default = "default_timeout")]
     #[config(default = default_timeout().into())]
@@ -1776,7 +1790,7 @@ pub(super) fn internalize_header_map(
     {
         for v in values {
             let key = HeaderName::from_str(k.as_ref())?;
-            let value = HeaderValue::from_str(v.as_ref())?;
+            let value = header_value_from_str(&v)?;
             output.append(key, value);
         }
     }

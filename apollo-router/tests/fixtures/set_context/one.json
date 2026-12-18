@@ -72,6 +72,7 @@
               "prop": "prop value 2",
               "id": "2",
               "uList": [
+                null,
                 {
                   "__typename": "U",
                   "id": "4"
@@ -155,55 +156,27 @@
     },
     {
       "request": {
-        "query": "query QueryLL__Subgraph1__1($representations: [_Any!]!, $contextualArgument_1_0_0: String, $contextualArgument_1_0_1: String) { _0: _entities(representations: $representations) { ... on U { field(a: $contextualArgument_1_0_0) } } _1: _entities(representations: $representations) { ... on U { field(a: $contextualArgument_1_0_1) } } }",
+        "query": "query QueryLL__Subgraph1__1($representations0g0: [_Any!]!, $contextualArgument_1_0__0g0: String, $representations0g1: [_Any!]!, $contextualArgument_1_0__0g1: String) { _entities0g0: _entities(representations: $representations0g0) { ... on U { field(a: $contextualArgument_1_0__0g0) } } _entities0g1: _entities(representations: $representations0g1) { ... on U { field(a: $contextualArgument_1_0__0g1) } } }",
         "operationName": "QueryLL__Subgraph1__1",
         "variables": {
-          "contextualArgument_1_0_0": "prop value 1",
-          "contextualArgument_1_0_1": "prop value 2",
-          "representations": [
-            { "__typename": "U", "id": "3" },
-            { "__typename": "U", "id": "4" }
-          ]
+          "contextualArgument_1_0__0g0": "prop value 1",
+          "representations0g0": [{ "__typename": "U", "id": "3" }],
+          "contextualArgument_1_0__0g1": "prop value 2",
+          "representations0g1": [{ "__typename": "U", "id": "4" }]
         }
       },
       "response": {
         "data": {
-          "_entities": [
+          "_entities0g0": [
             {
               "id": "3",
               "field": 3456
-            },
-            {
-              "id": "4",
-              "field": 4567
             }
-          ]
-        }
-      }
-    },
-    {
-      "request": {
-        "query": "query QueryLL__Subgraph1__1($representations: [_Any!]!, $contextualArgument_1_0_0: String, $contextualArgument_1_0_1: String) { _0: _entities(representations: $representations) { ... on U { field(a: $contextualArgument_1_0_0) } } _1: _entities(representations: $representations) { ... on U { field(a: $contextualArgument_1_0_1) } } }",
-        "operationName": "QueryLL__Subgraph1__1",
-        "variables": {
-          "contextualArgument_1_0_1": "prop value 2",
-          "contextualArgument_1_0_0": "prop value 1",
-          "representations": [
-            { "__typename": "U", "id": "3" },
-            { "__typename": "U", "id": "4" }
-          ]
-        }
-      },
-      "response": {
-        "data": {
-          "_entities": [
-            {
-              "id": "3",
-              "field": 3456
-            },
+          ],
+          "_entities0g1": [
             {
               "id": "4",
-              "field": 4567
+              "field": 222
             }
           ]
         }

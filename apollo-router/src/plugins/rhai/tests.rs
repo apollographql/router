@@ -446,6 +446,30 @@ async fn it_can_access_sdl_constant() {
 }
 
 #[test]
+fn it_sets_non_ascii_header_values() {
+    let mut engine = new_rhai_test_engine();
+    engine.register_fn("new_header_map", HeaderMap::new);
+
+    let map = engine
+        .eval::<HeaderMap>(
+            r#"
+let map = new_header_map();
+map["x-single"] = "Одеса";
+map["x-multi"] = ["😊", "Panevėžys"];
+map
+"#,
+        )
+        .expect("non-ASCII header values are accepted");
+    assert_eq!(map["x-single"].as_bytes(), "Одеса".as_bytes());
+    let multi: Vec<_> = map
+        .get_all("x-multi")
+        .iter()
+        .map(|v| v.as_bytes())
+        .collect();
+    assert_eq!(multi, ["😊".as_bytes(), "Panevėžys".as_bytes()]);
+}
+
+#[test]
 fn it_provides_helpful_headermap_errors() {
     let mut engine = new_rhai_test_engine();
     engine.register_fn("new_hm", HeaderMap::new);

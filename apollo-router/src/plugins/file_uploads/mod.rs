@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
+use futures::future::BoxFuture;
 use http::HeaderValue;
 use http::StatusCode;
 use http::header::CONTENT_LENGTH;
@@ -57,8 +58,12 @@ register_private_plugin!("apollo", "preview_file_uploads", FileUploadsPlugin);
 #[async_trait::async_trait]
 impl PluginPrivate for FileUploadsPlugin {
     type Config = FileUploadsConfig;
+    type State = ();
 
-    async fn new(init: PluginInit<Self::Config>) -> std::result::Result<Self, BoxError> {
+    async fn new(
+        init: PluginInit<Self::Config>,
+        _state: Arc<()>,
+    ) -> std::result::Result<Self, BoxError> {
         let config = init.config;
         let enabled = config.enabled && config.protocols.multipart.enabled;
         let limits = config.protocols.multipart.limits;
@@ -71,8 +76,10 @@ impl PluginPrivate for FileUploadsPlugin {
         }
         let limits = self.limits;
         let operation_body_timeout = limits.operation_body_timeout;
-        ServiceBuilder::new()
-            .checkpoint_async(move |req: router::Request| {
+        multipart_only(
+            service,
+            |req: &router::Request| get_multipart_mime(req).is_some(),
+            move |req: router::Request| {
                 async move {
                     let context = req.context.clone();
                     let layer_task = router_layer(req, limits);
@@ -100,9 +107,8 @@ impl PluginPrivate for FileUploadsPlugin {
                     })
                 }
                 .boxed()
-            })
-            .service(service)
-            .boxed_clone()
+            },
+        )
     }
 
     fn supergraph_service(
@@ -112,8 +118,14 @@ impl PluginPrivate for FileUploadsPlugin {
         if !self.enabled {
             return service;
         }
-        ServiceBuilder::new()
-            .checkpoint_async(move |req: supergraph::Request| {
+        multipart_only(
+            service,
+            |req: &supergraph::Request| {
+                req.context
+                    .extensions()
+                    .with_lock(|lock| lock.contains_key::<MultipartRequest>())
+            },
+            |req: supergraph::Request| {
                 async move {
                     let context = req.context.clone();
                     Ok(match supergraph_layer(req).await {
@@ -127,9 +139,8 @@ impl PluginPrivate for FileUploadsPlugin {
                     })
                 }
                 .boxed()
-            })
-            .service(service)
-            .boxed_clone()
+            },
+        )
     }
 
     fn execution_service(&self, service: execution::BoxCloneService) -> execution::BoxCloneService {
@@ -137,7 +148,7 @@ impl PluginPrivate for FileUploadsPlugin {
             return service;
         }
         ServiceBuilder::new()
-            .checkpoint_async(|req: execution::Request| async move {
+            .checkpoint(|req: execution::Request| {
                 let context = req.context.clone();
                 Ok(match execution_layer(req) {
                     Ok(req) => ControlFlow::Continue(req),
@@ -162,12 +173,7 @@ impl PluginPrivate for FileUploadsPlugin {
             return service;
         }
         ServiceBuilder::new()
-            .checkpoint_async(|req: subgraph::Request| {
-                subgraph_layer(req)
-                    .boxed()
-                    .map(|req| Ok(ControlFlow::Continue(req)))
-                    .boxed()
-            })
+            .checkpoint(|req: subgraph::Request| Ok(ControlFlow::Continue(subgraph_layer(req))))
             // The client's upload failing says nothing about the subgraph, whatever the subgraph
             // or the failed fetch answered, so the circuit breaker above must not count it.
             .map_future_with_request_data(
@@ -204,6 +210,86 @@ impl PluginPrivate for FileUploadsPlugin {
             .layer(FileUploadLayer)
             .service(service)
             .boxed_clone()
+    }
+}
+
+type CheckFuture<Request, Response> =
+    BoxFuture<'static, std::result::Result<ControlFlow<Response, Request>, BoxError>>;
+type MultipartCheck<Request, Response> =
+    Arc<dyn Fn(Request) -> CheckFuture<Request, Response> + Send + Sync>;
+
+/// Runs `check` on the requests that `is_multipart` accepts, and passes every other request
+/// straight to `service`.
+fn multipart_only<Request, S>(
+    service: S,
+    is_multipart: fn(&Request) -> bool,
+    check: impl Fn(Request) -> CheckFuture<Request, S::Response> + Send + Sync + 'static,
+) -> tower::util::BoxCloneService<Request, S::Response, BoxError>
+where
+    S: tower::Service<Request, Error = BoxError> + Clone + Send + 'static,
+    S::Response: Send + 'static,
+    S::Future: Send + 'static,
+    Request: Send + 'static,
+{
+    MultipartOnly {
+        inner: service,
+        is_multipart,
+        check: Arc::new(check),
+    }
+    .boxed_clone()
+}
+
+struct MultipartOnly<S, Request, Response> {
+    inner: S,
+    is_multipart: fn(&Request) -> bool,
+    check: MultipartCheck<Request, Response>,
+}
+
+impl<S: Clone, Request, Response> Clone for MultipartOnly<S, Request, Response> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            is_multipart: self.is_multipart,
+            check: self.check.clone(),
+        }
+    }
+}
+
+impl<S, Request> tower::Service<Request> for MultipartOnly<S, Request, S::Response>
+where
+    S: tower::Service<Request, Error = BoxError> + Clone + Send + 'static,
+    S::Response: Send + 'static,
+    S::Future: Send + 'static,
+    Request: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = BoxError;
+    type Future = BoxFuture<'static, std::result::Result<S::Response, BoxError>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::result::Result<(), BoxError>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request) -> Self::Future {
+        if !(self.is_multipart)(&req) {
+            return self.inner.call(req).boxed();
+        }
+
+        // The check waits on the multipart body, so the readied service goes into the future and
+        // a fresh clone takes its place.
+        let inner = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, inner);
+        let check = self.check.clone();
+        async move {
+            match check(req).await? {
+                ControlFlow::Continue(req) => inner.call(req).await,
+                ControlFlow::Break(response) => Ok(response),
+            }
+        }
+        .boxed()
     }
 }
 
@@ -426,7 +512,7 @@ fn execution_layer(req: execution::Request) -> Result<execution::Request> {
     Ok(req)
 }
 
-async fn subgraph_layer(mut req: subgraph::Request) -> subgraph::Request {
+fn subgraph_layer(mut req: subgraph::Request) -> subgraph::Request {
     let supergraph_result = req
         .context
         .extensions()

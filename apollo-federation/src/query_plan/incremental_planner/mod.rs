@@ -255,7 +255,7 @@ fn run_bulb_and_finalize(
     result
         .graph
         .absorb_covered_connector_fetches(&parameters.connector_index);
-    result.graph.merge_sibling_entities();
+    result.graph.merge_and_batch();
 
     // Build DeferInfo from the selection set actually being planned (already
     // typename-restored): for mutations that is a single top-level field
@@ -275,6 +275,7 @@ fn run_bulb_and_finalize(
         operation_compression: &mut naming.compression,
         operation_counter: naming.counter,
         fetch_id_counter: naming.fetch_id_counter,
+        fetch_id_generator: parameters.fetch_id_generator.clone(),
         // Generated subgraph operations are valid by construction, so
         // production always skips the O(n) re-validation. Debug builds
         // still assert validity in into_document_unchecked /

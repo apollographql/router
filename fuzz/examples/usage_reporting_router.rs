@@ -49,7 +49,7 @@ impl Plugin for ExposeReferencedFieldsByType {
 
     fn execution_service(&self, service: execution::BoxCloneService) -> execution::BoxCloneService {
         ServiceBuilder::new()
-            .checkpoint_async(|req: execution::Request| async move {
+            .checkpoint(|req: execution::Request| {
                 let as_json: serde_json_bytes::Value =
                     serde_json_bytes::to_value(&req.query_plan).unwrap();
 

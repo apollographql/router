@@ -348,6 +348,11 @@ telemetry:
 
 ## Limits
 
+- `apollo.platform.qos.limits.requests` counts requests that reach a configured [traffic-shaping rate limit](/graphos/routing/performance/traffic-shaping#rate-limiting). Each quota check increments the counter once.
+  - `limit.kind` is `rate`.
+  - `limit.name` identifies the bucket as `router`, `subgraph:<name>`, or `connector:<subgraph>.<source>`.
+  - `limit.status` is `accepted` or `rejected`. Router concurrency refusals occur before the quota check.
+
 - `apollo.router.limits.subgraph_response_size.exceeded`: A counter of subgraph responses aborted because their body exceeded the configured `http_max_response_size` limit under `limits.subgraph`.
   - `subgraph.name`: The name of the subgraph whose response was aborted.
 
@@ -385,6 +390,12 @@ telemetry:
   - `server.address` - The address that the router is listening on.
   - `server.port` - The port that the router is listening on if not a unix socket.
   - `http.connection.state` - Either `active` or `terminating`.
+- `apollo.router.server.connection.errors` - Number of client connections the router closed with a protocol error code. Only HTTP/2 connections are counted. It increments once per connection when the router closes it with a GOAWAY frame carrying an error code, including during a graceful shutdown. Requests still in progress on that connection may get no response, or only part of one. Not counted: connections the client closes, connections where the client sent its own error code before the router closed them, network errors, and connections closed cleanly by a graceful shutdown.
+  - `network.protocol.name` - Always `http`.
+  - `network.protocol.version` - The HTTP version of the connection. Always `2`.
+  - `server.address` - The address that the router is listening on.
+  - `server.port` - The port that the router is listening on if not a unix socket.
+  - `error.type` - The HTTP/2 error code the router sent when it closed the connection, named as in [RFC 9113 section 7](https://www.rfc-editor.org/rfc/rfc9113#section-7), or `_OTHER` for a code outside that list.
 
 ## Query parsing
 

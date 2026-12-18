@@ -1,10 +1,13 @@
+pub(crate) mod http2_header_list;
 mod layer;
 mod limited;
+pub(crate) mod measure_operation_limits;
 pub(crate) mod operation_limits;
 pub(crate) mod operation_limits_layer;
 pub(crate) mod response_size_limit;
 
 use std::error::Error;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytesize::ByteSize;
@@ -18,21 +21,26 @@ use serde::Serialize;
 use tower::BoxError;
 use tower::ServiceBuilder;
 use tower::ServiceExt;
+use tower::util::option_layer;
 
 use crate::Context;
 use crate::configuration::connector::ConnectorConfiguration;
 use crate::configuration::subgraph::SubgraphConfiguration;
 use crate::graphql;
+use crate::layers::OptionLayer;
 use crate::layers::ServiceBuilderExt;
+use crate::pipeline::HttpClientTarget;
 use crate::plugin::PluginInit;
 use crate::plugin::PluginPrivate;
 use crate::plugins::limits::layer::RequestBodyLimitLayer;
 use crate::plugins::limits::layer::RequestSizeLimitError;
-use crate::plugins::limits::response_size_limit::SubgraphResponseSizeLimit;
-use crate::services::SubgraphRequest;
-use crate::services::connector;
+use crate::plugins::limits::measure_operation_limits::MeasureOperationLimitsLayer;
+use crate::plugins::limits::operation_limits_layer::EnforceOperationLimitsLayer;
+use crate::plugins::limits::response_size_limit::ResponseSizeLimitLayer;
+use crate::services::query_parsing::recursive_selections_limit::LimitRecursiveSelectionLayer;
 use crate::services::router;
-use crate::services::subgraph;
+use crate::uplink::license_enforcement::AllowedFeature;
+use crate::uplink::license_enforcement::LicensedSetting;
 
 /// Configuration for operation limits, parser limits, HTTP limits, etc.
 #[apollo_configuration::configuration]
@@ -173,6 +181,20 @@ pub(crate) struct RouterLimitsConfig {
     pub(crate) introspection_max_depth: bool,
 }
 
+/// The HTTP/2 header-list limit when `http2_max_headers_list_bytes` is unset.
+///
+/// This is hyper's own default. The Router names it so it doesn't depend on a private hyper
+/// constant to know which limit applies.
+pub(crate) const DEFAULT_HTTP2_MAX_HEADERS_LIST_BYTES: ByteSize = ByteSize::kib(16);
+
+impl RouterLimitsConfig {
+    /// The HTTP/2 header-list limit in effect: the configured value or the default.
+    pub(crate) fn http2_header_list_limit(&self) -> ByteSize {
+        self.http2_max_headers_list_bytes
+            .unwrap_or(DEFAULT_HTTP2_MAX_HEADERS_LIST_BYTES)
+    }
+}
+
 /// Per-subgraph response size limits.
 #[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
@@ -195,53 +217,110 @@ pub(crate) struct ConnectorLimits {
     pub(crate) http_max_response_size: Option<ByteSize>,
 }
 
-/// Extension type placed on the request context to signal the connector response size limit.
-#[derive(Clone, Copy, Debug, Ord, PartialOrd, PartialEq, Eq)]
-pub(crate) struct ConnectorResponseSizeLimit(pub usize);
-
 impl Config {
-    fn subgraph_response_size_limit(
-        &self,
-        subgraph_name: &str,
-    ) -> Option<SubgraphResponseSizeLimit> {
-        // check for non-null subgraph.http_max_response_size or all.http_max_response_size
+    fn subgraph_response_size_limit(&self, subgraph_name: &str) -> Option<usize> {
         let subgraph_limit = self
             .subgraph
             .subgraphs
             .get(subgraph_name)
             .and_then(|s| s.http_max_response_size);
         let limit = subgraph_limit.or(self.subgraph.all.http_max_response_size)?;
-
-        // convert to usize (needed for limits plugin)
-        Some(SubgraphResponseSizeLimit(limit.as_u64().try_into().ok()?))
+        limit.as_u64().try_into().ok()
     }
 
-    fn connector_response_size_limit(
-        &self,
-        source_name: &str,
-    ) -> Option<ConnectorResponseSizeLimit> {
-        // check for non-null subgraph.http_max_response_size or all.http_max_response_size
+    fn connector_response_size_limit(&self, source_name: &str) -> Option<usize> {
         let source_limit = self
             .connector
             .sources
             .get(source_name)
             .and_then(|s| s.http_max_response_size);
         let limit = source_limit.or(self.connector.all.http_max_response_size)?;
-
-        // convert to usize (needed for limits plugin)
-        Some(ConnectorResponseSizeLimit(limit.as_u64().try_into().ok()?))
+        limit.as_u64().try_into().ok()
     }
 }
 
-struct LimitsPlugin {
+pub(crate) struct LimitsPlugin {
     config: Config,
+}
+
+impl LimitsPlugin {
+    /// The HTTP/2 header-list check for graph requests, applied in the router service stack ahead
+    /// of every plugin's [`PluginPrivate::router_service`].
+    pub(crate) fn router_header_list_limit_layer(
+        &self,
+    ) -> http2_header_list::RouterHeaderListLimitLayer {
+        http2_header_list::RouterHeaderListLimitLayer::new(
+            self.config.router.http2_header_list_limit(),
+        )
+    }
+
+    /// The HTTP/2 header-list check for plugin endpoints, which don't go through the router
+    /// service stack.
+    pub(crate) fn endpoint_header_list_limit_layer(
+        &self,
+    ) -> http2_header_list::EndpointHeaderListLimitLayer {
+        http2_header_list::EndpointHeaderListLimitLayer::new(
+            self.config.router.http2_header_list_limit(),
+        )
+    }
+
+    pub(crate) fn recursive_selections_limit_layer(&self) -> LimitRecursiveSelectionLayer {
+        LimitRecursiveSelectionLayer::new(
+            self.config.router.max_recursive_selections,
+            self.config.router.warn_only,
+        )
+    }
+
+    pub(crate) fn measure_operation_limits_layer(&self) -> MeasureOperationLimitsLayer {
+        MeasureOperationLimitsLayer
+    }
+
+    pub(crate) fn enforce_operation_limits_layer(&self) -> EnforceOperationLimitsLayer {
+        EnforceOperationLimitsLayer::new(&self.config.router)
+    }
+
+    pub(crate) fn response_size_limit_layer(
+        &self,
+        target: &HttpClientTarget,
+    ) -> OptionLayer<ResponseSizeLimitLayer> {
+        let limit = match target {
+            HttpClientTarget::Subgraph(name) => self.config.subgraph_response_size_limit(name),
+            HttpClientTarget::ConnectorSource(source) => {
+                self.config.connector_response_size_limit(source)
+            }
+        };
+        option_layer(limit.map(|limit| ResponseSizeLimitLayer::new(target.clone(), limit)))
+    }
 }
 
 #[async_trait]
 impl PluginPrivate for LimitsPlugin {
     type Config = Config;
+    type State = ();
 
-    async fn new(init: PluginInit<Self::Config>) -> Result<Self, BoxError>
+    fn licensed_features(
+        config: &Self::Config,
+        _supergraph: &apollo_federation::Supergraph,
+    ) -> Vec<LicensedSetting> {
+        // Parser limits such as `parser_max_recursion` only configure the GraphQL parser and are
+        // not licensed.
+        let router = &config.router;
+        [
+            (router.max_depth, "limits.router.max_depth"),
+            (router.max_height, "limits.router.max_height"),
+            (router.max_root_fields, "limits.router.max_root_fields"),
+            (router.max_aliases, "limits.router.max_aliases"),
+        ]
+        .into_iter()
+        .filter(|(limit, _)| limit.is_some())
+        .map(|(_, path)| LicensedSetting {
+            feature: AllowedFeature::RequestLimits,
+            path,
+        })
+        .collect()
+    }
+
+    async fn new(init: PluginInit<Self::Config>, _state: Arc<()>) -> Result<Self, BoxError>
     where
         Self: Sized,
     {
@@ -266,40 +345,6 @@ impl PluginPrivate for LimitsPlugin {
             .map_response(Into::into)
             .service(service)
             .boxed_clone()
-    }
-
-    fn subgraph_service(
-        &self,
-        name: &str,
-        service: subgraph::BoxCloneService,
-    ) -> subgraph::BoxCloneService {
-        match self.config.subgraph_response_size_limit(name) {
-            None => service,
-            Some(limit) => ServiceBuilder::new()
-                .map_request(move |req: SubgraphRequest| {
-                    req.context.extensions().with_lock(|e| e.insert(limit));
-                    req
-                })
-                .service(service)
-                .boxed_clone(),
-        }
-    }
-
-    fn connector_request_service(
-        &self,
-        service: connector::request_service::BoxCloneService,
-        source_name: String,
-    ) -> connector::request_service::BoxCloneService {
-        match self.config.connector_response_size_limit(&source_name) {
-            None => service,
-            Some(limit) => ServiceBuilder::new()
-                .map_request(move |req: connector::request_service::Request| {
-                    req.context.extensions().with_lock(|e| e.insert(limit));
-                    req
-                })
-                .service(service)
-                .boxed_clone(),
-        }
     }
 }
 
@@ -343,11 +388,15 @@ impl LimitsPlugin {
 
 impl RequestSizeLimitError {
     /// 413 for an oversized body; 414 for an oversized URI, per RFC 9110 (the query string is
-    /// part of the request-target, not the content, so `Payload Too Large` doesn't apply to it).
+    /// part of the request-target, not the content, so `Payload Too Large` doesn't apply to it);
+    /// 431 for an oversized header list, per RFC 6585.
     fn status_code(&self) -> StatusCode {
         match self {
             RequestSizeLimitError::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             RequestSizeLimitError::QueryTooLarge => StatusCode::URI_TOO_LONG,
+            RequestSizeLimitError::OversizedHeaderList => {
+                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+            }
         }
     }
 
@@ -368,7 +417,7 @@ impl RequestSizeLimitError {
     }
 }
 
-register_private_plugin!("apollo", "limits", LimitsPlugin);
+register_private_plugin!("apollo", "limits", LimitsPlugin, mandatory);
 
 #[cfg(test)]
 impl From<SubgraphConfiguration<SubgraphLimits>> for Config {
@@ -394,17 +443,19 @@ impl From<ConnectorConfiguration<ConnectorLimits>> for Config {
 mod test {
     use http::StatusCode;
     use tower::BoxError;
-    use tower::Service as _;
+    use tower::ServiceBuilder;
     use tower::ServiceExt as _;
+    use tower::service_fn;
 
     use crate::Context;
-    use crate::plugin::PluginPrivate;
+    use crate::metrics::FutureMetricsExt;
+    use crate::pipeline::HttpClientTarget;
     use crate::plugins::limits::LimitsPlugin;
     use crate::plugins::limits::layer::BodyLimitControl;
-    use crate::plugins::limits::response_size_limit::SubgraphResponseSizeLimit;
+    use crate::plugins::telemetry::Telemetry;
     use crate::plugins::test::PluginTestHarness;
-    use crate::services::connector;
-    use crate::services::connector::request_service::TransportOutcome;
+    use crate::services::http::HttpRequest;
+    use crate::services::http::HttpResponse;
     use crate::services::router;
 
     async fn body_to_string(resp: router::Response) -> String {
@@ -466,6 +517,97 @@ mod test {
             StatusCode::PAYLOAD_TOO_LARGE,
             "Request body payload too large",
         )
+        .await;
+    }
+
+    /// A request whose header list is just over the default 16 KiB HTTP/2 limit.
+    fn oversized_header_list_request(version: http::Version) -> router::Request {
+        http::Request::builder()
+            .version(version)
+            .uri("http://localhost:4000/")
+            .header("cookie", "v".repeat(16 * 1024))
+            .body(router::body::empty())
+            .unwrap()
+            .into()
+    }
+
+    /// A router service that fails the test if a request reaches it.
+    fn unreachable_router_service() -> router::BoxCloneService {
+        service_fn(|_| async { panic!("the request should have been rejected") }).boxed_clone()
+    }
+
+    #[tokio::test]
+    async fn test_http2_header_list_limit_exceeded() {
+        let plugin = plugin().await;
+        let resp = ServiceBuilder::new()
+            .layer(plugin.router_header_list_limit_layer())
+            .service(unreachable_router_service())
+            .oneshot(oversized_header_list_request(http::Version::HTTP_2))
+            .await;
+        assert_rejected(
+            resp,
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            "Request header fields too large",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_http2_header_list_limit_ignores_http1() {
+        let plugin = plugin().await;
+        let resp = ServiceBuilder::new()
+            .layer(plugin.router_header_list_limit_layer())
+            .service_fn(|_: router::Request| async {
+                Ok::<_, BoxError>(router::Response::fake_builder().build().unwrap())
+            })
+            .oneshot(oversized_header_list_request(http::Version::HTTP_11))
+            .await;
+        assert_ok(resp).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_http2_header_list_limit_exceeded_is_recorded() {
+        async {
+            let telemetry: PluginTestHarness<Telemetry> = PluginTestHarness::builder()
+                .config(
+                    r#"
+                    telemetry:
+                      instrumentation:
+                        instruments:
+                          router:
+                            http.server.request.duration: true
+                    "#,
+                )
+                .build()
+                .await
+                .expect("test harness");
+            let limits: PluginTestHarness<LimitsPlugin> = PluginTestHarness::builder()
+                .build()
+                .await
+                .expect("test harness");
+            // Telemetry wraps the header-list check, as it does in the router pipeline.
+            let service = ServiceBuilder::new()
+                .layer(telemetry.instrument_router_layer())
+                .layer(limits.router_header_list_limit_layer())
+                .service(unreachable_router_service());
+
+            let resp = service
+                .oneshot(oversized_header_list_request(http::Version::HTTP_2))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.response.status(),
+                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+            );
+            assert_histogram_count!(
+                "http.server.request.duration",
+                1,
+                "error.type" = "Request Header Fields Too Large",
+                "http.request.method" = "GET",
+                "http.response.status_code" = 431
+            );
+        }
+        .with_metrics()
         .await;
     }
 
@@ -705,7 +847,6 @@ mod test {
         use crate::configuration::subgraph::SubgraphConfiguration;
         use crate::plugins::limits::Config;
         use crate::plugins::limits::SubgraphLimits;
-        use crate::plugins::limits::response_size_limit::SubgraphResponseSizeLimit;
 
         #[test]
         fn get_response_limit_no_config() {
@@ -720,14 +861,8 @@ mod test {
             subgraph_config.all.http_max_response_size = Some(ByteSize::kb(1));
 
             let config: Config = subgraph_config.into();
-            assert_eq!(
-                config.subgraph_response_size_limit("products"),
-                Some(SubgraphResponseSizeLimit(1000))
-            );
-            assert_eq!(
-                config.subgraph_response_size_limit("reviews"),
-                Some(SubgraphResponseSizeLimit(1000))
-            );
+            assert_eq!(config.subgraph_response_size_limit("products"), Some(1000));
+            assert_eq!(config.subgraph_response_size_limit("reviews"), Some(1000));
         }
 
         #[test]
@@ -741,10 +876,7 @@ mod test {
             );
 
             let config: Config = subgraph_config.into();
-            assert_eq!(
-                config.subgraph_response_size_limit("products"),
-                Some(SubgraphResponseSizeLimit(512))
-            );
+            assert_eq!(config.subgraph_response_size_limit("products"), Some(512));
             assert_eq!(config.subgraph_response_size_limit("reviews"), None);
         }
 
@@ -767,15 +899,9 @@ mod test {
 
             let config: Config = subgraph_config.into();
             // per-subgraph override wins
-            assert_eq!(
-                config.subgraph_response_size_limit("products"),
-                Some(SubgraphResponseSizeLimit(500))
-            );
+            assert_eq!(config.subgraph_response_size_limit("products"), Some(500));
             // fallback to all despite having an entry in the map
-            assert_eq!(
-                config.subgraph_response_size_limit("reviews"),
-                Some(SubgraphResponseSizeLimit(1024))
-            );
+            assert_eq!(config.subgraph_response_size_limit("reviews"), Some(1024));
         }
     }
 
@@ -786,7 +912,6 @@ mod test {
         use crate::configuration::connector::ConnectorConfiguration;
         use crate::plugins::limits::Config;
         use crate::plugins::limits::ConnectorLimits;
-        use crate::plugins::limits::ConnectorResponseSizeLimit;
 
         #[test]
         fn get_response_limit_no_config() {
@@ -803,11 +928,11 @@ mod test {
             let config: Config = connector_config.into();
             assert_eq!(
                 config.connector_response_size_limit("products.rest"),
-                Some(ConnectorResponseSizeLimit(1000))
+                Some(1000)
             );
             assert_eq!(
                 config.connector_response_size_limit("reviews.api"),
-                Some(ConnectorResponseSizeLimit(1000))
+                Some(1000)
             );
         }
 
@@ -824,7 +949,7 @@ mod test {
             let config: Config = connector_config.into();
             assert_eq!(
                 config.connector_response_size_limit("products.rest"),
-                Some(ConnectorResponseSizeLimit(512))
+                Some(512)
             );
             assert_eq!(config.connector_response_size_limit("reviews.api"), None);
         }
@@ -850,246 +975,127 @@ mod test {
             // per-subgraph override wins
             assert_eq!(
                 config.connector_response_size_limit("products.rest"),
-                Some(ConnectorResponseSizeLimit(500))
+                Some(500)
             );
             // fallback to all despite having an entry in the map
             assert_eq!(
                 config.connector_response_size_limit("reviews.api"),
-                Some(ConnectorResponseSizeLimit(1024))
+                Some(1024)
             );
         }
     }
 
-    // --- LimitsPlugin::connector_request_service ---
+    // --- LimitsPlugin::response_size_limit_layer ---
 
-    fn make_connector_request(
-        ctx: Context,
-    ) -> crate::services::connector::request_service::Request {
-        use std::sync::Arc;
-
-        use apollo_compiler::name;
-        use apollo_federation::connectors::ConnectId;
-        use apollo_federation::connectors::ConnectSpec;
-        use apollo_federation::connectors::Connector;
-        use apollo_federation::connectors::HttpJsonTransport;
-        use apollo_federation::connectors::JSONSelection;
-        use apollo_federation::connectors::runtime::http_json_transport::HttpRequest;
-        use apollo_federation::connectors::runtime::key::ResponseKey;
-
-        let connector = Connector {
-            spec: ConnectSpec::V0_1,
-            schema_subtypes_map: Default::default(),
-            id: ConnectId::new(
-                "subgraph_name".into(),
-                None,
-                name!(Query),
-                name!(hello),
-                None,
-                0,
-            ),
-            transport: Some(HttpJsonTransport {
-                source_template: "http://localhost/api".parse().ok(),
-                connect_template: "/path".parse().unwrap(),
-                ..Default::default()
-            }),
-            selection: JSONSelection::parse("$.data").unwrap(),
-            entity_resolver: None,
-            config: Default::default(),
-            max_requests: None,
-            batch_settings: None,
-            request_headers: Default::default(),
-            response_headers: Default::default(),
-            request_variable_keys: Default::default(),
-            response_variable_keys: Default::default(),
-            error_settings: Default::default(),
-            output_type: None,
-            label: "test label".into(),
-        };
-        let key = ResponseKey::RootField {
-            name: "hello".to_string(),
-            inputs: Default::default(),
-            selection: Arc::new(JSONSelection::parse("$.data").unwrap()),
-        };
-        let http_request = HttpRequest {
-            inner: http::Request::builder().body("{}".to_string()).unwrap(),
-            debug: Default::default(),
-        };
-        crate::services::connector::request_service::Request {
-            context: ctx,
-            connector: Arc::new(connector),
-            transport_request: http_request.into(),
-            key,
-            mapping_problems: Default::default(),
-            supergraph_request: Arc::new(
-                http::Request::builder()
-                    .body(crate::graphql::Request::builder().build())
-                    .expect("valid request"),
-            ),
-            operation: Default::default(),
-        }
-    }
-
-    fn make_stub_connector_response(
-        req: &crate::services::connector::request_service::Request,
-    ) -> crate::services::connector::request_service::Response {
-        use apollo_federation::connectors::runtime::http_json_transport::HttpResponse;
-        use apollo_federation::connectors::runtime::responses::MappedResponse;
-        use serde_json_bytes::Value;
-
-        let (parts, _) = http::Response::builder().body(()).unwrap().into_parts();
-        crate::services::connector::request_service::Response {
-            context: req.context.clone(),
-            subgraph_name: req.connector.id.subgraph_name.to_string(),
-            transport_outcome: TransportOutcome::Response(HttpResponse { inner: parts }),
-            mapped_response: MappedResponse::Data {
-                data: Value::Null,
-                key: req.key.clone(),
-                problems: vec![],
-                declared_errors: vec![],
-            },
-            answered_by_router: false,
-        }
-    }
-
-    #[tokio::test]
-    async fn connector_request_service_sets_limit_on_context() {
-        use crate::plugins::limits::ConnectorResponseSizeLimit;
-
+    async fn read_oversized_response(
+        config: &str,
+        target: HttpClientTarget,
+    ) -> Result<bytes::Bytes, BoxError> {
         let plugin: PluginTestHarness<LimitsPlugin> = PluginTestHarness::builder()
-            .config("limits:\n  connector:\n    all:\n      http_max_response_size: 2kib")
+            .config(config)
             .build()
             .await
             .expect("test harness");
 
-        let (mock_service, mut handle) = tower_test::mock::pair::<
-            connector::request_service::Request,
-            connector::request_service::Response,
-        >();
+        let (mock, mut handle) = tower_test::mock::pair::<HttpRequest, HttpResponse>();
         let driver = tokio::spawn(async move {
-            let (req, responder) = handle.next_request().await.unwrap();
-            let limit = req
-                .context
-                .extensions()
-                .with_lock(|e| e.get::<ConnectorResponseSizeLimit>().copied());
-            assert_eq!(
-                limit.map(|l| l.0),
-                Some(2048),
-                "limit should be set on context"
-            );
-            responder.send_response(make_stub_connector_response(&req));
+            let (_req, responder) = handle.next_request().await.unwrap();
+            responder.send_response(HttpResponse {
+                http_response: http::Response::builder()
+                    .body(router::body::from_bytes(vec![0; 10_000]))
+                    .unwrap(),
+                context: Context::new(),
+            });
         });
 
-        let mut service = plugin
-            .connector_request_service(mock_service.boxed_clone(), "my_connector".to_string());
+        let service = ServiceBuilder::new()
+            .layer(plugin.response_size_limit_layer(&target))
+            .service(mock);
 
-        let result = service
-            .ready()
-            .await
-            .unwrap()
-            .call(make_connector_request(Context::new()))
-            .await;
+        let request = HttpRequest {
+            http_request: http::Request::builder()
+                .body(router::body::empty())
+                .unwrap(),
+            context: Context::new(),
+        };
 
-        assert!(result.is_ok());
+        let response = service.oneshot(request).await.unwrap();
+        let body = router::body::into_bytes(response.http_response.into_body()).await;
         crate::plugin::test::await_mock_driver(driver).await;
+        body.map_err(BoxError::from)
+    }
+
+    async fn read_oversized_products_response(config: &str) -> Result<bytes::Bytes, BoxError> {
+        read_oversized_response(config, HttpClientTarget::Subgraph("products".into())).await
     }
 
     #[tokio::test]
-    async fn connector_request_service_no_limit_does_not_set_extension() {
-        use crate::plugins::limits::ConnectorResponseSizeLimit;
-
-        let plugin: PluginTestHarness<LimitsPlugin> = PluginTestHarness::builder()
-            .config(include_str!("fixtures/content_length_limit.router.yaml"))
-            .build()
-            .await
-            .expect("test harness");
-
-        let (mock_service, mut handle) = tower_test::mock::pair::<
-            connector::request_service::Request,
-            connector::request_service::Response,
-        >();
-        let driver = tokio::spawn(async move {
-            let (req, responder) = handle.next_request().await.unwrap();
-            let limit = req
-                .context
-                .extensions()
-                .with_lock(|e| e.get::<ConnectorResponseSizeLimit>().copied());
-            assert!(limit.is_none(), "no limit should be set on context");
-            responder.send_response(make_stub_connector_response(&req));
-        });
-
-        let mut service = plugin
-            .connector_request_service(mock_service.boxed_clone(), "my_connector".to_string());
-
-        let result = service
-            .ready()
-            .await
-            .unwrap()
-            .call(make_connector_request(Context::new()))
-            .await;
-
-        assert!(result.is_ok());
-        crate::plugin::test::await_mock_driver(driver).await;
-    }
-
-    // --- LimitsPlugin::subgraph_service ---
-
-    #[tokio::test]
-    async fn subgraph_service_sets_limit_on_context() {
-        let plugin: PluginTestHarness<LimitsPlugin> = PluginTestHarness::builder()
-            .config("limits:\n  subgraph:\n    all:\n      http_max_response_size: 1024b")
-            .build()
-            .await
-            .expect("test harness");
-
-        let result = plugin
-            .subgraph_service(
-                "products",
-                |req: crate::services::SubgraphRequest| async move {
-                    let limit = req
-                        .context
-                        .extensions()
-                        .with_lock(|e| e.get::<SubgraphResponseSizeLimit>().copied());
-                    assert_eq!(
-                        limit.map(|l| l.0),
-                        Some(1024),
-                        "limit should be set on context"
-                    );
-                    Ok(crate::services::SubgraphResponse::fake_builder()
-                        .context(req.context)
-                        .build())
-                },
-            )
-            .call_default()
-            .await;
-
-        assert!(result.is_ok());
+    async fn subgraph_response_size_layer_left_out_without_limits() {
+        let body = read_oversized_products_response("limits: {}").await;
+        assert_eq!(body.expect("no limit is checked").len(), 10_000);
     }
 
     #[tokio::test]
-    async fn subgraph_service_no_limit_does_not_set_extension() {
-        let plugin: PluginTestHarness<LimitsPlugin> = PluginTestHarness::builder()
-            .config(include_str!("fixtures/content_length_limit.router.yaml"))
-            .build()
-            .await
-            .expect("test harness");
+    async fn subgraph_response_size_layer_applied_with_a_limit_for_all() {
+        let body = read_oversized_products_response(indoc::indoc! {"
+            limits:
+              subgraph:
+                all:
+                  http_max_response_size: 1024b
+        "})
+        .await;
+        assert_eq!(
+            body.expect_err("the limit for all subgraphs is enforced")
+                .to_string(),
+            "subgraph response body exceeded limit of 1024 bytes"
+        );
+    }
 
-        let result = plugin
-            .subgraph_service(
-                "products",
-                |req: crate::services::SubgraphRequest| async move {
-                    let limit = req
-                        .context
-                        .extensions()
-                        .with_lock(|e| e.get::<SubgraphResponseSizeLimit>().copied());
-                    assert!(limit.is_none(), "no limit should be set on context");
-                    Ok(crate::services::SubgraphResponse::fake_builder()
-                        .context(req.context)
-                        .build())
-                },
-            )
-            .call_default()
-            .await;
+    #[tokio::test]
+    async fn subgraph_response_size_layer_left_out_for_subgraphs_without_their_own_limit() {
+        let body = read_oversized_products_response(indoc::indoc! {"
+            limits:
+              subgraph:
+                subgraphs:
+                  reviews:
+                    http_max_response_size: 1024b
+        "})
+        .await;
+        assert_eq!(body.expect("products has no limit").len(), 10_000);
+    }
 
-        assert!(result.is_ok());
+    #[tokio::test]
+    async fn connector_response_size_layer_applied_with_its_source_limit() {
+        let body = read_oversized_response(
+            indoc::indoc! {"
+                limits:
+                  connector:
+                    sources:
+                      products.api:
+                        http_max_response_size: 1024b
+            "},
+            HttpClientTarget::ConnectorSource("products.api".into()),
+        )
+        .await;
+        assert_eq!(
+            body.expect_err("the source's limit is enforced")
+                .to_string(),
+            "connector response body exceeded limit of 1024 bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn connector_response_size_layer_left_out_with_only_subgraph_limits() {
+        let body = read_oversized_response(
+            indoc::indoc! {"
+                limits:
+                  subgraph:
+                    all:
+                      http_max_response_size: 1024b
+            "},
+            HttpClientTarget::ConnectorSource("products.api".into()),
+        )
+        .await;
+        assert_eq!(body.expect("the source has no limit").len(), 10_000);
     }
 }

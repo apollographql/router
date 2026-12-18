@@ -329,6 +329,15 @@ pub(crate) mod test_utils {
     }
 
     impl Metrics {
+        /// The metrics `reader` holds now, rather than those of the test's shared meter provider.
+        pub(crate) fn collect_from(reader: &impl MetricReader) -> Self {
+            let mut metrics = Self::default();
+            reader
+                .collect(&mut metrics.resource_metrics)
+                .expect("the reader collects");
+            metrics
+        }
+
         pub(crate) fn find(&self, name: &str) -> Option<&opentelemetry_sdk::metrics::data::Metric> {
             self.resource_metrics
                 .scope_metrics()
@@ -1509,8 +1518,8 @@ macro_rules! assert_metric {
             };
             panic!(
                 "metric not found:\n{}\nmetrics present:\n{}",
-                serde_yaml::to_string(&metric).unwrap(),
-                serde_yaml::to_string(&crate::metrics::collect_metrics().all()).unwrap()
+                yaml_serde::to_string(&metric).unwrap(),
+                yaml_serde::to_string(&crate::metrics::collect_metrics().all()).unwrap()
             )
         }
     };
@@ -1546,8 +1555,8 @@ macro_rules! assert_no_metric {
             };
             panic!(
                 "unexpected metric found:\n{}\nmetrics present:\n{}",
-                serde_yaml::to_string(&metric).unwrap(),
-                serde_yaml::to_string(&crate::metrics::collect_metrics().all()).unwrap()
+                yaml_serde::to_string(&metric).unwrap(),
+                yaml_serde::to_string(&crate::metrics::collect_metrics().all()).unwrap()
             )
         }
     };

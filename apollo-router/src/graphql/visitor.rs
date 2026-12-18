@@ -25,7 +25,9 @@ pub(crate) trait ResponseVisitor {
                 }
             }
             Value::Object(children) => {
-                self.visit_selections(request, variables, &field.selection_set, children);
+                if let Some(selection_set) = &field.selection_set {
+                    self.visit_selections(request, variables, selection_set, children);
+                }
             }
             _ => {}
         }
@@ -46,7 +48,9 @@ pub(crate) trait ResponseVisitor {
                 }
             }
             Value::Object(children) => {
-                self.visit_selections(request, variables, &field.selection_set, children);
+                if let Some(selection_set) = &field.selection_set {
+                    self.visit_selections(request, variables, selection_set, children);
+                }
             }
             _ => {}
         }
@@ -84,7 +88,7 @@ pub(crate) trait ResponseVisitor {
         for selection in &selection_set.selections {
             match selection {
                 apollo_compiler::executable::Selection::Field(inner_field) => {
-                    if let Some(value) = fields.get(inner_field.name.as_str()) {
+                    if let Some(value) = fields.get(inner_field.response_name().as_str()) {
                         self.visit_field(
                             request,
                             variables,
@@ -223,7 +227,9 @@ mod tests {
                     }
                 }
                 Value::Object(children) => {
-                    self.visit_selections(request, variables, &field.selection_set, children);
+                    if let Some(selection_set) = &field.selection_set {
+                        self.visit_selections(request, variables, selection_set, children);
+                    }
                 }
                 _ => {}
             }
