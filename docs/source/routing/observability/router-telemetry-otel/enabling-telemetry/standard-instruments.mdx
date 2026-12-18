@@ -353,7 +353,7 @@ Each subgraph's, connector source's and connector's request handling is kept in 
 - `apollo.service_pool.instance.count` - An up-down counter of the instances in the pool. Attributes:
   - `apollo.service_pool.instance.state`: `idle` for an instance waiting in the pool, or `in_use` for one held by a request that hasn't been sent yet.
 - `apollo.service_pool.acquire.duration` - A histogram, in seconds, of the time taken to get an instance ready for a request. Attributes:
-  - `apollo.service_pool.acquire.phase`: `create` for making a new instance because none was idle, or `ready` for the wait until the instance could take the request. A long `ready` time means a plugin's service or a layer beneath the pool is holding requests back.
+  - `apollo.service_pool.acquire.phase`: `create` for making a new instance because none was idle, or `ready` for the wait until the instance could take the request. A long `ready` time means a plugin's subgraph or connector service is slow to accept requests.
 - `apollo.service_pool.instance.dropped` - A counter of instances discarded instead of returned to the pool. Attributes:
   - `apollo.service_pool.instance.drop_reason`: `full` when the pool already held as many idle instances as it keeps (eight for each CPU available to the router), `abandoned` when the request was cancelled before it was sent, or `failed` when the instance couldn't become ready.
 
