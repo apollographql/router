@@ -1,4 +1,5 @@
 use apollo_compiler::Name;
+use apollo_compiler::Node;
 use apollo_compiler::ast::DirectiveDefinition;
 use apollo_compiler::collections::IndexMap;
 use itertools::Itertools;
@@ -18,9 +19,14 @@ use crate::link::spec::Identity;
 use crate::link::spec::Url;
 use crate::link::spec_definition::SpecDefinition;
 use crate::link::spec_registry::SPEC_REGISTRY;
+use crate::merger::hints::HintCode;
 use crate::merger::merge::MergedDirectiveInfo;
 use crate::merger::merge::Merger;
+use crate::schema::directive_location::DirectiveLocationExt;
 use crate::schema::type_and_directive_specification::DirectiveCompositionSpecification;
+use crate::schema::type_and_directive_specification::ResolvedArgumentSpecification;
+use crate::schema::type_and_directive_specification::ensure_same_directive_structure;
+use crate::supergraph::CompositionHint;
 
 pub(crate) struct CoreDirectiveInSubgraphs {
     url: Url,
@@ -389,5 +395,129 @@ impl Merger {
         );
 
         Ok(())
+    }
+
+    /// Composition has always merged applications of a federation directive by name, even from a
+    /// subgraph that defines its own directive with that name instead of importing it. That keeps
+    /// working when the subgraph's definition matches the one federation would give it. Otherwise
+    /// its arguments may not have the types composition expects, so the definition and its
+    /// applications are dropped with a hint.
+    pub(crate) fn collect_matching_unlinked_federation_directives(
+        &mut self,
+        supergraph_info_by_identity: &SupergraphInfoByIdentity,
+    ) {
+        for (spec_identity, supergraph_info) in supergraph_info_by_identity {
+            for directive_info in &supergraph_info.directives {
+                if directive_info.composition_spec.use_join_directive {
+                    continue;
+                }
+                let name = &directive_info.name_in_supergraph;
+                for (idx, subgraph) in self.subgraphs.iter().enumerate() {
+                    let schema = subgraph.schema();
+                    let Some(definition) = schema.schema().directive_definitions.get(name) else {
+                        continue;
+                    };
+                    let is_applied = schema
+                        .referencers()
+                        .directives
+                        .get(name)
+                        .is_some_and(|referencers| !referencers.is_empty());
+                    // An executable definition is never applied in the schema, but it is still
+                    // dropped, since the supergraph keeps the federation definition.
+                    let is_executable = definition
+                        .locations
+                        .iter()
+                        .any(|location| location.is_executable_location());
+                    if !(is_applied || is_executable)
+                        || self.links_directive_to_spec(subgraph, name)
+                        || self
+                            .compose_directive_manager
+                            .should_compose_directive(&subgraph.name, name)
+                    {
+                        continue;
+                    }
+                    let mismatch = self.unlinked_definition_mismatch(
+                        idx,
+                        spec_identity,
+                        &directive_info.name_in_feature,
+                        definition,
+                    );
+                    let Some(mismatch) = mismatch else {
+                        self.matching_unlinked_federation_directives
+                            .insert((idx, name.clone()));
+                        continue;
+                    };
+                    self.error_reporter.add_hint(CompositionHint {
+                        definition: HintCode::IgnoredFederationDirectiveRedefinition.definition(),
+                        message: format!(
+                            "Subgraph \"{}\" defines directive \"@{name}\" without importing it, and its definition does not match the federation one ({mismatch}). Composition ignores it and its applications in that subgraph.",
+                            subgraph.name
+                        ),
+                        locations: subgraph.node_locations(definition),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Why a subgraph's own definition of a federation directive name does not match the
+    /// definition federation gives that subgraph, or `None` if it matches.
+    fn unlinked_definition_mismatch(
+        &self,
+        subgraph_idx: usize,
+        spec_identity: &Identity,
+        name_in_feature: &Name,
+        definition: &DirectiveDefinition,
+    ) -> Option<String> {
+        let name = &definition.name;
+        let Some(expected) =
+            self.federation_definition_in_subgraph(subgraph_idx, spec_identity, name_in_feature)
+        else {
+            return Some(format!(
+                "the federation version it links does not define \"@{name}\""
+            ));
+        };
+        let args = expected
+            .arguments
+            .iter()
+            .map(|arg| ResolvedArgumentSpecification {
+                name: arg.name.clone(),
+                ty: (*arg.ty).clone(),
+                default_value: arg.default_value.as_deref().cloned(),
+            })
+            .collect::<Vec<_>>();
+        ensure_same_directive_structure(
+            definition,
+            name,
+            &args,
+            expected.repeatable,
+            &expected.locations.iter().copied().collect(),
+            self.subgraphs[subgraph_idx].schema(),
+        )
+        .err()
+        .map(|error| error.to_string())
+    }
+
+    /// The definition federation adds to a subgraph for a spec directive the subgraph links but
+    /// does not import, such as `@federation__policy`.
+    fn federation_definition_in_subgraph(
+        &self,
+        subgraph_idx: usize,
+        spec_identity: &Identity,
+        name_in_feature: &Name,
+    ) -> Option<&Node<DirectiveDefinition>> {
+        let schema = self.subgraphs[subgraph_idx].schema();
+        schema.metadata()?.all_links().find_map(|link| {
+            let composition_spec = SPEC_REGISTRY.get_composition_spec(link, name_in_feature)?;
+            let supergraph_spec =
+                (composition_spec.supergraph_specification)(&self.latest_federation_version_used)?;
+            if supergraph_spec.identity() != spec_identity {
+                return None;
+            }
+            schema
+                .schema()
+                .directive_definitions
+                .get(&link.directive_name_in_schema(name_in_feature))
+        })
     }
 }

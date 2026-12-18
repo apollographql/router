@@ -57,6 +57,7 @@ use crate::link::link_spec_definition::LINK_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::link_spec_definition::LINK_DIRECTIVE_URL_ARGUMENT_NAME;
 use crate::link::link_spec_definition::LINK_VERSIONS;
 use crate::link::metadata::ImportConflictsByIdentity;
+use crate::link::metadata::LinkedElement;
 use crate::link::metadata::LinksMetadata;
 use crate::link::metadata::SpecConflictInfo;
 use crate::link::metadata::UniqueSpecNameInSchema;
@@ -156,6 +157,9 @@ pub(crate) struct Merger {
     pub(in crate::merger) merged: FederationSchema,
     pub(in crate::merger) subgraph_names_to_join_spec_name: IndexMap<String, Name>,
     pub(in crate::merger) merged_federation_directive_names: HashSet<String>,
+    /// Federation directive names that a subgraph defines itself, without importing them, with a
+    /// definition matching the federation one. Keyed by subgraph index.
+    pub(in crate::merger) matching_unlinked_federation_directives: HashSet<(usize, Name)>,
     pub(in crate::merger) merged_federation_directive_in_supergraph_by_directive_name:
         HashMap<Name, MergedDirectiveInfo>,
     pub(in crate::merger) enum_usages: HashMap<String, EnumTypeUsage>,
@@ -226,6 +230,7 @@ impl Merger {
             merged,
             subgraph_names_to_join_spec_name: Default::default(),
             merged_federation_directive_names: HashSet::new(),
+            matching_unlinked_federation_directives: HashSet::new(),
             merged_federation_directive_in_supergraph_by_directive_name: HashMap::new(),
             enum_usages: HashMap::new(),
             fields_with_from_context,
@@ -484,6 +489,7 @@ impl Merger {
 
         // Now that we've tracked @link conflicts, we can start adding specs to the schema.
         self.maybe_add_specs(&supergraph_info_by_identity)?;
+        self.collect_matching_unlinked_federation_directives(&supergraph_info_by_identity);
 
         // Populate the graph enum with subgraph information and store the mapping
         self.subgraph_names_to_join_spec_name = self
@@ -1058,28 +1064,60 @@ impl Merger {
 
     pub(in crate::merger) fn is_merged_directive(
         &self,
-        subgraph_name: &str,
-        directive: &Directive,
+        subgraph_idx: usize,
+        directive_name: &Name,
     ) -> bool {
         if self
             .compose_directive_manager
-            .should_compose_directive(subgraph_name, &directive.name)
+            .should_compose_directive(&self.names[subgraph_idx], directive_name)
         {
             return true;
         }
 
         if self
             .directives_using_join_directive
-            .contains(&directive.name)
+            .contains(directive_name)
         {
             // This directive will be added as `@join__directive` by the `add_join_directive_directives`
             // method. So, we skip the normal merging logic.
             return false;
         }
 
-        self.merged_federation_directive_names
-            .contains(directive.name.as_str())
-            || GRAPHQL_BUILT_IN_DIRECTIVES.contains(&directive.name.as_str())
+        if self
+            .merged_federation_directive_names
+            .contains(directive_name.as_str())
+        {
+            return self.links_directive_to_spec(&self.subgraphs[subgraph_idx], directive_name)
+                || self
+                    .matching_unlinked_federation_directives
+                    .contains(&(subgraph_idx, directive_name.clone()));
+        }
+
+        GRAPHQL_BUILT_IN_DIRECTIVES.contains(&directive_name.as_str())
+    }
+
+    /// Federation directive names are collected across all subgraphs, but a subgraph that does
+    /// not import a directive may define its own directive under the same name. Its applications
+    /// only follow the spec definition when that definition matches, which
+    /// `collect_matching_unlinked_federation_directives` checks.
+    pub(in crate::merger) fn links_directive_to_spec(
+        &self,
+        subgraph: &Subgraph<Validated>,
+        directive_name: &Name,
+    ) -> bool {
+        let Some(LinkedElement {
+            link,
+            name_in_spec: Some(name_in_spec),
+        }) = subgraph
+            .schema()
+            .metadata()
+            .and_then(|links| links.source_link_of_directive(directive_name))
+        else {
+            return false;
+        };
+        SPEC_REGISTRY
+            .get_composition_spec(&link, &name_in_spec)
+            .is_some()
     }
 
     pub(in crate::merger) fn is_merged_directive_definition(
@@ -1094,7 +1132,13 @@ impl Merger {
             return true;
         }
 
+        // The supergraph definition of a merged federation directive comes from its spec. A
+        // subgraph that does not import it can still define an executable directive with the
+        // same name, and merging that one would intersect the spec locations away.
         !GRAPHQL_BUILT_IN_DIRECTIVES.contains(&definition.name.as_str())
+            && !self
+                .merged_federation_directive_names
+                .contains(definition.name.as_str())
             && definition
                 .locations
                 .iter()

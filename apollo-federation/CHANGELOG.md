@@ -145,6 +145,29 @@ such as the same roles listed in several subgraphs, don't multiply.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11134>
 
+### Don't merge a subgraph's own directive as a federation directive unless its definition matches ([PR #11133](https://github.com/apollographql/router/pull/11133))
+
+Composition merged applications of a federation directive by name, even from a
+subgraph that defined its own directive with that name instead of importing it.
+When that definition had different argument types, composition could panic (for
+example a custom `@context(name: Int)`) or copy invalid applications into the
+supergraph (for example `@policy(policies: 5)`). When the definition had an
+executable location, such as `directive @inaccessible on FIELD`, composition
+intersected its locations with the federation definition, found none in common,
+and removed the federation directive from the supergraph together with every
+application. Fields marked `@inaccessible` in other subgraphs then appeared in
+the API schema.
+
+A subgraph's own definition is still merged as the federation directive when it
+matches the definition federation would give it, as checked for imported
+directives. Its access control directives now also propagate to the interfaces
+its types implement. A definition that doesn't match, or that has an executable
+location, is ignored, and composition reports an
+`IGNORED_FEDERATION_DIRECTIVE_REDEFINITION` hint. The supergraph always keeps
+the federation definition.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11133>
+
 # [2.x](unreleased) - Unreleased
 
 ## ❗ BREAKING CHANGES ❗

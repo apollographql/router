@@ -45,6 +45,7 @@ pub enum HintCode {
     InterfaceKeyMissingImplementationType,
     LookupReturnsNonNullableType,
     ImplicitlyCoercedAccessControlArgument,
+    IgnoredFederationDirectiveRedefinition,
 }
 
 impl HintCode {
@@ -116,6 +117,9 @@ impl HintCode {
             HintCode::LookupReturnsNonNullableType => &LOOKUP_RETURNS_NON_NULLABLE_TYPE,
             HintCode::ImplicitlyCoercedAccessControlArgument => {
                 &IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT
+            }
+            HintCode::IgnoredFederationDirectiveRedefinition => {
+                &IGNORED_FEDERATION_DIRECTIVE_REDEFINITION
             }
         }
     }
@@ -450,6 +454,15 @@ pub(crate) static IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT: LazyLock<HintCodeD
             "IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT",
             HintLevel::Warn,
             "An access control directive argument is not a list of lists and has been coerced into one",
+        )
+    });
+
+pub(crate) static IGNORED_FEDERATION_DIRECTIVE_REDEFINITION: LazyLock<HintCodeDefinition> =
+    LazyLock::new(|| {
+        HintCodeDefinition::new(
+            "IGNORED_FEDERATION_DIRECTIVE_REDEFINITION",
+            HintLevel::Warn,
+            "A subgraph defines a directive with the name of a federation directive without importing it, and its definition does not match the federation one, so its applications are not part of the supergraph",
         )
     });
 
