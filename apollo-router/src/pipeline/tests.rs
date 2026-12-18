@@ -84,6 +84,22 @@ async fn parse_http_client_inputs_covers_every_subgraph() {
 }
 
 #[tokio::test]
+async fn parse_http_client_inputs_skips_connector_subgraphs() {
+    let configuration = test_configuration();
+    let schema = Schema::parse(
+        include_str!("../plugins/connectors/testdata/steelthread.graphql"),
+        &configuration,
+    )
+    .unwrap();
+    let plugins = required_stage_plugins().await;
+
+    let client_inputs = parse_http_client_inputs(&plugins, &schema, &configuration).unwrap();
+
+    assert_eq!(sorted_keys(&client_inputs.subgraphs), ["graphql"]);
+    assert!(!client_inputs.connectors.is_empty());
+}
+
+#[tokio::test]
 async fn build_http_services_builds_a_client_per_subgraph() {
     let configuration = test_configuration();
     let schema = test_schema(&configuration);
