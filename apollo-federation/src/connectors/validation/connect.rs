@@ -369,11 +369,12 @@ impl<'schema> Connect<'schema> {
             .clone()
             .map(|input_shape| self.selection.output_shape(input_shape));
         if let Some((stream, output_shape)) = stream.zip(output_shape.as_ref()) {
-            if all_variables.contains(&Namespace::Batch) {
-                // `$batch` splits one response across many entities, and nothing yet says how
-                // a list of events should be split
-                messages.push(stream.error("can't be used with `$batch`.", self.schema));
-            } else if expects_one_value(self.coordinate.element) && is_list_shape(output_shape) {
+            // A `$batch` connector maps one response onto many entities, so its selection
+            // returns a list whether it maps one event per entity or one event holding them all
+            if expects_one_value(self.coordinate.element)
+                && !all_variables.contains(&Namespace::Batch)
+                && is_list_shape(output_shape)
+            {
                 messages.push(stream.error(
                     format_args!(
                         "makes `$` a list of events, and this selection maps every one of them, \

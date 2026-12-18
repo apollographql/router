@@ -133,7 +133,7 @@ type Shelf
   name: String
 }
 
-# Invalid: $batch splits one response across many entities.
+# Valid: a $batch connector maps one event holding every entity.
 type Order
   @key(fields: "id")
   @connect(
@@ -142,4 +142,16 @@ type Order
     selection: "$->last.orders { id }"
   ) {
   id: ID!
+}
+
+# Valid: a $batch connector maps one event per entity.
+type Customer
+  @key(fields: "id")
+  @connect(
+    source: "mcp"
+    http: { POST: "/customers", body: "ids: $batch.id", stream: "array" }
+    selection: "id name"
+  ) {
+  id: ID!
+  name: String
 }
