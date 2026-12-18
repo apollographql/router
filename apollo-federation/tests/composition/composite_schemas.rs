@@ -3625,6 +3625,60 @@ mod extraction {
         }
     }
 
+    const PROVIDES_FROM_INTERNAL_LOOKUP: &str = r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@key", "@lookup", "@internal", "@provides", "@external"])
+        type Query {
+          topProducts: [Product]
+          productById(id: ID!): Product @lookup @internal @provides(fields: "name")
+        }
+        type Product @key(fields: "id") { id: ID! name: String @external }
+    "#;
+
+    #[test]
+    fn internal_lookup_keeps_its_provides() {
+        let supergraph = compose_sources(&[
+            ("a", PROVIDES_FROM_INTERNAL_LOOKUP),
+            (
+                "b",
+                r#"
+                extend schema @link(url: "https://specs.apollo.dev/federation/v2.11", import: ["@key", "@shareable"])
+                type Query { products: [Product] }
+                type Product @key(fields: "id") { id: ID! name: String @shareable }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        assert_eq!(
+            extracted_field(&supergraph, "a", "Query", "productById"),
+            r#"productById(id: ID!): Product @federation__lookup @provides(fields: "name")"#
+        );
+        assert_eq!(
+            extracted_field(&supergraph, "a", "Product", "name"),
+            "name: String @external"
+        );
+    }
+
+    #[test]
+    fn provides_of_internal_lookup_needs_shareable_fields() {
+        // Extraction restores the `@provides`, so "a" resolves `name` as if the lookup were
+        // public.
+        assert_error_codes(
+            &[
+                ("a", PROVIDES_FROM_INTERNAL_LOOKUP),
+                (
+                    "b",
+                    r#"
+                    extend schema @link(url: "https://specs.apollo.dev/federation/v2.11", import: ["@key"])
+                    type Query { products: [Product] }
+                    type Product @key(fields: "id") { id: ID! name: String }
+                    "#,
+                ),
+            ],
+            &["INVALID_FIELD_SHARING"],
+        );
+    }
+
     #[test]
     fn require_argument_default_is_recorded_as_a_value() {
         let supergraph = compose_sources(&[

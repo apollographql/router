@@ -28,6 +28,7 @@ use super::validation::fields_of;
 use super::validation::is_federation_root_field;
 use crate::link::federation_spec_definition::FEDERATION_IS_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::federation_spec_definition::FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC;
+use crate::link::federation_spec_definition::FEDERATION_PROVIDES_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::federation_spec_definition::FEDERATION_REQUIRE_DIRECTIVE_NAME_IN_SPEC;
 
 pub(crate) const ONE_OF_DIRECTIVE_NAME: Name = name!("oneOf");
@@ -36,8 +37,8 @@ pub(crate) const ONE_OF_DIRECTIVE_NAME: Name = name!("oneOf");
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RemovedElements {
     /// The internal types, fields and input types, recorded as SDL. Only the directives the
-    /// planner reads are kept (`@lookup`, `@is`, `@require`, and `@oneOf` on input types), under
-    /// their specification names.
+    /// planner reads are kept (`@lookup`, `@provides`, `@is`, `@require`, and `@oneOf` on input
+    /// types), under their specification names.
     pub(crate) internal_definitions: Option<ast::Document>,
     /// The `@require` arguments removed from public fields, by parent type and field name, with
     /// directive names as in the source schema.
@@ -247,8 +248,8 @@ fn take_require_arguments(
 }
 
 /// Copy a field for the internal definitions, keeping only the directives the planner reads
-/// (`@lookup` on the field, `@is`/`@require` on arguments), under their specification names, so
-/// that extraction can rename them for the extracted subgraph.
+/// (`@lookup` and `@provides` on the field, `@is`/`@require` on arguments), under their
+/// specification names, so that extraction can rename them for the extracted subgraph.
 fn internal_field(
     field: &ast::FieldDefinition,
     names: &CompositeNames,
@@ -293,7 +294,10 @@ fn internal_field(
         ty: field.ty.clone(),
         directives: keep(
             &field.directives,
-            &[(&names.lookup, FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC)],
+            &[
+                (&names.lookup, FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC),
+                (&names.provides, FEDERATION_PROVIDES_DIRECTIVE_NAME_IN_SPEC),
+            ],
         ),
     })
 }

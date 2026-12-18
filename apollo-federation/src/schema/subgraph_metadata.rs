@@ -139,6 +139,12 @@ impl SubgraphMetadata {
             || (self.provided_fields.contains(field) && self.is_field_external(field))
     }
 
+    /// Also treat the fields `other` provides as provided.
+    pub(crate) fn add_provided_fields(&mut self, other: &SubgraphMetadata) {
+        self.provided_fields
+            .extend(other.provided_fields.iter().cloned());
+    }
+
     pub(crate) fn is_field_used(&self, field: &FieldDefinitionPosition) -> bool {
         self.context_fields.contains(field)
             || self.interface_constraint_fields.contains(field)
