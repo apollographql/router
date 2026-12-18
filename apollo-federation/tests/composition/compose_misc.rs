@@ -902,3 +902,73 @@ fn misc_field_selection_set_definitions_with_fed3() {
         .expect("valid API schema");
     assert!(!api_schema.schema().types.contains_key("FieldSelectionSet"));
 }
+
+/// Composes subgraph A, which imports `import_a`, with subgraph B, which imports a different spec
+/// directive under the same name, and returns the composition error messages.
+fn import_alias_collision_errors(
+    import_a: &str,
+    applied_a: &str,
+    alias_b: &str,
+    applied_b: &str,
+) -> String {
+    let a = Subgraph::parse(
+        "A",
+        "http://a",
+        &format!(
+            r#"
+            extend schema
+              @link(url: "https://specs.apollo.dev/link/v1.0")
+              @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@key", "{import_a}"])
+            type Query {{ t: T }}
+            type T @key(fields: "id") {applied_a} {{ id: ID! }}
+            "#
+        ),
+    )
+    .expect("parse subgraph A");
+    let b = Subgraph::parse(
+        "B",
+        "http://b",
+        &format!(
+            r#"
+            extend schema
+              @link(url: "https://specs.apollo.dev/link/v1.0")
+              @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@key", {alias_b}])
+            type T @key(fields: "id") {applied_b} {{ id: ID! }}
+            "#
+        ),
+    )
+    .expect("parse subgraph B");
+    compose(vec![a, b])
+        .expect_err("two spec directives cannot share a supergraph name")
+        .errors
+        .iter()
+        .map(|error| format!("[{}] {error}", error.code().definition().code()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn import_alias_of_another_spec_directive_is_a_composition_error() {
+    assert_snapshot!(
+        import_alias_collision_errors(
+            "@tag",
+            r#"@tag(name: "a")"#,
+            r#"{name: "@requiresScopes", as: "@tag"}"#,
+            r#"@tag(scopes: [["s"]])"#,
+        ),
+        @r#"[INVALID_LINK_DIRECTIVE_USAGE] Cannot import "@requiresScopes" as "@tag" from feature "https://specs.apollo.dev/requiresScopes" since it was previously imported from feature "https://specs.apollo.dev/tag". Please rename the import to avoid conflicts via "as"."#
+    );
+}
+
+#[test]
+fn import_alias_of_another_access_control_directive_is_a_composition_error() {
+    assert_snapshot!(
+        import_alias_collision_errors(
+            "@authenticated",
+            "@authenticated",
+            r#"{name: "@policy", as: "@authenticated"}"#,
+            r#"@authenticated(policies: [["p"]])"#,
+        ),
+        @r#"[INVALID_LINK_DIRECTIVE_USAGE] Cannot import "@policy" as "@authenticated" from feature "https://specs.apollo.dev/policy" since it was previously imported from feature "https://specs.apollo.dev/authenticated". Please rename the import to avoid conflicts via "as"."#
+    );
+}
