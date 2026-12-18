@@ -240,7 +240,7 @@ fn parse_stream<'schema>(
     else {
         return Ok(None);
     };
-    let coordinate = StreamCoordinate { connect };
+    let coordinate = stream_coordinate(connect);
     let locations = || {
         value
             .line_column_range(&schema.sources)
@@ -276,7 +276,7 @@ fn parse_stream<'schema>(
     Ok(Some(Stream {
         mode,
         node: value,
-        coordinate,
+        connect,
     }))
 }
 
@@ -285,7 +285,7 @@ fn parse_stream<'schema>(
 pub(super) struct Stream<'schema> {
     pub(super) mode: StreamMode,
     node: &'schema Node<Value>,
-    coordinate: StreamCoordinate<'schema>,
+    connect: ConnectDirectiveCoordinate<'schema>,
 }
 
 impl Stream<'_> {
@@ -293,7 +293,10 @@ impl Stream<'_> {
     pub(super) fn error(&self, problem: impl Display, schema: &SchemaInfo) -> Message {
         Message {
             code: Code::InvalidStream,
-            message: format!("{coordinate} {problem}", coordinate = self.coordinate),
+            message: format!(
+                "{coordinate} {problem}",
+                coordinate = stream_coordinate(self.connect)
+            ),
             locations: self
                 .node
                 .line_column_range(&schema.sources)
@@ -303,20 +306,13 @@ impl Stream<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct StreamCoordinate<'schema> {
-    connect: ConnectDirectiveCoordinate<'schema>,
-}
-
-impl Display for StreamCoordinate<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "`@{connect_directive_name}({HTTP_ARGUMENT_NAME}: {{{STREAM_ARGUMENT_NAME}:}})` on `{element}`",
-            connect_directive_name = self.connect.directive.name,
-            element = self.connect.element
-        )
-    }
+/// How messages name a connector's `stream` argument.
+fn stream_coordinate(connect: ConnectDirectiveCoordinate) -> String {
+    format!(
+        "`@{connect_directive_name}({HTTP_ARGUMENT_NAME}: {{{STREAM_ARGUMENT_NAME}:}})` on `{element}`",
+        connect_directive_name = connect.directive.name,
+        element = connect.element
+    )
 }
 
 /// The `@connect(http.<METHOD>:)` arg

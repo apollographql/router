@@ -71,9 +71,18 @@ pub(super) struct Context<'schema> {
     code: Code,
     /// Used to determine if `$root` is available (aka: we're mapping a response, not a request)
     has_response_body: bool,
+    /// What's known about `$root`, such as that a streamed response is a list of events. With
+    /// `None`, nothing is assumed and any path into `$root` is accepted.
+    root_shape: Option<Shape>,
 }
 
 impl<'schema> Context<'schema> {
+    /// Check `$root` against this shape instead of assuming nothing about it.
+    pub(super) fn with_root_shape(mut self, root_shape: Option<&Shape>) -> Self {
+        self.root_shape = root_shape.cloned();
+        self
+    }
+
     /// Create a context valid for expressions within the URI or headers of a `@connect` directive
     pub(super) fn for_connect_request(
         schema: &'schema SchemaInfo,
@@ -107,6 +116,7 @@ impl<'schema> Context<'schema> {
                     node,
                     code,
                     has_response_body: false,
+                    root_shape: None,
                 }
             }
             ConnectedElement::Type { type_ref } => {
@@ -127,6 +137,7 @@ impl<'schema> Context<'schema> {
                     node,
                     code,
                     has_response_body: false,
+                    root_shape: None,
                 }
             }
         }
@@ -168,6 +179,7 @@ impl<'schema> Context<'schema> {
                     node,
                     code,
                     has_response_body: true,
+                    root_shape: None,
                 }
             }
             ConnectedElement::Type { type_ref } => {
@@ -190,6 +202,7 @@ impl<'schema> Context<'schema> {
                     node,
                     code,
                     has_response_body: true,
+                    root_shape: None,
                 }
             }
         }
@@ -215,6 +228,7 @@ impl<'schema> Context<'schema> {
             node,
             code,
             has_response_body: false,
+            root_shape: None,
         }
     }
 
@@ -242,6 +256,7 @@ impl<'schema> Context<'schema> {
             node,
             code,
             has_response_body: true,
+            root_shape: None,
         }
     }
 
@@ -264,6 +279,7 @@ impl<'schema> Context<'schema> {
             node,
             code,
             has_response_body: false,
+            root_shape: None,
         }
     }
 }
@@ -384,7 +400,10 @@ fn resolved_output_shape(expression: &Expression, context: &Context) -> Result<S
         }
     }
 
-    let shape = expression.expression.shape();
+    let shape = match &context.root_shape {
+        Some(root_shape) => expression.expression.shape_with_input(root_shape.clone()),
+        None => expression.expression.shape(),
+    };
 
     let mut resolving = HashSet::default();
     resolve_shape(&shape, context, expression, &mut resolving)

@@ -255,6 +255,40 @@ async fn an_entity_resolver_with_entity_true_maps_one_event() {
 }
 
 #[tokio::test]
+async fn a_malformed_last_sse_event_is_an_error() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/featured"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(r#"{"id":"1"}"#, "application/json"))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/products/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            concat!(
+                "data: {\"id\":\"1\",\"name\":\"Draft\"}\n",
+                "\n",
+                "data: {\"id\":\"1\",\"name\":\"Lam\n",
+                "\n",
+            ),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let response = execute(&mock_server, "query { featured { id name } }").await;
+
+    // Skipping the cut-off event would let `$->last` map "Draft" with no error
+    assert_eq!(
+        response["data"]["featured"]["name"],
+        serde_json::Value::Null
+    );
+    assert_eq!(response["errors"].as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
 async fn an_entity_resolver_on_a_type_maps_one_event() {
     let mock_server = MockServer::start().await;
     Mock::given(method("GET"))
