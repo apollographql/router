@@ -2626,6 +2626,32 @@ mod key_resolvability {
     }
 
     #[test]
+    fn key_of_an_overridden_internal_lookup_is_recalled() {
+        // Internal lookups are not merged, so the override does not move this one to "b".
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup @internal }
+                type Product @key(fields: "id") { id: ID! name: String }
+                "#,
+            ),
+            (
+                "b",
+                &OVERRIDING.replace("type Query {", "type Query { products: [Product]"),
+            ),
+        ])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "id")"#,
+                r#"@join__type(graph: B, key: "id")"#,
+            ]
+        );
+    }
+
+    #[test]
     fn source_schema_whose_only_lookup_is_overridden_has_no_entities() {
         let supergraph = compose_sources(&[
             (

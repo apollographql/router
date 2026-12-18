@@ -40,7 +40,8 @@ use crate::subgraph::typestate::Validated;
 type Keys = IndexSet<Arc<SelectionSet>>;
 
 /// Rewrite the `@key` applications of `schema`, a copy of the validated `validated`, to match its
-/// lookups, other than those at the `overridden` coordinates. Returns whether any changed.
+/// lookups, other than public lookups at the `overridden` coordinates. Returns whether any
+/// changed.
 pub(crate) fn normalize_keys(
     validated: &ValidFederationSchema,
     schema: &mut Schema,
@@ -89,7 +90,10 @@ fn recalled_keys_by_type(
     let mut errors = Vec::new();
     for lookup in collect_lookups(schema.schema(), &names.lookup, &names.is)
         .into_iter()
-        .filter(|lookup| !overridden.is_some_and(|fields| fields.contains(lookup.coordinate())))
+        .filter(|lookup| {
+            !overridden.is_some_and(|fields| fields.contains(lookup.coordinate()))
+                || is_internal_coordinate(schema.schema(), &names.internal, lookup.coordinate())
+        })
     {
         let mut lookup_keys: IndexMap<Name, Keys> = IndexMap::default();
         let keys = match lookup.keys(schema.schema()) {
@@ -272,4 +276,19 @@ pub(crate) fn fields_overridden_without_label(
         }
     }
     Ok(overridden)
+}
+
+/// The merger skips `@internal` fields, so an `@override` targeting one changes nothing.
+fn is_internal_coordinate(schema: &Schema, internal: &Name, coordinate: &str) -> bool {
+    let Some((type_name, field_name)) = coordinate.split_once('.') else {
+        return false;
+    };
+    let Some(ExtendedType::Object(object)) = schema.types.get(type_name) else {
+        return false;
+    };
+    object.directives.has(internal)
+        || object
+            .fields
+            .get(field_name)
+            .is_some_and(|field| field.directives.has(internal))
 }
