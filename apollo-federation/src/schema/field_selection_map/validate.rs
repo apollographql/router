@@ -212,10 +212,10 @@ impl Validator<'_> {
                     ));
                     return;
                 }
-                if !self.coercible(&selected, expected) {
+                if !self.matches(&selected, expected) {
                     self.error(format!(
-                        "path \"{path}\" selects a value of type \"{selected}\", which is not \
-                         coercible to the expected type \"{expected}\""
+                        "path \"{path}\" selects a value of type \"{selected}\", which does not \
+                         match the expected type \"{expected}\""
                     ));
                 }
             }
@@ -489,19 +489,21 @@ impl Validator<'_> {
         }
     }
 
-    /// Whether a selected output value of type `output` can be used as an input value of type
-    /// `expected`. Nullability is not enforced: a nullable output may feed a non-null input (the
-    /// executor then skips the value), matching the specification's examples.
-    fn coercible(&self, output: &ast::Type, expected: &ast::Type) -> bool {
+    /// Whether a selected output value of type `output` can fill an input of type `expected`.
+    /// The named types and list depths must be identical, without coercion, so a key or a
+    /// requirement has one type across source schemas. Nullability is not compared: a nullable
+    /// output may feed a non-null input (the executor then skips the value), matching the
+    /// specification's examples.
+    fn matches(&self, output: &ast::Type, expected: &ast::Type) -> bool {
         match (output, expected) {
             (
                 ast::Type::List(o) | ast::Type::NonNullList(o),
                 ast::Type::List(e) | ast::Type::NonNullList(e),
-            ) => self.coercible(o, e),
+            ) => self.matches(o, e),
             (
                 ast::Type::Named(o) | ast::Type::NonNullNamed(o),
                 ast::Type::Named(e) | ast::Type::NonNullNamed(e),
-            ) => o == e || (o == "Int" && e == "Float"),
+            ) => o == e,
             _ => false,
         }
     }

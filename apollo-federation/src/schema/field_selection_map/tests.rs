@@ -242,7 +242,7 @@ fn validates_paths() {
     let e = errors("<Author>.id", "Media", "ID");
     assert!(e[0].contains("can never apply"), "{e:?}");
     let e = errors("isbn", "Book", "ID");
-    assert!(e[0].contains("not coercible"), "{e:?}");
+    assert!(e[0].contains("does not match"), "{e:?}");
 }
 
 #[test]
@@ -390,19 +390,22 @@ fn detects_arguments() {
 fn computes_key_selections_per_type() {
     let schema = schema();
     let map = parse("{ bookId: <Book>.isbn } | { movieId: <Movie>.id }").unwrap();
-    let book: Vec<String> = super::value::selections_for_type(&map, &schema, &name!("Book"))
+    let book: Vec<String> = super::value::selections_for_type(&map, &schema, &name!("Book"), 100)
+        .expect("within the limit")
         .iter()
         .map(|t| t.to_string())
         .collect();
     assert_eq!(book, ["isbn"]);
-    let movie: Vec<String> = super::value::selections_for_type(&map, &schema, &name!("Movie"))
+    let movie: Vec<String> = super::value::selections_for_type(&map, &schema, &name!("Movie"), 100)
+        .expect("within the limit")
         .iter()
         .map(|t| t.to_string())
         .collect();
     assert_eq!(movie, ["id"]);
 
     let map = parse("{ id } | { addressId: author.id } | { title }").unwrap();
-    let book: Vec<String> = super::value::selections_for_type(&map, &schema, &name!("Book"))
+    let book: Vec<String> = super::value::selections_for_type(&map, &schema, &name!("Book"), 100)
+        .expect("within the limit")
         .iter()
         .map(|t| t.to_string())
         .collect();
@@ -410,12 +413,16 @@ fn computes_key_selections_per_type() {
 
     let map = parse("dimension.{ width, height }").unwrap();
     assert_eq!(
-        super::value::selections_for_type(&map, &schema, &name!("Product"))[0].to_string(),
+        super::value::selections_for_type(&map, &schema, &name!("Product"), 100)
+            .expect("within the limit")[0]
+            .to_string(),
         "dimension { width height }"
     );
     let map = parse("mediaById<Book>.isbn").unwrap();
     assert_eq!(
-        super::value::selections_for_type(&map, &schema, &name!("Query"))[0].to_string(),
+        super::value::selections_for_type(&map, &schema, &name!("Query"), 100)
+            .expect("within the limit")[0]
+            .to_string(),
         "mediaById { ... on Book { isbn } }"
     );
 }
