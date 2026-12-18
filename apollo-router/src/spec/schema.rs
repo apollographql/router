@@ -278,6 +278,12 @@ impl Schema {
         self.subgraphs.iter()
     }
 
+    /// Whether the subgraph called `name` is served by connectors rather than a GraphQL
+    /// endpoint. See [`is_connector_subgraph`].
+    pub(crate) fn is_connector_subgraph(&self, name: &str) -> bool {
+        is_connector_subgraph(self.connectors.as_ref(), name)
+    }
+
     /// Return the subgraph URI given the service name
     pub(crate) fn subgraph_url(&self, service_name: &str) -> Option<&Uri> {
         self.subgraphs.get(service_name)
@@ -796,5 +802,24 @@ mod tests {
         let schema = "schema {";
         let result = Schema::parse(schema, &Default::default());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn is_connector_subgraph_matches_synthetic_and_subgraph_names() {
+        let schema = Schema::parse(
+            include_str!("../plugins/connectors/testdata/steelthread.graphql"),
+            &Default::default(),
+        )
+        .unwrap();
+        let synthetic_name = schema
+            .connectors
+            .as_ref()
+            .and_then(|connectors| connectors.by_service_name.keys().next().cloned())
+            .unwrap();
+
+        assert!(schema.is_connector_subgraph(&synthetic_name));
+        assert!(schema.is_connector_subgraph("connectors"));
+        assert!(!schema.is_connector_subgraph("graphql"));
+        assert!(!schema.is_connector_subgraph("missing"));
     }
 }
