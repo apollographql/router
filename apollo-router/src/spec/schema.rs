@@ -136,22 +136,7 @@ impl Schema {
                 let url = join_directive.specified_argument_by_name("url")?.as_str()?;
                 Some((name, url))
             }) {
-                // Expanded supergraphs list connector subgraphs under their
-                // synthetic service names; unexpanded (native) supergraphs
-                // keep the real subgraph name, so match on either. Both are
-                // fully connector-backed and need no reachable URL.
-                let is_connector = connectors
-                    .as_ref()
-                    .map(|connectors| {
-                        connectors.by_service_name.contains_key(name)
-                            || connectors
-                                .by_service_name
-                                .values()
-                                .any(|c| c.id.subgraph_name.as_str() == name)
-                    })
-                    .unwrap_or_default();
-
-                let url = if is_connector {
+                let url = if is_connector_subgraph(connectors.as_ref(), name) {
                     Uri::from_static("http://unused")
                 } else {
                     if url.is_empty() {
@@ -373,6 +358,21 @@ impl std::ops::Deref for ApiSchema {
     fn deref(&self) -> &Self::Target {
         self.0.schema()
     }
+}
+
+/// Whether the subgraph called `name` in the supergraph is served by connectors rather than a
+/// GraphQL endpoint.
+///
+/// An expanded supergraph lists each connector as its own subgraph under a synthetic service
+/// name; a supergraph planned without expansion keeps the subgraph's own name. Both match.
+pub(crate) fn is_connector_subgraph(connectors: Option<&Connectors>, name: &str) -> bool {
+    connectors.is_some_and(|connectors| {
+        connectors.by_service_name.contains_key(name)
+            || connectors
+                .by_service_name
+                .values()
+                .any(|c| c.id.subgraph_name.as_str() == name)
+    })
 }
 
 /// A schema ID is the sha256 hash of the schema text.
