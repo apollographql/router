@@ -39,11 +39,4 @@ input_file: apollo-federation/src/connectors/validation/test_data/stream/stream_
             129:49..129:56,
         ],
     },
-    Message {
-        code: InvalidStream,
-        message: "`@connect(http: {stream:})` on `Order` can't be used with `$batch`.",
-        locations: [
-            141:62..141:69,
-        ],
-    },
 ]

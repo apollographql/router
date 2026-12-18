@@ -227,8 +227,8 @@ impl Display for BodyCoordinate<'_> {
 
 /// Parse `@connect(http: {stream:})`, which only exists from connect/v0.5.
 ///
-/// The checks that depend on the rest of the connector, that it doesn't use `$batch` and that its
-/// selection picks one value for a field that isn't a list, are in [`super::Connect::type_check`].
+/// The check that depends on the rest of the connector, that its selection picks one event when
+/// it resolves one value, is in [`super::Connect::type_check`].
 fn parse_stream<'schema>(
     http_arg: &'schema [(Name, Node<Value>)],
     connect: ConnectDirectiveCoordinate<'schema>,
