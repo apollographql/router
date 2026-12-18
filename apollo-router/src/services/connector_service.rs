@@ -135,18 +135,17 @@ impl tower::Service<ConnectRequest> for ConnectorService {
     type Error = BoxError;
     type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
 
-    fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.connector_request_service.poll_ready(cx)
+    /// Always ready: each HTTP request a fetch makes waits for the source to be ready on its own.
+    fn poll_ready(&mut self, _cx: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // Readying the source here would borrow an instance from its pool that no request calls,
+        // and the pool discards an instance whose handle is dropped readied but uncalled.
+        Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, request: ConnectRequest) -> Self::Future {
         let connector = self.connector.clone();
         let subgraph_schemas = self.subgraph_schemas.clone();
-        let fresh_connector_request_service = self.connector_request_service.clone();
-        let connector_request_service = std::mem::replace(
-            &mut self.connector_request_service,
-            fresh_connector_request_service,
-        );
+        let connector_request_service = self.connector_request_service.clone();
 
         Box::pin(async move {
             let fetch_time_offset = request.context.created_at.elapsed().as_nanos() as i64;

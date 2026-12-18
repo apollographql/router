@@ -1171,6 +1171,33 @@ async fn test_operation_counter() {
     .await;
 }
 
+/// A pool discards an instance whose handle was readied and then dropped uncalled, so a connector
+/// fetch must ready only the handles it calls.
+#[tokio::test]
+async fn a_connector_fetch_abandons_no_pooled_instance() {
+    async {
+        let mock_server = MockServer::start().await;
+        mock_api::users().mount(&mock_server).await;
+        execute(
+            STEEL_THREAD_SCHEMA,
+            &mock_server.uri(),
+            "query { users { id } }",
+            Default::default(),
+            None,
+            |_| {},
+        )
+        .await;
+        assert_counter_not_exists!(
+            "apollo.service_pool.instance.dropped",
+            u64,
+            "apollo.service_pool.name" = "connector_source:connectors.json",
+            "apollo.service_pool.instance.drop_reason" = "abandoned"
+        );
+    }
+    .with_metrics()
+    .await;
+}
+
 #[tokio::test]
 async fn test_mutation() {
     let mock_server = MockServer::start().await;
