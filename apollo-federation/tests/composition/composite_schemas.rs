@@ -4362,3 +4362,79 @@ mod malformed_metadata {
         );
     }
 }
+
+mod unsupported {
+    use apollo_federation::query_plan::query_planner::QueryPlanner;
+    use apollo_federation::query_plan::query_planner::QueryPlannerConfig;
+
+    use super::*;
+
+    const PRODUCTS: &str = r#"
+        type Query { productById(id: ID!): Product @lookup topProducts: [Product!]! }
+        type Product @key(fields: "id") { id: ID! sku: String! name: String! }
+    "#;
+    const REVIEWS: &str = r#"
+        type Query { lookups: InternalLookups! @internal }
+        type InternalLookups @internal {
+          productBySku(key: String! @is(field: "sku")): Product @lookup
+        }
+        type Product @key(fields: "sku") { sku: String! @external reviewCount: Int! }
+    "#;
+
+    /// The error creating each planner for the composed sources, the legacy planner and then the
+    /// incremental one.
+    fn planner_errors(sources: &[(&str, &str)]) -> [String; 2] {
+        let supergraph = compose_sources(sources).expect("composes");
+        let sdl = print_sdl(supergraph.schema().schema());
+        let supergraph = apollo_federation::Supergraph::new(&sdl).expect("supergraph");
+        [false, true].map(|incremental| {
+            let mut config = QueryPlannerConfig::default();
+            config.incremental_planner.enabled = incremental;
+            match QueryPlanner::new(&supergraph, config) {
+                Ok(_) => panic!("expected the planner to be rejected"),
+                Err(error) => error.to_string(),
+            }
+        })
+    }
+
+    #[test]
+    fn source_schemas_cannot_be_planned() {
+        let error = "Query planning does not support the GraphQL Federation directives \
+                     (@lookup, @internal, @is, @require) yet. Subgraphs applying them: \
+                     `products`, `reviews`";
+        assert_eq!(
+            planner_errors(&[("products", PRODUCTS), ("reviews", REVIEWS)]),
+            [error, error]
+        );
+    }
+
+    #[test]
+    fn connectors_cannot_be_combined_with_source_schemas() {
+        // Satisfiability checks the supergraph with connectors expanded, and expansion re-merges
+        // the subgraphs with the legacy merger, which would lose lookups and internal elements.
+        assert_errors(
+            &[
+                ("products", PRODUCTS),
+                (
+                    "c",
+                    r#"
+                    extend schema
+                      @link(url: "https://specs.apollo.dev/federation/v2.11", import: ["@key"])
+                      @link(url: "https://specs.apollo.dev/connect/v0.1", import: ["@connect", "@source"])
+                      @source(name: "v1", http: { baseURL: "http://v1" })
+                    type Query {
+                      resources: [Resource!]!
+                        @connect(source: "v1", http: { GET: "/resources" }, selection: "id name")
+                    }
+                    type Resource { id: ID! name: String! }
+                    "#,
+                ),
+            ],
+            &[(
+                "UNSUPPORTED_FEATURE",
+                "Subgraph `products` is a GraphQL Federation source schema: connectors cannot be \
+                 expanded in a supergraph with source schemas yet",
+            )],
+        );
+    }
+}
