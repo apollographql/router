@@ -462,8 +462,8 @@ fn build_connector_services(
 
     let mut services = HashMap::with_capacity(connectors_by_service_name.len());
     for (service_name, connector) in connectors_by_service_name.iter() {
-        let connector_request_service =
-            connector_request_services.get(connector.source_config_key());
+        let source = connector.source_config_key();
+        let connector_request_service = connector_request_services.get(source.clone());
 
         let service = ConnectorService {
             _schema: schema.clone(),
@@ -481,7 +481,9 @@ fn build_connector_services(
             .boxed_clone();
         services.insert(
             service_name.to_string(),
-            pooled_layer(format!("connector:{service_name}")).layer(service),
+            // Named by source, so a source's connectors report together and metric series
+            // grow with sources rather than connectors.
+            pooled_layer(format!("connector:{source}")).layer(service),
         );
     }
 

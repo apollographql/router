@@ -348,7 +348,7 @@ telemetry:
 
 ## Service pools
 
-Each subgraph's, connector source's and connector's request handling is kept in a pool of instances, so that concurrent requests don't wait for one another to start. A request takes an idle instance, or makes a new one if none is idle, and returns it once the request is sent. Every pool reports these metrics, with the attribute `apollo.service_pool.name` naming the pool: `subgraph:<subgraph name>`, `connector_source:<subgraph name>.<source name>`, or `connector:<connector service name>`.
+Each subgraph's, connector source's and connector's request handling is kept in a pool of instances, so that concurrent requests don't wait for one another to start. A request takes an idle instance, or makes a new one if none is idle, and returns it once the request is sent. Every pool reports these metrics, with the attribute `apollo.service_pool.name` naming the pool: `subgraph:<subgraph name>`, `connector_source:<subgraph name>.<source name>`, or `connector:<subgraph name>.<source name>`. All the connectors that use one `@source` report together under its `connector:` name. A connector without a `@source` has a pool of its own, named after its subgraph and where its `@connect` sits, such as `connector:users.Query_users_0`.
 
 - `apollo.service_pool.instance.count` - An up-down counter of the instances in the pool. Attributes:
   - `apollo.service_pool.instance.state`: `idle` for an instance waiting in the pool, or `in_use` for one held by a request that hasn't been sent yet.
