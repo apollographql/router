@@ -564,7 +564,7 @@ dependencies = [
  "insta",
  "itertools 0.16.0",
  "itoa",
- "jsonpath-rust",
+ "jsonpath-rust 1.0.13",
  "jsonpath_lib",
  "jsonschema 0.66.0",
  "jsonwebtoken",
@@ -4232,6 +4232,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsonpath-rust"
+version = "1.0.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c83bc96c838e7a3de9dc89ea291363ac073371959637e3b2207556e9320547b8"
+dependencies = [
+ "pest",
+ "pest_derive",
+ "regex",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "jsonpath_lib"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7008,7 +7021,7 @@ dependencies = [
  "ahash",
  "bytes",
  "indexmap 2.15.0",
- "jsonpath-rust",
+ "jsonpath-rust 0.3.5",
  "regex",
  "serde",
  "serde_json",
@@ -8798,7 +8811,7 @@ version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0978bf7171b3d90bac376700cb56d606feb40f251a475a5d6634613564460b22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
