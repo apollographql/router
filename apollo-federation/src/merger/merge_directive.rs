@@ -14,7 +14,9 @@ use tracing::instrument;
 use tracing::trace;
 
 use crate::bail;
+use crate::error::CompositionError;
 use crate::error::FederationError;
+use crate::error::SingleFederationError;
 use crate::link::authenticated_spec_definition::AUTHENTICATED_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::policy_spec_definition::POLICY_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::requires_scopes_spec_definition::REQUIRES_SCOPES_DIRECTIVE_NAME_IN_SPEC;
@@ -291,7 +293,21 @@ impl Merger {
                             .map(|v| v.as_ref().clone())
                     })
                     .collect_vec();
-                if let Some(merged_value) = (merger.merge)(&arg_def.name, &values)? {
+                let merged_value = match (merger.merge)(&arg_def.name, &values) {
+                    Ok(merged_value) => merged_value,
+                    Err(FederationError::SingleFederationError(
+                        SingleFederationError::DirectiveCompositionError { message },
+                    )) => {
+                        self.error_reporter.add_error(
+                            CompositionError::DirectiveCompositionError {
+                                message: format!("Cannot compose @{name} on \"{dest}\": {message}"),
+                            },
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                };
+                if let Some(merged_value) = merged_value {
                     let merged_arg = Argument {
                         name: arg_def.name.clone(),
                         value: Node::new(merged_value),
