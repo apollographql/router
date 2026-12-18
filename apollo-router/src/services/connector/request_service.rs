@@ -381,12 +381,11 @@ impl Response {
     /// Returns `false` and changes nothing when there is no HTTP response to rewrite,
     /// as for [`Response::transport_status`].
     ///
-    /// This is the status telemetry reports. The data returned to the client comes from
-    /// the mapped response and is *not* recomputed when this changes, so rewriting the
-    /// status here makes telemetry disagree with what the client actually receives
-    /// unless you make the corresponding change through [`Response::set_data`] or
-    /// [`Response::set_error_message`]. The coprocessor `ConnectorResponse` stage has
-    /// the same trap.
+    /// This is the status that telemetry, the circuit breaker and the coprocessor
+    /// `ConnectorResponse` stage see. The data returned to the client comes from the
+    /// mapped response and is *not* recomputed when this changes, so make the matching
+    /// change through [`Response::set_data`] or [`Response::set_error_message`] if the
+    /// client should see it too.
     pub fn set_transport_status(&mut self, status: http::StatusCode) -> bool {
         match &mut self.transport_outcome {
             TransportOutcome::Response(http_response) => {
@@ -400,8 +399,9 @@ impl Response {
     /// The response headers received from the upstream, for rewriting in place.
     ///
     /// `None` when there is no HTTP response to rewrite, as for
-    /// [`Response::transport_status`], and carries the same caveat about telemetry as
-    /// [`Response::set_transport_status`].
+    /// [`Response::transport_status`]. Everything after this service sees the rewritten
+    /// headers, including telemetry and the response cache's `Cache-Control` handling,
+    /// so a change here can alter the client's `Cache-Control` header.
     pub fn transport_headers_mut(&mut self) -> Option<&mut http::HeaderMap> {
         match &mut self.transport_outcome {
             TransportOutcome::Response(http_response) => Some(&mut http_response.inner.headers),

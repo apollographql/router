@@ -33,7 +33,7 @@ On the response:
 Two things are worth knowing when moving a customization between a coprocessor and a plugin:
 
 - The coprocessor `ConnectorRequest` stage cannot change the HTTP method; a plugin can.
-- `set_transport_status()` and `transport_headers_mut()` do not recompute the mapped response, so telemetry will report the transport outcome you set while the client receives the unchanged mapped data. Change both, or neither.
+- `set_transport_status()` and `transport_headers_mut()` do not recompute the mapped response, so the client receives the unchanged mapped data. Telemetry, the circuit breaker and the response cache do see the new values; for example, a rewritten `cache-control` header can change the client's `Cache-Control`. Change the mapped response too if the client should see the change.
 
 The coprocessor `ConnectorRequest` and `ConnectorResponse` stages already covered this, and still do. The difference is that this runs in process, without a round trip per connector request.
 

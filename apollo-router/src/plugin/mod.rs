@@ -716,9 +716,9 @@ pub trait PluginUnstable: Send + Sync + 'static {
     /// rewrite the raw transport outcome through [`Response::transport_status`] and the
     /// other `transport_*` accessors, and read or replace what is returned to the
     /// client through [`Response::data`], [`Response::error`] and their setters.
-    /// Rewriting the transport outcome does not recompute the mapped response, so
-    /// changing one without the other makes telemetry disagree with what the client
-    /// receives.
+    /// Rewriting the transport outcome does not recompute the mapped response, but
+    /// telemetry, the circuit breaker and the response cache all read the rewritten
+    /// status and headers.
     ///
     /// [`Request::http_request`]: connector_request::Request::http_request
     /// [`Request::http_request_mut`]: connector_request::Request::http_request_mut

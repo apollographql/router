@@ -567,3 +567,113 @@ async fn public_unstable_plugin_can_wrap_a_connector_response_with_error() {
         ))
     );
 }
+
+/// Asserts that the transport accessors report nothing to read or rewrite when the
+/// connector call fails at the transport level: [`Response::transport_status`],
+/// [`Response::transport_headers`] and [`Response::transport_headers_mut`] return
+/// `None`, [`Response::set_transport_status`] returns `false`, and
+/// [`Response::transport_error`] returns the error instead.
+///
+/// The upstream is a local listener that accepts each connection and closes it
+/// without answering, so the HTTP client fails before any response arrives.
+///
+/// [`Response::transport_status`]: request_service::Response::transport_status
+/// [`Response::transport_headers`]: request_service::Response::transport_headers
+/// [`Response::transport_headers_mut`]: request_service::Response::transport_headers_mut
+/// [`Response::set_transport_status`]: request_service::Response::set_transport_status
+/// [`Response::transport_error`]: request_service::Response::transport_error
+#[tokio::test]
+async fn public_unstable_plugin_sees_no_transport_response_on_transport_failure() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    let accept_loop = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            // Close the connection without writing a response.
+            drop(socket);
+        }
+    });
+
+    #[derive(Debug, Default)]
+    struct Observed {
+        responses: usize,
+        transport_status: Option<u16>,
+        transport_headers_is_some: bool,
+        transport_headers_mut_is_some: bool,
+        set_transport_status_result: bool,
+        transport_error_is_some: bool,
+    }
+
+    #[derive(Clone)]
+    struct ResponseWrappingPlugin {
+        observed: Arc<Mutex<Observed>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PluginUnstable for ResponseWrappingPlugin {
+        type Config = Conf;
+
+        async fn new(_: PluginInit<Self::Config>) -> Result<Self, BoxError> {
+            unreachable!("added via TestHarness::extra_unstable_plugin")
+        }
+
+        fn connector_request_service(
+            &self,
+            service: request_service::BoxCloneService,
+            _source_name: String,
+        ) -> request_service::BoxCloneService {
+            let observed = self.observed.clone();
+            BoxCloneService::new(service.map_response(
+                move |mut response: request_service::Response| {
+                    let mut observed = observed.lock().unwrap();
+                    observed.responses += 1;
+                    observed.transport_status =
+                        response.transport_status().map(|status| status.as_u16());
+                    observed.transport_headers_is_some = response.transport_headers().is_some();
+                    observed.transport_headers_mut_is_some =
+                        response.transport_headers_mut().is_some();
+                    observed.set_transport_status_result =
+                        response.set_transport_status(http::StatusCode::IM_A_TEAPOT);
+                    observed.transport_error_is_some = response.transport_error().is_some();
+                    drop(observed);
+                    response
+                },
+            ))
+        }
+
+        fn unstable_method(&self) {}
+    }
+
+    let observed = Arc::new(Mutex::new(Observed::default()));
+    let plugin = ResponseWrappingPlugin {
+        observed: observed.clone(),
+    };
+
+    let response = execute_with_unstable_plugin(
+        STEEL_THREAD_SCHEMA,
+        &uri,
+        "query { me { id name username } }",
+        plugin,
+    )
+    .await;
+    accept_loop.abort();
+
+    // The failed call reached the client as an error, not as data.
+    let errors = response
+        .get("errors")
+        .and_then(|e| e.as_array())
+        .expect("expected the transport failure to produce an error");
+    assert_eq!(errors.len(), 1, "unexpected errors: {errors:?}");
+
+    let observed = std::mem::take(&mut *observed.lock().unwrap());
+    assert_eq!(observed.responses, 1);
+    // No HTTP response, so nothing to read or rewrite...
+    assert_eq!(observed.transport_status, None);
+    assert!(!observed.transport_headers_is_some);
+    assert!(!observed.transport_headers_mut_is_some);
+    assert!(!observed.set_transport_status_result);
+    // ...and the transport error is reported instead.
+    assert!(observed.transport_error_is_some);
+}
