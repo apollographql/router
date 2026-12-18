@@ -103,9 +103,7 @@ pub(crate) enum RoutingChoice {
     /// Per-concrete-type explosion at an abstract position.
     TypeExplosion,
     /// The primary edge choice, fetching `kept`, plus the children its
-    /// target cannot reach re-fetched under the same field from other
-    /// subgraphs. Replaces the primary in the option pool rather than
-    /// joining it, so forking never adds a decision.
+    /// remainders fetch under the same field in other subgraphs.
     Fork {
         primary: Box<RoutingChoice>,
         kept: Selection,
@@ -768,7 +766,7 @@ impl FieldRoutingSearchSpace {
         &self,
         pending: &PendingSelection,
     ) -> Result<Arc<Vec<RoutingChoice>>, FederationError> {
-        if pending.provides_anchor.is_some() {
+        if pending.provides_anchor.is_some() && pending.restrict_to.is_none() {
             return Ok(Arc::new(self.routing_options(pending)?));
         }
         let key = (
@@ -784,7 +782,9 @@ impl FieldRoutingSearchSpace {
                 pending.context_anchor.fetch.is_some(),
             ),
         );
-        let unfiltered = if let Some(cached) = self.caches.routing_options.borrow().get(&key) {
+        let unfiltered = if pending.restrict_to.is_some() {
+            Arc::new(self.routing_options(pending)?)
+        } else if let Some(cached) = self.caches.routing_options.borrow().get(&key) {
             cached.clone()
         } else {
             let result = Arc::new(self.routing_options(pending)?);
@@ -830,7 +830,9 @@ impl FieldRoutingSearchSpace {
         if !self.disabled_subgraphs.is_empty() {
             options.retain(|opt| !self.disabled_subgraphs.contains(opt.target_subgraph()));
         }
-        self.fork_stranded_children(pending, &mut options)?;
+        let mut fork = None;
+        self.fork_stranded_children(pending, &mut options, &mut fork)?;
+        options.extend(fork);
         Ok(options)
     }
 
