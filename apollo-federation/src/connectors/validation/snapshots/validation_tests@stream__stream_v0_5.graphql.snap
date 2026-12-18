@@ -26,17 +26,24 @@ input_file: apollo-federation/src/connectors/validation/test_data/stream/stream_
         ],
     },
     Message {
+        code: InvalidErrorsMessage,
+        message: "In `@connect(errors.message:)` on `Query.uncheckedWeather`: expected string but received incompatible array\nDetails: `String` does not accept `[...]`",
+        locations: [
+            61:35..61:42,
+        ],
+    },
+    Message {
         code: InvalidStream,
         message: "`@connect(http: {stream:})` on `Shelf` makes `$` a list of events, and this selection maps every one of them, but `Shelf` resolves one value. Pick one event, for example with `$->last`.",
         locations: [
-            112:49..112:56,
+            129:49..129:56,
         ],
     },
     Message {
         code: InvalidStream,
         message: "`@connect(http: {stream:})` on `Order` can't be used with `$batch`.",
         locations: [
-            124:62..124:69,
+            141:62..141:69,
         ],
     },
 ]

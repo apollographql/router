@@ -51,7 +51,8 @@ pub enum HandleResponseError {
 /// (`text/event-stream`, JSON Lines) isn't understood and becomes null. With
 /// `array`, the result is the list of the body's JSON events, whether or not
 /// the body is a stream: a plain body is a list of one, and an empty body an
-/// empty list.
+/// empty list. An event that isn't JSON is an error, like a plain body that
+/// isn't JSON, except for an SSE `[DONE]` sentinel or an empty `data:`.
 pub fn deserialize_response(
     body: &[u8],
     headers: &HeaderMap,
@@ -66,7 +67,9 @@ pub fn deserialize_response(
                 .as_ref()
                 .and_then(StreamFraming::from_content_type)
             {
-                Ok(Value::Array(json_events(framing, body)))
+                json_events(framing, body)
+                    .map(Value::Array)
+                    .map_err(DeserializeError::SerdeJson)
             } else {
                 deserialize_body(body, headers).map(|value| Value::Array(vec![value]))
             }
@@ -1257,10 +1260,16 @@ mod tests {
         assert_eq!(result, Value::Null);
     }
 
-    #[test]
-    fn array_stream_mode_still_rejects_an_invalid_json_body() {
-        let headers = headers_with(&[("content-type", "application/json")]);
-        assert!(deserialize_response(b"{", &headers, Some(StreamMode::Array)).is_err());
+    #[rstest::rstest]
+    #[case::plain_json("application/json", b"{")]
+    #[case::sse("text/event-stream", b"data: {\"n\":1}\n\ndata: {\"n\":2\n\n")]
+    #[case::json_lines("application/x-ndjson", b"{\"n\":1}\n{\"n\":2\n{\"n\":3}")]
+    fn array_stream_mode_rejects_an_invalid_json_body_or_event(
+        #[case] content_type: &str,
+        #[case] body: &[u8],
+    ) {
+        let headers = headers_with(&[("content-type", content_type)]);
+        assert!(deserialize_response(body, &headers, Some(StreamMode::Array)).is_err());
     }
 
     #[test]

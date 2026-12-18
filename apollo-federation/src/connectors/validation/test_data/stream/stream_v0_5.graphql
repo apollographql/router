@@ -43,6 +43,23 @@ type Query {
       http: { GET: "/weather", stream: "array" }
       selection: "$->size->eq(0)->match([true, null], [@, $ { city temp }])"
     )
+  # Valid: errors and isSuccess see the list of events too, and pick one.
+  checkedWeather: Weather
+    @connect(
+      source: "mcp"
+      http: { GET: "/weather", stream: "array" }
+      selection: "$->last { city temp }"
+      errors: { message: "$->last.error.message", extensions: "$->last { code: error.kind }" }
+      isSuccess: "$($->last.error ?? null)->eq(null)"
+    )
+  # Invalid: errors.message reads `error` from every event, so it's a list, not a string.
+  uncheckedWeather: Weather
+    @connect(
+      source: "mcp"
+      http: { GET: "/weather", stream: "array" }
+      selection: "$->last { city temp }"
+      errors: { message: "$.error.message" }
+    )
   # Valid: an entity resolver with one request per entity picks one event.
   product(id: ID!): Product
     @connect(

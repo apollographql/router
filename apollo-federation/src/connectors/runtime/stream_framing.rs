@@ -45,20 +45,21 @@ impl StreamFraming {
 /// One event from a streamed response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamEvent {
-    /// The SSE `event:` field. Always `None` for JSON Lines.
-    pub event: Option<String>,
-    /// The SSE `id:` field. Always `None` for JSON Lines.
-    pub id: Option<String>,
     /// The event's payload: the joined `data:` lines for SSE, or the line
     /// itself for JSON Lines.
     pub data: String,
 }
 
 impl StreamEvent {
-    /// The payload parsed as JSON, or `None` if it isn't JSON (an SSE
-    /// sentinel like `[DONE]`, for example).
-    pub fn json(&self) -> Option<Value> {
-        serde_json::from_str(&self.data).ok()
+    /// The payload parsed as JSON, `Ok(None)` for a payload that carries no
+    /// data (an SSE `[DONE]` sentinel or an empty `data:`), or an error for
+    /// any other payload that isn't JSON.
+    pub fn json(&self) -> Result<Option<Value>, serde_json::Error> {
+        let data = self.data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return Ok(None);
+        }
+        serde_json::from_str(data).map(Some)
     }
 }
 
@@ -99,22 +100,23 @@ impl StreamDecoder {
 }
 
 fn json_line_event(line: String) -> Option<StreamEvent> {
-    (!line.trim().is_empty()).then_some(StreamEvent {
-        event: None,
-        id: None,
-        data: line,
-    })
+    (!line.trim().is_empty()).then_some(StreamEvent { data: line })
 }
 
 /// The JSON payloads of every event in a complete streamed body, in order.
 ///
-/// Events whose payload isn't JSON (an SSE `[DONE]` sentinel, a ping) are
-/// dropped, so a selection like `$->last` lands on the last real event.
-pub fn json_events(framing: StreamFraming, body: &[u8]) -> Vec<Value> {
+/// An SSE `[DONE]` sentinel or an empty `data:` is skipped. Any other payload
+/// that isn't JSON is an error, as a plain body that isn't JSON is: skipping a
+/// malformed event would let a selection like `$->last` map the event before
+/// it, and return the wrong data with no error.
+pub fn json_events(framing: StreamFraming, body: &[u8]) -> Result<Vec<Value>, serde_json::Error> {
     let mut decoder = framing.decoder();
     let mut events = decoder.push(body);
     events.extend(decoder.finish());
-    events.iter().filter_map(StreamEvent::json).collect()
+    events
+        .iter()
+        .filter_map(|event| event.json().transpose())
+        .collect()
 }
 
 /// Splits a byte stream into lines, accepting `\n`, `\r\n` and a lone `\r`
@@ -163,10 +165,7 @@ impl LineSplitter {
 #[derive(Debug, Default)]
 pub struct SseDecoder {
     lines: LineSplitter,
-    event: Option<String>,
     data: Option<String>,
-    /// The last event ID seen, which persists across events until reset.
-    last_id: Option<String>,
     /// Whether the leading byte-order mark, if any, has been dealt with.
     started: bool,
 }
@@ -197,33 +196,23 @@ impl SseDecoder {
             Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
             None => (line, ""),
         };
-        match field {
-            "event" => self.event = Some(value.to_string()),
-            "data" => match &mut self.data {
+        // Only `data` is read. `event` and `id` would matter to a mode that
+        // exposed them, `retry` only to a client that reconnects, and unknown
+        // fields are ignored by the specification.
+        if field == "data" {
+            match &mut self.data {
                 Some(data) => {
                     data.push('\n');
                     data.push_str(value);
                 }
                 None => self.data = Some(value.to_string()),
-            },
-            "id" if !value.contains('\0') => {
-                self.last_id = (!value.is_empty()).then(|| value.to_string());
             }
-            // `retry` only matters to a client that reconnects, and unknown
-            // fields are ignored by the specification.
-            _ => {}
         }
         None
     }
 
     fn dispatch(&mut self) -> Option<StreamEvent> {
-        let event = self.event.take().filter(|event| !event.is_empty());
-        let data = self.data.take()?;
-        Some(StreamEvent {
-            event,
-            id: self.last_id.clone(),
-            data,
-        })
+        self.data.take().map(|data| StreamEvent { data })
     }
 }
 
@@ -264,28 +253,13 @@ mod tests {
     }
 
     #[test]
-    fn sse_events_carry_their_type_id_and_joined_data() {
+    fn sse_events_join_their_data_lines_and_ignore_other_fields() {
         let events = decode_sse(&[
             b": a comment\n",
             b"event: price\nid: 7\ndata: {\"a\":\ndata: 1}\n\n",
-            b"data: second\n\n",
+            b"retry: 10\ndata: second\n\n",
         ]);
-        assert_eq!(
-            events,
-            vec![
-                StreamEvent {
-                    event: Some("price".into()),
-                    id: Some("7".into()),
-                    data: "{\"a\":\n1}".into(),
-                },
-                // The ID persists, and the event type does not.
-                StreamEvent {
-                    event: None,
-                    id: Some("7".into()),
-                    data: "second".into(),
-                },
-            ]
-        );
+        assert_eq!(data_of(&events), vec!["{\"a\":\n1}", "second"]);
     }
 
     #[test]
@@ -328,7 +302,7 @@ mod tests {
             "\n",
         );
         assert_eq!(
-            json_events(StreamFraming::ServerSentEvents, body.as_bytes()),
+            json_events(StreamFraming::ServerSentEvents, body.as_bytes()).unwrap(),
             vec![
                 json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}}),
                 json!({"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"temp": 18}}}),
@@ -337,11 +311,23 @@ mod tests {
     }
 
     #[test]
-    fn json_events_drop_non_json_sentinels() {
-        let body = b"data: {\"n\":1}\n\ndata: [DONE]\n\ndata: {\"n\":2}\n\n";
+    fn json_events_skip_done_sentinels_and_empty_data() {
+        let body = b"data: {\"n\":1}\n\ndata:\n\ndata: [DONE]\n\ndata: {\"n\":2}\n\n";
         assert_eq!(
-            json_events(StreamFraming::ServerSentEvents, body),
+            json_events(StreamFraming::ServerSentEvents, body).unwrap(),
             vec![json!({"n": 1}), json!({"n": 2})]
         );
+    }
+
+    #[test]
+    fn json_events_reject_a_malformed_sse_event() {
+        let body = b"data: {\"n\":1}\n\ndata: {\"n\":2\n\n";
+        assert!(json_events(StreamFraming::ServerSentEvents, body).is_err());
+    }
+
+    #[test]
+    fn json_events_reject_a_malformed_json_line() {
+        let body = b"{\"n\":1}\n{\"n\":2\n{\"n\":3}";
+        assert!(json_events(StreamFraming::JsonLines, body).is_err());
     }
 }

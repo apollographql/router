@@ -91,20 +91,19 @@ impl<'schema> Selection<'schema> {
 
     /// The shape of what the selection produces when `$` has the given shape.
     pub(super) fn output_shape(&self, input_shape: Shape) -> Shape {
-        SelectionAnalysis::new(self.parsed.clone())
-            .with_input_shape(input_shape)
-            .output_shape()
+        self.parsed.shape_with_input(input_shape)
     }
 
     /// Type check the selection using the visitor pattern, returning a list of seen fields as
     /// (ObjectName, FieldName) pairs.
     ///
-    /// `input_shape` is what's known about `$`, such as that a streamed response is a list of
-    /// events. With `None`, nothing is assumed.
+    /// `output_shape` is the selection's [`Self::output_shape`] when something is known about
+    /// `$`, such as that a streamed response is a list of events. With `None`, nothing is
+    /// assumed.
     pub(super) fn type_check(
         self,
         schema: &SchemaInfo,
-        input_shape: Option<Shape>,
+        output_shape: Option<Shape>,
     ) -> Result<Vec<(Name, Name)>, Message> {
         let coordinate = self.coordinate.connect;
         let context = VariableContext::new(&coordinate.element, Phase::Response, Target::Body);
@@ -136,7 +135,7 @@ impl<'schema> Selection<'schema> {
             self.type_check_legacy(schema)
         } else {
             // Modern path for v0.3+
-            self.type_check_shape_based(schema, input_shape)
+            self.type_check_shape_based(schema, output_shape)
         }
     }
 
@@ -144,13 +143,10 @@ impl<'schema> Selection<'schema> {
     fn type_check_shape_based(
         self,
         schema: &SchemaInfo,
-        input_shape: Option<Shape>,
+        output_shape: Option<Shape>,
     ) -> Result<Vec<(Name, Name)>, Message> {
         let coordinate = self.coordinate.connect;
-        let shape = match input_shape {
-            Some(input_shape) => self.output_shape(input_shape),
-            None => self.parsed.shape(),
-        };
+        let shape = output_shape.unwrap_or_else(|| self.parsed.shape());
 
         match coordinate.element {
             ConnectedElement::Field {

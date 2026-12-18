@@ -361,17 +361,19 @@ impl<'schema> Connect<'schema> {
 
         messages.extend(validate_entity_arg(self.coordinate, self.schema).err());
 
-        // A stream mode decides what `$` is, so the selection is checked against that shape
+        // A stream mode decides what `$` is, so the selection, `errors` and `isSuccess` are
+        // checked against that shape
         let stream = self.http.as_ref().and_then(Http::stream);
         let input_shape = stream.map(|stream| stream_input_shape(stream.mode));
-        if let Some((stream, input_shape)) = stream.zip(input_shape.clone()) {
+        let output_shape = input_shape
+            .clone()
+            .map(|input_shape| self.selection.output_shape(input_shape));
+        if let Some((stream, output_shape)) = stream.zip(output_shape.as_ref()) {
             if all_variables.contains(&Namespace::Batch) {
                 // `$batch` splits one response across many entities, and nothing yet says how
                 // a list of events should be split
                 messages.push(stream.error("can't be used with `$batch`.", self.schema));
-            } else if expects_one_value(self.coordinate.element)
-                && is_list_shape(&self.selection.output_shape(input_shape))
-            {
+            } else if expects_one_value(self.coordinate.element) && is_list_shape(output_shape) {
                 messages.push(stream.error(
                     format_args!(
                         "makes `$` a list of events, and this selection maps every one of them, \
@@ -396,31 +398,35 @@ impl<'schema> Connect<'schema> {
         }
         messages.extend(
             self.errors
-                .type_check(self.schema)
+                .type_check(self.schema, input_shape.as_ref())
                 .err()
                 .into_iter()
                 .flatten(),
         );
 
         if let Some(is_success_argument) = self.is_success {
-            messages.extend(is_success_argument.type_check(self.schema).err());
+            messages.extend(
+                is_success_argument
+                    .type_check(self.schema, input_shape.as_ref())
+                    .err(),
+            );
         }
 
-        let mut seen: Vec<ResolvedField> = match self.selection.type_check(self.schema, input_shape)
-        {
-            // TODO: use ResolvedField struct at all levels
-            Ok(seen) => seen
-                .into_iter()
-                .map(|(object_name, field_name)| ResolvedField {
-                    object_name,
-                    field_name,
-                })
-                .collect(),
-            Err(message) => {
-                messages.push(message);
-                return Err(messages);
-            }
-        };
+        let mut seen: Vec<ResolvedField> =
+            match self.selection.type_check(self.schema, output_shape) {
+                // TODO: use ResolvedField struct at all levels
+                Ok(seen) => seen
+                    .into_iter()
+                    .map(|(object_name, field_name)| ResolvedField {
+                        object_name,
+                        field_name,
+                    })
+                    .collect(),
+                Err(message) => {
+                    messages.push(message);
+                    return Err(messages);
+                }
+            };
 
         if let ConnectedElement::Field {
             parent_type,
