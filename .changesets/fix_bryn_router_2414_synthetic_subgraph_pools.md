@@ -4,4 +4,4 @@ For each connector in a supergraph, the router also created an HTTP client and a
 
 If you write Rust plugins, your `subgraph_service` hook is no longer called for these connector names. Connector requests still go through your `connector_request_service` hook.
 
-By [@BrynCooke](https://github.com/BrynCooke)
+By [@BrynCooke](https://github.com/BrynCooke) in https://github.com/apollographql/router/pull/11128
