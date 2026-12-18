@@ -92,6 +92,29 @@ or not, as long as an imported definition matches.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11042>
 
+## 🐛 Fixes
+
+### Limit the size of merged `@requiresScopes` and `@policy` requirements ([PR #11134](https://github.com/apollographql/router/pull/11134))
+
+Composition combines `@requiresScopes` and `@policy` values by taking every
+combination of their alternatives. This happens when a type is defined in
+several subgraphs, when object requirements are copied to the interfaces the
+object implements, and when checking the requirements of `@requires` and
+`@fromContext` fields. The number of combinations multiplies with each value,
+and removing redundant alternatives afterwards is quadratic in that number. Two
+implementations of one interface with 200 single-policy alternatives each, about
+4 KB of schema, took over 2 seconds to compose in a release build, and the time
+grows much faster than the schema.
+
+Composition now fails with a `DIRECTIVE_COMPOSITION_ERROR` when combining
+requirements could give more than 1,000 alternatives or more than 10,000 scope
+or policy names in total. Alternatives that already contain an alternative from
+the other side are kept without being combined, so overlapping requirements,
+such as the same roles listed in several subgraphs, don't count against the
+limits.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11134>
+
 # [2.x](unreleased) - Unreleased
 
 ## ❗ BREAKING CHANGES ❗

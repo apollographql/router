@@ -705,7 +705,7 @@ fn directive_argument_merger(
                 let Some(strategy) = arg_strategies_capture.get(arg_name) else {
                     bail!("`Should have a strategy for {arg_name}")
                 };
-                Ok(strategy.merge_values(values))
+                strategy.merge_values(values)
             }),
             to_string: Box::new(move || {
                 if arg_strategies_capture2.is_empty() {
