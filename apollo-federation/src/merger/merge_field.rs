@@ -438,7 +438,7 @@ impl Merger {
         };
 
         for directive in &field_def.directives {
-            if self.is_merged_directive(&self.names[source_idx], directive) {
+            if self.is_merged_directive(source_idx, &directive.name) {
                 // Contrarily to most of the errors during merging that "merge" errors for related elements, we're logging one
                 // error for every application here. But this is because the error is somewhat subgraph specific and is
                 // unlikely to span multiple subgraphs. In fact, we could almost have thrown this error during subgraph validation

@@ -547,3 +547,125 @@ fn namespaced_inaccessible_composes_correctly() {
         "Expected @federation__inaccessible directive on InternalType"
     );
 }
+
+#[test]
+fn matching_custom_inaccessible_directive_is_merged() {
+    let subgraph_a = Subgraph::parse(
+        "subgraphA",
+        "http://subgraphA",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.8", import: ["@key", "@inaccessible"])
+
+        type Query { t: T }
+
+        type T @key(fields: "id") {
+          id: ID!
+          secret: String @inaccessible
+        }
+        "#,
+    )
+    .expect("parse subgraph A");
+    let subgraph_b = Subgraph::parse(
+        "subgraphB",
+        "http://subgraphB",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.8", import: ["@key"])
+
+        directive @inaccessible on FIELD_DEFINITION | OBJECT
+
+        type T @key(fields: "id") {
+          id: ID!
+          other: String @inaccessible
+        }
+
+        type Hidden @inaccessible { x: Int }
+
+        type Query { hidden: Hidden @inaccessible }
+        "#,
+    )
+    .expect("parse subgraph B");
+
+    let supergraph = compose(vec![subgraph_a, subgraph_b]).expect("composition should succeed");
+    let api_schema = supergraph
+        .to_api_schema(Default::default())
+        .expect("API schema should be generated");
+    let api_schema = api_schema.schema();
+    assert!(api_schema.type_field("T", "secret").is_err());
+    assert!(api_schema.type_field("T", "other").is_err());
+    assert!(api_schema.type_field("Query", "hidden").is_err());
+    assert!(!api_schema.types.contains_key("Hidden"));
+    assert!(
+        supergraph
+            .hints()
+            .iter()
+            .all(|hint| hint.code() != "IGNORED_FEDERATION_DIRECTIVE_REDEFINITION"),
+        "a matching definition is merged without a hint"
+    );
+}
+
+#[test]
+fn custom_executable_directive_does_not_remove_inaccessible() {
+    let subgraph_a = Subgraph::parse(
+        "subgraphA",
+        "http://subgraphA",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.8", import: ["@key", "@inaccessible"])
+
+        type Query { t: T }
+
+        type T @key(fields: "id") {
+          id: ID!
+          secret: String @inaccessible
+        }
+        "#,
+    )
+    .expect("parse subgraph A");
+    let subgraph_b = Subgraph::parse(
+        "subgraphB",
+        "http://subgraphB",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.8", import: ["@key"])
+
+        directive @inaccessible on FIELD
+
+        type Query { b: Int }
+        "#,
+    )
+    .expect("parse subgraph B");
+
+    let supergraph = compose(vec![subgraph_a, subgraph_b]).expect("composition should succeed");
+    let schema = supergraph.schema().schema();
+    insta::assert_snapshot!(
+        schema.directive_definitions.get("inaccessible").expect("@inaccessible is defined").to_string(),
+        @"directive @inaccessible on FIELD_DEFINITION | OBJECT | INTERFACE | UNION | ARGUMENT_DEFINITION | SCALAR | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION"
+    );
+    insta::assert_snapshot!(schema.types.get("T").expect("T exists").to_string(), @r#"
+    type T @join__type(graph: SUBGRAPHA, key: "id") {
+      id: ID!
+      secret: String @inaccessible
+    }
+    "#);
+
+    let api_schema = supergraph
+        .to_api_schema(Default::default())
+        .expect("API schema should be generated");
+    assert!(
+        api_schema.schema().type_field("T", "secret").is_err(),
+        "@inaccessible field should not be in the API schema"
+    );
+    let hints: Vec<&str> = supergraph
+        .hints()
+        .iter()
+        .filter(|hint| hint.code() == "IGNORED_FEDERATION_DIRECTIVE_REDEFINITION")
+        .map(|hint| hint.message.as_str())
+        .collect();
+    insta::assert_snapshot!(hints.join("\n"), @r#"Subgraph "subgraphB" defines directive "@inaccessible" without importing it, and its definition does not match the federation one (Invalid definition for directive "@inaccessible": "@inaccessible" should have locations FIELD_DEFINITION, OBJECT, INTERFACE, UNION, ARGUMENT_DEFINITION, SCALAR, ENUM, ENUM_VALUE, INPUT_OBJECT, INPUT_FIELD_DEFINITION, but found (non-subset) FIELD). Composition ignores it and its applications in that subgraph."#);
+}
