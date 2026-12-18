@@ -351,3 +351,55 @@ async fn a_json_lines_stream_maps_every_event() {
     }
     "#);
 }
+
+#[tokio::test]
+async fn a_batch_resolver_maps_a_json_lines_stream_of_entities() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/users"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(r#"[{"id":"3"},{"id":"1"},{"id":"2"}]"#, "application/json"),
+        )
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/users/batch"))
+        .and(body_json(serde_json::json!({ "ids": ["3", "1", "2"] })))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            concat!(
+                "{\"id\":\"1\",\"name\":\"Leanne\"}\n",
+                "{\"id\":\"2\",\"name\":\"Ervin\"}\n",
+                "{\"id\":\"3\",\"name\":\"Clementine\"}\n",
+            ),
+            "application/x-ndjson",
+        ))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let response = execute(&mock_server, "query { users { id name } }").await;
+
+    // One event per entity, matched back to the requested order by key
+    insta::assert_json_snapshot!(response, @r#"
+    {
+      "data": {
+        "users": [
+          {
+            "id": "3",
+            "name": "Clementine"
+          },
+          {
+            "id": "1",
+            "name": "Leanne"
+          },
+          {
+            "id": "2",
+            "name": "Ervin"
+          }
+        ]
+      }
+    }
+    "#);
+}

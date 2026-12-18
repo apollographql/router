@@ -59,6 +59,7 @@ type Query @join__type(graph: STREAMS) {
   featured: Product @join__directive(name: "connect", graphs: [STREAMS], args: {source: "mcp", http: {GET: "/featured", stream: "array"}, selection: "$->last { id }"})
   product(id: ID!): Product @join__directive(name: "connect", graphs: [STREAMS], args: {source: "mcp", http: {GET: "/products/{$args.id}", stream: "array"}, selection: "$->last { id name }", entity: true})
   featuredStore: Store @join__directive(name: "connect", graphs: [STREAMS], args: {source: "mcp", http: {GET: "/featured-store", stream: "array"}, selection: "$->last { id }"})
+  users: [User] @join__directive(name: "connect", graphs: [STREAMS], args: {source: "mcp", http: {GET: "/users"}, selection: "id"})
 }
 
 type Status @join__type(graph: STREAMS) {
@@ -79,6 +80,11 @@ type Product @join__type(graph: STREAMS, key: "id") {
 }
 
 type Store @join__type(graph: STREAMS, key: "id") @join__directive(name: "connect", graphs: [STREAMS], args: {source: "mcp", http: {GET: "/stores/{$this.id}", stream: "array"}, selection: "$->last { id name }"}) {
+  id: ID!
+  name: String
+}
+
+type User @join__type(graph: STREAMS, key: "id") @join__directive(name: "connect", graphs: [STREAMS], args: {source: "mcp", http: {POST: "/users/batch", body: "ids: $batch.id", stream: "array"}, selection: "id name"}) {
   id: ID!
   name: String
 }

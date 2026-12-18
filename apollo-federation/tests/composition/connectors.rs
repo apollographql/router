@@ -676,6 +676,9 @@ mod tests {
 
                     featuredStore: Store
                     @connect(source: "mcp", http: { GET: "/featured-store", stream: "array" }, selection: "$->last { id }")
+
+                    users: [User]
+                    @connect(source: "mcp", http: { GET: "/users" }, selection: "id")
                 }
 
                 type Status {
@@ -701,6 +704,17 @@ mod tests {
                     source: "mcp"
                     http: { GET: "/stores/{$this.id}", stream: "array" }
                     selection: "$->last { id name }"
+                ) {
+                    id: ID!
+                    name: String
+                }
+
+                type User
+                @key(fields: "id")
+                @connect(
+                    source: "mcp"
+                    http: { POST: "/users/batch", body: "ids: $batch.id", stream: "array" }
+                    selection: "id name"
                 ) {
                     id: ID!
                     name: String
