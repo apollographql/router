@@ -92,6 +92,20 @@ or not, as long as an imported definition matches.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11042>
 
+## 🐛 Fixes
+
+### Keep the arguments of fields provided through `@interfaceObject` and declared `@external`
+
+An implementation type can declare a field `@external` so a `@requires` can
+reference it, while an `@interfaceObject` for its interface provides the
+field. Composition merged the field's type from those `@external` declarations
+but dropped its arguments, so the supergraph field had none. A `@requires` that
+passed an argument to it, such as `@requires(fields: "name(format: LONG)")`,
+failed composition with an internal error. The arguments are now merged from
+the same declarations as the type.
+
+By [@dariuszkuc](https://github.com/dariuszkuc)
+
 # [2.x](unreleased) - Unreleased
 
 ## ❗ BREAKING CHANGES ❗
