@@ -225,6 +225,31 @@ async fn clones_of_the_service_share_one_rate_limit() -> Result<(), BoxError> {
     Ok(())
 }
 
+/// Two handles ready at once each hold their own instance from the subgraph's pool, so this
+/// checks that cloned instances share the limit, where sequential requests reuse one instance.
+#[tokio::test(start_paused = true)]
+async fn concurrent_instances_share_one_rate_limit() -> Result<(), BoxError> {
+    let (services, mut handle) = subgraph_services(serde_json::json!({
+        "all": { "global_rate_limit": { "capacity": 1, "interval": "1min" } }
+    }))
+    .await;
+    let mut first = services.get(SUBGRAPH).ok_or("missing subgraph service")?;
+    let mut second = services.get(SUBGRAPH).ok_or("missing subgraph service")?;
+    first.ready().await?;
+    second.ready().await?;
+
+    let (first, second, _) = tokio::join!(
+        first.call(SubgraphRequest::fake_builder().build()),
+        second.call(SubgraphRequest::fake_builder().build()),
+        answer_next(&mut handle),
+    );
+    let mut statuses = [first?.response.status(), second?.response.status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE]);
+    assert_no_mock_calls(handle).await;
+    Ok(())
+}
+
 /// Sends two identical requests concurrently, and checks that `expected` of them reach the
 /// subgraph.
 async fn identical_requests_reach_the_subgraph(deduplicate_query: bool, expected: usize) {
@@ -483,6 +508,36 @@ async fn clones_of_the_source_service_share_one_rate_limit() -> Result<(), BoxEr
             "{source}"
         );
     }
+    assert_no_mock_calls(handle).await;
+    Ok(())
+}
+
+/// Like [`concurrent_instances_share_one_rate_limit`], for a connector source's pool.
+#[tokio::test(start_paused = true)]
+async fn concurrent_source_instances_share_one_rate_limit() -> Result<(), BoxError> {
+    let (service, mut handle) = source_services(serde_json::json!({
+        "connector": { "all": { "global_rate_limit": { "capacity": 1, "interval": "1min" } } }
+    }))
+    .await;
+    let mut first = service();
+    let mut second = service();
+    first.ready().await?;
+    second.ready().await?;
+
+    let (first, second, _) = tokio::join!(
+        first.call(request_service::Request::test_new()),
+        second.call(request_service::Request::test_new()),
+        answer_next_source(&mut handle),
+    );
+    let mut limited = 0;
+    for response in [first?, second?] {
+        match response.transport_outcome {
+            request_service::TransportOutcome::Error(Error::RateLimited) => limited += 1,
+            request_service::TransportOutcome::Error(error) => return Err(error.into()),
+            _ => {}
+        }
+    }
+    assert_eq!(limited, 1);
     assert_no_mock_calls(handle).await;
     Ok(())
 }
