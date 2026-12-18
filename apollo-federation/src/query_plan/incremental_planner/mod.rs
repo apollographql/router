@@ -37,6 +37,9 @@ pub(crate) mod fetch_graph;
 pub(crate) mod field_routing;
 pub mod shared_path;
 
+use std::sync::Arc;
+use std::time::Instant;
+
 use bulb_search::BulbConfig;
 use bulb_search::BulbTermination;
 use bulb_search::bulb_search;
@@ -45,17 +48,22 @@ use field_routing::FieldRoutingSearchSpace;
 use field_routing::state::PendingSelection;
 use field_routing::state::PlanState;
 use petgraph::graph::NodeIndex;
+use petgraph::visit::EdgeRef;
 use tracing::debug;
 
 use crate::error::FederationError;
+use crate::operation::DirectiveList;
+use crate::operation::Field;
+use crate::operation::FieldSelection;
+use crate::operation::Selection;
 use crate::operation::SelectionSet;
 use crate::query_graph::QueryGraphNodeType;
 use crate::query_plan::PlanNode;
 use crate::query_plan::QueryPlanCost;
+use crate::query_plan::query_planner::IncrementalPlannerConfig;
 use crate::query_plan::query_planner::SubgraphOperationCompression;
 use crate::query_plan::query_planning_traversal::QueryPlanningParameters;
 use crate::schema::position::CompositeTypeDefinitionPosition;
-use crate::schema::position::SchemaRootDefinitionKind;
 
 /// The BULB planner's result: the materialized plan (None when the
 /// operation resolves to nothing) and its structural cost.
@@ -65,10 +73,10 @@ pub(crate) struct BulbPlan {
 }
 
 /// Subgraph operation naming state spanning one whole query plan. Mutation
-/// planning runs one BULB search per top-level field; sharing this across
+/// planning runs one BULB search per group of root fields; sharing this across
 /// those searches keeps generated operation names (`{name}__{subgraph}__{n}`)
 /// and fetch ids (referenced by deferred blocks' `depends`) unique per plan
-/// instead of restarting the counters per field.
+/// instead of restarting the counters per search.
 pub(crate) struct OperationNaming {
     compression: SubgraphOperationCompression,
     counter: u32,
@@ -89,19 +97,38 @@ impl OperationNaming {
     }
 }
 
+/// Fuel and deadline shared by every search of one operation. They bound
+/// optimization, not total planning time: a search that starts past the
+/// deadline still gets up to the configured timeout to find a first plan.
+pub(crate) struct BulbBudget {
+    fuel: u64,
+    deadline: Option<Instant>,
+    started: bool,
+}
+
+impl BulbBudget {
+    pub(crate) fn new(config: &IncrementalPlannerConfig) -> Self {
+        Self {
+            fuel: config.fuel,
+            deadline: config.timeout.map(|timeout| Instant::now() + timeout),
+            started: false,
+        }
+    }
+}
+
 /// Entry point for the field-routing BULB planner: drives query planning
 /// field-by-field via BULB on the `FieldRoutingSearchSpace`.
 #[tracing::instrument(level = "debug", skip_all, name = "build_bulb_plan")]
 pub(crate) fn build_bulb_plan(
     parameters: &QueryPlanningParameters,
     selection_set: &SelectionSet,
-    root_kind: SchemaRootDefinitionKind,
     naming: &mut OperationNaming,
+    budget: &mut BulbBudget,
     has_defers: bool,
 ) -> Result<BulbPlan, FederationError> {
     debug!(
         selections = selection_set.selections.len(),
-        root_kind = ?root_kind,
+        root_kind = ?parameters.operation.root_kind,
         "entering build_bulb_plan",
     );
 
@@ -124,7 +151,7 @@ pub(crate) fn build_bulb_plan(
         caches: field_routing::PlannerCaches::new(),
         disabled_subgraphs: parameters.disabled_subgraphs.clone(),
         // The whole operation, not just this search's selections: mutation
-        // planning runs one search per top-level field.
+        // planning runs one search per group of root fields.
         response_keys: field_routing::response_keys::OperationResponseKeys::new(
             &parameters.operation.selection_set,
             supergraph_schema,
@@ -155,8 +182,8 @@ pub(crate) fn build_bulb_plan(
         parameters,
         selection_set,
         initial,
-        root_kind,
         naming,
+        budget,
         has_defers,
     )
 }
@@ -168,14 +195,16 @@ fn run_bulb_and_finalize(
     parameters: &QueryPlanningParameters,
     selection_set: &SelectionSet,
     initial: PlanState,
-    root_kind: SchemaRootDefinitionKind,
     naming: &mut OperationNaming,
+    budget: &mut BulbBudget,
     has_defers: bool,
 ) -> Result<BulbPlan, FederationError> {
     let config = BulbConfig {
         beam_width: parameters.config.incremental_planner.beam_width,
-        fuel: parameters.config.incremental_planner.fuel,
-        timeout: parameters.config.incremental_planner.timeout,
+        fuel: budget.fuel,
+        timeout: budget
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now())),
     };
 
     debug!(
@@ -185,15 +214,35 @@ fn run_bulb_and_finalize(
         "starting BULB search",
     );
 
-    let fuel = config.fuel;
-    let (result, stats) = bulb_search(
+    // A later search can start too close to the shared deadline to find a
+    // first plan. It then gets the configured timeout for one, as the first
+    // search did.
+    let retry = (budget.started && budget.deadline.is_some()).then(|| initial.clone());
+    budget.started = true;
+    let (mut result, mut stats) = bulb_search(
         search_space,
         initial,
         config,
         parameters.check_for_cooperative_cancellation,
     );
+    if let Some(initial) = retry
+        && result.is_none()
+        && stats.termination == BulbTermination::TimedOut
+    {
+        let first_plan_only = BulbConfig {
+            beam_width: parameters.config.incremental_planner.beam_width,
+            fuel: 0,
+            timeout: parameters.config.incremental_planner.timeout,
+        };
+        (result, stats) = bulb_search(
+            search_space,
+            initial,
+            first_plan_only,
+            parameters.check_for_cooperative_cancellation,
+        );
+    }
 
-    // Accumulate: mutation planning runs one search per top-level field and
+    // Accumulate: mutation planning runs one search per group of root fields and
     // the statistics span the whole operation. `evaluated_plan_count` counts
     // terminal candidates; `evaluated_plan_paths` counts decision points
     // expanded and scored, the beam-search analog of the exhaustive
@@ -203,16 +252,13 @@ fn run_bulb_and_finalize(
     evaluated.set(evaluated.get() + stats.evaluated_plans);
     let evaluated_paths = &parameters.statistics.evaluated_plan_paths;
     evaluated_paths.set(evaluated_paths.get() + stats.expansions);
-    // Every search shares one budget, so the search that consumed the most
-    // is also the one closest to running out.
+    // The searches of one operation draw on one budget, so each spends what
+    // the previous ones left.
     if let Some(consumed) = stats.fuel_consumed() {
+        budget.fuel = budget.fuel.saturating_sub(consumed);
         let fuel_consumed = &parameters.statistics.fuel_consumed;
-        let consumed = fuel_consumed.get().map_or(consumed, |c| c.max(consumed));
-        fuel_consumed.set(Some(consumed));
-        parameters
-            .statistics
-            .fuel_remaining
-            .set(Some(fuel.saturating_sub(consumed)));
+        fuel_consumed.set(Some(fuel_consumed.get().unwrap_or(0) + consumed));
+        parameters.statistics.fuel_remaining.set(Some(budget.fuel));
     }
 
     if matches!(stats.termination, BulbTermination::Cancelled) {
@@ -258,7 +304,7 @@ fn run_bulb_and_finalize(
     result.graph.merge_and_batch();
 
     // Build DeferInfo from the selection set actually being planned (already
-    // typename-restored): for mutations that is a single top-level field
+    // typename-restored): for mutations that is one group of root fields
     // split from the operation, so each sequential step only sees its own
     // defer blocks.
     let defer_info = has_defers
@@ -268,7 +314,7 @@ fn run_bulb_and_finalize(
     let mut build_ctx = fetch_graph::plan_builder::PlanBuildContext {
         supergraph_schema: &parameters.supergraph_schema,
         query_graph: &parameters.federated_query_graph,
-        root_kind,
+        root_kind: parameters.operation.root_kind,
         variable_definitions: &parameters.operation.variables,
         operation_directives: &parameters.operation.directives,
         operation_name: &parameters.operation.name,
@@ -290,6 +336,102 @@ fn run_bulb_and_finalize(
     naming.fetch_id_counter = build_ctx.fetch_id_counter;
 
     Ok(BulbPlan { plan, cost })
+}
+
+/// Root fields of a mutation, split into groups planned by one search each.
+/// Mutation root fields execute serially in document order, so the groups
+/// keep that order and their fetches run one after another. Consecutive
+/// fields that a single GraphQL subgraph resolves share a group when only
+/// `@include`/`@skip` guard them. The fetch keeps those guards as written,
+/// so the subgraph merges repeated response keys as GraphQL execution does.
+/// Any other field is its own group.
+pub(crate) fn mutation_root_groups(
+    parameters: &QueryPlanningParameters,
+    has_defers: bool,
+) -> Result<Vec<SelectionSet>, FederationError> {
+    // With subgraphs disabled, a group could tie a field that cannot plan to
+    // the routing choices of the fields before it.
+    let grouping = !has_defers && parameters.disabled_subgraphs.is_empty();
+    let mut groups: Vec<SelectionSet> = Vec::new();
+    let mut open_owner = None;
+    for split in parameters
+        .operation
+        .selection_set
+        .clone()
+        .split_top_level_fields()
+    {
+        let owner = match grouping.then(|| root_field(&split)).flatten() {
+            Some((field, guards)) if guarded_only_by_conditions(&guards) => {
+                root_field_owner(parameters, &field.field)?
+            }
+            _ => None,
+        };
+        let joins = owner.is_some() && owner == open_owner;
+        match groups.last_mut() {
+            Some(group) if joins => group.add_local_selection_set(&split)?,
+            _ => {
+                open_owner = owner;
+                groups.push(split);
+            }
+        }
+    }
+    Ok(groups)
+}
+
+/// The field of a split root selection, with the directives of each
+/// fragment around it and then its own.
+fn root_field(split: &SelectionSet) -> Option<(&FieldSelection, Vec<DirectiveList>)> {
+    let mut guards = Vec::new();
+    let mut selection = split.selections.values().next()?;
+    loop {
+        match selection {
+            Selection::Field(field) => {
+                guards.push(field.field.directives.clone());
+                return Some((field, guards));
+            }
+            Selection::InlineFragment(fragment) => {
+                guards.push(fragment.inline_fragment.directives.clone());
+                selection = fragment.selection_set.selections.values().next()?;
+            }
+        }
+    }
+}
+
+/// Whether every directive around and on the field is `@include` or `@skip`.
+fn guarded_only_by_conditions(guards: &[DirectiveList]) -> bool {
+    guards
+        .iter()
+        .flat_map(|directives| directives.iter())
+        .all(|directive| directive.name == "include" || directive.name == "skip")
+}
+
+/// The subgraph a root field must be fetched from, when exactly one
+/// non-connector subgraph can resolve it.
+fn root_field_owner(
+    parameters: &QueryPlanningParameters,
+    field: &Field,
+) -> Result<Option<Arc<str>>, FederationError> {
+    if parameters
+        .connector_index
+        .by_field(field.field_position.type_name(), field.name())
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let graph = &parameters.federated_query_graph;
+    let mut owner = None;
+    for edge in graph.subgraph_entering_transitions(parameters.head) {
+        if graph
+            .edge_for_field(edge.target(), field, &parameters.override_conditions)
+            .is_some()
+        {
+            if owner.is_some() {
+                return Ok(None);
+            }
+            owner = Some(graph.node_weight(edge.target())?.source.clone());
+        }
+    }
+    Ok(owner.filter(|owner| !parameters.connector_index.is_connector_subgraph(owner)))
 }
 
 /// Unwrap an `Option<PlanState>`, returning an appropriate error when
