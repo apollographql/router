@@ -179,6 +179,43 @@ Composition also now reports a `NON_STRING_AUTH_REQUIREMENT` error for a scope o
 
 By [@sachindshinde](https://github.com/sachindshinde)
 
+### Validate `@requires` and `@fromContext` argument values against the subgraphs resolving the field ([PR #10986](https://github.com/apollographql/router/pull/10986))
+
+A `@requires` field set can pass literal arguments, such as
+`items(filter: { secret: 1 })`. The query planner sends those literals to the
+subgraph resolving the field, but composition only validated them against the
+supergraph. An `@inaccessible` input object field or enum value that only some
+subgraphs define is kept in the supergraph, so composition accepted a
+`@requires` that the planner then failed on. If the input field or enum value
+was not `@inaccessible`, composition failed with an internal error.
+
+The same internal error was hit when a resolving subgraph requires an input
+field the literal omits, or does not accept a `null` the literal passes.
+
+Composition now reports `REQUIRES_INVALID_FIELDS` and names the subgraphs that
+cannot accept the value. Subgraphs where the field is `@external`, or that an
+`@override` without a `label` takes the field from, are not checked, since the
+planner never sends the value there. A field on an interface is checked on the
+subgraphs' types that implement the interface in the supergraph, or on an
+`@interfaceObject` standing in for them, since those are the fields the planner
+fetches. The error then names the field it checked, for example `subgraph "b",
+which resolves "I.f" through "X.f"`.
+
+Literal arguments in a `@fromContext` selection, such as
+`$context { prop(filter: { secret: 1 }) }`, are fetched the same way and had
+the same problem, and an undefined, omitted required, or `null` non-nullable
+argument failed with an error naming no subgraph. They are now checked against
+each type setting the context and reported as `CONTEXT_SELECTION_INVALID`.
+
+An implementation type can declare a field `@external` so a `@requires` can
+reference it, while an `@interfaceObject` for its interface provides the
+field. Composition dropped the arguments of such a field from the supergraph,
+so a `@requires` passing an argument to it, such as
+`@requires(fields: "name(format: LONG)")`, failed with an internal error even
+when every subgraph accepted the value. The arguments are now kept.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10986>
+
 ### Error on fields provided by multiple `@interfaceObject`s ([PR #10323](https://github.com/apollographql/router/pull/10323))
 
 When an implementation type is missing a field that several of its interfaces

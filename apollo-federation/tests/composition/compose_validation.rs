@@ -347,6 +347,1353 @@ fn merge_validations_errors_if_subgraph_required_with_arg_not_in_supergraph() {
     );
 }
 
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_inaccessible_input_field_not_in_resolving_subgraph()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          y: Int @requires(fields: "x(filter: { secret: 1 })")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 })"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.x" as "Filter.secret" is not defined in subgraph "subgraphB""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_input_field_not_in_resolving_subgraph() {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+          secret: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          y: Int @requires(fields: "x(filter: { secret: 1 })")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 })"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.x" as "Filter.secret" is not defined in subgraph "subgraphB""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_inaccessible_enum_value_not_in_resolving_subgraph()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        enum Mode {
+          A
+          SECRET @inaccessible
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(mode: Mode): Int @external
+          y: Int @requires(fields: "x(mode: SECRET)")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        enum Mode {
+          A
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(mode: Mode): Int
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(mode: SECRET)"): cannot provide enum value "Mode.SECRET" in argument "mode" of field "T.x" as "Mode.SECRET" is not defined in subgraph "subgraphB""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_nested_enum_value_not_in_resolving_subgraph()
+{
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        enum Mode {
+          A
+          SECRET @inaccessible
+        }
+
+        input Filter {
+          modes: [Mode]
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filters: [Filter]): Int @external
+          y: Int @requires(fields: "x(filters: [{ modes: [A] }, { modes: [SECRET] }])")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        enum Mode {
+          A
+        }
+
+        input Filter {
+          modes: [Mode]
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filters: [Filter]): Int
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filters: [{ modes: [A] }, { modes: [SECRET] }])"): cannot provide enum value "Mode.SECRET" in argument "filters" of field "T.x" as "Mode.SECRET" is not defined in subgraph "subgraphB""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_accepts_required_inaccessible_input_field_defined_in_resolving_subgraph() {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          y: Int @requires(fields: "x(filter: { secret: 1 })")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        input Filter {
+          x: Int
+          secret: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int
+        }
+        "#,
+    };
+
+    let subgraph_c = ServiceDefinition {
+        name: "subgraphC",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+        }
+
+        type Query {
+          f(filter: Filter): Int
+        }
+        "#,
+    };
+
+    compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b, subgraph_c])
+        .expect("subgraph resolving T.x defines Filter.secret");
+}
+
+#[test]
+fn merge_validations_accepts_required_inaccessible_input_field_missing_in_external_only_subgraph() {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          y: Int @requires(fields: "x(filter: { secret: 1 })")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        input Filter {
+          x: Int
+          secret: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int
+        }
+        "#,
+    };
+
+    // The planner never sends subgraphA's literal to subgraphC, where `T.x` is external.
+    let subgraph_c = ServiceDefinition {
+        name: "subgraphC",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          z: Int @requires(fields: "x(filter: { x: 1 })")
+        }
+        "#,
+    };
+
+    compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b, subgraph_c])
+        .expect("only subgraphB resolves T.x and it defines Filter.secret");
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_input_field_missing_in_external_only_subgraph()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+          secret: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          y: Int @requires(fields: "x(filter: { secret: 1 })")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        input Filter {
+          x: Int
+          secret: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int
+        }
+        "#,
+    };
+
+    // Input object fields are merged by intersection, so `Filter.secret` is missing from the
+    // supergraph even though subgraphC does not resolve `T.x`.
+    let subgraph_c = ServiceDefinition {
+        name: "subgraphC",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          z: Int @requires(fields: "x(filter: { x: 1 })")
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b, subgraph_c]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 })"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.x" as "Filter.secret" is not defined in subgraph "subgraphC""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_accepts_required_inaccessible_input_field_missing_in_overridden_subgraph() {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          y: Int @requires(fields: "x(filter: { secret: 1 })")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        input Filter {
+          x: Int
+          secret: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @override(from: "subgraphC")
+        }
+        "#,
+    };
+
+    // The unlabelled override means the planner never fetches `T.x` from subgraphC.
+    let subgraph_c = ServiceDefinition {
+        name: "subgraphC",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int
+        }
+        "#,
+    };
+
+    compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b, subgraph_c])
+        .expect("only subgraphB resolves T.x and it defines Filter.secret");
+}
+
+#[test]
+fn merge_validations_accepts_required_inaccessible_input_field_missing_in_overridden_subgraph_still_used()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          y: Int @requires(fields: "x(filter: { secret: 1 })")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        input Filter {
+          x: Int
+          secret: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @override(from: "subgraphC")
+        }
+        "#,
+    };
+
+    // The interface keeps `T.x` in subgraphC's schema, but the supergraph marks it overridden.
+    let subgraph_c = ServiceDefinition {
+        name: "subgraphC",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T implements I @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int
+        }
+
+        interface I {
+          x(filter: Filter): Int
+        }
+        "#,
+    };
+
+    compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b, subgraph_c])
+        .expect("only subgraphB resolves T.x and it defines Filter.secret");
+}
+
+#[test]
+fn merge_validations_errors_if_required_inaccessible_input_field_missing_in_label_overridden_subgraph()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          y: Int @requires(fields: "x(filter: { secret: 1 })")
+        }
+        "#,
+    };
+
+    // A labelled override can still route `T.x` to subgraphC at runtime.
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        input Filter {
+          x: Int
+          secret: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @override(from: "subgraphC", label: "percent(50)")
+        }
+        "#,
+    };
+
+    let subgraph_c = ServiceDefinition {
+        name: "subgraphC",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b, subgraph_c]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 })"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.x" as "Filter.secret" is not defined in subgraph "subgraphC""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_null_argument_non_null_only_in_overridden_subgraph()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(arg: Int): Int @external
+          y: Int @requires(fields: "x(arg: null)")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        type T @key(fields: "id") {
+          id: ID!
+          x(arg: Int): Int @override(from: "subgraphC")
+        }
+        "#,
+    };
+
+    // subgraphC never receives the value, but its non-nullable argument makes the supergraph's
+    // argument non-nullable, so it is the subgraph to blame.
+    let subgraph_c = ServiceDefinition {
+        name: "subgraphC",
+        type_defs: r#"
+        type T @key(fields: "id") {
+          id: ID!
+          x(arg: Int!): Int
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b, subgraph_c]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(arg: null)"): cannot provide null for argument "arg" of field "T.x" as argument "arg" is non-nullable in subgraph "subgraphC""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_names_only_resolving_subgraphs_missing_required_input_field() {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          y: Int @requires(fields: "x(filter: { secret: 1 })")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        input Filter {
+          x: Int
+          secret: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @shareable @override(from: "subgraphC")
+        }
+        "#,
+    };
+
+    // subgraphC lacks `Filter.secret` too, but never receives the literal.
+    let subgraph_c = ServiceDefinition {
+        name: "subgraphC",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int
+        }
+        "#,
+    };
+
+    let subgraph_d = ServiceDefinition {
+        name: "subgraphD",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @shareable
+        }
+        "#,
+    };
+
+    let subgraph_e = ServiceDefinition {
+        name: "subgraphE",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          z: Int @requires(fields: "x(filter: { x: 1 })")
+        }
+        "#,
+    };
+
+    let result =
+        compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b, subgraph_c, subgraph_d, subgraph_e]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 })"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.x" as "Filter.secret" is not defined in subgraph "subgraphD""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_input_field_and_arg_not_in_resolving_subgraph()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          w(arg: Int): Int @external
+          y: Int @requires(fields: "x(filter: { secret: 1 }) w(arg: 1)")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int
+          w: Int
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]);
+    assert_composition_errors(
+        &result,
+        &[
+            (
+                "REQUIRES_INVALID_FIELDS",
+                r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 }) w(arg: 1)"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.x" as "Filter.secret" is not defined in subgraph "subgraphB""#,
+            ),
+            (
+                "REQUIRES_INVALID_FIELDS",
+                r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 }) w(arg: 1)"): cannot provide a value for argument "arg" of field "T.w" as argument "arg" is not defined in subgraph "subgraphB""#,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_without_input_field_required_in_resolving_subgraph()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+          req: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          y: Int @requires(fields: "x(filter: { x: 1 })")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        input Filter {
+          x: Int
+          req: Int!
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { x: 1 })"): no value provided for input field "Filter.req" in argument "filter" of field "T.x" but a value is mandatory as "Filter.req" is required in subgraph "subgraphB""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_null_for_input_field_non_null_in_resolving_subgraph()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          y: Int @requires(fields: "x(filter: { x: null })")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        input Filter {
+          x: Int!
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { x: null })"): cannot provide null for input field "Filter.x" in argument "filter" of field "T.x" as "Filter.x" is non-nullable in subgraph "subgraphB""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_null_list_item_in_argument_non_null_in_resolving_subgraph()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(ids: [Int]): Int @external
+          y: Int @requires(fields: "x(ids: [1, null])")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        type T @key(fields: "id") {
+          id: ID!
+          x(ids: [Int!]): Int
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(ids: [1, null])"): cannot provide null for a list item of argument "ids" of field "T.x" as list items of argument "ids" are non-nullable in subgraph "subgraphB""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_null_list_item_non_null_in_resolving_subgraph()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          ids: [Int]
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          y: Int @requires(fields: "x(filter: { ids: [1, null] })")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        input Filter {
+          ids: [Int!]
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { ids: [1, null] })"): cannot provide null for a list item of input field "Filter.ids" in argument "filter" of field "T.x" as list items of "Filter.ids" are non-nullable in subgraph "subgraphB""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_interface_field_input_field_not_in_resolving_implementer()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          a: Int
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        interface I {
+          f(filter: Filter): Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          i: I @external
+          y: Int @requires(fields: "i { f(filter: { secret: 1 }) }")
+        }
+        "#,
+    };
+
+    // subgraphB's interface does not declare `f`, but its implementer resolves it.
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+        }
+
+        interface I {
+          id: ID!
+        }
+
+        type A implements I {
+          id: ID!
+          f(filter: Filter): Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          i: I
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "i { f(filter: { secret: 1 }) }"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "I.f" as "Filter.secret" is not defined in subgraph "subgraphB", which resolves "I.f" through "A.f""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_interface_field_input_field_not_in_supergraph_implementer()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          a: Int
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        interface I {
+          f(filter: Filter): Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          i: I @external
+          y: Int @requires(fields: "i { f(filter: { secret: 1 }) }")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        interface I {
+          id: ID!
+        }
+
+        type A implements I @key(fields: "id") {
+          id: ID!
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          i: I
+        }
+        "#,
+    };
+
+    // subgraphC has no `I`, but resolves `A.f` for the supergraph's implementation of `I`.
+    let subgraph_c = ServiceDefinition {
+        name: "subgraphC",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type A @key(fields: "id") {
+          id: ID!
+          f(filter: Filter): Int
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b, subgraph_c]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "i { f(filter: { secret: 1 }) }"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "I.f" as "Filter.secret" is not defined in subgraph "subgraphC", which resolves "I.f" through "A.f""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_accepts_required_interface_field_input_field_missing_in_external_implementer()
+{
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          a: Int
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        interface I {
+          f(filter: Filter): Int
+        }
+
+        type A implements I @key(fields: "id") {
+          id: ID!
+          f(filter: Filter): Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          i: I @external
+          y: Int @requires(fields: "i { f(filter: { secret: 1 }) }")
+        }
+        "#,
+    };
+
+    // subgraphB's interface declares `f`, but its only implementer cannot resolve it.
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+        }
+
+        interface I {
+          f(filter: Filter): Int
+        }
+
+        type A implements I @key(fields: "id") {
+          id: ID!
+          f(filter: Filter): Int @external
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          i: I
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]);
+    assert!(result.is_ok(), "{:?}", result.err());
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_interface_field_input_field_not_in_interface_object()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          a: Int
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        interface I {
+          f(filter: Filter): Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          i: I @external
+          y: Int @requires(fields: "i { f(filter: { secret: 1 }) }")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+        }
+
+        type I @key(fields: "id") @interfaceObject {
+          id: ID!
+          f(filter: Filter): Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          i: I
+        }
+        "#,
+    };
+
+    let subgraph_c = ServiceDefinition {
+        name: "subgraphC",
+        type_defs: r#"
+        interface I @key(fields: "id") {
+          id: ID!
+        }
+
+        type A implements I @key(fields: "id") {
+          id: ID!
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b, subgraph_c]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "i { f(filter: { secret: 1 }) }"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "I.f" as "Filter.secret" is not defined in subgraph "subgraphB""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_enum_value_not_in_interface_object_standing_in_for_object()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          x: X
+        }
+
+        interface I @key(fields: "id") {
+          id: ID!
+        }
+
+        type X implements I @key(fields: "id") {
+          id: ID!
+        }
+        "#,
+    };
+
+    // subgraphB resolves `X.f` through its `@interfaceObject` for `I`.
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        enum E {
+          V1
+        }
+
+        type I @key(fields: "id") @interfaceObject {
+          id: ID!
+          f(arg: E): Int
+        }
+        "#,
+    };
+
+    let subgraph_d = ServiceDefinition {
+        name: "subgraphD",
+        type_defs: r#"
+        enum E {
+          V1
+          V2 @inaccessible
+        }
+
+        type X @key(fields: "id") {
+          id: ID!
+          f(arg: E): Int @external
+          y: Int @requires(fields: "f(arg: V2)")
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b, subgraph_d]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphD] On field "X.y", for @requires(fields: "f(arg: V2)"): cannot provide enum value "E.V2" in argument "arg" of field "X.f" as "E.V2" is not defined in subgraph "subgraphB", which resolves "X.f" through "I.f""#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_enum_value_not_in_interface_object_for_other_interface()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        interface I {
+          id: ID!
+        }
+
+        interface J @key(fields: "id") {
+          id: ID!
+        }
+
+        type X implements I & J @key(fields: "id") {
+          id: ID!
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          i: I
+        }
+        "#,
+    };
+
+    // subgraphB resolves `I.f` on `X` through its `@interfaceObject` for `J`, not `I`.
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        enum E {
+          V1
+        }
+
+        type J @key(fields: "id") @interfaceObject {
+          id: ID!
+          f(arg: E): Int
+        }
+        "#,
+    };
+
+    let subgraph_c = ServiceDefinition {
+        name: "subgraphC",
+        type_defs: r#"
+        enum E {
+          V1
+          V2 @inaccessible
+        }
+
+        interface I {
+          id: ID!
+          f(arg: E): Int
+        }
+
+        type X implements I @key(fields: "id") {
+          id: ID!
+          f(arg: E): Int @external
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          i: I @external
+          y: Int @requires(fields: "i { f(arg: V2) }")
+        }
+        "#,
+    };
+
+    let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b, subgraph_c]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphC] On field "T.y", for @requires(fields: "i { f(arg: V2) }"): cannot provide enum value "E.V2" in argument "arg" of field "I.f" as "E.V2" is not defined in subgraph "subgraphB", which resolves "I.f" through "J.f""#,
+        )],
+    );
+}
+
 // =============================================================================
 // POST-MERGE VALIDATIONS - Tests for validation after the merge phase
 // =============================================================================
