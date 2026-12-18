@@ -92,6 +92,24 @@ or not, as long as an imported definition matches.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11042>
 
+## 🐛 Fixes
+
+### Reject circular `@requires` instead of overflowing the stack ([PR #11132](https://github.com/apollographql/router/pull/11132))
+
+When `f @requires(fields: "g")` in one subgraph and `g @requires(fields: "f")`
+in another, resolving either field's conditions asked for the other's, then for
+its own again, until the stack overflowed and composition aborted. A
+`@fromContext` selection that selects its own field did the same. The query
+planner hit the same recursion for a supergraph that was not composed by Apollo
+Federation, such as one written by hand, including cycles whose field sets use
+`@include` or `@skip`.
+
+A condition resolution that needs itself is now treated as unsatisfied.
+Composition reports a `SATISFIABILITY_ERROR` for the circular fields, and the
+query planner returns an error for operations that select them.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11132>
+
 # [2.x](unreleased) - Unreleased
 
 ## ❗ BREAKING CHANGES ❗

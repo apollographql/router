@@ -115,14 +115,90 @@ struct CachedConditionEntry {
     excluded_conditions: ExcludedConditions,
 }
 
+/// A condition resolution that has started and not finished yet.
+struct InProgressResolution {
+    edge: EdgeIndex,
+    context: OpGraphPathContext,
+    excluded_destinations: ExcludedDestinations,
+    excluded_conditions: ExcludedConditions,
+    extra_conditions: Option<SelectionSet>,
+    /// The outermost in-progress resolution that this one, or a resolution nested in it, found
+    /// re-entered. The outcome assumed that resolution to be unsatisfied.
+    re_entered: Option<usize>,
+}
+
 pub(crate) struct ConditionResolverCache {
     edge_states: IndexMap<EdgeIndex, Vec<CachedConditionEntry>>,
+    in_progress: Vec<InProgressResolution>,
 }
 
 impl ConditionResolverCache {
     pub(crate) fn new() -> Self {
         Self {
             edge_states: Default::default(),
+            in_progress: Default::default(),
+        }
+    }
+
+    /// Records that resolving these conditions has started. Returns `false` if the same
+    /// resolution is already in progress.
+    ///
+    /// Resolving `@requires` conditions starts over with no exclusions, so `f @requires(fields:
+    /// "g")` and `g @requires(fields: "f")` would ask for the same resolution again and again
+    /// until the stack overflows. A `@fromContext` selection that selects its own field loops the
+    /// same way. A resolution that needs itself is unsatisfied: any way of satisfying the inner
+    /// one would satisfy the outer one directly.
+    fn start_resolution(
+        &mut self,
+        edge: EdgeIndex,
+        context: &OpGraphPathContext,
+        excluded_destinations: &ExcludedDestinations,
+        excluded_conditions: &ExcludedConditions,
+        extra_conditions: Option<&SelectionSet>,
+    ) -> bool {
+        let re_entered = self.in_progress.iter().position(|resolution| {
+            resolution.edge == edge
+                && &resolution.context == context
+                && &resolution.excluded_destinations == excluded_destinations
+                && &resolution.excluded_conditions == excluded_conditions
+                && resolution.extra_conditions.as_ref() == extra_conditions
+        });
+        if let Some(index) = re_entered {
+            if let Some(current) = self.in_progress.last_mut() {
+                current.re_entered = Some(current.re_entered.map_or(index, |i| i.min(index)));
+            }
+            return false;
+        }
+        self.in_progress.push(InProgressResolution {
+            edge,
+            context: context.clone(),
+            excluded_destinations: excluded_destinations.clone(),
+            excluded_conditions: excluded_conditions.clone(),
+            extra_conditions: extra_conditions.cloned(),
+            re_entered: None,
+        });
+        true
+    }
+
+    /// Records that the innermost in-progress resolution has finished. Returns whether its
+    /// outcome can be cached.
+    ///
+    /// An outcome that assumed an enclosing resolution to be unsatisfied is only valid while that
+    /// resolution is in progress, so it is not cached and the assumption is passed to the
+    /// enclosing resolution.
+    fn finish_resolution(&mut self) -> bool {
+        let Some(finished) = self.in_progress.pop() else {
+            return false;
+        };
+        let depth = self.in_progress.len();
+        match finished.re_entered {
+            Some(index) if index < depth => {
+                if let Some(parent) = self.in_progress.last_mut() {
+                    parent.re_entered = Some(parent.re_entered.map_or(index, |i| i.min(index)));
+                }
+                false
+            }
+            _ => true,
         }
     }
 
@@ -243,14 +319,27 @@ pub(crate) trait CachingConditionResolver {
             return Ok(cached_resolution);
         }
 
+        // Context conditions arrive as extra conditions and are tracked too, since a `@fromContext`
+        // selection can lead back to the resolution that needs it without any `@requires` edge.
+        if !self.resolver_cache().start_resolution(
+            edge,
+            context,
+            excluded_destinations,
+            excluded_conditions,
+            extra_conditions,
+        ) {
+            return Ok(ConditionResolution::unsatisfied_conditions());
+        }
         let resolution = self.resolve_without_cache(
             edge,
             context,
             excluded_destinations,
             excluded_conditions,
             extra_conditions,
-        )?;
-        if cache_result.is_miss() {
+        );
+        let cacheable = self.resolver_cache().finish_resolution();
+        let resolution = resolution?;
+        if cache_result.is_miss() && cacheable {
             self.resolver_cache().insert(
                 edge,
                 resolution.clone(),
