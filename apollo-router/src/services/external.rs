@@ -329,6 +329,15 @@ where
         let client = client.ready().await?;
         let response_future = http_req_span.in_scope(|| client.call(request));
         let response = response_future.instrument(http_req_span).await?;
+        // The payload we send already says `control: continue`, so a coprocessor that rejects
+        // with an error status and echoes its input must not be read as continuing.
+        let status = response.http_response.status();
+        if status != StatusCode::OK {
+            return Err(BoxError::from(format!(
+                "Coprocessor returned the wrong HTTP status: expected `{}` found `{status}`",
+                StatusCode::OK
+            )));
+        }
         router::body::into_bytes(response.http_response.into_body())
             .await
             .map_err(BoxError::from)
@@ -536,5 +545,74 @@ mod test {
         }
         .with_subscriber(assert_snapshot_subscriber!())
         .await;
+    }
+
+    async fn call_coprocessor_replying(
+        status: StatusCode,
+        control: serde_json::Value,
+    ) -> Result<Externalizable<String>, BoxError> {
+        let (client, mut handle) = tower_test::mock::pair::<HttpRequest, HttpResponse>();
+        let driver = tokio::spawn(async move {
+            let (req, responder) = handle.next_request().await.unwrap();
+            let reply = serde_json::json!({
+                "version": EXTERNALIZABLE_VERSION,
+                "stage": "RouterRequest",
+                "control": control,
+                "id": "test-id",
+            });
+            responder.send_response(HttpResponse {
+                http_response: Response::builder()
+                    .status(status)
+                    .body(router::body::from_bytes(
+                        serde_json::to_vec(&reply).unwrap(),
+                    ))
+                    .unwrap(),
+                context: req.context,
+            });
+        });
+
+        let result = Externalizable::<String>::router_builder()
+            .stage(PipelineStep::RouterRequest)
+            .control(Control::Continue)
+            .id("test-id".to_string())
+            .build()
+            .call(client, "http://example.com", Context::new())
+            .await;
+        crate::plugin::test::await_mock_driver(driver).await;
+        result
+    }
+
+    #[rstest::rstest]
+    #[case::continue_(serde_json::json!("continue"), Control::Continue)]
+    #[case::break_(serde_json::json!({ "break": 403 }), Control::Break(403))]
+    #[tokio::test]
+    async fn it_reads_the_control_of_a_200_reply(
+        #[case] control: serde_json::Value,
+        #[case] expected: Control,
+    ) {
+        let reply = call_coprocessor_replying(StatusCode::OK, control)
+            .await
+            .unwrap();
+        assert_eq!(reply.control, Some(expected));
+    }
+
+    #[rstest::rstest]
+    #[case::created(StatusCode::CREATED, "201 Created")]
+    #[case::unauthorized(StatusCode::UNAUTHORIZED, "401 Unauthorized")]
+    #[case::internal_server_error(StatusCode::INTERNAL_SERVER_ERROR, "500 Internal Server Error")]
+    #[tokio::test]
+    async fn it_fails_a_non_200_reply_that_says_continue(
+        #[case] status: StatusCode,
+        #[case] found: &str,
+    ) {
+        let error = call_coprocessor_replying(status, serde_json::json!("continue"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Coprocessor returned the wrong HTTP status: expected `200 OK` found `{found}`"
+            )
+        );
     }
 }

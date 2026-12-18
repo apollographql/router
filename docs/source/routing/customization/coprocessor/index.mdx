@@ -396,7 +396,7 @@ If you return a successful response, make sure the structure of the `data` prope
 If a request to a coprocessor results in a **failed response**, which is seperate from a **control break**, the router will return an error to the client making the supergraph request. The router considers all of the following scenarios to be a **failed response** from your coprocessor:
 
 - Your coprocessor doesn't respond within the amount of time specified by the `timeout` key in your [configuration](#typical-configuration) (default one second).
-- Your coprocessor responds with a non-`2xx` HTTP code.
+- Your coprocessor responds with any HTTP status other than `200`, whatever its response body says. To terminate a client request, respond with `200` and set [`control`](#terminating-a-client-request) to `break` instead.
 - Your coprocessor's response body doesn't match the JSON structure of the corresponding [request body](#example-requests-by-stage).
 - Your coprocessor's response body sets different values for [control properties](#property-reference) that must not change, such as `stage` and `version`.
 
