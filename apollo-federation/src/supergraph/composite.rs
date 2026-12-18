@@ -85,8 +85,9 @@ pub(super) fn composite_graphs(
     Ok(graphs)
 }
 
-/// Check that a graph is marked as a source schema exactly when its extracted subgraph applies
-/// `@lookup` or `@require`, since only a source schema loses `_entities`.
+/// Check that a graph is marked as a source schema when its extracted subgraph applies `@lookup`
+/// or `@require`, since only a source schema loses `_entities`. A marked graph may apply neither
+/// when another subgraph overrides all its lookups, but then none of its keys is resolvable.
 pub(super) fn check_source_schema_marker(
     subgraph: &FederationSubgraph,
     federation_spec_definition: &FederationSpecDefinition,
@@ -99,13 +100,35 @@ pub(super) fn check_source_schema_marker(
             "subgraph \"{}\" applies @lookup or @require, but @join__graph does not mark it as a source schema",
             subgraph.name
         ),
-        (true, false) => format!(
-            "@join__graph marks subgraph \"{}\" as a source schema, but it applies neither @lookup nor @require",
+        (true, false) if has_resolvable_key(subgraph, federation_spec_definition)? => format!(
+            "@join__graph marks subgraph \"{}\" as a source schema, but it has resolvable keys \
+             and applies neither @lookup nor @require",
             subgraph.name
         ),
         _ => return Ok(()),
     };
     Err(SingleFederationError::InvalidFederationSupergraph { message }.into())
+}
+
+fn has_resolvable_key(
+    subgraph: &FederationSubgraph,
+    federation_spec_definition: &FederationSpecDefinition,
+) -> Result<bool, FederationError> {
+    let key = federation_spec_definition
+        .key_directive_definition(&subgraph.schema)?
+        .name
+        .clone();
+    for ty in subgraph.schema.schema().types.values() {
+        for application in ty.directives().get_all(&key) {
+            if federation_spec_definition
+                .key_directive_arguments(application)?
+                .resolvable
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn directive_name(
@@ -283,9 +306,14 @@ fn recorded_argument(
     if !is_input_type {
         return Err(invalid_type());
     }
+    // Reserved names parse as names but fail when the argument is inserted.
+    let name = Name::new(recorded.name)
+        .ok()
+        .filter(|name| !name.starts_with("__"))
+        .ok_or_else(|| invalid("name"))?;
     Ok(Node::new(InputValueDefinition {
         description: None,
-        name: Name::new(recorded.name).map_err(|_| invalid("name"))?,
+        name,
         ty: Node::new(ty),
         default_value: recorded.default.cloned().map(Node::new),
         directives: Default::default(),

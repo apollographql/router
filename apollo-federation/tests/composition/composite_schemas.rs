@@ -2592,6 +2592,127 @@ fn join_types(supergraph: &Supergraph<Satisfiable>, type_name: &str) -> Vec<Stri
 mod key_resolvability {
     use super::*;
 
+    const OVERRIDING: &str = r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/federation/v2.11", import: ["@key", "@override"])
+        type Query { productById(id: ID!): Product @override(from: "a") }
+        type Product @key(fields: "id") { id: ID! }
+    "#;
+
+    #[test]
+    fn key_of_a_lookup_overridden_by_another_subgraph_is_not_recalled() {
+        // Only "a" defines `name`, and the only lookup that reached it is now in "b".
+        assert_errors(
+            &[
+                (
+                    "a",
+                    r#"
+                    type Query { productById(id: ID!): Product @lookup }
+                    type Product @key(fields: "id") { id: ID! name: String }
+                    "#,
+                ),
+                ("b", OVERRIDING),
+            ],
+            &[(
+                "SATISFIABILITY_ERROR",
+                "The following supergraph API query:\n\
+                 {\n  productById(id: \"<any id>\") {\n    name\n  }\n}\n\
+                 cannot be satisfied by the subgraphs because:\n\
+                 - from subgraph \"b\":\n  \
+                 - cannot find field \"Product.name\".\n  \
+                 - cannot move to subgraph \"a\", which has field \"Product.name\", because none of the @key defined on type \"Product\" in subgraph \"a\" are resolvable (they are all declared with their \"resolvable\" argument set to false).",
+            )],
+        );
+    }
+
+    #[test]
+    fn source_schema_whose_only_lookup_is_overridden_has_no_entities() {
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup topProducts: [Product] }
+                type Product @key(fields: "id") { id: ID! }
+                "#,
+            ),
+            ("b", OVERRIDING),
+        ])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "id", resolvable: false)"#,
+                r#"@join__type(graph: B, key: "id")"#,
+            ]
+        );
+        assert_eq!(
+            extracted_type(&supergraph, "a", "Query"),
+            "type Query {\n  topProducts: [Product]\n  _service: _Service!\n}\n"
+        );
+    }
+
+    #[test]
+    fn key_of_a_progressively_overridden_lookup_is_recalled() {
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                type Product @key(fields: "id") { id: ID! name: String }
+                "#,
+            ),
+            (
+                "b",
+                &OVERRIDING.replace(
+                    r#"@override(from: "a")"#,
+                    r#"@override(from: "a", label: "percent(50)")"#,
+                ),
+            ),
+        ])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "id")"#,
+                r#"@join__type(graph: B, key: "id")"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn key_recalled_only_by_an_overridden_lookup_is_not_recalled() {
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query {
+                  productById(id: ID!): Product @lookup
+                  productBySku(sku: String!): Product @lookup
+                }
+                type Product @key(fields: "id") @key(fields: "sku") { id: ID! sku: String! }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                extend schema
+                  @link(url: "https://specs.apollo.dev/federation/v2.11", import: ["@key", "@override", "@shareable"])
+                type Query { productBySku(sku: String!): Product @override(from: "a") }
+                type Product @key(fields: "id") { id: ID! sku: String! @shareable }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "id")"#,
+                r#"@join__type(graph: A, key: "sku", resolvable: false)"#,
+                r#"@join__type(graph: B, key: "id")"#,
+            ]
+        );
+    }
+
     #[test]
     fn declared_key_written_differently_is_recalled() {
         let supergraph = compose_sources(&[(
@@ -3991,7 +4112,7 @@ mod malformed_metadata {
     }
 
     #[test]
-    fn source_schema_marker_on_a_graph_without_lookups() {
+    fn source_schema_marker_on_a_graph_with_keys_but_no_lookups() {
         let sdl = print_sdl(
             compose_sources(&[("products", PRODUCTS), ("weights", WEIGHTS)])
                 .expect("composes")
@@ -4012,7 +4133,7 @@ mod malformed_metadata {
             errors,
             [(
                 "INVALID_FEDERATION_SUPERGRAPH".to_string(),
-                r#"@join__graph marks subgraph "weights" as a source schema, but it applies neither @lookup nor @require"#
+                r#"@join__graph marks subgraph "weights" as a source schema, but it has resolvable keys and applies neither @lookup nor @require"#
                     .to_string()
             )]
         );
@@ -4048,6 +4169,25 @@ mod malformed_metadata {
                 r#"{name: "first", type: "Int""#,
             )],
             r#"duplicate argument "first" on field "price" in @join__field"#,
+        );
+    }
+
+    #[test]
+    fn require_argument_with_a_reserved_name() {
+        assert_invalid(
+            &[(r#"{name: "w", type: "Int""#, r#"{name: "__w", type: "Int""#)],
+            r#"invalid name for argument "__w" in @join__field"#,
+        );
+    }
+
+    #[test]
+    fn lookup_argument_with_a_reserved_name() {
+        assert_invalid(
+            &[(
+                r#"lookup: true, lookupArguments: [{name: "id""#,
+                r#"lookup: true, lookupArguments: [{name: "__id""#,
+            )],
+            r#"invalid name for argument "__id" in @join__field"#,
         );
     }
 
