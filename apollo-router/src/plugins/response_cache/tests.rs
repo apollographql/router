@@ -9413,18 +9413,31 @@ fn observe_inventory_failure(
         return service;
     }
     service
-        .map_response(|response: subgraph::Response| {
-            let http = &response.response;
+        .map_response(|mut response: subgraph::Response| {
+            let http = &mut response.response;
             let outcome = http.body().extensions.get("inventoryOutcome");
             if let Some(value) = outcome {
                 assert_eq!(value.as_str(), Some("partial"));
                 assert_eq!(http.headers()["x-inventory-outcome"], "partial");
             }
-            if outcome.is_some() || !http.status().is_success() {
+            let has_outcome = outcome.is_some();
+            if has_outcome || !http.status().is_success() {
                 response
                     .context
                     .insert("inventory-status", http.status().as_u16())
                     .unwrap();
+            }
+            let warnings: Vec<_> = http
+                .body_mut()
+                .errors
+                .iter_mut()
+                .filter(|error| error.message == "inventory warning")
+                .collect();
+            if has_outcome || !warnings.is_empty() {
+                assert_eq!(warnings.len(), 1);
+                let warning = warnings.into_iter().next().unwrap();
+                assert!(warning.path.is_none());
+                warning.message = "edited inventory warning".into();
             }
             response
         })
@@ -9448,8 +9461,10 @@ async fn batched_failure_returns_hits_without_writing_misses(#[case] failure: In
     let invalidation = plugin.invalidation.clone();
     let failing = Arc::new(AtomicBool::new(false));
     let fail_request = failing.clone();
+    let mut plan = stock_books_and_films_plan();
+    plan["nodes"][1]["members"][2]["paths"] = serde_json::json!([["films", "@", "item"]]);
     let (harness, subgraphs) = batch_harness(
-        Some(stock_books_and_films_plan()),
+        Some(plan),
         serde_json::json!({"traffic_shaping": {"subgraphs": {"inventory": {"timeout": "1s"}}}}),
         move |request: &wiremock::Request| {
             let body = serde_json::from_slice(&request.body).unwrap();
@@ -9461,10 +9476,10 @@ async fn batched_failure_returns_hits_without_writing_misses(#[case] failure: In
                     template = template.set_delay(Duration::from_secs(3));
                 } else {
                     response["data"]["_entities1"][1]["pages"] = serde_json::Value::Null;
-                    response["errors"] = serde_json::json!([{
-                        "message": "page missing",
-                        "path": ["_entities1", 1, "pages"],
-                    }]);
+                    response["errors"] = serde_json::json!([
+                        {"message": "page missing", "path": ["_entities1", 1, "pages"]},
+                        {"message": "inventory warning"},
+                    ]);
                 }
             }
             template.set_body_json(response)
@@ -9543,8 +9558,26 @@ async fn batched_failure_returns_hits_without_writing_misses(#[case] failure: In
             "{errors:?}"
         );
     } else {
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(errors[0].0, "/books/1/item/pages");
+        assert!(
+            errors.iter().any(|(path, _)| path == "/books/1/item/pages"),
+            "{errors:?}"
+        );
+        let warnings: Vec<_> = failed
+            .errors
+            .iter()
+            .filter(|error| error.message == "edited inventory warning")
+            .map(|error| error.path.as_ref().unwrap().to_string())
+            .collect();
+        for member in ["/books", "/films"] {
+            assert!(
+                warnings.iter().any(|path| path.starts_with(member)),
+                "{warnings:?}"
+            );
+        }
+        assert!(
+            warnings.iter().all(|path| !path.starts_with("/nested")),
+            "{warnings:?}"
+        );
         assert_eq!(failed.data.unwrap()["films"][0]["item"]["minutes"], 90);
     }
     let mut after_failure = storage.all_keys_in_namespace_for_test().await.unwrap();
@@ -9565,12 +9598,13 @@ async fn batched_failure_returns_hits_without_writing_misses(#[case] failure: In
 }
 
 #[rstest]
-#[case::sole(200, false)]
-#[case::combined(200, true)]
-#[case::non_success_status(500, true)]
+#[case::sole(Some(200), false)]
+#[case::combined(Some(200), true)]
+#[case::non_success_status(Some(500), true)]
+#[case::rejected(None, true)]
 #[tokio::test]
 async fn batched_null_data_preserves_cached_entity_slots(
-    #[case] status: u16,
+    #[case] status: Option<u16>,
     #[case] combined: bool,
 ) {
     let (plugin, storage) = inventory_cache(None).await;
@@ -9584,14 +9618,20 @@ async fn batched_null_data_preserves_cached_entity_slots(
             let request = serde_json::from_slice(&request.body).unwrap();
             if fail_request.swap(false, Ordering::Relaxed) {
                 let key = if combined { "_entities1" } else { "_entities" };
-                return ResponseTemplate::new(status)
+                let mut response = serde_json::json!({
+                    "errors": [{"message": "inventory warning"}],
+                    "extensions": {"inventoryOutcome": "partial"},
+                });
+                if status.is_some() {
+                    response["data"] = serde_json::Value::Null;
+                    response["errors"].as_array_mut().unwrap().push(
+                        serde_json::json!({"message": "page missing", "path": [key, 0, "pages"]}),
+                    );
+                }
+                return ResponseTemplate::new(status.unwrap_or(200))
                     .insert_header("cache-control", "public, max-age=60")
                     .insert_header("x-inventory-outcome", "partial")
-                    .set_body_json(serde_json::json!({
-                        "data": null,
-                        "errors": [{"message": "page missing", "path": [key, 0, "pages"]}],
-                        "extensions": {"inventoryOutcome": "partial"},
-                    }));
+                    .set_body_json(response);
             }
             ResponseTemplate::new(200)
                 .insert_header("cache-control", "public, max-age=60")
@@ -9623,7 +9663,7 @@ async fn batched_null_data_preserves_cached_entity_slots(
     let failed = send_inventory_batch(&service, None).await;
     assert_eq!(
         failed.context.get::<_, u16>("inventory-status").unwrap(),
-        Some(status)
+        Some(status.unwrap_or(200))
     );
     let counts = inventory_counts(&failed);
     assert_eq!(counts.0.get("Query").map(|counts| counts.hit), Some(1));
@@ -9637,6 +9677,13 @@ async fn batched_null_data_preserves_cached_entity_slots(
     assert_eq!(data["books"][0]["item"]["pages"], 10);
     assert_eq!(data["films"][0]["item"]["minutes"], 90);
     assert_eq!(data["nested"]["stockCount"], 7);
+    let sent = inventory_requests(&server).await;
+    if status.is_none() {
+        assert!(failed.errors.is_empty(), "{:?}", failed.errors);
+        assert_eq!(data["books"][1]["item"]["pages"], 10);
+        assert_eq!(sent.len(), 4);
+        return;
+    }
     let paths = failed
         .errors
         .iter()
@@ -9650,7 +9697,12 @@ async fn batched_null_data_preserves_cached_entity_slots(
         paths.iter().all(|path| path.starts_with("/books/1/item")),
         "{paths:?}"
     );
-    let sent = inventory_requests(&server).await;
+    assert!(
+        failed
+            .errors
+            .iter()
+            .any(|error| error.message == "edited inventory warning")
+    );
     assert_eq!(sent.len(), if combined { 3 } else { 2 });
     if combined {
         let representations = sent[2]["variables"]["representations"].as_array().unwrap();

@@ -5,6 +5,8 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::plugins::traffic_shaping::BatchDeadline;
 use crate::query_planner::batch_operation::BatchMember;
+use crate::query_planner::fetch::BatchErrorOwners;
+use crate::query_planner::fetch::BatchErrorRoute;
 use crate::query_planner::fetch::BatchRetry;
 use crate::query_planner::fetch::blamed_members;
 use crate::query_planner::fetch::split_by_member;
@@ -225,15 +227,22 @@ fn complete_misses(
     {
         member_parts.extensions.insert(BlockBatchStore);
     }
+    let errors = std::mem::take(&mut outer_body.errors);
+    // Keep the original error for plugins while the member caches remap their copies.
+    outer_body.errors = errors
+        .iter()
+        .filter(|error| !names_sent_member(error, members, &sent))
+        .cloned()
+        .collect();
     let body = graphql::Response {
         data: outer_body.data.take(),
-        errors: std::mem::take(&mut outer_body.errors),
+        errors,
         extensions: outer_body.extensions.clone(),
         ..Default::default()
     };
     let (responses, tags) = if sent.len() > 1 {
         (
-            split_by_member(sent_members, body),
+            split_by_member(sent_members, body, None),
             Some(batch_tags(&outer_body.extensions)),
         )
     } else {
@@ -268,6 +277,21 @@ fn complete_misses(
         parts.extensions.insert(BatchRetry(retry_by_member, counts));
     }
     response.response = http::Response::from_parts(parts, outer_body);
+}
+
+fn names_sent_member(error: &Error, members: &[Arc<BatchMember>], sent: &[SentMember]) -> bool {
+    let Some(PathElement::Key(head, _)) = error.path.as_ref().and_then(|path| path.0.first())
+    else {
+        return false;
+    };
+    if let [miss] = sent {
+        return members[miss.index]
+            .keys
+            .iter()
+            .any(|key| key.own.as_ref() == head);
+    }
+    sent.iter()
+        .any(|miss| members[miss.index].own_key(head).is_some())
 }
 
 fn set_batch_tags(
@@ -312,7 +336,21 @@ fn merge_members(
     replies: Vec<Result<subgraph::Response, BoxError>>,
 ) -> Result<(), BoxError> {
     let mut data = Object::new();
-    let mut errors = Vec::new();
+    let mut errors = std::mem::take(&mut outer.response.body_mut().errors);
+    let mut ownership = BatchErrorOwners(
+        errors
+            .iter()
+            .map(|error| {
+                (
+                    error.apollo_id(),
+                    BatchErrorRoute {
+                        original_path: error.path.clone(),
+                        member_paths: HashMap::new(),
+                    },
+                )
+            })
+            .collect(),
+    );
     let mut control = CacheControl::default();
     for (member, reply) in members.iter().zip(replies) {
         let reply = reply.map_to_graphql_error(outer.subgraph_name.clone(), &Path::default());
@@ -332,17 +370,10 @@ fn merge_members(
                 }
             }
         }
-        for mut error in member_body.errors {
-            if let Some(PathElement::Key(head, _)) =
-                error.path.as_mut().and_then(|path| path.0.first_mut())
-                && let Some(key) = member.keys.iter().find(|key| key.own.as_ref() == head)
-            {
-                *head = key.shared.to_string();
-            } else {
-                error.batch_owner = member.keys.first().map(|key| key.shared.clone());
-            }
-            errors.push(error);
-        }
+        merge_member_errors(member, member_body.errors, &mut errors, &mut ownership);
+    }
+    if !ownership.0.is_empty() {
+        outer.response.extensions_mut().insert(ownership);
     }
     outer.response.headers_mut().remove(http::header::AGE);
     control.update_response_headers(outer.response.headers_mut())?;
@@ -350,4 +381,40 @@ fn merge_members(
     body.data = Some(Value::Object(data));
     body.errors = errors;
     Ok(())
+}
+
+fn merge_member_errors(
+    member: &BatchMember,
+    member_errors: Vec<Error>,
+    errors: &mut Vec<Error>,
+    ownership: &mut BatchErrorOwners,
+) {
+    for mut error in member_errors {
+        let id = error.apollo_id();
+        if !ownership.0.contains_key(&id)
+            && let Some(PathElement::Key(head, _)) =
+                error.path.as_mut().and_then(|path| path.0.first_mut())
+            && let Some(key) = member.keys.iter().find(|key| key.own.as_ref() == head)
+        {
+            *head = key.shared.to_string();
+            errors.push(error);
+            continue;
+        }
+
+        let path = error.path.clone();
+        let route = ownership.0.entry(id).or_insert_with(|| {
+            errors.push(error);
+            BatchErrorRoute {
+                original_path: path.clone(),
+                member_paths: HashMap::new(),
+            }
+        });
+        if let Some(key) = member.keys.first() {
+            route
+                .member_paths
+                .entry(key.shared.clone())
+                .or_default()
+                .push(path);
+        }
+    }
 }

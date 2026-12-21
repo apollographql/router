@@ -2114,7 +2114,6 @@ mod tests {
                         },
                         apollo_id: 00000000-0000-0000-0000-000000000000,
                         span_event_emitted: true,
-                        batch_owner: None,
                     },
                     Error {
                         message: "Request failed",
@@ -2153,7 +2152,6 @@ mod tests {
                         },
                         apollo_id: 00000000-0000-0000-0000-000000000000,
                         span_event_emitted: true,
-                        batch_owner: None,
                     },
                     Error {
                         message: "Request failed",
@@ -2192,7 +2190,6 @@ mod tests {
                         },
                         apollo_id: 00000000-0000-0000-0000-000000000000,
                         span_event_emitted: true,
-                        batch_owner: None,
                     },
                 ],
                 extensions: {},

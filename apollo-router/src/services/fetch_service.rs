@@ -30,6 +30,8 @@ use crate::plugins::subscription::SubscriptionConfig;
 use crate::plugins::subscription::fetch_service_handle_subscription;
 use crate::query_planner::FETCH_SPAN_NAME;
 use crate::query_planner::batch_operation::BatchMember;
+use crate::query_planner::fetch::BatchErrorOwners;
+use crate::query_planner::fetch::BatchRetry;
 use crate::query_planner::fetch::blamed_members;
 use crate::query_planner::fetch::expand_flattened_errors;
 use crate::query_planner::fetch::send_to_subgraph;
@@ -436,7 +438,7 @@ impl FetchService {
         let subfetch_trace =
             SubfetchTrace::capture(body.query.as_deref().unwrap_or_default(), &body.variables);
         Box::pin(async move {
-            let (response, retry) = match send_to_subgraph(
+            let (response, mut extensions) = match send_to_subgraph(
                 service,
                 subgraph_request,
                 &service_name,
@@ -451,8 +453,10 @@ impl FetchService {
                     return Ok((Value::default(), errors.collect()));
                 }
             };
-            let (retry, counts) =
-                retry.map_or((None, None), |retry| (Some(retry.0), Some(retry.1)));
+            let ownership = extensions.remove::<BatchErrorOwners>();
+            let (retry, counts) = extensions
+                .remove::<BatchRetry>()
+                .map_or((None, None), |retry| (Some(retry.0), Some(retry.1)));
             let retry = retry.or_else(|| {
                 blamed_members(
                     fetches.iter().map(|fetch| fetch.batch_member.as_deref()),
@@ -469,6 +473,7 @@ impl FetchService {
                     response,
                     shared,
                     hoist_orphan_errors,
+                    ownership.as_ref(),
                 ));
             };
             // A failed member nulls the data of the whole response, so the others go out again
@@ -493,8 +498,14 @@ impl FetchService {
             if !together.is_empty() {
                 resent.insert(0, together);
             }
-            let (mut value, mut errors) =
-                merge_responses(&schema, &completed, response, true, hoist_orphan_errors);
+            let (mut value, mut errors) = merge_responses(
+                &schema,
+                &completed,
+                response,
+                true,
+                hoist_orphan_errors,
+                ownership.as_ref(),
+            );
             let (supergraph_request, context) = retry_request;
             let retries = resent.into_iter().map(|fetches| {
                 Self::fetch_with_subgraph_service(
@@ -531,6 +542,7 @@ fn merge_responses(
     response: crate::graphql::Response,
     shared: bool,
     hoist_orphan_errors: bool,
+    ownership: Option<&BatchErrorOwners>,
 ) -> (Value, Vec<crate::graphql::Error>) {
     let mut value = Value::default();
     let mut errors = Vec::new();
@@ -541,7 +553,7 @@ fn merge_responses(
     let mut reported_by_member = HashSet::new();
     for (fetch, response) in fetches
         .iter()
-        .zip(split_response(fetches, response, shared))
+        .zip(split_response(fetches, response, shared, ownership))
     {
         let (fetched, fetch_errors) = fetch.merge_response(schema, response, hoist_orphan_errors);
         value.type_aware_deep_merge(fetched, schema);

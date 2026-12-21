@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ use tokio::sync::broadcast::Sender;
 use tower::ServiceExt;
 use tracing::Instrument;
 use tracing::instrument;
+use uuid::Uuid;
 
 use super::batch_operation::BatchMember;
 use super::log::SubfetchTrace;
@@ -416,6 +418,15 @@ fn collect_entities(
 #[derive(Clone)]
 pub(crate) struct BatchRetry(pub Vec<Option<bool>>, pub CacheSubgraph);
 
+#[derive(Clone, Default)]
+pub(crate) struct BatchErrorOwners(pub HashMap<Uuid, BatchErrorRoute>);
+
+#[derive(Clone)]
+pub(crate) struct BatchErrorRoute {
+    pub(crate) original_path: Option<Path>,
+    pub(crate) member_paths: HashMap<Arc<str>, Vec<Option<Path>>>,
+}
+
 #[allow(clippy::result_large_err)]
 pub(crate) async fn send_to_subgraph(
     service: BoxCloneService,
@@ -423,8 +434,8 @@ pub(crate) async fn send_to_subgraph(
     service_name: &str,
     current_dir: &Path,
     subfetch_trace: Option<&SubfetchTrace>,
-) -> Result<(graphql::Response, Option<BatchRetry>), Error> {
-    let (mut parts, response) = service
+) -> Result<(graphql::Response, http::Extensions), Error> {
+    let (parts, response) = service
         .oneshot(subgraph_request)
         .instrument(tracing::trace_span!("subfetch_stream"))
         .await
@@ -442,33 +453,63 @@ pub(crate) async fn send_to_subgraph(
         }
         .to_graphql_error(Some(current_dir.to_owned())));
     }
-    Ok((response, parts.extensions.remove()))
+    Ok((response, parts.extensions))
+}
+
+fn use_member_error_path(error: &mut Error, member: &BatchMember) -> bool {
+    let Some(PathElement::Key(head, _)) = error.path.as_mut().and_then(|path| path.0.first_mut())
+    else {
+        return false;
+    };
+    let Some(own) = member.own_key(head) else {
+        return false;
+    };
+    *head = own.to_string();
+    true
+}
+
+fn route_owned_error<'a>(
+    members: impl Iterator<Item = Option<&'a BatchMember>>,
+    by_member: &mut [Vec<Error>],
+    error: Error,
+    route: &BatchErrorRoute,
+) {
+    for (member, errors) in members.zip(by_member) {
+        let Some(member) = member else { continue };
+        let Some(paths) = member
+            .keys
+            .first()
+            .and_then(|key| route.member_paths.get(&key.shared))
+        else {
+            continue;
+        };
+        if error.path != route.original_path {
+            let mut edited = error.clone();
+            use_member_error_path(&mut edited, member);
+            errors.push(edited);
+        } else {
+            errors.extend(paths.iter().map(|path| {
+                let mut error = error.clone();
+                error.path.clone_from(path);
+                error
+            }));
+        }
+    }
 }
 
 fn errors_by_member<'a>(
     members: impl Iterator<Item = Option<&'a BatchMember>> + Clone,
     errors: Vec<Error>,
+    ownership: Option<&BatchErrorOwners>,
 ) -> Vec<Vec<Error>> {
     let mut by_member: Vec<Vec<Error>> = vec![Vec::new(); members.clone().count()];
     for mut error in errors {
-        if let Some(key) = error.batch_owner.take()
-            && let Some(position) = members
-                .clone()
-                .position(|member| member.is_some_and(|member| member.own_key(&key).is_some()))
-        {
-            by_member[position].push(error);
+        if let Some(route) = ownership.and_then(|ownership| ownership.0.get(&error.apollo_id())) {
+            route_owned_error(members.clone(), &mut by_member, error, route);
             continue;
         }
-        let head = match error.path.as_mut().and_then(|path| path.0.first_mut()) {
-            Some(PathElement::Key(head, _)) => Some(head),
-            _ => None,
-        };
-        let owner = head.and_then(|head| {
-            members.clone().enumerate().find_map(|(position, member)| {
-                let own = member?.own_key(head)?;
-                *head = own.to_string();
-                Some(position)
-            })
+        let owner = members.clone().position(|member| {
+            member.is_some_and(|member| use_member_error_path(&mut error, member))
         });
         match owner {
             Some(position) => by_member[position].push(error),
@@ -494,12 +535,13 @@ pub(crate) fn split_response(
     fetches: &[FetchWithVariables],
     response: graphql::Response,
     shared: bool,
+    ownership: Option<&BatchErrorOwners>,
 ) -> Vec<graphql::Response> {
     if !shared {
         return vec![response];
     }
     let members = fetches.iter().map(|fetch| fetch.batch_member.as_deref());
-    split_by_member(members, response)
+    split_by_member(members, response, ownership)
 }
 
 /// For a response to `fetches` sent together whose data an execution error nulled, whether each
@@ -535,12 +577,13 @@ pub(crate) fn blamed_members<'a>(
 pub(crate) fn split_by_member<'a>(
     members: impl Iterator<Item = Option<&'a BatchMember>> + Clone,
     response: graphql::Response,
+    ownership: Option<&BatchErrorOwners>,
 ) -> Vec<graphql::Response> {
     let mut data = match response.data {
         Some(Value::Object(data)) => Some(data),
         _ => None,
     };
-    errors_by_member(members.clone(), response.errors)
+    errors_by_member(members.clone(), response.errors, ownership)
         .into_iter()
         .zip(members)
         .map(|(errors, member)| {

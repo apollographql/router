@@ -82,9 +82,6 @@ pub struct Error {
     /// per error. Never serialized — must not leak into the user-facing response.
     #[serde(skip)]
     span_event_emitted: bool,
-
-    #[serde(skip)]
-    pub(crate) batch_owner: Option<std::sync::Arc<str>>,
 }
 
 impl Default for Error {
@@ -96,7 +93,6 @@ impl Default for Error {
             extensions: Object::new(),
             apollo_id: generate_uuid(),
             span_event_emitted: false,
-            batch_owner: None,
         }
     }
 }
@@ -167,7 +163,6 @@ impl Error {
             extensions,
             apollo_id: apollo_id.unwrap_or_else(Uuid::new_v4),
             span_event_emitted: false,
-            batch_owner: None,
         }
     }
 
@@ -382,7 +377,6 @@ impl From<CompilerExecutionError> for Error {
             extensions,
             apollo_id: Uuid::new_v4(),
             span_event_emitted: false,
-            batch_owner: None,
         }
     }
 }
