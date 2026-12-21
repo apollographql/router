@@ -3207,6 +3207,43 @@ fn context_from_context_produces_valid_plan() {
     );
 }
 
+/// Union members whose entity fetches merge into one must each keep their
+/// context variable and rewrite.
+#[test]
+fn merged_union_member_fetches_keep_context_arguments() {
+    let prefix = CONTEXT_SCHEMA
+        .split("type U\n")
+        .next()
+        .expect("schema prefix");
+    let schema = format!(
+        r#"{prefix}
+        union U @join__type(graph: SUBGRAPH1)
+            @join__unionMember(graph: SUBGRAPH1, member: "A")
+            @join__unionMember(graph: SUBGRAPH1, member: "B") = A | B
+        type A @join__type(graph: SUBGRAPH1, key: "id") {{
+            id: ID!
+            fieldA: Int! @join__field(graph: SUBGRAPH1, contextArguments: [{{context: "Subgraph1__context", name: "a", type: "String", selection: " {{ prop }}"}}])
+        }}
+        type B @join__type(graph: SUBGRAPH1, key: "id") {{
+            id: ID!
+            fieldB: Int! @join__field(graph: SUBGRAPH1, contextArguments: [{{context: "Subgraph1__context", name: "b", type: "String", selection: " {{ prop }}"}}])
+        }}
+    "#
+    );
+    let plan = build_plan_with_router_specs(
+        &schema,
+        "{ t { u { ... on A { fieldA } ... on B { fieldB } } } }",
+    );
+    let merged = collect_fetches(&plan)
+        .into_iter()
+        .find(|fetch| {
+            let text = fetch.operation_document.to_string();
+            text.contains("fieldA") && text.contains("fieldB")
+        })
+        .expect("one fetch for both union members");
+    assert_eq!(merged.kind.context_rewrites().len(), 2, "{plan}");
+}
+
 /// Deep keyless fork: the strand sits two keyless levels below the field
 /// with routing alternatives. Routing `conn` to A strands `Inner.b` (Inner
 /// and Conn are keyless, so no hop can recover it), so the A option becomes
