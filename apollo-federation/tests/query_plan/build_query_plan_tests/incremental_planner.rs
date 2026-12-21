@@ -4556,6 +4556,60 @@ fn context_rewrite_path_includes_typename_equals() {
 /// below A. The planner must walk parent_types past B to find A, and the
 /// rewrite path needs Parent elements for each level of nesting.
 #[test]
+fn inc_from_context_deferred_fetch_depends_on_ancestor_producer() {
+    let planner = planner!(
+        config = incremental_defer_config(),
+        Subgraph1: r#"
+          type Query { t: T }
+          type T @context(name: "ctx") { u: U prop: String }
+          type U @key(fields: "id") { id: ID! }
+          type V @key(fields: "id") {
+            id: ID!
+            field(arg: String @fromContext(field: "$ctx { prop }")): Int
+          }
+        "#,
+        Subgraph2: r#"
+          type U @key(fields: "id") { id: ID! v: V }
+          type V @key(fields: "id") { id: ID! }
+        "#,
+    );
+    let operation = apollo_compiler::ExecutableDocument::parse_and_validate(
+        planner.api_schema().schema(),
+        "{ t { u { v { ... @defer { field } } } } }",
+        "operation.graphql",
+    )
+    .expect("valid operation");
+    let plan = planner
+        .build_query_plan(&operation, None, QueryPlanOptions::default())
+        .expect("query plan");
+    let TopLevelPlanNode::Defer(defer) = plan.node.as_ref().expect("plan node") else {
+        panic!("expected deferred plan: {plan}");
+    };
+    let producer_id = find_fetch_nodes_for_subgraph("Subgraph1", &plan)
+        .into_iter()
+        .find(|fetch| fetch.operation_document.as_serialized().contains("prop"))
+        .expect("ancestor context producer")
+        .id
+        .expect("deferred dependency ID")
+        .to_string();
+    assert!(
+        defer.deferred[0]
+            .depends
+            .iter()
+            .any(|dep| dep.id == producer_id),
+        "{plan}",
+    );
+    apollo_federation::correctness::check_plan(
+        planner.api_schema(),
+        planner.supergraph_schema(),
+        planner.subgraph_schemas(),
+        &operation,
+        &plan,
+    )
+    .expect("valid deferred context plan");
+}
+
+#[test]
 fn inc_from_context_multi_hop_ancestor() {
     let planner = planner!(
         config = incremental_config(),
@@ -7461,8 +7515,8 @@ fn inc_requires_alias_keeps_routed_nested_key_fields() {
                 __typename
                 id
                 __require_1_owner: owner {
-                  id
                   tag
+                  id
                 }
                 owner {
                   id
@@ -7481,8 +7535,8 @@ fn inc_requires_alias_keeps_routed_nested_key_fields() {
                 __typename
                 id
                 __require_0_owner: owner {
-                  id
                   tag
+                  id
                 }
                 owner {
                   id

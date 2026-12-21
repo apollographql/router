@@ -220,7 +220,7 @@ impl FieldRoutingSearchSpace {
                         routed_key,
                         new_group,
                         &input_path,
-                        Some(Arc::new(key_input)),
+                        Arc::new(key_input),
                     )?;
                 }
 
@@ -378,10 +378,6 @@ impl FieldRoutingSearchSpace {
                 .graph
                 .append_selection(fetch_node, &child_op_path, None);
             self.add_condition_input(state, pending, fetch_node, &child_response_path, None)?;
-        }
-
-        if let Some(dependent) = pending.ordering_dependent() {
-            state.graph.add_ordering_dependency(fetch_node, dependent)?;
         }
 
         Ok(())

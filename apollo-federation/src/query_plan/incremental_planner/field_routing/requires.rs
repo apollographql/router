@@ -371,14 +371,7 @@ impl FieldRoutingSearchSpace {
                 )?;
             }
             if let Some(routed) = &routed {
-                self.push_condition_pendings_at(
-                    state,
-                    pending,
-                    routed,
-                    dest,
-                    &gate_path,
-                    Some(input),
-                )?;
+                self.push_condition_pendings_at(state, pending, routed, dest, &gate_path, input)?;
             }
             return Ok(CommitTarget {
                 fetch_node: dest,
@@ -416,17 +409,13 @@ impl FieldRoutingSearchSpace {
             .iter()
             .filter(|pending| {
                 pending.condition.as_ref().is_some_and(|condition| {
-                    condition.dependent == entered_group
-                        && condition
-                            .input
-                            .as_ref()
-                            .is_some_and(|input| input.rewrite_info().is_some())
+                    condition.consumer == entered_group && condition.input.rewrite_info().is_some()
                 })
             })
             .map(|pending| {
                 let mut copy = PendingSelection::clone(pending);
                 if let Some(condition) = &mut copy.condition {
-                    condition.dependent = split_group;
+                    condition.consumer = split_group;
                 }
                 copy
             })
@@ -449,18 +438,21 @@ impl FieldRoutingSearchSpace {
         if graph.has_conflicting_condition_rewrites(node, new_rewrites) {
             return true;
         }
-        graph.incoming_inputs(node).any(|input| {
-            let rewrites = input.condition_alias_rewrites();
-            if !rewrites.is_empty() {
-                return Self::aliased_input_collides_with_plain(rewrites, new_conditions);
-            }
-            Self::plain_input_has_argument_conflict(input.conditions(), new_conditions)
+        graph
+            .incoming_inputs(node)
+            .filter(|input| input.is_representation())
+            .any(|input| {
+                let rewrites = input.condition_alias_rewrites();
+                if !rewrites.is_empty() {
+                    return Self::aliased_input_collides_with_plain(rewrites, new_conditions);
+                }
+                Self::plain_input_has_argument_conflict(input.conditions(), new_conditions)
                 // Splitting cannot separate a condition from the key it
                 // enters with, so key inputs are handled by widening the
                 // alias instead (`widen_aliases_with_key_inputs`).
                 || (input.rewrite_info().is_none()
                     && Self::aliased_input_collides_with_plain(new_rewrites, input.conditions()))
-        })
+            })
     }
 
     /// Two plain inputs share a response name but differ in arguments.
@@ -512,6 +504,81 @@ mod tests {
     use crate::schema::ValidFederationSchema;
     use crate::schema::position::CompositeTypeDefinitionPosition;
     use crate::schema::position::ObjectTypeDefinitionPosition;
+
+    #[test]
+    fn context_inputs_are_ignored_when_checking_requires_argument_conflicts() {
+        use super::super::super::fetch_graph::ContextArgument;
+        use super::super::super::fetch_graph::FetchGraph;
+
+        let schema = apollo_compiler::schema::Schema::parse_and_validate(
+            "type Query { ancestor: Ancestor }
+             type Ancestor { value(arg: Int): String }
+             type Entity { value(arg: Int): String }",
+            "schema.graphql",
+        )
+        .expect("valid schema");
+        let schema = ValidFederationSchema::new(schema).expect("valid federation schema");
+        let selection = |ty: Name, fields| {
+            let parent = schema.get_type(&ty).expect("type exists");
+            Arc::new(
+                SelectionSet::parse(
+                    schema.clone(),
+                    parent.try_into().expect("composite type"),
+                    fields,
+                )
+                .expect("valid selection"),
+            )
+        };
+        let ancestor = selection(name!("Ancestor"), "value(arg: 1)");
+        let required = selection(name!("Entity"), "value(arg: 2)");
+        let other_required = selection(name!("Entity"), "value(arg: 3)");
+        let requires = |conditions| InputContribution::Requires {
+            source_type_name: name!("Entity"),
+            conditions,
+            condition_alias_rewrites: Vec::new(),
+            needed_under: Default::default(),
+        };
+        let mut graph = FetchGraph::new();
+        let parent = graph.add_entity_group(&Arc::from("producer"), vec![]);
+        let child = graph.add_entity_group(&Arc::from("consumer"), vec![]);
+        graph
+            .add_input(parent, child, requires(other_required))
+            .expect("acyclic dependency");
+        assert!(FieldRoutingSearchSpace::has_conflicting_requires_inputs(
+            &graph,
+            child,
+            &required,
+            &[],
+        ));
+
+        let child = graph.add_entity_group(&Arc::from("consumer"), vec![]);
+        graph
+            .add_input(
+                parent,
+                child,
+                InputContribution::Context {
+                    conditions: ancestor.clone(),
+                    argument: Arc::new(ContextArgument {
+                        selection: ancestor,
+                        parent_levels: 1,
+                        variable: name!("contextualArgument"),
+                        variable_type: apollo_compiler::Node::new(
+                            apollo_compiler::ast::Type::Named(name!("String")),
+                        ),
+                    }),
+                },
+            )
+            .expect("acyclic dependency");
+        graph
+            .add_input(parent, child, requires(required.clone()))
+            .expect("existing edge");
+        assert!(!FieldRoutingSearchSpace::has_conflicting_requires_inputs(
+            &graph,
+            child,
+            &required,
+            &[],
+        ));
+    }
 
     fn fragment_with_directive(directive: &str) -> Arc<OpPathElement> {
         let schema = apollo_compiler::schema::Schema::parse_and_validate(

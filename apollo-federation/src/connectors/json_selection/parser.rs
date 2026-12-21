@@ -71,6 +71,21 @@ pub(super) fn nom_error_message(
     ))
 }
 
+// A nom error rather than a failure, because the key might be a field
+// selection, so the caller should fall back to other kinds of NamedSelection.
+fn single_key_path_error(input: Span) -> nom::Err<nom::error::Error<Span>> {
+    nom_error_message(
+        input,
+        // Another place where format! might be useful to suggest .{key},
+        // which would require storing error messages as owned Strings.
+        "Single-key path must be prefixed with $. to avoid ambiguity with field name",
+    )
+}
+
+pub(super) fn starts_with_brace(input: Span) -> bool {
+    spaces_or_comments(input).is_ok_and(|(input, _)| input.fragment().starts_with('{'))
+}
+
 // Generates a fatal error with the given suffix Span and message, causing the
 // parser to abort with the given error message, which is useful after
 // recognizing syntax that completely constrains what follows (like the -> token
@@ -794,16 +809,13 @@ impl NamedSelection {
     }
 
     fn parse_field(input: Span) -> ParseResult<Self> {
-        (
-            opt(Alias::parse),
-            Key::parse,
-            spaces_or_comments,
-            opt(SubSelection::parse),
-        )
-            .parse(input)
-            .map(|(remainder, (alias, name, _, selection))| {
-                (remainder, Self::field(alias, name, selection))
-            })
+        let (input, (alias, name)) = (opt(Alias::parse), Key::parse).parse(input)?;
+        // Self::field stores the key as a path step, so it counts as a level,
+        // as it does in PathList::parse_rest.
+        let _guard = DepthGuard::increment(&input)?;
+        let (remainder, (_, selection)) =
+            (spaces_or_comments, opt(SubSelection::parse)).parse(input)?;
+        Ok((remainder, Self::field(alias, name, selection)))
     }
 
     // Parses either NamedPathSelection or PathWithSubSelection.
@@ -970,29 +982,32 @@ impl NamedSelection {
         let (after_alias, alias) = opt(Alias::parse).parse(input.clone())?;
 
         if let Some(alias) = alias {
-            if let Ok((remainder, sub)) =
-                propagate_recursion_error(SubSelection::parse(after_alias.clone()))?
-            {
-                let sub_range = sub.range();
-                return Ok((
-                    remainder,
-                    Self {
-                        prefix: NamingPrefix::Alias(alias),
-                        // This is what used to be called a NamedGroupSelection
-                        // in the grammar, where an Alias SubSelection can be
-                        // used to assign a nested name (the Alias) to a
-                        // selection of fields from the current object.
-                        // Logically, this corresponds to an Alias followed by a
-                        // PathSelection with an empty/missing Path. While there
-                        // is no way to write such a PathSelection normally, we
-                        // can construct a PathList consisting of only a
-                        // SubSelection here, for the sake of using the same
-                        // machinery to process all NamedSelection nodes.
-                        path: path_value(PathSelection {
-                            path: WithRange::new(PathList::Selection(sub), sub_range),
-                        }),
-                    },
-                ));
+            // An object literal is parsed as a SubSelection too, so a value
+            // starting with `{` can only be a group. Trying LitExpr after a
+            // failed SubSelection would parse the braces again at every level.
+            if starts_with_brace(after_alias.clone()) {
+                return SubSelection::parse(after_alias).map(|(remainder, sub)| {
+                    let sub_range = sub.range();
+                    (
+                        remainder,
+                        Self {
+                            prefix: NamingPrefix::Alias(alias),
+                            // This is what used to be called a NamedGroupSelection
+                            // in the grammar, where an Alias SubSelection can be
+                            // used to assign a nested name (the Alias) to a
+                            // selection of fields from the current object.
+                            // Logically, this corresponds to an Alias followed by a
+                            // PathSelection with an empty/missing Path. While there
+                            // is no way to write such a PathSelection normally, we
+                            // can construct a PathList consisting of only a
+                            // SubSelection here, for the sake of using the same
+                            // machinery to process all NamedSelection nodes.
+                            path: path_value(PathSelection {
+                                path: WithRange::new(PathList::Selection(sub), sub_range),
+                            }),
+                        },
+                    )
+                });
             }
 
             // In v0.4, a NamedSelection value after `alias:` accepts any
@@ -1284,7 +1299,7 @@ impl PathList {
     // Parses the rest of the path after one step. Every walker of the parsed
     // PathList recurses once per step, so the step counts as a level toward
     // the recursion limit while the rest is parsed.
-    fn parse_rest(input: Span, depth: usize) -> ParseResult<WithRange<Self>> {
+    pub(super) fn parse_rest(input: Span, depth: usize) -> ParseResult<WithRange<Self>> {
         let _guard = DepthGuard::increment(&input)?;
         Self::parse_with_depth(input, depth + 1)
     }
@@ -1382,21 +1397,21 @@ impl PathList {
             }
 
             if let Ok((suffix, key)) = Key::parse(input.clone()) {
+                if matches!(spec, ConnectSpec::V0_1 | ConnectSpec::V0_2)
+                    && starts_with_brace(suffix.clone())
+                {
+                    // A SubSelection after the key is rejected below anyway,
+                    // and NamedSelection::parse_field parses it next, so
+                    // parsing it here too would double the work at every
+                    // nesting level.
+                    return Err(single_key_path_error(input));
+                }
+
                 let (remainder, rest) = Self::parse_rest(suffix, depth)?;
 
                 return match spec {
                     ConnectSpec::V0_1 | ConnectSpec::V0_2 => match rest.as_ref() {
-                        // We use nom_error_message rather than nom_fail_message
-                        // here because the key might actually be a field selection,
-                        // which means we want to unwind parsing the path and fall
-                        // back to parsing other kinds of NamedSelection.
-                        Self::Empty | Self::Selection(_) => Err(nom_error_message(
-                            input.clone(),
-                            // Another place where format! might be useful to
-                            // suggest .{key}, which would require storing error
-                            // messages as owned Strings.
-                            "Single-key path must be prefixed with $. to avoid ambiguity with field name",
-                        )),
+                        Self::Empty | Self::Selection(_) => Err(single_key_path_error(input)),
                         _ => {
                             let full_range = merge_ranges(key.range(), rest.range());
                             Ok((remainder, WithRange::new(Self::Key(key, rest), full_range)))
@@ -5372,12 +5387,45 @@ mod tests {
         }
     }
 
+    // Each of these used to be parsed twice per level, once by an alternative
+    // that was then abandoned, so parsing took 2^levels steps and these
+    // inputs would not finish.
     #[rstest]
+    #[case::field_v0_2(ConnectSpec::V0_2, "a { ", "b", " }", true)]
+    #[case::aliased_field_v0_2(ConnectSpec::V0_2, "x: a { ", "b", "", false)]
+    #[case::quoted_field_v0_2(ConnectSpec::V0_2, "x: \"a\" { ", "b", " }", true)]
+    #[case::group_v0_4(ConnectSpec::V0_4, "a: { ", "!", "", false)]
+    #[case::group_v0_5(ConnectSpec::V0_5, "a: { ", "!", "", false)]
+    #[case::literal_v0_3(ConnectSpec::V0_3, "x: $(\"a\" { ", "b", " })", true)]
+    #[case::literal_key_v0_4(ConnectSpec::V0_4, "x: \"a\" { ", "b", " }", true)]
+    #[case::literal_key_v0_5(ConnectSpec::V0_5, "x: \"a\" { ", "b", " }", true)]
+    #[case::comma_group_v0_5(ConnectSpec::V0_5, "x: { a, b c: { ", "!", "", false)]
+    fn nesting_is_parsed_once_per_level(
+        #[case] spec: ConnectSpec,
+        #[case] open: &'static str,
+        #[case] leaf: &'static str,
+        #[case] close: &'static str,
+        #[case] valid: bool,
+    ) {
+        let parsed = on_large_stack(move || {
+            JSONSelection::parse_with_spec(&nested(("", "", open, leaf, close, 0), 40), spec)
+                .map(|_| ())
+        });
+        assert_eq!(parsed.is_ok(), valid, "{parsed:?}");
+    }
+
+    #[rstest]
+    #[case::v0_2(ConnectSpec::V0_2)]
+    #[case::v0_3(ConnectSpec::V0_3)]
     #[case::v0_4(ConnectSpec::V0_4)]
     #[case::v0_5(ConnectSpec::V0_5)]
     fn limit_accepts_up_to_the_deepest_nesting(#[case] spec: ConnectSpec) {
         for shape in NESTINGS {
             let (name, .., deepest) = shape;
+            // Some shapes, like arrays, are not valid syntax in older specs.
+            if JSONSelection::parse_with_spec(&nested(shape, 1), spec).is_err() {
+                continue;
+            }
             let (at_limit, past_limit) = on_large_stack(move || {
                 let parse = |levels| {
                     JSONSelection::parse_with_spec(&nested(shape, levels), spec)
