@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::Supergraph;
 use crate::error::FederationError;
+use crate::operation::FieldSelection;
 use crate::query_plan::TopLevelPlanNode;
 use crate::query_plan::query_planner::IncrementalPlannerConfig;
 use crate::query_plan::query_planner::QueryPlanIncrementalDeliveryConfig;
@@ -1220,7 +1221,7 @@ fn t_pending(
     space: &FieldRoutingSearchSpace,
     field: &str,
     fetch_node: NodeIndex,
-    dependent: Option<NodeIndex>,
+    context: Option<(NodeIndex, usize)>,
 ) -> PendingSelection {
     let op = crate::operation::Operation::parse(
         space.supergraph_schema.clone(),
@@ -1241,10 +1242,88 @@ fn t_pending(
         .expect("field selection")
         .clone();
     let pending = PendingSelection::root(field_sel, t_node(space, "a"), fetch_node);
-    match dependent {
-        Some(dependent) => pending.into_condition_for(dependent, None),
+    match context {
+        Some((dependent, parent_levels)) => {
+            pending.into_condition_for(dependent, Some(context_test_input(t_sel, parent_levels)))
+        }
         None => pending,
     }
+}
+
+fn context_test_input(
+    ancestor: &FieldSelection,
+    parent_levels: usize,
+) -> Arc<crate::query_plan::incremental_planner::fetch_graph::InputContribution> {
+    use crate::query_plan::incremental_planner::fetch_graph::ContextArgument;
+    use crate::query_plan::incremental_planner::fetch_graph::InputContribution;
+
+    let selection = Arc::new(ancestor.selection_set.clone().expect("context selection"));
+    Arc::new(InputContribution::Context {
+        conditions: selection.clone(),
+        argument: Arc::new(ContextArgument {
+            selection,
+            parent_levels,
+            variable: name!("contextualArgument"),
+            variable_type: apollo_compiler::Node::new(apollo_compiler::ast::Type::Named(name!(
+                "String"
+            ))),
+        }),
+    })
+}
+
+#[test]
+fn routed_context_input_rollback_restores_graph() {
+    use crate::query_plan::FetchDataPathElement;
+    use crate::query_plan::incremental_planner::fetch_graph::InputContribution;
+
+    let space = search_space();
+    let (mut state, root, _) = cyclic_fixture();
+    let consumer = state.graph.add_entity_group(
+        &Arc::from("a"),
+        vec![FetchDataPathElement::Key(
+            name!("child"),
+            Default::default(),
+        )],
+    );
+    state.graph.add_dependency(root, consumer, vec![]);
+    let pending = Arc::new(t_pending(&space, "y", root, Some((consumer, 1))));
+    let choices = space
+        .routing_options(&pending)
+        .expect("context routing options");
+    let before = state.graph.snapshot();
+    let cp = state.checkpoint();
+
+    space
+        .commit_choice(&mut state, &pending, &choices[0])
+        .expect("route the context field");
+    let edge = state
+        .graph
+        .node_indices()
+        .filter(|&parent| parent != root)
+        .find_map(|parent| state.graph.find_edge(parent, consumer))
+        .expect("context dependency from the routed producer");
+    let [
+        InputContribution::Context {
+            conditions,
+            argument,
+        },
+    ] = state.graph.edge_weight_raw(edge).inputs.as_slice()
+    else {
+        panic!("expected one context input")
+    };
+    assert_eq!(argument.parent_levels, 1);
+    assert_eq!(conditions.selections.len(), 1);
+
+    state.rollback(cp);
+    assert_eq!(state.graph.node_count(), before.node_count());
+    assert_eq!(state.graph.edge_count(), before.edge_count());
+    assert_eq!(state.graph.cost(), before.cost());
+    assert!(state.graph.has_edge(root, consumer));
+    assert!(state.graph.incoming_inputs(consumer).next().is_none());
+    assert_eq!(
+        state.graph.node(root).selection_builder.entries().len(),
+        before.node(root).selection_builder.entries().len(),
+    );
 }
 
 /// The search enumerates options through cached_routing_options, so a fork
@@ -1313,8 +1392,7 @@ fn field_in_multiple_subgraphs_is_cached_per_type_and_field() {
     assert_eq!(cache.get(&(name!("T"), name!("y"))), Some(&false));
 }
 
-/// State with root group A feeding entity group B, so an ordering
-/// dependent of A cycles when a new group hangs beneath B.
+/// A feeds B, so a producer reached from B cannot supply an input to A.
 fn cyclic_fixture() -> (PlanState, NodeIndex, NodeIndex) {
     let mut state = PlanState::new(vec![]);
     let s1: Arc<str> = Arc::from("a");
@@ -1359,7 +1437,7 @@ fn cyclic_entity_group_reuse_mints_fresh_group() {
     assert!(state.graph.cost().is_finite());
 }
 
-/// A commit that fails on its own ordering cycle must not doom a sibling
+/// A commit that fails on its own input cycle must not doom a sibling
 /// at the same node and fetch group that has no ordering dependent: the
 /// sibling commits and only the cycling pending is dropped.
 #[test]
@@ -1368,9 +1446,9 @@ fn cyclic_commit_failure_does_not_doom_context_free_sibling() {
     let (mut state, a, b) = cyclic_fixture();
 
     // Bottom of stack: no ordering dependent, commits on its own. Top:
-    // condition pending whose ordering edge back to `a` cycles.
+    // condition pending whose input edge back to `a` cycles.
     let ok_pending = t_pending(&space, "y", b, None);
-    let cyclic_pending = t_pending(&space, "y", b, Some(a));
+    let cyclic_pending = t_pending(&space, "y", b, Some((a, 0)));
     state.pending = vec![Arc::new(ok_pending), Arc::new(cyclic_pending)];
     let groups_before = state.graph.node_count();
 
@@ -1393,8 +1471,8 @@ fn exhausted_site_fails_fast_for_identical_sibling() {
     let space = search_space();
     let (mut state, a, b) = cyclic_fixture();
     state.pending = vec![
-        Arc::new(t_pending(&space, "z", b, Some(a))),
-        Arc::new(t_pending(&space, "z", b, Some(a))),
+        Arc::new(t_pending(&space, "z", b, Some((a, 0)))),
+        Arc::new(t_pending(&space, "z", b, Some((a, 0)))),
     ];
 
     space.fast_forward(&mut state).expect("fast forward runs");
@@ -1420,11 +1498,11 @@ fn exhausted_alternatives_redrive_counts_one_drop() {
 
     let (mut state, a, b) = cyclic_fixture();
 
-    // Condition pending anchored at B with ordering dependent A.
+    // Condition pending anchored at B with consumer A.
     // Routing options: key hop to b or c. Both create a new group
-    // reachable from A (via A → B → new_group), so the ordering edge
+    // reachable from A (via A → B → new_group), so the input edge
     // back to A cycles in both cases.
-    let pending = t_pending(&space, "z", b, Some(a));
+    let pending = t_pending(&space, "z", b, Some((a, 0)));
     let options = space
         .routing_options(&Arc::new(pending.clone()))
         .expect("has options");

@@ -380,10 +380,6 @@ impl FieldRoutingSearchSpace {
             self.add_condition_input(state, pending, fetch_node, &child_response_path, None)?;
         }
 
-        if let Some(dependent) = pending.ordering_dependent() {
-            state.graph.add_ordering_dependency(fetch_node, dependent)?;
-        }
-
         Ok(())
     }
 

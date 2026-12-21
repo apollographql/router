@@ -449,18 +449,21 @@ impl FieldRoutingSearchSpace {
         if graph.has_conflicting_condition_rewrites(node, new_rewrites) {
             return true;
         }
-        graph.incoming_inputs(node).any(|input| {
-            let rewrites = input.condition_alias_rewrites();
-            if !rewrites.is_empty() {
-                return Self::aliased_input_collides_with_plain(rewrites, new_conditions);
-            }
-            Self::plain_input_has_argument_conflict(input.conditions(), new_conditions)
+        graph
+            .incoming_inputs(node)
+            .filter(|input| input.is_representation())
+            .any(|input| {
+                let rewrites = input.condition_alias_rewrites();
+                if !rewrites.is_empty() {
+                    return Self::aliased_input_collides_with_plain(rewrites, new_conditions);
+                }
+                Self::plain_input_has_argument_conflict(input.conditions(), new_conditions)
                 // Splitting cannot separate a condition from the key it
                 // enters with, so key inputs are handled by widening the
                 // alias instead (`widen_aliases_with_key_inputs`).
                 || (input.rewrite_info().is_none()
                     && Self::aliased_input_collides_with_plain(new_rewrites, input.conditions()))
-        })
+            })
     }
 
     /// Two plain inputs share a response name but differ in arguments.

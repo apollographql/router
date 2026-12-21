@@ -178,16 +178,6 @@ impl FieldRoutingSearchSpace {
             target = self.apply_contexts(state, &ctx, &edge.required_contexts, target)?;
         }
 
-        // Condition selections carry an ordering dependent: their consuming
-        // group must run after every group they commit into. A would-be
-        // cycle fails the commit; BULB treats that as a dead branch and
-        // backtracks.
-        if let Some(dependent) = pending.ordering_dependent() {
-            state
-                .graph
-                .add_ordering_dependency(target.fetch_node, dependent)?;
-        }
-
         self.dispatch_sub_selections(state, pending, target_qg_node, &target)
     }
 
@@ -387,8 +377,8 @@ impl FieldRoutingSearchSpace {
         let key_input = key_input.map(Arc::new);
 
         // Keys the current fetch cannot resolve directly are routed as
-        // pending selections; ordering edges to the new group are wired as
-        // they commit. Statically circular keys are the exception: routing
+        // pending selections that attach inputs to the new group as they
+        // commit. Statically circular keys are the exception: routing
         // their conditions would recurse without progress, so the anchor
         // must resolve the whole key itself or the commit fails.
         if let Some(routed_key) = &routed_key {
