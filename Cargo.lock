@@ -506,6 +506,7 @@ dependencies = [
  "apollo-federation",
  "apollo-qos",
  "apollo-redaction",
+ "apollo-service-pool",
  "astral-tokio-tar",
  "async-compression",
  "async-trait",
@@ -688,6 +689,21 @@ dependencies = [
  "rhai",
  "serde_json",
  "tokio",
+ "tower",
+]
+
+[[package]]
+name = "apollo-service-pool"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "356edfb07af463999e447e47764cb32fc8610203bc01bb72f9ab7c621af483db"
+dependencies = [
+ "apollo-configuration",
+ "apollo-opentelemetry 0.14.1",
+ "opentelemetry",
+ "schemars",
+ "serde",
+ "sync_wrapper",
  "tower",
 ]
 
@@ -8798,7 +8814,7 @@ version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0978bf7171b3d90bac376700cb56d606feb40f251a475a5d6634613564460b22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

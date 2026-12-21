@@ -461,7 +461,7 @@ async fn basic_errors() {
         .mount(&mock_server)
         .await;
 
-    let response = execute(
+    let mut response = execute(
         STEEL_THREAD_SCHEMA,
         &mock_server.uri(),
         "{ users { id } posts { id user { name nickname } } }",
@@ -470,6 +470,19 @@ async fn basic_errors() {
         |_| {},
     )
     .await;
+
+    // The `user` and `nickname` fetches run in parallel, and errors arrive in the order the
+    // fetches finish.
+    response["errors"]
+        .as_array_mut()
+        .unwrap()
+        .sort_by_key(|error| {
+            let path = error["path"].as_array().unwrap();
+            path.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("/")
+        });
 
     insta::assert_json_snapshot!(response, @r#"
     {
@@ -486,22 +499,6 @@ async fn basic_errors() {
         ]
       },
       "errors": [
-        {
-          "message": "Request failed",
-          "path": [
-            "users"
-          ],
-          "extensions": {
-            "code": "CONNECTOR_FETCH",
-            "service": "connectors",
-            "connector": {
-              "coordinate": "connectors:Query.users[0]"
-            },
-            "http": {
-              "status": 404
-            }
-          }
-        },
         {
           "message": "Request failed",
           "path": [
@@ -536,6 +533,22 @@ async fn basic_errors() {
             },
             "http": {
               "status": 400
+            }
+          }
+        },
+        {
+          "message": "Request failed",
+          "path": [
+            "users"
+          ],
+          "extensions": {
+            "code": "CONNECTOR_FETCH",
+            "service": "connectors",
+            "connector": {
+              "coordinate": "connectors:Query.users[0]"
+            },
+            "http": {
+              "status": 404
             }
           }
         }
@@ -1152,6 +1165,33 @@ async fn test_operation_counter() {
             3,
             connector.type = "http",
             subgraph.name = "connectors"
+        );
+    }
+    .with_metrics()
+    .await;
+}
+
+/// A pool discards an instance whose handle was readied and then dropped uncalled, so a connector
+/// fetch must ready only the handles it calls.
+#[tokio::test]
+async fn a_connector_fetch_abandons_no_pooled_instance() {
+    async {
+        let mock_server = MockServer::start().await;
+        mock_api::users().mount(&mock_server).await;
+        execute(
+            STEEL_THREAD_SCHEMA,
+            &mock_server.uri(),
+            "query { users { id } }",
+            Default::default(),
+            None,
+            |_| {},
+        )
+        .await;
+        assert_counter_not_exists!(
+            "apollo.service_pool.instance.dropped",
+            u64,
+            "apollo.service_pool.name" = "connector_source:connectors.json",
+            "apollo.service_pool.instance.drop_reason" = "abandoned"
         );
     }
     .with_metrics()
