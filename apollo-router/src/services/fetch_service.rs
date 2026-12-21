@@ -21,7 +21,6 @@ use crate::configuration::subgraph::SubgraphConfiguration;
 use crate::error::FetchError;
 use crate::graphql::Request as GraphQLRequest;
 use crate::http_ext;
-use crate::json_ext::Object;
 use crate::json_ext::Path;
 use crate::json_ext::ValueExt;
 use crate::plugins::batching::BatchQuery;
@@ -31,7 +30,6 @@ use crate::plugins::subscription::SubscriptionConfig;
 use crate::plugins::subscription::fetch_service_handle_subscription;
 use crate::query_planner::FETCH_SPAN_NAME;
 use crate::query_planner::batch_operation::BatchMember;
-use crate::query_planner::fetch::FetchNode;
 use crate::query_planner::fetch::blamed_fetches;
 use crate::query_planner::fetch::expand_flattened_errors;
 use crate::query_planner::fetch::send_to_subgraph;
@@ -395,7 +393,10 @@ impl FetchService {
         subgraph_request.is_deferred_fetch = is_deferred;
         match fetches.as_mut_slice() {
             [fetch] => {
-                use_own_operation(&mut subgraph_request, fetch);
+                subgraph_request.use_own_operation(
+                    &fetch.fetch_node,
+                    std::mem::take(&mut fetch.variables.variables),
+                );
                 if let Some(member) = member {
                     subgraph_request
                         .subgraph_request
@@ -404,23 +405,16 @@ impl FetchService {
                 }
             }
             fetches => {
-                let mut variables = Object::new();
-                // Each fetch keeps its variables in case it goes out again without a batch-mate
-                // that failed.
-                for fetch in fetches.iter() {
-                    for (name, value) in &fetch.variables.variables {
-                        let name = fetch
-                            .shared_variable(name.as_str())
-                            .map_or_else(|| name.clone(), |shared| shared.as_ref().into());
-                        variables.insert(name, value.clone());
-                    }
-                }
                 let sent = subgraph_request.send_fetches(
                     fetches
                         .iter()
-                        .filter_map(|fetch| fetch.batch_member.clone())
+                        .filter_map(|fetch| {
+                            Some((
+                                fetch.batch_member.clone()?,
+                                fetch.variables.variables.clone(),
+                            ))
+                        })
                         .collect(),
-                    variables,
                 );
                 if let Err(reason) = sent {
                     let error = FetchError::SubrequestHttpError {
@@ -553,22 +547,6 @@ fn merge_responses(
         errors.extend(fetch_errors);
     }
     (value, errors)
-}
-
-/// Makes `subgraph_request` the request for `fetch` alone, in its own operation.
-fn use_own_operation(subgraph_request: &mut SubgraphRequest, fetch: &mut FetchWithVariables) {
-    let FetchNode {
-        operation,
-        operation_name,
-        ..
-    } = &fetch.fetch_node;
-    let body = subgraph_request.subgraph_request.body_mut();
-    body.query = Some(operation.as_serialized().to_string());
-    body.operation_name = operation_name.as_ref().map(|name| name.to_string());
-    body.variables = std::mem::take(&mut fetch.variables.variables);
-    subgraph_request.executable_document = operation.as_parsed().ok().cloned();
-    subgraph_request.query_hash = fetch.fetch_node.schema_aware_hash.clone();
-    subgraph_request.authorization = fetch.fetch_node.authorization.clone();
 }
 
 #[cfg(test)]

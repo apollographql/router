@@ -54,7 +54,7 @@ pub struct Location {
 /// as may be found in the `errors` field of a GraphQL [`Response`].
 ///
 /// Converted to (or from) JSON with serde.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 #[non_exhaustive]
 pub struct Error {
@@ -82,6 +82,22 @@ pub struct Error {
     /// per error. Never serialized — must not leak into the user-facing response.
     #[serde(skip)]
     span_event_emitted: bool,
+
+    #[serde(skip)]
+    pub(crate) batch_owner: Option<std::sync::Arc<str>>,
+}
+
+impl std::fmt::Debug for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Error")
+            .field("message", &self.message)
+            .field("locations", &self.locations)
+            .field("path", &self.path)
+            .field("extensions", &self.extensions)
+            .field("apollo_id", &self.apollo_id)
+            .field("span_event_emitted", &self.span_event_emitted)
+            .finish()
+    }
 }
 
 impl Default for Error {
@@ -93,6 +109,7 @@ impl Default for Error {
             extensions: Object::new(),
             apollo_id: generate_uuid(),
             span_event_emitted: false,
+            batch_owner: None,
         }
     }
 }
@@ -163,6 +180,7 @@ impl Error {
             extensions,
             apollo_id: apollo_id.unwrap_or_else(Uuid::new_v4),
             span_event_emitted: false,
+            batch_owner: None,
         }
     }
 
@@ -377,6 +395,7 @@ impl From<CompilerExecutionError> for Error {
             extensions,
             apollo_id: Uuid::new_v4(),
             span_event_emitted: false,
+            batch_owner: None,
         }
     }
 }

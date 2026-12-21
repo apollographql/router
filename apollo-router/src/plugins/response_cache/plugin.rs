@@ -103,6 +103,10 @@ use crate::spec::TYPENAME;
 use crate::uplink::license_enforcement::AllowedFeature;
 use crate::uplink::license_enforcement::LicensedSetting;
 
+mod batch;
+use batch::BlockBatchStore;
+use batch::MemberCache;
+
 /// Change this key if you introduce a breaking change in response caching algorithm to make sure it won't take the previous entries
 pub(crate) const RESPONSE_CACHE_VERSION: &str = "1.2";
 pub(crate) const CACHE_TAG_DIRECTIVE_NAME: &str = "federation__cacheTag";
@@ -868,6 +872,7 @@ impl PluginPrivate for ResponseCache {
                     response
                 })
                 .service(CacheService {
+                    member: None,
                     service,
                     entity_type: self.entity_type.clone(),
                     name: name.to_string(),
@@ -1356,6 +1361,7 @@ fn get_subgraph_enums(supergraph_schema: &Valid<Schema>) -> HashMap<String, Stri
 /// configuration) for the next request to hit.
 #[derive(Clone)]
 struct CacheService {
+    member: Option<MemberCache>,
     service: subgraph::BoxCloneService,
     name: String,
     entity_type: Option<String>,
@@ -1422,6 +1428,7 @@ pub(crate) async fn subgraph_cache_for_test(
     .unwrap();
 
     CacheService {
+        member: None,
         service,
         name: name.to_string(),
         entity_type: None,
@@ -1484,11 +1491,8 @@ impl CacheService {
         if request.is_part_of_batch() {
             return self.service.call(request).await;
         }
-        // A request for several fetches, or for a fetch whose entities read different context
-        // values, renames the fetches' fields and variables, which the cache can't key. Bypass
-        // the cache for it until it can key each fetch on its own.
         if request.fetch_batch.is_some() {
-            return self.service.call(request).await;
+            return self.call_batch(request).await;
         }
 
         // [RFC 9111](https://datatracker.ietf.org/doc/html/rfc9111):
@@ -1547,11 +1551,23 @@ impl CacheService {
                 .await
                 .contains(&private_query_key)
         };
-        let is_entity = request
+        let representations = request
             .subgraph_request
             .body()
             .variables
-            .contains_key(REPRESENTATIONS);
+            .get(REPRESENTATIONS);
+        let is_entity = self
+            .member
+            .as_ref()
+            .map_or(representations.is_some(), |member| member.is_entity);
+        if self.member.is_some()
+            && is_entity
+            && representations
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+        {
+            return self.service.call(request).await;
+        }
 
         // the response will have a private scope but we don't have a way to differentiate users, so
         // we know we will not get or store anything in the cache
@@ -1680,9 +1696,11 @@ impl CacheService {
                     DEFAULT_ROOT_FIELD_TYPE_NAME.to_string(),
                     CacheHitMiss { hit: 1, miss: 0 },
                 );
-                let _ = response.context.insert(
-                    CacheMetricContextKey::new(response.subgraph_name.clone()),
-                    CacheSubgraph(cache_hit),
+                record_cache_counts(
+                    &response.context,
+                    &self.name,
+                    cache_hit,
+                    self.member.as_ref(),
                 );
 
                 Ok(response.answered_by_router())
@@ -1697,9 +1715,11 @@ impl CacheService {
                     DEFAULT_ROOT_FIELD_TYPE_NAME.to_string(),
                     CacheHitMiss { hit: 0, miss: 1 },
                 );
-                let _ = request.context.insert(
-                    CacheMetricContextKey::new(request.subgraph_name.clone()),
-                    CacheSubgraph(cache_hit),
+                record_cache_counts(
+                    &request.context,
+                    &self.name,
+                    cache_hit,
+                    self.member.as_ref(),
                 );
 
                 // stash a few pieces of the request to use for debugging later
@@ -1782,6 +1802,11 @@ impl CacheService {
                 let storable_data = body.data.as_ref().filter(|_| {
                     response.response.status().is_success()
                         && body.errors.is_empty()
+                        && response
+                            .response
+                            .extensions()
+                            .get::<BlockBatchStore>()
+                            .is_none()
                         && cache_control.should_store()
                 });
 
@@ -1889,6 +1914,7 @@ impl CacheService {
             request_cache_control.as_ref(),
             &self.indexes,
             self.cdn_invalidation_enabled,
+            self.member.as_ref(),
         )
         .instrument(tracing::info_span!(
             "response_cache.lookup",
@@ -2007,6 +2033,11 @@ impl CacheService {
 
                 if !is_known_private
                     && succeeded_without_errors(&response.response)
+                    && response
+                        .response
+                        .extensions()
+                        .get::<BlockBatchStore>()
+                        .is_none()
                     && marks_query_private(&store_cache_control)
                 {
                     remember_private_query(
@@ -2427,6 +2458,7 @@ async fn cache_lookup_entities(
     cache_control: Option<&CacheControl>,
     indexes: &InvalidationIndexes,
     cdn_invalidation_enabled: bool,
+    member: Option<&MemberCache>,
 ) -> Result<ControlFlow<subgraph::Response, (subgraph::Request, ResponseCacheResults)>, BoxError> {
     let is_no_cache = cache_control.is_some_and(|c| c.no_cache());
 
@@ -2503,6 +2535,7 @@ async fn cache_lookup_entities(
         cache_result,
         &request.context,
         !is_no_cache,
+        member,
     )?;
 
     // Surface cache tags from every usable hit on the supergraph response aggregator. This
@@ -2774,6 +2807,11 @@ async fn cache_store_entities_from_response(
             private_id,
             update_key_private,
             should_cache_private,
+            response
+                .response
+                .extensions()
+                .get::<BlockBatchStore>()
+                .is_some(),
             &response.subgraph_name,
             per_entity_surrogate_keys,
             response.context.clone(),
@@ -3382,7 +3420,7 @@ pub(super) struct IntermediateResult {
 }
 
 // build a new list of representations without the ones we got from the cache
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn filter_representations(
     subgraph_name: &str,
     subgraph_req_id: &SubgraphRequestId,
@@ -3392,6 +3430,7 @@ fn filter_representations(
     mut cache_result: Vec<Option<CacheEntry>>,
     context: &Context,
     record_metrics: bool,
+    member: Option<&MemberCache>,
 ) -> Result<(Vec<Value>, Vec<IntermediateResult>, Option<CacheControl>), BoxError> {
     let mut new_representations: Vec<Value> = Vec::new();
     let mut result = Vec::new();
@@ -3466,13 +3505,31 @@ fn filter_representations(
     }
 
     if record_metrics {
-        let _ = context.insert(
-            CacheMetricContextKey::new(subgraph_name.to_string()),
-            CacheSubgraph(cache_hit),
-        );
+        record_cache_counts(context, subgraph_name, cache_hit, member);
     }
 
     Ok((new_representations, result, cache_control))
+}
+
+fn record_cache_counts(
+    context: &Context,
+    name: &str,
+    counts: HashMap<String, CacheHitMiss>,
+    member: Option<&MemberCache>,
+) {
+    if let Some(member) = member {
+        let mut batch = member.counts.lock();
+        for (ty, counts) in counts {
+            let current = batch.0.entry(ty).or_default();
+            current.hit += counts.hit;
+            current.miss += counts.miss;
+        }
+    } else {
+        let _ = context.insert(
+            CacheMetricContextKey::new(name.to_string()),
+            CacheSubgraph(counts),
+        );
+    }
 }
 
 /// The errors from a connector response whose path does not point into `_entities`.
@@ -3629,6 +3686,7 @@ async fn insert_entities_in_result(
     private_id_for_dbg: Option<String>,
     update_key_private: Option<String>,
     should_cache_private: bool,
+    batch_store_blocked: bool,
     subgraph_name: &str,
     per_entity_surrogate_keys: &[Value],
     context: Context,
@@ -3641,6 +3699,7 @@ async fn insert_entities_in_result(
         .ttl()
         .map(Duration::from_secs)
         .unwrap_or(default_subgraph_ttl);
+    let can_store = cache_control.should_store() && should_cache_private && !batch_store_blocked;
 
     let mut new_entities = Vec::new();
     // Each error keeps its position in the subgraph's list, so the original order can be restored.
@@ -3767,7 +3826,7 @@ async fn insert_entities_in_result(
                 if let Some(subgraph_request) = &subgraph_request {
                     debug_ctx_entries.push(build_entity_debug_entry(
                         &miss,
-                        !miss.has_errors,
+                        !miss.has_errors && !batch_store_blocked,
                         private_id_for_dbg.clone(),
                         subgraph_name,
                         CacheKeySource::Subgraph,
@@ -3777,7 +3836,7 @@ async fn insert_entities_in_result(
                         subgraph_request.clone(),
                     ));
                 }
-                if !miss.has_errors && cache_control.should_store() && should_cache_private {
+                if !miss.has_errors && can_store {
                     to_insert.push(build_entity_store_document(
                         &miss,
                         CacheScope::Subgraph,
@@ -3806,7 +3865,7 @@ async fn insert_entities_in_result(
 
     // Logged only when these errors are what kept the batch out of the cache, not when
     // `Cache-Control` or a missing private id would have anyway.
-    if has_unattributable_entity_errors && cache_control.should_store() && should_cache_private {
+    if has_unattributable_entity_errors && can_store {
         tracing::debug!(
             "subgraph.name" = subgraph_name,
             entities = entity_miss_count,

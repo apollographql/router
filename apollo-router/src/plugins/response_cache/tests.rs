@@ -8853,12 +8853,8 @@ async fn entity_error_without_index_in_path_on_partial_cache_hit() {
     "#);
 }
 
-/// An entity fetch whose entities read different `@fromContext` values goes out as one group per
-/// value, which the cache can't key yet. The response cache leaves it alone while caching the root
-/// fetch in Redis as usual. Nothing here spells out the
-/// planned operations, so the test follows the planner's output.
 #[tokio::test]
-async fn context_entity_fetch_bypasses_cache_end_to_end() {
+async fn batched_context_groups_use_standalone_keys() {
     const SCHEMA_SET_CONTEXT: &str =
         include_str!("../../../tests/fixtures/set_context/supergraph.graphql");
     let valid_schema = ValidFederationSchema::new(
@@ -8868,7 +8864,7 @@ async fn context_entity_fetch_bypasses_cache_end_to_end() {
     // `U.field` takes its argument from the enclosing `T.prop` through `@fromContext`. The two
     // `T`s have different `prop`s, so the fetch for `field` sends one group per `U`.
     let query = "query QueryLL { tList { id uList { field } } }";
-    let subgraphs = serde_json::json!({
+    let mut subgraphs = serde_json::json!({
         "Subgraph1": {
             "query": {
                 "tList": [
@@ -8923,67 +8919,83 @@ async fn context_entity_fetch_bypasses_cache_end_to_end() {
     .await
     .unwrap();
 
-    let service = TestHarness::builder()
-        .configuration_json(serde_json::json!({
-            "include_subgraph_errors": { "all": true },
-            "experimental_mock_subgraphs": subgraphs,
-        }))
-        .unwrap()
-        .schema(SCHEMA_SET_CONTEXT)
-        .extra_private_plugin(response_cache)
-        .build_supergraph()
-        .await
-        .unwrap();
+    let invalidation = response_cache.invalidation.clone();
+    let harness = |subgraphs| {
+        TestHarness::builder()
+            .configuration_json(serde_json::json!({
+                "include_subgraph_errors": { "all": true },
+                "experimental_mock_subgraphs": subgraphs,
+            }))
+            .unwrap()
+            .schema(SCHEMA_SET_CONTEXT)
+            .extra_private_plugin(response_cache.clone())
+    };
+    let service = harness(subgraphs.clone()).build_supergraph().await.unwrap();
 
-    let request = supergraph::Request::fake_builder()
-        .query(query)
-        .context(Context::new())
-        .header(
-            HeaderName::from_static(CACHE_DEBUG_HEADER_NAME),
-            HeaderValue::from_static("true"),
-        )
-        .build()
-        .unwrap();
-    let mut response = service.oneshot(request).await.unwrap();
-
-    // The cache handled the root `tList` fetch and nothing else: the entity fetch left
-    // no entry behind.
-    let cache_keys = get_cache_keys_context(&response).expect("missing cache keys");
-    let handled: Vec<_> = cache_keys
-        .iter()
-        .map(|entry| (&entry.kind, &entry.source))
-        .collect();
-    assert_eq!(
-        handled,
-        [(
-            &CacheEntryKind::RootFields {
-                root_fields: vec!["tList".to_string()]
-            },
-            &CacheKeySource::Subgraph
-        )]
+    let request = || {
+        supergraph::Request::fake_builder()
+            .query(query)
+            .header(CACHE_DEBUG_HEADER_NAME, "true")
+            .build()
+            .unwrap()
+    };
+    let mut response = service.clone().oneshot(request()).await.unwrap();
+    let cold = get_cache_keys_context(&response).unwrap();
+    assert_eq!(cold.len(), 3);
+    assert!(
+        cold.iter()
+            .all(|entry| entry.source == CacheKeySource::Subgraph)
     );
+    assert_ne!(cold[1].key, cold[2].key);
+    wait_for_cache(&storage, expected_cached_keys(&cold)).await;
 
+    let data = Some(serde_json_bytes::json!({
+        "tList": [
+            { "id": "1", "uList": [{ "field": 3456 }] },
+            { "id": "2", "uList": [{ "field": 222 }] }
+        ]
+    }));
     let response = response.next_response().await.unwrap();
     assert!(response.errors.is_empty(), "{:?}", response.errors);
-    assert_eq!(
-        response.data,
-        Some(serde_json_bytes::json!({
-            "tList": [
-                { "id": "1", "uList": [{ "field": 3456 }] },
-                { "id": "2", "uList": [{ "field": 222 }] }
-            ]
-        }))
-    );
+    assert_eq!(response.data, data);
 
-    // Once the root fetch is stored, Redis holds its document and the cache tag indexes that
-    // point at it, and nothing for the entities: no `U` document, keyed by representation, and no
-    // `U` cache tag index.
-    wait_for_cache(&storage, expected_cached_keys(&cache_keys)).await;
-    let keys = storage.all_keys_in_namespace_for_test().await.unwrap();
-    assert!(keys.contains(&cache_keys[0].key), "{keys:?}");
+    let mut warm = service.oneshot(request()).await.unwrap();
+    let keys = get_cache_keys_context(&warm).unwrap();
+    assert_eq!(keys.len(), 3);
     assert!(
         keys.iter()
-            .all(|key| !key.contains(":representation:") && !key.ends_with(":type:U")),
-        "the cache must not store the entity fetch, but Redis holds {keys:?}"
+            .all(|entry| entry.source == CacheKeySource::Cache)
     );
+    assert_eq!(warm.next_response().await.unwrap().data, data);
+
+    invalidation
+        .invalidate(vec![InvalidationRequest::Type {
+            subgraph: "Subgraph1".into(),
+            r#type: "Query".into(),
+        }])
+        .await
+        .unwrap();
+    subgraphs["Subgraph1"]["query"]["tList"][1]["prop"] = serde_json::json!("changed context");
+    subgraphs["Subgraph1"]["entities"][1]["field"] = serde_json::json!(999);
+    let changed = harness(subgraphs)
+        .build_supergraph()
+        .await
+        .unwrap()
+        .oneshot(request())
+        .await
+        .unwrap();
+    let keys = get_cache_keys_context(&changed).unwrap();
+    let entities = keys
+        .iter()
+        .filter(|entry| matches!(entry.kind, CacheEntryKind::Entity { .. }));
+    assert_eq!(entities.clone().count(), 2);
+    assert_eq!(
+        entities
+            .filter(|entry| entry.source == CacheKeySource::Cache)
+            .count(),
+        1
+    );
+    let changed = crate::query_planner::batch_test_support::first_response(changed).await;
+    assert!(changed.errors.is_empty(), "{:?}", changed.errors);
+    assert_eq!(changed.data.unwrap()["tList"][1]["uList"][0]["field"], 999);
 }

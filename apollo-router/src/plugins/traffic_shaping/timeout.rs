@@ -4,10 +4,15 @@
 //! Each timeout turns its own [`Elapsed`] error into a gateway-timeout response, so it can be
 //! placed anywhere in the stack: no layer above it needs to know about the error.
 
+use std::future::Future;
+use std::future::poll_fn;
+use std::pin::pin;
+use std::task::Poll;
 use std::time::Duration;
 
 use apollo_federation::connectors::runtime::errors::Error;
 use http::StatusCode;
+use tokio::time::Instant;
 use tower::BoxError;
 use tower::Layer;
 use tower::Service;
@@ -21,6 +26,38 @@ use crate::layers::ServiceBuilderExt as _;
 use crate::services::SubgraphResponse;
 use crate::services::connector::request_service;
 use crate::services::subgraph;
+
+#[derive(Clone, Copy)]
+pub(crate) struct BatchDeadline(Instant);
+
+impl BatchDeadline {
+    pub(crate) async fn wait(
+        self,
+        future: impl Future<Output = subgraph::ServiceResult>,
+        context: crate::Context,
+        name: String,
+    ) -> subgraph::ServiceResult {
+        let mut future = pin!(tokio::time::timeout_at(self.0, future));
+        let result = poll_fn(|cx| {
+            if Instant::now() >= self.0 {
+                Poll::Ready(None)
+            } else {
+                future.as_mut().poll(cx).map(Result::ok)
+            }
+        })
+        .await;
+        result.unwrap_or_else(|| Ok(subgraph_timeout_response(context, name)))
+    }
+}
+
+fn subgraph_timeout_response(context: crate::Context, name: String) -> SubgraphResponse {
+    SubgraphResponse::error_builder()
+        .status_code(StatusCode::GATEWAY_TIMEOUT)
+        .subgraph_name(name)
+        .error(gateway_timeout_error())
+        .context(context)
+        .build()
+}
 
 /// Layer type for [`TrafficShaping::subgraph_timeout_layer`](super::TrafficShaping::subgraph_timeout_layer).
 pub(crate) struct SubgraphTimeoutLayer {
@@ -44,6 +81,7 @@ where
     type Service = subgraph::BoxCloneService;
 
     fn layer(&self, inner: S) -> Self::Service {
+        let timeout = self.timeout;
         ServiceBuilder::new()
             .map_future_with_request_data(
                 |req: &subgraph::Request| (req.context.clone(), req.subgraph_name.clone()),
@@ -51,18 +89,21 @@ where
                     let response: Result<SubgraphResponse, BoxError> = future.await;
                     match response {
                         Err(err) if err.is::<Elapsed>() => {
-                            // TODO add metrics
-                            Ok(SubgraphResponse::error_builder()
-                                .status_code(StatusCode::GATEWAY_TIMEOUT)
-                                .subgraph_name(subgraph_name)
-                                .error(gateway_timeout_error())
-                                .context(ctx)
-                                .build())
+                            Ok(subgraph_timeout_response(ctx, subgraph_name))
                         }
                         _ => response,
                     }
                 },
             )
+            .map_request(move |mut request: subgraph::Request| {
+                if request.fetch_batch.is_some() {
+                    request
+                        .subgraph_request
+                        .extensions_mut()
+                        .insert(BatchDeadline(Instant::now() + timeout));
+                }
+                request
+            })
             .layer(TimeoutLayer::new(self.timeout))
             .service(inner)
             .boxed_clone()

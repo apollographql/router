@@ -33,6 +33,7 @@ use self::admission::TargetRateLimits;
 #[cfg(test)]
 pub(crate) use self::admission::assert_gradual_refill;
 use self::deduplication::QueryDeduplicationLayer;
+pub(crate) use self::timeout::BatchDeadline;
 use self::timeout::ConnectorSourceTimeoutLayer;
 use self::timeout::SubgraphTimeoutLayer;
 use crate::configuration::shared::DnsResolutionStrategy;

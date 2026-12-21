@@ -447,6 +447,14 @@ fn errors_by_member<'a>(
 ) -> Vec<Vec<Error>> {
     let mut by_member: Vec<Vec<Error>> = vec![Vec::new(); members.clone().count()];
     for mut error in errors {
+        if let Some(key) = error.batch_owner.take()
+            && let Some(position) = members
+                .clone()
+                .position(|member| member.is_some_and(|member| member.own_key(&key).is_some()))
+        {
+            by_member[position].push(error);
+            continue;
+        }
         let head = match error.path.as_mut().and_then(|path| path.0.first_mut()) {
             Some(PathElement::Key(head, _)) => Some(head),
             _ => None,
@@ -498,27 +506,31 @@ pub(crate) fn blamed_fetches(
     fetches: &[FetchWithVariables],
     response: &graphql::Response,
 ) -> Option<Vec<bool>> {
-    if fetches.len() < 2 {
+    blamed_members(
+        fetches.iter().map(|fetch| fetch.batch_member.as_deref()),
+        response,
+    )
+}
+
+pub(crate) fn blamed_members<'a>(
+    members: impl ExactSizeIterator<Item = Option<&'a BatchMember>> + Clone,
+    response: &graphql::Response,
+) -> Option<Vec<bool>> {
+    if members.len() < 2 {
         return None;
     }
     match &response.data {
-        None => return Some(vec![true; fetches.len()]),
+        None => return Some(vec![true; members.len()]),
         Some(Value::Null) => {}
         Some(_) => return None,
     }
-    let mut blamed = vec![false; fetches.len()];
+    let mut blamed = vec![false; members.len()];
     for error in &response.errors {
-        let Some(PathElement::Key(head, _)) = error.path.as_ref().and_then(|path| path.0.first())
-        else {
-            continue;
-        };
-        let owner = fetches.iter().position(|fetch| {
-            fetch
-                .batch_member
-                .as_ref()
-                .is_some_and(|member| member.own_key(head).is_some())
-        });
-        if let Some(owner) = owner {
+        if let Some(PathElement::Key(head, _)) = error.path.as_ref().and_then(|path| path.0.first())
+            && let Some(owner) = members
+                .clone()
+                .position(|member| member.is_some_and(|member| member.own_key(head).is_some()))
+        {
             blamed[owner] = true;
         }
     }
@@ -599,10 +611,6 @@ impl FetchWithVariables {
             Some(reached) => std::slice::from_ref(reached),
             None => &self.variables.inverted_paths,
         }
-    }
-
-    pub(crate) fn shared_variable(&self, own: &str) -> Option<&Arc<str>> {
-        self.batch_member.as_ref()?.shared_variable(own)
     }
 
     /// Each path the fetch's response is read at, with what is read there. An entity fetch reads
