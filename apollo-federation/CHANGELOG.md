@@ -92,6 +92,20 @@ or not, as long as an imported definition matches.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11042>
 
+## 🐛 Fixes
+
+### Report conflicting directive imports instead of an internal error ([PR #11121](https://github.com/apollographql/router/pull/11121))
+
+When one subgraph imported a federation directive such as `@tag`, and another
+imported a different spec directive under the same name, for example
+`import: [{name: "@requiresScopes", as: "@tag"}]`, composition failed with an
+internal error ("The https://specs.apollo.dev/requiresScopes/v0.1 specification
+should have been added to the schema before this is called"). Composition now
+reports the conflicting import as an `INVALID_LINK_DIRECTIVE_USAGE` error, as
+the JavaScript composition does.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11121>
+
 # [2.x](unreleased) - Unreleased
 
 ## ❗ BREAKING CHANGES ❗
