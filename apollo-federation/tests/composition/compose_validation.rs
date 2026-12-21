@@ -389,7 +389,7 @@ fn merge_validations_errors_if_subgraph_required_with_inaccessible_input_field_n
         &result,
         &[(
             "REQUIRES_INVALID_FIELDS",
-            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 })"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.x" as "Filter.secret" is not defined in subgraph "subgraphB""#,
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 })"): the arguments of field "T.x" are not valid in subgraph "subgraphB": field `secret` does not exist on `Filter`"#,
         )],
     );
 }
@@ -435,7 +435,7 @@ fn merge_validations_errors_if_subgraph_required_with_input_field_not_in_resolvi
         &result,
         &[(
             "REQUIRES_INVALID_FIELDS",
-            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 })"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.x" as "Filter.secret" is not defined in subgraph "subgraphB""#,
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 })"): the arguments of field "T.x" are not valid in subgraph "subgraphB": field `secret` does not exist on `Filter`"#,
         )],
     );
 }
@@ -482,7 +482,7 @@ fn merge_validations_errors_if_subgraph_required_with_inaccessible_enum_value_no
         &result,
         &[(
             "REQUIRES_INVALID_FIELDS",
-            r#"[subgraphA] On field "T.y", for @requires(fields: "x(mode: SECRET)"): cannot provide enum value "Mode.SECRET" in argument "mode" of field "T.x" as "Mode.SECRET" is not defined in subgraph "subgraphB""#,
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(mode: SECRET)"): the arguments of field "T.x" are not valid in subgraph "subgraphB": value `SECRET` does not exist on `Mode`"#,
         )],
     );
 }
@@ -537,7 +537,7 @@ fn merge_validations_errors_if_subgraph_required_with_nested_enum_value_not_in_r
         &result,
         &[(
             "REQUIRES_INVALID_FIELDS",
-            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filters: [{ modes: [A] }, { modes: [SECRET] }])"): cannot provide enum value "Mode.SECRET" in argument "filters" of field "T.x" as "Mode.SECRET" is not defined in subgraph "subgraphB""#,
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filters: [{ modes: [A] }, { modes: [SECRET] }])"): the arguments of field "T.x" are not valid in subgraph "subgraphB": value `SECRET` does not exist on `Mode`"#,
         )],
     );
 }
@@ -717,7 +717,7 @@ fn merge_validations_errors_if_subgraph_required_with_input_field_missing_in_ext
         &result,
         &[(
             "REQUIRES_INVALID_FIELDS",
-            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 })"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.x" as "Filter.secret" is not defined in subgraph "subgraphC""#,
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 })"): the arguments of field "T.x" are not valid in subgraph "subgraphC": field `secret` does not exist on `Filter`"#,
         )],
     );
 }
@@ -897,7 +897,7 @@ fn merge_validations_errors_if_required_inaccessible_input_field_missing_in_labe
         &result,
         &[(
             "REQUIRES_INVALID_FIELDS",
-            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 })"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.x" as "Filter.secret" is not defined in subgraph "subgraphC""#,
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 })"): the arguments of field "T.x" are not valid in subgraph "subgraphC": field `secret` does not exist on `Filter`"#,
         )],
     );
 }
@@ -947,7 +947,7 @@ fn merge_validations_errors_if_subgraph_required_with_null_argument_non_null_onl
         &result,
         &[(
             "REQUIRES_INVALID_FIELDS",
-            r#"[subgraphA] On field "T.y", for @requires(fields: "x(arg: null)"): cannot provide null for argument "arg" of field "T.x" as argument "arg" is non-nullable in subgraph "subgraphC""#,
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(arg: null)"): the arguments of field "T.x" are not valid in subgraph "subgraphC": expected value of type Int!, found null"#,
         )],
     );
 }
@@ -1039,7 +1039,7 @@ fn merge_validations_names_only_resolving_subgraphs_missing_required_input_field
         &result,
         &[(
             "REQUIRES_INVALID_FIELDS",
-            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 })"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.x" as "Filter.secret" is not defined in subgraph "subgraphD""#,
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 })"): the arguments of field "T.x" are not valid in subgraph "subgraphD": field `secret` does not exist on `Filter`"#,
         )],
     );
 }
@@ -1089,7 +1089,7 @@ fn merge_validations_errors_if_subgraph_required_with_input_field_and_arg_not_in
         &[
             (
                 "REQUIRES_INVALID_FIELDS",
-                r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 }) w(arg: 1)"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.x" as "Filter.secret" is not defined in subgraph "subgraphB""#,
+                r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 }) w(arg: 1)"): the arguments of field "T.x" are not valid in subgraph "subgraphB": field `secret` does not exist on `Filter`"#,
             ),
             (
                 "REQUIRES_INVALID_FIELDS",
@@ -1142,7 +1142,7 @@ fn merge_validations_errors_if_subgraph_required_without_input_field_required_in
         &result,
         &[(
             "REQUIRES_INVALID_FIELDS",
-            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { x: 1 })"): no value provided for input field "Filter.req" in argument "filter" of field "T.x" but a value is mandatory as "Filter.req" is required in subgraph "subgraphB""#,
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { x: 1 })"): the arguments of field "T.x" are not valid in subgraph "subgraphB": the required field `Filter.req` is not provided"#,
         )],
     );
 }
@@ -1186,10 +1186,16 @@ fn merge_validations_errors_if_subgraph_required_with_null_for_input_field_non_n
     let result = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]);
     assert_composition_errors(
         &result,
-        &[(
-            "REQUIRES_INVALID_FIELDS",
-            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { x: null })"): cannot provide null for input field "Filter.x" in argument "filter" of field "T.x" as "Filter.x" is non-nullable in subgraph "subgraphB""#,
-        )],
+        &[
+            (
+                "REQUIRES_INVALID_FIELDS",
+                r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { x: null })"): the arguments of field "T.x" are not valid in subgraph "subgraphB": the required field `Filter.x` is not provided"#,
+            ),
+            (
+                "REQUIRES_INVALID_FIELDS",
+                r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { x: null })"): the arguments of field "T.x" are not valid in subgraph "subgraphB": expected value of type Int!, found null"#,
+            ),
+        ],
     );
 }
 
@@ -1226,7 +1232,7 @@ fn merge_validations_errors_if_subgraph_required_with_null_list_item_in_argument
         &result,
         &[(
             "REQUIRES_INVALID_FIELDS",
-            r#"[subgraphA] On field "T.y", for @requires(fields: "x(ids: [1, null])"): cannot provide null for a list item of argument "ids" of field "T.x" as list items of argument "ids" are non-nullable in subgraph "subgraphB""#,
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(ids: [1, null])"): the arguments of field "T.x" are not valid in subgraph "subgraphB": expected value of type Int!, found null"#,
         )],
     );
 }
@@ -1272,7 +1278,7 @@ fn merge_validations_errors_if_subgraph_required_with_null_list_item_non_null_in
         &result,
         &[(
             "REQUIRES_INVALID_FIELDS",
-            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { ids: [1, null] })"): cannot provide null for a list item of input field "Filter.ids" in argument "filter" of field "T.x" as list items of "Filter.ids" are non-nullable in subgraph "subgraphB""#,
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { ids: [1, null] })"): the arguments of field "T.x" are not valid in subgraph "subgraphB": expected value of type Int!, found null"#,
         )],
     );
 }
@@ -1337,7 +1343,7 @@ fn merge_validations_errors_if_subgraph_required_with_interface_field_input_fiel
         &result,
         &[(
             "REQUIRES_INVALID_FIELDS",
-            r#"[subgraphA] On field "T.y", for @requires(fields: "i { f(filter: { secret: 1 }) }"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "I.f" as "Filter.secret" is not defined in subgraph "subgraphB", which resolves "I.f" through "A.f""#,
+            r#"[subgraphA] On field "T.y", for @requires(fields: "i { f(filter: { secret: 1 }) }"): the arguments of field "I.f" are not valid in subgraph "subgraphB", which resolves "I.f" through "A.f": field `secret` does not exist on `Filter`"#,
         )],
     );
 }
@@ -1411,7 +1417,7 @@ fn merge_validations_errors_if_subgraph_required_with_interface_field_input_fiel
         &result,
         &[(
             "REQUIRES_INVALID_FIELDS",
-            r#"[subgraphA] On field "T.y", for @requires(fields: "i { f(filter: { secret: 1 }) }"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "I.f" as "Filter.secret" is not defined in subgraph "subgraphC", which resolves "I.f" through "A.f""#,
+            r#"[subgraphA] On field "T.y", for @requires(fields: "i { f(filter: { secret: 1 }) }"): the arguments of field "I.f" are not valid in subgraph "subgraphC", which resolves "I.f" through "A.f": field `secret` does not exist on `Filter`"#,
         )],
     );
 }
@@ -1548,7 +1554,7 @@ fn merge_validations_errors_if_subgraph_required_with_interface_field_input_fiel
         &result,
         &[(
             "REQUIRES_INVALID_FIELDS",
-            r#"[subgraphA] On field "T.y", for @requires(fields: "i { f(filter: { secret: 1 }) }"): cannot provide a value for input field "Filter.secret" in argument "filter" of field "I.f" as "Filter.secret" is not defined in subgraph "subgraphB""#,
+            r#"[subgraphA] On field "T.y", for @requires(fields: "i { f(filter: { secret: 1 }) }"): the arguments of field "I.f" are not valid in subgraph "subgraphB": field `secret` does not exist on `Filter`"#,
         )],
     );
 }
@@ -1609,7 +1615,7 @@ fn merge_validations_errors_if_subgraph_required_with_enum_value_not_in_interfac
         &result,
         &[(
             "REQUIRES_INVALID_FIELDS",
-            r#"[subgraphD] On field "X.y", for @requires(fields: "f(arg: V2)"): cannot provide enum value "E.V2" in argument "arg" of field "X.f" as "E.V2" is not defined in subgraph "subgraphB", which resolves "X.f" through "I.f""#,
+            r#"[subgraphD] On field "X.y", for @requires(fields: "f(arg: V2)"): the arguments of field "X.f" are not valid in subgraph "subgraphB", which resolves "X.f" through "I.f": value `V2` does not exist on `E`"#,
         )],
     );
 }
@@ -1689,7 +1695,287 @@ fn merge_validations_errors_if_subgraph_required_with_enum_value_not_in_interfac
         &result,
         &[(
             "REQUIRES_INVALID_FIELDS",
-            r#"[subgraphC] On field "T.y", for @requires(fields: "i { f(arg: V2) }"): cannot provide enum value "E.V2" in argument "arg" of field "I.f" as "E.V2" is not defined in subgraph "subgraphB", which resolves "I.f" through "J.f""#,
+            r#"[subgraphC] On field "T.y", for @requires(fields: "i { f(arg: V2) }"): the arguments of field "I.f" are not valid in subgraph "subgraphB", which resolves "I.f" through "J.f": value `V2` does not exist on `E`"#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_list_for_non_list_argument() {
+    let result = compose_as_fed2_subgraphs(&[
+        ServiceDefinition {
+            name: "subgraphA",
+            type_defs: r#"
+            type Query {
+              t: T
+            }
+
+            type T @key(fields: "id") {
+              id: ID!
+              x(n: Int): Int @external
+              y: Int @requires(fields: "x(n: [1])")
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "subgraphB",
+            type_defs: r#"
+            type T @key(fields: "id") {
+              id: ID!
+              x(n: Int): Int
+            }
+            "#,
+        },
+    ]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(n: [1])"): the arguments of field "T.x" are not valid in subgraph "subgraphB": expected value of type Int, found a list"#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_wrong_scalar_for_argument() {
+    let result = compose_as_fed2_subgraphs(&[
+        ServiceDefinition {
+            name: "subgraphA",
+            type_defs: r#"
+            type Query {
+              t: T
+            }
+
+            type T @key(fields: "id") {
+              id: ID!
+              x(n: Int): Int @external
+              y: Int @requires(fields: "x(n: \"s\")")
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "subgraphB",
+            type_defs: r#"
+            type T @key(fields: "id") {
+              id: ID!
+              x(n: Int): Int
+            }
+            "#,
+        },
+    ]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(n: \"s\")"): the arguments of field "T.x" are not valid in subgraph "subgraphB": expected value of type Int, found a string"#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_input_field_dropped_by_subgraph_without_field()
+ {
+    // subgraphC drops `Filter.secret` from the supergraph without defining `T.x`.
+    let result = compose_as_fed2_subgraphs(&[
+        ServiceDefinition {
+            name: "subgraphA",
+            type_defs: r#"
+            type Query {
+              t: T
+            }
+
+            input Filter {
+              x: Int
+              secret: Int
+            }
+
+            type T @key(fields: "id") {
+              id: ID!
+              x(filter: Filter): Int @external
+              y: Int @requires(fields: "x(filter: { secret: 1 })")
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "subgraphB",
+            type_defs: r#"
+            input Filter {
+              x: Int
+              secret: Int
+            }
+
+            type T @key(fields: "id") {
+              id: ID!
+              x(filter: Filter): Int
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "subgraphC",
+            type_defs: r#"
+            type Query {
+              q(filter: Filter): Int
+            }
+
+            input Filter {
+              x: Int
+            }
+            "#,
+        },
+    ]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "x(filter: { secret: 1 })"): the arguments of field "T.x" are not valid in the supergraph: field `secret` does not exist on `Filter`"#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_enum_value_not_in_implementer_of_merged_type()
+{
+    // `A.i` has type `I` in the supergraph, so the planner also fetches `Z.f` from subgraphC.
+    let result = compose_as_fed2_subgraphs(&[
+        ServiceDefinition {
+            name: "subgraphA",
+            type_defs: r#"
+            type Query {
+              t: T
+            }
+
+            enum E {
+              V1
+              V2 @inaccessible
+            }
+
+            type X @key(fields: "id") {
+              id: ID!
+              f(arg: E): Int @external
+            }
+
+            type A {
+              i: X @shareable
+            }
+
+            type T @key(fields: "id") {
+              id: ID!
+              a: A @external
+              y: Int @requires(fields: "a { i { f(arg: V2) } }")
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "subgraphB",
+            type_defs: r#"
+            enum E {
+              V1
+              V2
+            }
+
+            interface I {
+              id: ID!
+              f(arg: E): Int
+            }
+
+            type X implements I @key(fields: "id") {
+              id: ID!
+              f(arg: E): Int
+            }
+
+            type Z implements I @key(fields: "id") {
+              id: ID!
+              f(arg: E): Int @external
+            }
+
+            type A {
+              i: I @shareable
+            }
+
+            type T @key(fields: "id") {
+              id: ID!
+              a: A
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "subgraphC",
+            type_defs: r#"
+            enum E {
+              V1
+            }
+
+            type Z @key(fields: "id") {
+              id: ID!
+              f(arg: E): Int
+            }
+            "#,
+        },
+    ]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "a { i { f(arg: V2) } }"): the arguments of field "I.f" are not valid in subgraph "subgraphC", which resolves "I.f" through "Z.f": value `V2` does not exist on `E`"#,
+        )],
+    );
+}
+
+#[test]
+fn merge_validations_errors_if_subgraph_required_with_field_not_in_merged_type() {
+    // `A.i` has type `I` in the supergraph, which does not have the field `g` of `X`.
+    let result = compose_as_fed2_subgraphs(&[
+        ServiceDefinition {
+            name: "subgraphA",
+            type_defs: r#"
+            type Query {
+              t: T
+            }
+
+            type X @key(fields: "id") {
+              id: ID!
+              g: Int @external
+            }
+
+            type A {
+              i: X @shareable
+            }
+
+            type T @key(fields: "id") {
+              id: ID!
+              a: A @external
+              y: Int @requires(fields: "a { i { g } }")
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "subgraphB",
+            type_defs: r#"
+            interface I {
+              id: ID!
+            }
+
+            type X implements I @key(fields: "id") {
+              id: ID!
+              g: Int
+            }
+
+            type A {
+              i: I @shareable
+            }
+
+            type T @key(fields: "id") {
+              id: ID!
+              a: A
+            }
+            "#,
+        },
+    ]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "REQUIRES_INVALID_FIELDS",
+            r#"[subgraphA] On field "T.y", for @requires(fields: "a { i { g } }"): not valid in the supergraph: type `I` does not have a field `g`"#,
         )],
     );
 }

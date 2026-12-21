@@ -1550,7 +1550,7 @@ fn errors_if_context_selection_uses_inaccessible_input_field_not_in_resolving_su
         &result,
         &[(
             "CONTEXT_SELECTION_INVALID",
-            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.prop" as "Filter.secret" is not defined in subgraph "Subgraph2""#,
+            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: the arguments of field "T.prop" are not valid in subgraph "Subgraph2": field `secret` does not exist on `Filter`"#,
         )],
     );
 }
@@ -1601,7 +1601,7 @@ fn errors_if_context_selection_uses_inaccessible_input_field_not_in_declaring_su
         &result,
         &[(
             "CONTEXT_SELECTION_INVALID",
-            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.prop" as "Filter.secret" is not defined in subgraph "Subgraph1""#,
+            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: the arguments of field "T.prop" are not valid in subgraph "Subgraph1": field `secret` does not exist on `Filter`"#,
         )],
     );
 }
@@ -1652,7 +1652,7 @@ fn errors_if_context_selection_uses_input_field_not_in_resolving_subgraph() {
         &result,
         &[(
             "CONTEXT_SELECTION_INVALID",
-            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.prop" as "Filter.secret" is not defined in subgraph "Subgraph2""#,
+            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: the arguments of field "T.prop" are not valid in subgraph "Subgraph2": field `secret` does not exist on `Filter`"#,
         )],
     );
 }
@@ -1715,7 +1715,7 @@ fn errors_if_context_selection_on_union_uses_inaccessible_enum_value_not_in_reso
         &result,
         &[(
             "CONTEXT_SELECTION_INVALID",
-            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: cannot provide enum value "Mode.SECRET" in argument "mode" of field "T.prop" as "Mode.SECRET" is not defined in subgraph "Subgraph2""#,
+            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: the arguments of field "T.prop" are not valid in subgraph "Subgraph2": value `SECRET` does not exist on `Mode`"#,
         )],
     );
 }
@@ -1889,7 +1889,7 @@ fn errors_if_context_selection_uses_inaccessible_input_field_missing_in_label_ov
         &result,
         &[(
             "CONTEXT_SELECTION_INVALID",
-            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: cannot provide a value for input field "Filter.secret" in argument "filter" of field "T.prop" as "Filter.secret" is not defined in subgraph "Subgraph3""#,
+            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: the arguments of field "T.prop" are not valid in subgraph "Subgraph3": field `secret` does not exist on `Filter`"#,
         )],
     );
 }
@@ -1954,7 +1954,7 @@ fn errors_if_context_selection_on_interface_field_uses_enum_value_not_in_resolvi
         &result,
         &[(
             "CONTEXT_SELECTION_INVALID",
-            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: cannot provide enum value "E.V2" in argument "arg" of field "I.f" as "E.V2" is not defined in subgraph "Subgraph2", which resolves "I.f" through "X.f""#,
+            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: the arguments of field "I.f" are not valid in subgraph "Subgraph2", which resolves "I.f" through "X.f": value `V2` does not exist on `E`"#,
         )],
     );
 }
@@ -2080,7 +2080,132 @@ fn errors_if_context_selection_passes_null_for_argument_non_null_in_resolving_su
         &result,
         &[(
             "CONTEXT_SELECTION_INVALID",
-            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: cannot provide null for argument "x" of field "T.prop" as argument "x" is non-nullable in subgraph "Subgraph2""#,
+            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: the arguments of field "T.prop" are not valid in subgraph "Subgraph2": expected value of type Int!, found null"#,
+        )],
+    );
+}
+
+#[test]
+fn errors_if_context_selection_uses_wrong_scalar_for_argument() {
+    let result = compose_as_fed2_subgraphs(&[
+        ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+            type Query {
+              t: T!
+            }
+
+            type T @key(fields: "id") @context(name: "context") {
+              id: ID!
+              u: U!
+              prop(n: Int): String!
+            }
+
+            type U @key(fields: "id") {
+              id: ID!
+              field(a: String @fromContext(field: "$context { prop(n: \"s\") }")): Int!
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "Subgraph2",
+            type_defs: r#"
+            type Query {
+              q: Int
+            }
+            "#,
+        },
+    ]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "CONTEXT_SELECTION_INVALID",
+            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: the arguments of field "T.prop" are not valid in subgraph "Subgraph1": expected value of type Int, found a string"#,
+        )],
+    );
+}
+
+#[test]
+fn errors_if_context_selection_uses_enum_value_not_in_implementer_of_merged_type() {
+    // `T.i` has type `I` in the supergraph, so the planner also fetches `Z.f` from Subgraph3.
+    let result = compose_as_fed2_subgraphs(&[
+        ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+            type Query {
+              t: T!
+            }
+
+            enum E {
+              V1
+              V2 @inaccessible
+            }
+
+            type X @key(fields: "id") {
+              id: ID!
+              f(arg: E): String @shareable
+            }
+
+            type T @key(fields: "id") @context(name: "context") {
+              id: ID!
+              u: U!
+              i: X @shareable
+            }
+
+            type U @key(fields: "id") {
+              id: ID!
+              field(a: String @fromContext(field: "$context { i { f(arg: V2) } }")): Int!
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "Subgraph2",
+            type_defs: r#"
+            enum E {
+              V1
+              V2
+            }
+
+            interface I {
+              id: ID!
+              f(arg: E): String
+            }
+
+            type X implements I @key(fields: "id") {
+              id: ID!
+              f(arg: E): String @shareable
+            }
+
+            type Z implements I @key(fields: "id") {
+              id: ID!
+              f(arg: E): String @external
+            }
+
+            type T @key(fields: "id") {
+              id: ID!
+              i: I @shareable
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "Subgraph3",
+            type_defs: r#"
+            enum E {
+              V1
+            }
+
+            type Z @key(fields: "id") {
+              id: ID!
+              f(arg: E): String
+            }
+            "#,
+        },
+    ]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "CONTEXT_SELECTION_INVALID",
+            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: the arguments of field "I.f" are not valid in subgraph "Subgraph3", which resolves "I.f" through "Z.f": value `V2` does not exist on `E`"#,
         )],
     );
 }
