@@ -9117,6 +9117,22 @@ async fn batched_members_share_standalone_entries() {
                     request
                 })
                 .map_response(move |response: subgraph::Response| {
+                    if inventory {
+                        response
+                            .context
+                            .insert(
+                                "inventory-answer",
+                                (
+                                    response
+                                        .response
+                                        .extensions()
+                                        .get::<crate::services::http::AnsweredByRouter>()
+                                        .is_some(),
+                                    response.response.headers().contains_key(http::header::AGE),
+                                ),
+                            )
+                            .unwrap();
+                    }
                     if inventory
                         && let Some(value) = response.response.body().extensions.get("sentinel")
                     {
@@ -9135,6 +9151,13 @@ async fn batched_members_share_standalone_entries() {
         .unwrap();
 
     let response = send_inventory_batch(&service, None).await;
+    assert_eq!(
+        response
+            .context
+            .get::<_, (bool, bool)>("inventory-answer")
+            .unwrap(),
+        Some((false, false))
+    );
     assert_eq!(
         response
             .context
@@ -9206,6 +9229,12 @@ async fn batched_members_share_standalone_entries() {
     assert!(inventory_requests(&standalone_subgraphs).await.is_empty());
 
     let warm = send_inventory_batch(&service, None).await;
+    assert_eq!(
+        warm.context
+            .get::<_, (bool, bool)>("inventory-answer")
+            .unwrap(),
+        Some((true, false))
+    );
     assert!(
         get_cache_keys_context(&warm)
             .unwrap()
@@ -9390,11 +9419,19 @@ async fn batched_private_members(
     }
 }
 
+#[derive(Clone, Copy)]
+enum InventoryFailure {
+    Graphql,
+    Timeout,
+    Transport,
+}
+
 #[rstest]
-#[case::graphql_error(false)]
-#[case::timeout(true)]
+#[case::graphql_error(InventoryFailure::Graphql)]
+#[case::timeout(InventoryFailure::Timeout)]
+#[case::transport(InventoryFailure::Transport)]
 #[tokio::test]
-async fn batched_failure_returns_hits_without_writing_misses(#[case] timeout: bool) {
+async fn batched_failure_returns_hits_without_writing_misses(#[case] failure: InventoryFailure) {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
 
@@ -9417,7 +9454,7 @@ async fn batched_failure_returns_hits_without_writing_misses(#[case] timeout: bo
             let mut template =
                 ResponseTemplate::new(200).insert_header("cache-control", "public, max-age=60");
             if fail_request.load(Ordering::Relaxed) {
-                if timeout {
+                if matches!(failure, InventoryFailure::Timeout) {
                     template = template.set_delay(Duration::from_secs(3));
                 } else {
                     response["data"]["_entities1"][1]["pages"] = serde_json::Value::Null;
@@ -9432,12 +9469,41 @@ async fn batched_failure_returns_hits_without_writing_misses(#[case] timeout: bo
     )
     .await;
     let service = harness
-        .subgraph_hook(|_, service| {
+        .subgraph_hook(|name, service| {
+            if name != "inventory" {
+                return service;
+            }
             service
-                .map_request(|request: subgraph::Request| request.clone())
+                .map_response(|response: subgraph::Response| {
+                    response
+                        .context
+                        .insert("inventory-status", response.response.status().as_u16())
+                        .unwrap();
+                    response
+                })
                 .boxed_clone()
         })
         .extra_private_plugin(plugin)
+        .subgraph_hook({
+            let failing = failing.clone();
+            move |name, service| {
+                if name != "inventory" || !matches!(failure, InventoryFailure::Transport) {
+                    return service;
+                }
+                let failing = failing.clone();
+                tower::service_fn(move |request: subgraph::Request| {
+                    let fail = failing.load(Ordering::Relaxed);
+                    let service = service.clone();
+                    async move {
+                        if fail {
+                            return Err("connection refused".into());
+                        }
+                        service.oneshot(request).await
+                    }
+                })
+                .boxed_clone()
+            }
+        })
         .build_supergraph()
         .await
         .unwrap();
@@ -9458,7 +9524,14 @@ async fn batched_failure_returns_hits_without_writing_misses(#[case] timeout: bo
     let before_failure = storage.all_keys_in_namespace_for_test().await.unwrap();
 
     failing.store(true, Ordering::Relaxed);
-    let failed = first_response(send_inventory_batch(&service, None).await).await;
+    let failed = send_inventory_batch(&service, None).await;
+    if matches!(failure, InventoryFailure::Transport) {
+        assert_eq!(
+            failed.context.get::<_, u16>("inventory-status").unwrap(),
+            Some(500)
+        );
+    }
+    let failed = first_response(failed).await;
     assert_eq!(failed.data.as_ref().unwrap()["nested"]["stockCount"], 7);
     let errors: Vec<_> = failed
         .errors
@@ -9470,9 +9543,23 @@ async fn batched_failure_returns_hits_without_writing_misses(#[case] timeout: bo
             )
         })
         .collect();
-    if timeout {
-        assert!(errors.iter().any(|(path, code)| path.starts_with("/books/") && *code == Some("GATEWAY_TIMEOUT")), "{errors:?}");
-        assert!(errors.iter().any(|(path, code)| path.starts_with("/films/") && *code == Some("GATEWAY_TIMEOUT")), "{errors:?}");
+    if !matches!(failure, InventoryFailure::Graphql) {
+        let expected = match failure {
+            InventoryFailure::Timeout => "GATEWAY_TIMEOUT",
+            _ => "SUBREQUEST_HTTP_ERROR",
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|(path, code)| path.starts_with("/books/") && *code == Some(expected)),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|(path, code)| path.starts_with("/films/") && *code == Some(expected)),
+            "{errors:?}"
+        );
         assert!(
             errors.iter().all(|(path, _)| !path.starts_with("/nested")),
             "{errors:?}"
@@ -9497,8 +9584,12 @@ async fn batched_failure_returns_hits_without_writing_misses(#[case] timeout: bo
     let retry = first_response(send_inventory_batch(&service, None).await).await;
     assert_eq!(retry.data, cold.data);
     let sent = inventory_requests(&subgraphs).await;
-    assert_eq!(sent.len(), 3);
-    assert_eq!(sent[1]["variables"], sent[2]["variables"]);
+    if matches!(failure, InventoryFailure::Transport) {
+        assert_eq!(sent.len(), 2);
+    } else {
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[1]["variables"], sent[2]["variables"]);
+    }
 }
 
 #[rstest]
@@ -9532,9 +9623,11 @@ async fn batched_null_data_preserves_cached_entity_slots(
                 let key = if combined { "_entities1" } else { "_entities" };
                 return ResponseTemplate::new(status)
                     .insert_header("cache-control", "public, max-age=60")
+                    .insert_header("x-inventory-outcome", "partial")
                     .set_body_json(serde_json::json!({
                         "data": null,
                         "errors": [{"message": "page missing", "path": [key, 0, "pages"]}],
+                        "extensions": {"inventoryOutcome": "partial"},
                     }));
             }
             ResponseTemplate::new(200)
@@ -9544,6 +9637,28 @@ async fn batched_null_data_preserves_cached_entity_slots(
     )
     .await;
     let service = harness
+        .subgraph_hook(|name, service| {
+            if name != "inventory" {
+                return service;
+            }
+            service
+                .map_response(|response: subgraph::Response| {
+                    if let Some(value) = response.response.body().extensions.get("inventoryOutcome")
+                    {
+                        assert_eq!(value.as_str(), Some("partial"));
+                        assert_eq!(
+                            response.response.headers()["x-inventory-outcome"],
+                            "partial"
+                        );
+                        response
+                            .context
+                            .insert("inventory-status", response.response.status().as_u16())
+                            .unwrap();
+                    }
+                    response
+                })
+                .boxed_clone()
+        })
         .extra_private_plugin(plugin)
         .build_supergraph()
         .await
@@ -9573,6 +9688,10 @@ async fn batched_null_data_preserves_cached_entity_slots(
 
     failing.store(true, Ordering::Relaxed);
     let failed = send_inventory_batch(&service, None).await;
+    assert_eq!(
+        failed.context.get::<_, u16>("inventory-status").unwrap(),
+        Some(status)
+    );
     let counts: CacheSubgraph = failed
         .context
         .get(CacheMetricContextKey::new("inventory".into()))
