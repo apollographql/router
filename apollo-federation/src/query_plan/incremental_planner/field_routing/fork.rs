@@ -36,12 +36,11 @@ impl FieldRoutingSearchSpace {
     /// Replace every edge option whose target strands part of `pending`'s
     /// subtree with a fork, when another option's target can serve the
     /// stranded part. Options that strand nothing recoverable stay as they
-    /// are. Store a fork that can avoid a child key hop in `optional_fork`.
+    /// are. Append a fork when it can avoid a child key hop.
     pub(super) fn fork_stranded_children(
         &self,
         pending: &PendingSelection,
-        options: &mut [RoutingChoice],
-        optional_fork: &mut Option<RoutingChoice>,
+        options: &mut Vec<RoutingChoice>,
     ) -> Result<(), FederationError> {
         let Selection::Field(field) = &pending.selection else {
             return Ok(());
@@ -88,8 +87,10 @@ impl FieldRoutingSearchSpace {
                 remainders,
             };
         }
-        if allow_key_hop_fork {
-            *optional_fork = self.key_hop_fork(&pending.selection, sub_ss, options, &targets)?;
+        if allow_key_hop_fork
+            && let Some(fork) = self.key_hop_fork(&pending.selection, sub_ss, options, &targets)?
+        {
+            options.push(fork);
         }
         Ok(())
     }

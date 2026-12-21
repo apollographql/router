@@ -830,9 +830,7 @@ impl FieldRoutingSearchSpace {
         if !self.disabled_subgraphs.is_empty() {
             options.retain(|opt| !self.disabled_subgraphs.contains(opt.target_subgraph()));
         }
-        let mut fork = None;
-        self.fork_stranded_children(pending, &mut options, &mut fork)?;
-        options.extend(fork);
+        self.fork_stranded_children(pending, &mut options)?;
         Ok(options)
     }
 
