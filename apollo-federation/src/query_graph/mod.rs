@@ -22,6 +22,7 @@ use crate::ensure;
 use crate::error::FederationError;
 use crate::error::SingleFederationError;
 use crate::internal_error;
+use crate::link::federation_spec_definition::FEDERATION_RESOLVABLE_ARGUMENT_NAME;
 use crate::operation::Field;
 use crate::operation::InlineFragment;
 use crate::operation::SelectionSet;
@@ -1110,9 +1111,18 @@ impl QueryGraph {
             .key_directive_definition(schema)?;
 
         let ty = type_name.get(schema.schema())?;
+        let is_source_schema = metadata.is_composite_schema();
 
         ty.directives()
             .get_all(&key_directive_definition.name)
+            // A source schema is only entered through lookups, so a key none of them recalls cannot
+            // be used to come back to it.
+            .filter(|key| {
+                !is_source_schema
+                    || key
+                        .specified_argument_by_name(&FEDERATION_RESOLVABLE_ARGUMENT_NAME)
+                        .is_none_or(|resolvable| resolvable.to_bool() != Some(false))
+            })
             .filter_map(|key| {
                 key.specified_argument_by_name("fields")
                     .and_then(|arg| arg.as_str())

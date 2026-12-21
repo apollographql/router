@@ -4772,6 +4772,47 @@ cannot be satisfied by the subgraphs because:
     }
 
     #[test]
+    fn requirement_of_an_entity_whose_only_lookup_is_overridden() {
+        // `inventory` takes over the only lookup of `Product` in `shipping`, so `shipping` cannot
+        // be entered again with the weight. The lookup is inaccessible, so that the review is the
+        // only path to `cost`.
+        let errors = errors(&[
+            (
+                "shipping",
+                r#"
+                type Query {
+                  productById(id: ID!): Product @lookup
+                  reviewById(id: ID!): Review @lookup
+                }
+                type Review @key(fields: "id") { id: ID! product: Product }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  cost(weight: Int @require(field: "weight")): Int
+                }
+                "#,
+            ),
+            (
+                "inventory",
+                r#"
+                type Query {
+                  productById(id: ID!): Product @lookup @override(from: "shipping") @inaccessible
+                }
+                type Product @key(fields: "id") { id: ID! weight: Int }
+                "#,
+            ),
+        ]);
+        let codes: Vec<&str> = errors.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(codes, ["SATISFIABILITY_ERROR"], "{errors:#?}");
+        assert!(
+            errors[0].1.contains(
+                "@require condition on field \"Product.cost\" can be satisfied but missing usable \
+                 key on \"Product\" in subgraph \"shipping\" to resume query"
+            ),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
     fn unsatisfiable_requirement_points_at_an_external_key_field() {
         // `reviews` cannot resolve its own `sku`, so it cannot use the key to reach `products`.
         let errors = errors(&[
