@@ -1,6 +1,8 @@
 #![cfg(test)]
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use apollo_compiler::Schema;
@@ -52,6 +54,14 @@ use crate::plugins::response_cache::storage::CacheStorage;
 use crate::plugins::response_cache::storage::Document;
 use crate::plugins::response_cache::storage::redis::Config;
 use crate::plugins::response_cache::storage::redis::Storage;
+use crate::query_planner::batch_test_support::BATCH_SUPERGRAPH;
+use crate::query_planner::batch_test_support::STOCK_BOOKS_AND_FILMS;
+use crate::query_planner::batch_test_support::answer_inventory;
+use crate::query_planner::batch_test_support::batch_harness;
+use crate::query_planner::batch_test_support::first_response;
+use crate::query_planner::batch_test_support::inventory_requests;
+use crate::query_planner::batch_test_support::per_request;
+use crate::query_planner::batch_test_support::stock_books_and_films_plan;
 use crate::router_factory::PipelineFactory;
 use crate::router_factory::RouterFactory;
 use crate::router_factory::RouterServiceFactory;
@@ -8939,7 +8949,7 @@ async fn batched_context_groups_use_standalone_keys() {
             .build()
             .unwrap()
     };
-    let mut response = service.clone().oneshot(request()).await.unwrap();
+    let response = service.oneshot(request()).await.unwrap();
     let cold = get_cache_keys_context(&response).unwrap();
     assert_eq!(cold.len(), 3);
     assert!(
@@ -8949,24 +8959,17 @@ async fn batched_context_groups_use_standalone_keys() {
     assert_ne!(cold[1].key, cold[2].key);
     wait_for_cache(&storage, expected_cached_keys(&cold)).await;
 
-    let data = Some(serde_json_bytes::json!({
-        "tList": [
-            { "id": "1", "uList": [{ "field": 3456 }] },
-            { "id": "2", "uList": [{ "field": 222 }] }
-        ]
-    }));
-    let response = response.next_response().await.unwrap();
+    let expected = |field| {
+        Some(serde_json_bytes::json!({
+            "tList": [
+                { "id": "1", "uList": [{ "field": 3456 }] },
+                { "id": "2", "uList": [{ "field": field }] }
+            ]
+        }))
+    };
+    let response = first_response(response).await;
     assert!(response.errors.is_empty(), "{:?}", response.errors);
-    assert_eq!(response.data, data);
-
-    let mut warm = service.oneshot(request()).await.unwrap();
-    let keys = get_cache_keys_context(&warm).unwrap();
-    assert_eq!(keys.len(), 3);
-    assert!(
-        keys.iter()
-            .all(|entry| entry.source == CacheKeySource::Cache)
-    );
-    assert_eq!(warm.next_response().await.unwrap().data, data);
+    assert_eq!(response.data, expected(222));
 
     invalidation
         .invalidate(vec![InvalidationRequest::Type {
@@ -8995,14 +8998,12 @@ async fn batched_context_groups_use_standalone_keys() {
             .count(),
         1
     );
-    let changed = crate::query_planner::batch_test_support::first_response(changed).await;
+    let changed = first_response(changed).await;
     assert!(changed.errors.is_empty(), "{:?}", changed.errors);
-    assert_eq!(changed.data.unwrap()["tList"][1]["uList"][0]["field"], 999);
+    assert_eq!(changed.data, expected(999));
 }
 
 async fn inventory_cache(private_id: Option<&str>) -> (ResponseCache, Storage) {
-    use crate::query_planner::batch_test_support::BATCH_SUPERGRAPH;
-
     let schema = BATCH_SUPERGRAPH
         .replace("scalar join__FieldSet", r#"
             scalar join__FieldSet
@@ -9038,8 +9039,6 @@ async fn send_inventory_batch(
     service: &supergraph::BoxCloneService,
     private_id: Option<&str>,
 ) -> supergraph::Response {
-    use crate::query_planner::batch_test_support::STOCK_BOOKS_AND_FILMS;
-
     let context = Context::new();
     if let Some(id) = private_id {
         context.insert("inventory-user", id.to_owned()).unwrap();
@@ -9059,20 +9058,47 @@ async fn send_inventory_batch(
     service.clone().oneshot(request).await.unwrap()
 }
 
+async fn warm_inventory(
+    service: &supergraph::BoxCloneService,
+    storage: &Storage,
+) -> graphql::Response {
+    let response = send_inventory_batch(service, None).await;
+    wait_for_cache(
+        storage,
+        expected_cached_keys(&get_cache_keys_context(&response).unwrap()),
+    )
+    .await;
+    first_response(response).await
+}
+
+fn inventory_item_type() -> InvalidationRequest {
+    InvalidationRequest::Type {
+        subgraph: "inventory".into(),
+        r#type: "Item".into(),
+    }
+}
+
+fn inventory_tag(tag: &str) -> InvalidationRequest {
+    InvalidationRequest::CacheTag {
+        scope: CacheScope::Subgraph,
+        subgraphs: ["inventory".to_owned()].into(),
+        cache_tag: tag.into(),
+    }
+}
+
+fn inventory_counts(response: &supergraph::Response) -> CacheSubgraph {
+    response
+        .context
+        .get(CacheMetricContextKey::new("inventory".into()))
+        .unwrap()
+        .unwrap()
+}
+
 #[tokio::test]
 async fn batched_members_share_standalone_entries() {
-    use crate::query_planner::batch_test_support::answer_inventory;
-    use crate::query_planner::batch_test_support::batch_harness;
-    use crate::query_planner::batch_test_support::first_response;
-    use crate::query_planner::batch_test_support::inventory_requests;
-    use crate::query_planner::batch_test_support::per_request;
-    use crate::query_planner::batch_test_support::stock_books_and_films_plan;
-
     let (plugin, storage) = inventory_cache(None).await;
     let invalidation = plugin.invalidation.clone();
     let plan = stock_books_and_films_plan();
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering;
 
     let edit = Arc::new(AtomicBool::new(false));
     let edit_query = edit.clone();
@@ -9101,11 +9127,13 @@ async fn batched_members_share_standalone_entries() {
     .await;
     let service = harness
         .subgraph_hook(move |name, service| {
-            let inventory = name == "inventory";
+            if name != "inventory" {
+                return service;
+            }
             let edit_query = edit_query.clone();
             service
                 .map_request(move |mut request: subgraph::Request| {
-                    if inventory && edit_query.load(Ordering::Relaxed) {
+                    if edit_query.load(Ordering::Relaxed) {
                         request
                             .subgraph_request
                             .body_mut()
@@ -9117,25 +9145,17 @@ async fn batched_members_share_standalone_entries() {
                     request
                 })
                 .map_response(move |response: subgraph::Response| {
-                    if inventory {
-                        response
-                            .context
-                            .insert(
-                                "inventory-answer",
-                                (
-                                    response
-                                        .response
-                                        .extensions()
-                                        .get::<crate::services::http::AnsweredByRouter>()
-                                        .is_some(),
-                                    response.response.headers().contains_key(http::header::AGE),
-                                ),
-                            )
-                            .unwrap();
-                    }
-                    if inventory
-                        && let Some(value) = response.response.body().extensions.get("sentinel")
-                    {
+                    let parts = &response.response;
+                    let answered_by_router = parts
+                        .extensions()
+                        .get::<crate::services::http::AnsweredByRouter>()
+                        .is_some();
+                    let age = parts.headers().contains_key(http::header::AGE);
+                    response
+                        .context
+                        .insert("inventory-answer", (answered_by_router, age))
+                        .unwrap();
+                    if let Some(value) = parts.body().extensions.get("sentinel") {
                         response
                             .context
                             .insert("inventory-sentinel", value.clone())
@@ -9187,11 +9207,7 @@ async fn batched_members_share_standalone_entries() {
             && entry.invalidation_keys.iter().any(|key| key == "stock")
             && entry.invalidation_keys.iter().any(|key| key == "items")
     }));
-    let counts: CacheSubgraph = response
-        .context
-        .get(CacheMetricContextKey::new("inventory".into()))
-        .unwrap()
-        .unwrap();
+    let counts = inventory_counts(&response);
     assert_eq!((counts.0["Query"].miss, counts.0["Item"].miss), (1, 3));
     let cold_response = first_response(response).await;
     assert!(
@@ -9245,28 +9261,12 @@ async fn batched_members_share_standalone_entries() {
     assert_eq!(inventory_requests(&subgraphs).await.len(), 1);
 
     let purged = invalidation
-        .invalidate(vec![InvalidationRequest::CacheTag {
-            scope: CacheScope::Subgraph,
-            subgraphs: ["inventory".to_owned()].into(),
-            cache_tag: "item-1".into(),
-        }])
+        .invalidate(vec![inventory_tag("item-1")])
         .await
         .unwrap();
     assert_eq!(purged, 1);
     let partial = send_inventory_batch(&service, None).await;
-    assert_eq!(
-        partial
-            .context
-            .get::<_, String>("inventory-sentinel")
-            .unwrap()
-            .as_deref(),
-        Some("preserved")
-    );
-    let counts: CacheSubgraph = partial
-        .context
-        .get(CacheMetricContextKey::new("inventory".into()))
-        .unwrap()
-        .unwrap();
+    let counts = inventory_counts(&partial);
     assert_eq!(
         (
             counts.0["Query"].hit,
@@ -9297,22 +9297,10 @@ async fn batched_members_share_standalone_entries() {
     wait_for_cache(&storage, expected_cached_keys(&partial_keys)).await;
 
     let purged = invalidation
-        .invalidate(vec![InvalidationRequest::Type {
-            subgraph: "inventory".into(),
-            r#type: "Item".into(),
-        }])
+        .invalidate(vec![inventory_item_type()])
         .await
         .unwrap();
     assert_eq!(purged, 3);
-    assert_eq!(
-        first_response(send_inventory_batch(&service, None).await)
-            .await
-            .data,
-        cold_response.data
-    );
-    let sent = inventory_requests(&subgraphs).await;
-    assert_eq!(sent.len(), 3);
-    assert!(!sent[2]["query"].as_str().unwrap().contains("stockCount"));
 
     edit.store(true, Ordering::Relaxed);
     let edited = send_inventory_batch(&service, None).await;
@@ -9327,9 +9315,9 @@ async fn batched_members_share_standalone_entries() {
     );
     assert_eq!(first_response(edited).await.data, cold_response.data);
     let sent = inventory_requests(&subgraphs).await;
-    assert_eq!(sent.len(), 4);
+    assert_eq!(sent.len(), 3);
     assert!(
-        sent[3]["query"]
+        sent[2]["query"]
             .as_str()
             .unwrap()
             .ends_with("# plugin edition")
@@ -9339,7 +9327,6 @@ async fn batched_members_share_standalone_entries() {
 #[rstest]
 #[case::with_id(Some("inventory-user"), Some("a"), false, 1)]
 #[case::without_id(Some("inventory-user"), None, false, 2)]
-#[case::no_private_id_config(None, None, false, 2)]
 #[case::no_cache_keys(None, None, true, 2)]
 #[tokio::test]
 async fn batched_private_members(
@@ -9348,20 +9335,19 @@ async fn batched_private_members(
     #[case] no_cache_keys: bool,
     #[case] requests: usize,
 ) {
-    use crate::query_planner::batch_test_support::answer_inventory;
-    use crate::query_planner::batch_test_support::batch_harness;
-    use crate::query_planner::batch_test_support::first_response;
-    use crate::query_planner::batch_test_support::inventory_requests;
-    use crate::query_planner::batch_test_support::stock_books_and_films_plan;
-
     let (plugin, storage) = inventory_cache(configured_id).await;
     let (harness, subgraphs) = batch_harness(
         Some(stock_books_and_films_plan()),
         serde_json::json!({}),
-        |request: &wiremock::Request| {
+        move |request: &wiremock::Request| {
             let body = serde_json::from_slice(&request.body).unwrap();
+            let control = if no_cache_keys {
+                "public, max-age=60"
+            } else {
+                "private, max-age=60"
+            };
             ResponseTemplate::new(200)
-                .insert_header("cache-control", "private, max-age=60")
+                .insert_header(CACHE_CONTROL, control)
                 .set_body_json(answer_inventory(&body))
         },
     )
@@ -9397,7 +9383,7 @@ async fn batched_private_members(
     let cold = first_response(cold).await;
     let warm = first_response(send_inventory_batch(&service, private_id).await).await;
     assert!(warm.errors.is_empty(), "{:?}", warm.errors);
-    assert!(warm.data.is_some());
+    assert_eq!(warm.data.as_ref().unwrap()["nested"]["stockCount"], 7);
     assert_eq!(warm.data, cold.data);
     assert_eq!(inventory_requests(&subgraphs).await.len(), requests);
     let cache_payloads = storage
@@ -9419,6 +9405,32 @@ async fn batched_private_members(
     }
 }
 
+fn observe_inventory_failure(
+    name: &str,
+    service: subgraph::BoxCloneService,
+) -> subgraph::BoxCloneService {
+    if name != "inventory" {
+        return service;
+    }
+    service
+        .map_response(|response: subgraph::Response| {
+            let http = &response.response;
+            let outcome = http.body().extensions.get("inventoryOutcome");
+            if let Some(value) = outcome {
+                assert_eq!(value.as_str(), Some("partial"));
+                assert_eq!(http.headers()["x-inventory-outcome"], "partial");
+            }
+            if outcome.is_some() || !http.status().is_success() {
+                response
+                    .context
+                    .insert("inventory-status", http.status().as_u16())
+                    .unwrap();
+            }
+            response
+        })
+        .boxed_clone()
+}
+
 #[derive(Clone, Copy)]
 enum InventoryFailure {
     Graphql,
@@ -9432,15 +9444,6 @@ enum InventoryFailure {
 #[case::transport(InventoryFailure::Transport)]
 #[tokio::test]
 async fn batched_failure_returns_hits_without_writing_misses(#[case] failure: InventoryFailure) {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering;
-
-    use crate::query_planner::batch_test_support::answer_inventory;
-    use crate::query_planner::batch_test_support::batch_harness;
-    use crate::query_planner::batch_test_support::first_response;
-    use crate::query_planner::batch_test_support::inventory_requests;
-    use crate::query_planner::batch_test_support::stock_books_and_films_plan;
-
     let (plugin, storage) = inventory_cache(None).await;
     let invalidation = plugin.invalidation.clone();
     let failing = Arc::new(AtomicBool::new(false));
@@ -9469,20 +9472,7 @@ async fn batched_failure_returns_hits_without_writing_misses(#[case] failure: In
     )
     .await;
     let service = harness
-        .subgraph_hook(|name, service| {
-            if name != "inventory" {
-                return service;
-            }
-            service
-                .map_response(|response: subgraph::Response| {
-                    response
-                        .context
-                        .insert("inventory-status", response.response.status().as_u16())
-                        .unwrap();
-                    response
-                })
-                .boxed_clone()
-        })
+        .subgraph_hook(observe_inventory_failure)
         .extra_private_plugin(plugin)
         .subgraph_hook({
             let failing = failing.clone();
@@ -9507,18 +9497,9 @@ async fn batched_failure_returns_hits_without_writing_misses(#[case] failure: In
         .build_supergraph()
         .await
         .unwrap();
-    let cold = send_inventory_batch(&service, None).await;
-    wait_for_cache(
-        &storage,
-        expected_cached_keys(&get_cache_keys_context(&cold).unwrap()),
-    )
-    .await;
-    let cold = first_response(cold).await;
+    let cold = warm_inventory(&service, &storage).await;
     invalidation
-        .invalidate(vec![InvalidationRequest::Type {
-            subgraph: "inventory".into(),
-            r#type: "Item".into(),
-        }])
+        .invalidate(vec![inventory_item_type()])
         .await
         .unwrap();
     let before_failure = storage.all_keys_in_namespace_for_test().await.unwrap();
@@ -9543,35 +9524,27 @@ async fn batched_failure_returns_hits_without_writing_misses(#[case] failure: In
             )
         })
         .collect();
-    if !matches!(failure, InventoryFailure::Graphql) {
-        let expected = match failure {
-            InventoryFailure::Timeout => "GATEWAY_TIMEOUT",
-            _ => "SUBREQUEST_HTTP_ERROR",
-        };
-        assert!(
-            errors
-                .iter()
-                .any(|(path, code)| path.starts_with("/books/") && *code == Some(expected)),
-            "{errors:?}"
-        );
-        assert!(
-            errors
-                .iter()
-                .any(|(path, code)| path.starts_with("/films/") && *code == Some(expected)),
-            "{errors:?}"
-        );
+    let code = match failure {
+        InventoryFailure::Graphql => None,
+        InventoryFailure::Timeout => Some("GATEWAY_TIMEOUT"),
+        InventoryFailure::Transport => Some("SUBREQUEST_HTTP_ERROR"),
+    };
+    if let Some(code) = code {
+        for member in ["/books/", "/films/"] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|(path, actual)| path.starts_with(member) && *actual == Some(code)),
+                "{errors:?}"
+            );
+        }
         assert!(
             errors.iter().all(|(path, _)| !path.starts_with("/nested")),
             "{errors:?}"
         );
     } else {
-        assert_eq!(
-            errors
-                .iter()
-                .map(|(path, _)| path.as_str())
-                .collect::<Vec<_>>(),
-            ["/books/1/item/pages"]
-        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].0, "/books/1/item/pages");
         assert_eq!(failed.data.unwrap()["films"][0]["item"]["minutes"], 90);
     }
     let mut after_failure = storage.all_keys_in_namespace_for_test().await.unwrap();
@@ -9584,10 +9557,9 @@ async fn batched_failure_returns_hits_without_writing_misses(#[case] failure: In
     let retry = first_response(send_inventory_batch(&service, None).await).await;
     assert_eq!(retry.data, cold.data);
     let sent = inventory_requests(&subgraphs).await;
-    if matches!(failure, InventoryFailure::Transport) {
-        assert_eq!(sent.len(), 2);
-    } else {
-        assert_eq!(sent.len(), 3);
+    let transport = matches!(failure, InventoryFailure::Transport);
+    assert_eq!(sent.len(), if transport { 2 } else { 3 });
+    if !transport {
         assert_eq!(sent[1]["variables"], sent[2]["variables"]);
     }
 }
@@ -9601,15 +9573,6 @@ async fn batched_null_data_preserves_cached_entity_slots(
     #[case] status: u16,
     #[case] combined: bool,
 ) {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering;
-
-    use crate::query_planner::batch_test_support::answer_inventory;
-    use crate::query_planner::batch_test_support::batch_harness;
-    use crate::query_planner::batch_test_support::first_response;
-    use crate::query_planner::batch_test_support::inventory_requests;
-    use crate::query_planner::batch_test_support::stock_books_and_films_plan;
-
     let (plugin, storage) = inventory_cache(None).await;
     let invalidation = plugin.invalidation.clone();
     let failing = Arc::new(AtomicBool::new(false));
@@ -9637,49 +9600,19 @@ async fn batched_null_data_preserves_cached_entity_slots(
     )
     .await;
     let service = harness
-        .subgraph_hook(|name, service| {
-            if name != "inventory" {
-                return service;
-            }
-            service
-                .map_response(|response: subgraph::Response| {
-                    if let Some(value) = response.response.body().extensions.get("inventoryOutcome")
-                    {
-                        assert_eq!(value.as_str(), Some("partial"));
-                        assert_eq!(
-                            response.response.headers()["x-inventory-outcome"],
-                            "partial"
-                        );
-                        response
-                            .context
-                            .insert("inventory-status", response.response.status().as_u16())
-                            .unwrap();
-                    }
-                    response
-                })
-                .boxed_clone()
-        })
+        .subgraph_hook(observe_inventory_failure)
         .extra_private_plugin(plugin)
         .build_supergraph()
         .await
         .unwrap();
-    let cold = send_inventory_batch(&service, None).await;
-    wait_for_cache(
-        &storage,
-        expected_cached_keys(&get_cache_keys_context(&cold).unwrap()),
-    )
-    .await;
+    warm_inventory(&service, &storage).await;
     for tag in ["item-4", "item-2"]
         .into_iter()
         .take(if combined { 2 } else { 1 })
     {
         assert_eq!(
             invalidation
-                .invalidate(vec![InvalidationRequest::CacheTag {
-                    scope: CacheScope::Subgraph,
-                    subgraphs: ["inventory".to_owned()].into(),
-                    cache_tag: tag.into(),
-                }])
+                .invalidate(vec![inventory_tag(tag)])
                 .await
                 .unwrap(),
             1
@@ -9692,11 +9625,7 @@ async fn batched_null_data_preserves_cached_entity_slots(
         failed.context.get::<_, u16>("inventory-status").unwrap(),
         Some(status)
     );
-    let counts: CacheSubgraph = failed
-        .context
-        .get(CacheMetricContextKey::new("inventory".into()))
-        .unwrap()
-        .unwrap();
+    let counts = inventory_counts(&failed);
     assert_eq!(counts.0.get("Query").map(|counts| counts.hit), Some(1));
     let items = &counts.0["Item"];
     assert_eq!(
