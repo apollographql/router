@@ -58,22 +58,23 @@ schema @link(url: "https://specs.apollo.dev/link/v1.0") @link(url: "https://spec
 
 interface Account @key(fields: "id") {
   id: ID!
-  displayName: String
+  displayName(
+    locale: String @federation__require(field: "<User>.preferredLocale"),
+  ): String
 }
 
 type Query {
-  accountById(id: ID!): Account
-  userById(id: ID!): User
-  _entities(representations: [_Any!]!): [_Entity]!
+  accountById(id: ID!): Account @federation__lookup
+  userById(id: ID!): User @federation__lookup
   _service: _Service!
 }
 
 type User implements Account @key(fields: "id") {
   id: ID! @shareable
-  displayName: String
+  displayName(
+    locale: String @federation__require(field: "preferredLocale"),
+  ): String
 }
-
-union _Entity = User
 
 # Extracted subgraph "users"
 
@@ -82,8 +83,7 @@ schema @link(url: "https://specs.apollo.dev/link/v1.0") @link(url: "https://spec
 }
 
 type Query {
-  userByIdInUsers(id: ID!): User
-  _entities(representations: [_Any!]!): [_Entity]!
+  userByIdInUsers(id: ID!): User @federation__lookup
   _service: _Service!
 }
 
@@ -91,5 +91,3 @@ type User @key(fields: "id") {
   id: ID! @shareable
   preferredLocale: String
 }
-
-union _Entity = User

@@ -57,6 +57,8 @@ pub(crate) const JOIN_FIELD_SET_NAME_IN_SPEC: Name = name!("FieldSet");
 pub(crate) const JOIN_DIRECTIVE_ARGUMENTS_NAME_IN_SPEC: Name = name!("DirectiveArguments");
 pub(crate) const JOIN_CONTEXT_ARGUMENT_NAME_IN_SPEC: Name = name!("ContextArgument");
 pub(crate) const JOIN_FIELD_SELECTION_MAP_NAME_IN_SPEC: Name = name!("FieldSelectionMap");
+/// A GraphQL value written as a literal, such as the default value of a `@require` argument.
+pub(crate) const JOIN_VALUE_NAME_IN_SPEC: Name = name!("Value");
 pub(crate) const JOIN_LOOKUP_ARGUMENT_NAME_IN_SPEC: Name = name!("LookupArgument");
 pub(crate) const JOIN_REQUIRE_ARGUMENT_NAME_IN_SPEC: Name = name!("RequireArgument");
 
@@ -92,6 +94,83 @@ pub(crate) const JOIN_DIRECTIVE_GRAPHS_ARGUMENT_NAME: Name = name!("graphs");
 pub(crate) struct GraphDirectiveArguments<'doc> {
     pub(crate) name: &'doc str,
     pub(crate) url: &'doc str,
+    /// Whether the graph is a GraphQL Federation source schema (join v0.6+). It resolves entities
+    /// only through its lookups, so it has no `_entities` field.
+    pub(crate) source_schema: bool,
+    /// SDL of the graph's `@internal` elements (join v0.6+), which are not part of the merged
+    /// schema but are needed to plan entity lookups.
+    pub(crate) internal_definitions: Option<&'doc str>,
+}
+
+/// One graph's argument recorded on `@join__field` (join v0.6+): an argument of a lookup field
+/// (`lookupArguments`), or a `@require` argument, which the merged field does not have
+/// (`requireArguments`). Merging may drop a lookup argument that other graphs lack, so extraction
+/// restores the lookup's arguments from these.
+#[derive(Debug)]
+pub(crate) struct JoinArgument<'doc> {
+    pub(crate) name: &'doc str,
+    pub(crate) type_: &'doc str,
+    /// The `@is` or `@require` selection map. A lookup argument without `@is` has none.
+    pub(crate) selection: Option<&'doc str>,
+    /// The default value.
+    pub(crate) default: Option<&'doc Value>,
+}
+
+impl<'doc> JoinArgument<'doc> {
+    fn from_value(list_name: &str, value: &'doc Value) -> Result<Self, FederationError> {
+        let Value::Object(input_object) = value else {
+            bail!(r#"Item "{value}" in {list_name} list is not an object"#)
+        };
+        let (mut name, mut type_, mut selection, mut default) = (None, None, None, None);
+        for (input_field_name, field_value) in input_object {
+            if *input_field_name == JOIN_DEFAULT_ARGUMENT_NAME {
+                if default.replace(field_value.as_ref()).is_some() {
+                    bail!(r#"Input field "{input_field_name}" in {list_name} is repeated"#)
+                }
+                continue;
+            }
+            let slot = if *input_field_name == JOIN_NAME_ARGUMENT_NAME {
+                &mut name
+            } else if *input_field_name == JOIN_TYPE_ARGUMENT_NAME {
+                &mut type_
+            } else if *input_field_name == JOIN_SELECTION_ARGUMENT_NAME {
+                &mut selection
+            } else {
+                bail!(r#"Found unknown {list_name} input field "{input_field_name}""#)
+            };
+            if slot.is_some() {
+                bail!(r#"Input field "{input_field_name}" in {list_name} is repeated"#)
+            }
+            let Some(text) = field_value.as_str() else {
+                bail!(r#"Input field "{input_field_name}" in {list_name} is not a string"#)
+            };
+            *slot = Some(text);
+        }
+        let (Some(name), Some(type_)) = (name, type_) else {
+            bail!(
+                r#"Input fields "{JOIN_NAME_ARGUMENT_NAME}" and "{JOIN_TYPE_ARGUMENT_NAME}" are required in {list_name}"#
+            )
+        };
+        Ok(Self {
+            name,
+            type_,
+            selection,
+            default,
+        })
+    }
+
+    fn list(
+        application: &'doc Node<Directive>,
+        argument_name: &Name,
+    ) -> Result<Vec<Self>, FederationError> {
+        let Some(values) = directive_optional_list_argument(application, argument_name)? else {
+            return Ok(Vec::new());
+        };
+        values
+            .iter()
+            .map(|value| Self::from_value(argument_name, value))
+            .collect()
+    }
 }
 
 pub(crate) struct TypeDirectiveArguments<'doc> {
@@ -177,7 +256,7 @@ impl<'doc> TryFrom<&'doc Value> for ContextArgument<'doc> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct FieldDirectiveArguments<'doc> {
     pub(crate) graph: Option<Name>,
     pub(crate) requires: Option<&'doc str>,
@@ -188,6 +267,10 @@ pub(crate) struct FieldDirectiveArguments<'doc> {
     pub(crate) override_label: Option<&'doc str>,
     pub(crate) user_overridden: Option<bool>,
     pub(crate) context_arguments: Option<Vec<ContextArgument<'doc>>>,
+    /// Whether the field is a `@lookup` field in the graph (join v0.6+).
+    pub(crate) lookup: bool,
+    pub(crate) lookup_arguments: Vec<JoinArgument<'doc>>,
+    pub(crate) require_arguments: Vec<JoinArgument<'doc>>,
 }
 
 pub(crate) struct ImplementsDirectiveArguments<'doc> {
@@ -291,6 +374,15 @@ impl JoinSpecDefinition {
         Ok(GraphDirectiveArguments {
             name: directive_required_string_argument(application, &JOIN_NAME_ARGUMENT_NAME)?,
             url: directive_required_string_argument(application, &JOIN_URL_ARGUMENT_NAME)?,
+            source_schema: directive_optional_boolean_argument(
+                application,
+                &JOIN_SOURCESCHEMA_ARGUMENT_NAME,
+            )?
+            .unwrap_or(false),
+            internal_definitions: directive_optional_string_argument(
+                application,
+                &JOIN_INTERNALDEFINITIONS_ARGUMENT_NAME,
+            )?,
         })
     }
 
@@ -387,6 +479,13 @@ impl JoinSpecDefinition {
                     .try_collect()
             })
             .transpose()?,
+            lookup: directive_optional_boolean_argument(application, &JOIN_LOOKUP_ARGUMENT_NAME)?
+                .unwrap_or(false),
+            lookup_arguments: JoinArgument::list(application, &JOIN_LOOKUPARGUMENTS_ARGUMENT_NAME)?,
+            require_arguments: JoinArgument::list(
+                application,
+                &JOIN_REQUIREARGUMENTS_ARGUMENT_NAME,
+            )?,
         })
     }
 
@@ -1204,7 +1303,7 @@ impl JoinSpecDefinition {
                 }
                 if let Some(internal_definitions) = subgraph
                     .source_schema()
-                    .and_then(|s| s.removed.internal_definitions.as_deref())
+                    .and_then(|s| s.removed.internal_definitions.as_ref())
                 {
                     graph_directive.arguments.push(Node::new(Argument {
                         name: JOIN_INTERNALDEFINITIONS_ARGUMENT_NAME,
@@ -1356,7 +1455,11 @@ impl SpecDefinition for JoinSpecDefinition {
                 if require {
                     fields.push(ArgumentSpecification {
                         name: JOIN_DEFAULT_ARGUMENT_NAME,
-                        get_type: |_, _| Ok(ty!(String)),
+                        get_type: |_, link| {
+                            Ok(Type::Named(link.map_or(JOIN_VALUE_NAME_IN_SPEC, |link| {
+                                link.type_name_in_schema(&JOIN_VALUE_NAME_IN_SPEC)
+                            })))
+                        },
                         default_value: None,
                     });
                 }
@@ -1364,6 +1467,9 @@ impl SpecDefinition for JoinSpecDefinition {
             }
             specs.push(Box::new(ScalarTypeSpecification {
                 name: JOIN_FIELD_SELECTION_MAP_NAME_IN_SPEC,
+            }));
+            specs.push(Box::new(ScalarTypeSpecification {
+                name: JOIN_VALUE_NAME_IN_SPEC,
             }));
             specs.push(Box::new(InputObjectTypeSpecification {
                 name: JOIN_LOOKUP_ARGUMENT_NAME_IN_SPEC,
@@ -1397,7 +1503,8 @@ impl SpecDefinition for JoinSpecDefinition {
 ///  - 0.5: adds the `contextArguments` argument to `@join_field` for setting context.
 ///  - 0.6: the version used with federation 3.0. Adds GraphQL Federation (composite schemas)
 ///    metadata: the `lookup`, `lookupArguments` and `requireArguments` arguments to `@join__field`, and
-///    `sourceSchema` and `internalDefinitions` to `@join__graph`.
+///    `sourceSchema` and `internalDefinitions` to `@join__graph`, with the `join__FieldSelectionMap`
+///    and `join__Value` scalars and the `join__LookupArgument` and `join__RequireArgument` inputs.
 pub(crate) static JOIN_VERSIONS: LazyLock<SpecDefinitions<JoinSpecDefinition>> =
     LazyLock::new(|| {
         let mut definitions = SpecDefinitions::new(Identity::join_identity());

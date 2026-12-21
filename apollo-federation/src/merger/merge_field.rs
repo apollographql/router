@@ -1279,7 +1279,7 @@ impl Merger {
                 join_argument(
                     argument,
                     argument.directives.get(&names.require).and_then(selection),
-                    argument.default_value.as_deref(),
+                    argument.default_value.as_ref(),
                 )
             })
             .collect();
@@ -1385,7 +1385,7 @@ impl Merger {
 fn join_argument(
     argument: &InputValueDefinition,
     selection: Option<String>,
-    default: Option<&Value>,
+    default: Option<&Node<Value>>,
 ) -> Node<Value> {
     let mut fields = vec![
         (
@@ -1404,10 +1404,7 @@ fn join_argument(
         ));
     }
     if let Some(default) = default {
-        fields.push((
-            JOIN_DEFAULT_ARGUMENT_NAME,
-            Node::new(Value::String(default.serialize().no_indent().to_string())),
-        ));
+        fields.push((JOIN_DEFAULT_ARGUMENT_NAME, default.clone()));
     }
     Node::new(Value::Object(fields))
 }

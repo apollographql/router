@@ -907,8 +907,12 @@ impl Subgraph<Validated> {
     /// expects: derive `@key` resolvability from lookups (see
     /// [`crate::composite_schemas::normalize`]), then remove `@internal` elements and `@require`
     /// arguments, which are not merged (see [`crate::composite_schemas::internal`]). Unchanged
-    /// when the subgraph applies no GraphQL Federation directive.
-    pub(crate) fn normalize_source_schema(mut self) -> Result<Self, SubgraphError> {
+    /// when the subgraph applies no GraphQL Federation directive. Lookups at the `overridden`
+    /// coordinates, which another subgraph takes without a label, recall no keys.
+    pub(crate) fn normalize_source_schema(
+        mut self,
+        overridden: Option<&IndexSet<String>>,
+    ) -> Result<Self, SubgraphError> {
         let metadata = &self.state.metadata;
         if !metadata.uses_composite_directives() || self.state.source_schema.is_some() {
             return Ok(self);
@@ -928,6 +932,7 @@ impl Subgraph<Validated> {
                 &self.state.schema,
                 &mut schema,
                 &names,
+                overridden,
             )
             .map_err(to_error)?;
         }

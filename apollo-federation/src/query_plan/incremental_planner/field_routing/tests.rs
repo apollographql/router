@@ -256,26 +256,6 @@ fn mutation_produces_sequential_plan() {
     );
 }
 
-#[test]
-fn mutation_multiple_fields_are_not_merged() {
-    let plan_str = plan_query(
-        SCHEMA,
-        r#"mutation { createUser(name: "Alice") { id name } updateUser(id: "1", name: "Bob") { id name } }"#,
-    );
-    assert!(
-        plan_str.contains("Sequence"),
-        "Same-subgraph mutation fields get one fetch each, in sequence: {plan_str}"
-    );
-    assert!(
-        plan_str.contains("createUser"),
-        "Plan should contain createUser: {plan_str}"
-    );
-    assert!(
-        plan_str.contains("updateUser"),
-        "Plan should contain updateUser: {plan_str}"
-    );
-}
-
 /// Repro for the "local edge suppresses a required key hop" gap: `profile`
 /// is shareable in A and B, but A's copy of `Profile` lacks `detail` and
 /// `Profile` has no key, so once `profile` is routed to A, `detail` is
@@ -3341,6 +3321,23 @@ fn plan_from_subgraph_root(
     Result<super::super::BulbPlan, FederationError>,
     crate::query_plan::query_planner::QueryPlanningStatistics,
 ) {
+    plan_with_budget(schema, Some(subgraph), query, default_config(), |config| {
+        super::super::BulbBudget::new(config)
+    })
+}
+
+/// Plans `query` from `subgraph`'s query root, or from the federated query
+/// root when `subgraph` is `None`, with the budget `budget` makes.
+fn plan_with_budget(
+    schema: &str,
+    subgraph: Option<&str>,
+    query: &str,
+    config: QueryPlannerConfig,
+    budget: impl FnOnce(&IncrementalPlannerConfig) -> super::super::BulbBudget,
+) -> (
+    Result<super::super::BulbPlan, FederationError>,
+    crate::query_plan::query_planner::QueryPlanningStatistics,
+) {
     use crate::query_plan::query_planning_traversal::QueryPlanningParameters;
     use crate::schema::position::SchemaRootDefinitionKind;
 
@@ -3358,11 +3355,14 @@ fn plan_from_subgraph_root(
         .expect("query graph"),
     );
     let statistics = crate::query_plan::query_planner::QueryPlanningStatistics::default();
-    let head = *query_graph
-        .root_kinds_to_nodes_by_source(subgraph)
-        .expect("subgraph root kinds")
+    let roots = match subgraph {
+        Some(subgraph) => query_graph.root_kinds_to_nodes_by_source(subgraph),
+        None => query_graph.root_kinds_to_nodes(),
+    };
+    let head = *roots
+        .expect("root kinds")
         .get(&SchemaRootDefinitionKind::Query)
-        .expect("subgraph query root");
+        .expect("query root");
 
     let operation =
         crate::operation::Operation::parse(supergraph.schema.clone(), query, "test.graphql")
@@ -3378,7 +3378,7 @@ fn plan_from_subgraph_root(
         head,
         head_must_be_root: true,
         abstract_types_with_inconsistent_runtime_types: Default::default(),
-        config: default_config(),
+        config,
         statistics: &statistics,
         override_conditions: crate::query_graph::OverrideConditions::new(
             &query_graph,
@@ -3390,15 +3390,26 @@ fn plan_from_subgraph_root(
         client_labels: Default::default(),
     };
 
+    let mut budget = budget(&parameters.config.incremental_planner);
     let mut naming = super::super::OperationNaming::new(false);
-    let result = super::super::build_bulb_plan(
-        &parameters,
-        &selection_set,
-        SchemaRootDefinitionKind::Query,
-        &mut naming,
-        false,
-    );
+    let result =
+        super::super::build_bulb_plan(&parameters, &selection_set, &mut naming, &mut budget, false);
     (result, statistics)
+}
+
+/// A later search that starts past the shared deadline still gets the
+/// configured timeout to find a first plan.
+#[test]
+fn search_past_the_shared_deadline_still_plans() {
+    let mut config = default_config();
+    config.incremental_planner.timeout = Some(std::time::Duration::from_secs(30));
+    let spent = |_: &_| super::super::BulbBudget {
+        fuel: 0,
+        deadline: Some(std::time::Instant::now()),
+        started: true,
+    };
+    let (result, _) = plan_with_budget(SCHEMA, None, "{ user { name email } }", config, spent);
+    result.expect("plans");
 }
 
 /// Planning from a concrete subgraph root type (a SchemaType head) seeds the
@@ -8043,6 +8054,188 @@ fn requires_split_group_after_chained_hop_routes_missing_exit_key() {
     );
     let from_identity = BTreeSet::from([("identity".to_string(), "{ upc }".to_string())]);
     assert_eq!(keys, vec![from_identity.clone(), from_identity]);
+}
+
+#[test]
+fn conditional_repeat_of_a_mutation_field_is_fetched_once() {
+    let schema = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/query_plan/supergraphs/inc_mutation_consecutive_same_subgraph_fields_share_a_fetch.graphql"
+    ));
+    let query = r#"mutation($include: Boolean!) {
+        createUser(name: "Alice") { id }
+        ... @include(if: $include) { createUser(name: "Alice") { name } }
+    }"#;
+    for config in [QueryPlannerConfig::default(), default_config()] {
+        let incremental = config.incremental_planner.enabled;
+        let plan = plan_query_with_options(schema, query, config, Default::default());
+        assert_eq!(
+            plan.matches("Fetch(service:").count(),
+            1,
+            "incremental={incremental}\n{plan}"
+        );
+    }
+}
+
+#[test]
+fn each_repeated_mutation_response_key_is_fetched_once() {
+    let schema = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/query_plan/supergraphs/inc_mutation_consecutive_same_subgraph_fields_share_a_fetch.graphql"
+    ));
+    let queries = [
+        r#"mutation { createUser(name: "Alice") { id } createUser(name: "Alice") { name } }"#,
+        r#"mutation { createUser(name: "Alice") { id } ... on Mutation { createUser(name: "Alice") { name } } }"#,
+        r#"mutation { createUser(name: "Alice") { id } ...F } fragment F on Mutation { createUser(name: "Alice") { name } }"#,
+        r#"mutation($skip: Boolean!) { createUser(name: "Alice") { id } ... @skip(if: $skip) { createUser(name: "Alice") { name } } }"#,
+        r#"mutation($include: Boolean!) { createUser(name: "Alice") { id } createUser(name: "Alice") @include(if: $include) { name } }"#,
+        r#"mutation($include: Boolean!) { ... @include(if: $include) { createUser(name: "Alice") { id } } ... @include(if: $include) { createUser(name: "Alice") { name } } }"#,
+        r#"mutation($include: Boolean!) { a: createUser(name: "Alice") { id } ... @include(if: $include) { a: createUser(name: "Alice") { name email } } }"#,
+    ];
+    let failures: Vec<_> = queries
+        .into_iter()
+        .map(|query| plan_query_with_options(schema, query, default_config(), Default::default()))
+        .filter(|plan| {
+            plan.split("Fetch(service:")
+                .filter(|fetch| fetch.contains("createUser("))
+                .count()
+                != 1
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn try_plan_with_router_specs(
+    schema: &str,
+    query: &str,
+    config: QueryPlannerConfig,
+) -> Result<crate::query_plan::QueryPlan, FederationError> {
+    let supergraph = Supergraph::new_with_router_specs(schema).expect("supergraph parse");
+    let planner = QueryPlanner::new(&supergraph, config).expect("planner creation");
+    let document = apollo_compiler::ExecutableDocument::parse_and_validate(
+        planner.api_schema().schema(),
+        query,
+        "test.graphql",
+    )
+    .expect("query parse");
+    planner.build_query_plan(&document, None, Default::default())
+}
+
+fn compose_supergraph_sdl(subgraphs: &[(&str, &str)]) -> String {
+    let parsed = subgraphs
+        .iter()
+        .map(|(name, sdl)| {
+            crate::subgraph::typestate::Subgraph::parse(name, &format!("http://{name}"), sdl)
+                .unwrap_or_else(|e| panic!("{name} parses: {e}"))
+        })
+        .collect();
+    let supergraph = crate::composition::compose(parsed, Default::default())
+        .unwrap_or_else(|e| panic!("composes: {e:?}"));
+    supergraph.schema().schema().to_string()
+}
+
+const FED_LINK: &str = r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@key", "@shareable"])"#;
+
+/// Root fields alternate between subgraphs a and d, so each runs its own
+/// search. The searches share one fuel budget.
+#[test]
+fn mutation_fields_share_one_fuel_budget() {
+    let a = format!(
+        r#"{FED_LINK}
+          type Query {{ q: Int }}
+          type Mutation {{ m1: User m3: User }}
+          type User @key(fields: "id") {{ id: ID! }}
+        "#
+    );
+    let b = format!(
+        r#"{FED_LINK}
+          type User @key(fields: "id") {{ id: ID! profile: Profile @shareable }}
+          type Profile @key(fields: "id") {{ id: ID! }}
+        "#
+    );
+    let c = format!(
+        r#"{FED_LINK}
+          type User @key(fields: "id") {{ id: ID! profile: Profile @shareable }}
+          type Profile @key(fields: "id") {{ id: ID! detail: String }}
+        "#
+    );
+    let d = format!(
+        r#"{FED_LINK}
+          type Mutation {{ n: User }}
+          type User @key(fields: "id") {{ id: ID! }}
+        "#
+    );
+    let supergraph = compose_supergraph_sdl(&[
+        ("a", a.as_str()),
+        ("b", b.as_str()),
+        ("c", c.as_str()),
+        ("d", d.as_str()),
+    ]);
+    let config = |fuel| QueryPlannerConfig {
+        incremental_planner: IncrementalPlannerConfig {
+            enabled: true,
+            beam_width: 4,
+            fuel,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let plan =
+        |query, fuel| try_plan_with_router_specs(&supergraph, query, config(fuel)).expect("plans");
+    let fetches_to_b = |plan: &crate::query_plan::QueryPlan| {
+        collect_fetches(plan)
+            .iter()
+            .filter(|fetch| &*fetch.subgraph_name == "b")
+            .count()
+    };
+    let fuel_consumed = |plan: &crate::query_plan::QueryPlan| {
+        plan.statistics
+            .fuel_consumed
+            .get()
+            .expect("fuel consumed is reported")
+    };
+
+    let one = "mutation { m1 { profile { detail } } }";
+    let three =
+        "mutation { m1 { profile { detail } } n { profile { detail } } m3 { profile { detail } } }";
+
+    let greedy = plan(one, 0);
+    assert_eq!(
+        fetches_to_b(&greedy),
+        1,
+        "greedy detours through b:\n{greedy}"
+    );
+
+    let optimized = plan(one, 100_000);
+    assert_eq!(
+        fetches_to_b(&optimized),
+        0,
+        "fuel removes the detour:\n{optimized}"
+    );
+    let one_field_fuel = fuel_consumed(&optimized) + 1;
+    let budgeted = plan(one, one_field_fuel);
+    assert_eq!(
+        fetches_to_b(&budgeted),
+        0,
+        "the budget is enough to optimize one field:\n{budgeted}"
+    );
+
+    let limited = plan(three, one_field_fuel);
+    assert!(
+        fetches_to_b(&limited) >= 1,
+        "a budget one field exhausts ({one_field_fuel}) cannot also optimize the other two:\n{limited}",
+    );
+
+    let each_alone: u64 = [
+        "mutation { m1 { profile { detail } } }",
+        "mutation { n { profile { detail } } }",
+        "mutation { m3 { profile { detail } } }",
+    ]
+    .into_iter()
+    .map(|op| fuel_consumed(&plan(op, 100_000)))
+    .sum();
+    let all = plan(three, 100_000);
+    assert_eq!(fuel_consumed(&all), each_alone);
 }
 
 fn connector_fetch_services(subgraph: &str, query: &str) -> Vec<String> {

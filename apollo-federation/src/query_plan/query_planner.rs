@@ -24,6 +24,7 @@ use crate::Supergraph;
 use crate::bail;
 use crate::error::FederationError;
 use crate::error::SingleFederationError;
+use crate::error::UnsupportedFeatureKind;
 use crate::internal_error;
 use crate::operation::NormalizedDefer;
 use crate::operation::Operation;
@@ -283,13 +284,13 @@ pub struct QueryPlanningStatistics {
     /// `best_plan_cost` can be NaN, if the cost is not computed or irrelevant.
     #[serde(deserialize_with = "deserialize_f64_nullable")]
     pub best_plan_cost: f64,
-    /// Incremental planner fuel spent improving on the first complete plan.
-    /// Mutations run one search per top-level field and report the search that
-    /// spent the most. `None` when the incremental planner is disabled.
+    /// Incremental planner fuel spent improving on the first complete plan,
+    /// summed over the operation's searches. `None` when the incremental
+    /// planner is disabled.
     #[serde(default, skip_serializing_if = "cell_is_none")]
     pub fuel_consumed: Cell<Option<u64>>,
-    /// Fuel left in the search reported by `fuel_consumed`. `Some(0)` means
-    /// the budget ran out.
+    /// Fuel left after the operation's searches. `Some(0)` means the budget
+    /// ran out.
     #[serde(default, skip_serializing_if = "cell_is_none")]
     pub fuel_remaining: Cell<Option<u64>>,
     /// `non_local_selections_count` can be `None`, if
@@ -391,6 +392,33 @@ pub struct QueryPlanner {
     abstract_types_with_inconsistent_runtime_types: IndexSet<Name>,
 }
 
+/// Neither planner can fetch entities through `@lookup` fields or supply `@require` arguments
+/// yet, so a plan through a subgraph applying them would be wrong or fail at runtime.
+fn reject_graphql_federation_directives(query_graph: &QueryGraph) -> Result<(), FederationError> {
+    let subgraphs: Vec<String> = query_graph
+        .subgraphs()
+        .filter(|(_, schema)| {
+            schema
+                .subgraph_metadata()
+                .is_some_and(|metadata| metadata.uses_composite_directives())
+        })
+        .map(|(name, _)| format!("`{name}`"))
+        .sorted()
+        .collect();
+    if subgraphs.is_empty() {
+        return Ok(());
+    }
+    Err(SingleFederationError::UnsupportedFeature {
+        message: format!(
+            "Query planning does not support the GraphQL Federation directives (@lookup, \
+             @internal, @is, @require) yet. Subgraphs applying them: {}",
+            subgraphs.join(", ")
+        ),
+        kind: UnsupportedFeatureKind::GraphQLFederation,
+    }
+    .into())
+}
+
 impl QueryPlanner {
     #[cfg_attr(
         feature = "snapshot_tracing",
@@ -417,6 +445,7 @@ impl QueryPlanner {
             Some(true),
             Some(true),
         )?;
+        reject_graphql_federation_directives(&query_graph)?;
 
         let interface_types_with_interface_objects = supergraph
             .schema
@@ -1026,24 +1055,24 @@ fn compute_plan_internal(
         == SchemaRootDefinitionKind::Mutation
         && use_incremental
     {
-        // BULB planner: plan each top-level mutation field independently,
-        // then sequence the results. One naming state spans all fields so
+        // BULB planner: plan each group of root fields separately, then
+        // sequence the results. One naming state spans all groups so
         // generated subgraph operation names stay unique across the plan.
         let mut naming = crate::query_plan::incremental_planner::OperationNaming::new(
             parameters.config.generate_query_fragments,
         );
+        let mut budget = crate::query_plan::incremental_planner::BulbBudget::new(
+            &parameters.config.incremental_planner,
+        );
         let mut plans: Vec<Option<PlanNode>> = Vec::new();
-        for field_selection in parameters
-            .operation
-            .selection_set
-            .clone()
-            .split_top_level_fields()
+        for group in
+            crate::query_plan::incremental_planner::mutation_root_groups(parameters, has_defers)?
         {
             let bulb = crate::query_plan::incremental_planner::build_bulb_plan(
                 parameters,
-                &field_selection,
-                root_kind,
+                &group,
                 &mut naming,
+                &mut budget,
                 has_defers,
             )?;
             plans.push(bulb.plan);
@@ -1098,8 +1127,10 @@ fn compute_plan_internal(
         let bulb = crate::query_plan::incremental_planner::build_bulb_plan(
             parameters,
             &selection_set,
-            root_kind,
             &mut naming,
+            &mut crate::query_plan::incremental_planner::BulbBudget::new(
+                &parameters.config.incremental_planner,
+            ),
             has_defers,
         )?;
         (bulb.plan, vec![], None, bulb.cost)

@@ -30,6 +30,7 @@ use tracing::trace;
 use crate::LinkSpecDefinition;
 use crate::api_schema;
 use crate::bail;
+use crate::composite_schemas::restored::validate_restored_elements;
 use crate::composition::CompositionOptions;
 use crate::connectors::spec::CONNECT_VERSIONS;
 use crate::error::CompositionError;
@@ -699,6 +700,7 @@ impl Merger {
         } else {
             validate_merged_schema(&self.merged, &self.subgraphs, &mut errors)?;
             validate_one_of_default_values(&self.merged, &self.subgraphs, &mut errors);
+            validate_restored_elements(self.merged.schema(), &self.subgraphs, &mut errors)?;
             if !self.access_control_directives_in_supergraph.is_empty() {
                 validate_transitive_access_control_requirements_in_the_supergraph(
                     self.join_spec_definition,

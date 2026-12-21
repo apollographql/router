@@ -1106,7 +1106,13 @@ impl FetchGraph {
         let stripped = if is_entity {
             drop_covered_condition_fragments_in_casts(&stripped)?
         } else {
-            drop_covered_condition_fragments(&stripped)?
+            let mutation_root = subgraph_schema
+                .schema()
+                .schema_definition
+                .mutation
+                .as_ref()
+                .is_some_and(|root| **root == *parent_type.type_name());
+            drop_covered_condition_fragments(&stripped, mutation_root)?
         };
         let selection_without_conditions = if is_entity {
             let mut selections = SelectionMap::new();
@@ -1373,9 +1379,11 @@ fn common_selection_conditions(
 /// makes unconditionally, e.g. the `... @include(if: $a) { __typename id }`
 /// a gated key input leaves next to an unconditional `__typename id`. Such
 /// fragments left with no directives once the fetch's own conditions are
-/// removed are inlined.
+/// removed are inlined. Mutation root fields run in order, so there only an
+/// earlier selection covers a fragment.
 fn drop_covered_condition_fragments(
     selection_set: &SelectionSet,
+    mutation_root: bool,
 ) -> Result<SelectionSet, FederationError> {
     let is_condition_only = |selection: &Selection| match selection {
         Selection::InlineFragment(frag_sel) => {
@@ -1399,22 +1407,27 @@ fn drop_covered_condition_fragments(
     };
     let mut selections = Vec::with_capacity(selection_set.selections.len());
     let mut unconditional = empty();
+    let mut covered_before = Vec::with_capacity(selection_set.selections.len());
     for selection in selection_set.selections.values() {
         let selection = match selection {
             Selection::Field(field_sel) => match &field_sel.selection_set {
                 Some(sub) => Selection::Field(Arc::new(FieldSelection {
                     field: field_sel.field.clone(),
-                    selection_set: Some(drop_covered_condition_fragments(sub)?),
+                    selection_set: Some(drop_covered_condition_fragments(sub, false)?),
                 })),
                 None => selection.clone(),
             },
             Selection::InlineFragment(frag_sel) => {
                 Selection::InlineFragment(Arc::new(InlineFragmentSelection::new(
                     frag_sel.inline_fragment.clone(),
-                    drop_covered_condition_fragments(&frag_sel.selection_set)?,
+                    drop_covered_condition_fragments(&frag_sel.selection_set, false)?,
                 )))
             }
         };
+        covered_before.push(match &selection {
+            Selection::InlineFragment(frag_sel) => unconditional.contains(&frag_sel.selection_set),
+            Selection::Field(_) => false,
+        });
         match &selection {
             Selection::InlineFragment(frag_sel) if is_condition_only(&selection) => {
                 if frag_sel.inline_fragment.directives.is_empty() {
@@ -1426,12 +1439,17 @@ fn drop_covered_condition_fragments(
         selections.push(selection);
     }
     let mut result = empty();
-    for selection in &selections {
+    for (selection, covered_before) in selections.iter().zip(covered_before) {
         match selection {
             Selection::InlineFragment(frag_sel) if is_condition_only(selection) => {
+                let covered = if mutation_root {
+                    covered_before
+                } else {
+                    unconditional.contains(&frag_sel.selection_set)
+                };
                 if frag_sel.inline_fragment.directives.is_empty() {
                     result.add_local_selection_set(&frag_sel.selection_set)?;
-                } else if !unconditional.contains(&frag_sel.selection_set) {
+                } else if !covered {
                     result.add_local_selection(selection)?;
                 }
             }
@@ -1454,7 +1472,7 @@ fn drop_covered_condition_fragments_in_casts(
             Selection::InlineFragment(frag_sel) => {
                 Selection::InlineFragment(Arc::new(InlineFragmentSelection::new(
                     frag_sel.inline_fragment.clone(),
-                    drop_covered_condition_fragments(&frag_sel.selection_set)?,
+                    drop_covered_condition_fragments(&frag_sel.selection_set, false)?,
                 )))
             }
             Selection::Field(_) => selection.clone(),

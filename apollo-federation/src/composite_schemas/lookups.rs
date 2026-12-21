@@ -41,6 +41,11 @@ pub(crate) struct LookupKey {
 }
 
 impl Lookup {
+    /// The lookup field's `Type.field` coordinate.
+    pub(crate) fn coordinate(&self) -> &str {
+        &self.coordinate
+    }
+
     /// The named return type of the lookup field.
     pub(crate) fn return_type(&self) -> &Name {
         &self.return_type
