@@ -5,6 +5,7 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::plugins::traffic_shaping::BatchDeadline;
 use crate::query_planner::batch_operation::BatchMember;
+use crate::query_planner::fetch::BatchRetry;
 use crate::query_planner::fetch::blamed_members;
 use crate::query_planner::fetch::split_by_member;
 use crate::services::fetch::ErrorMapping;
@@ -79,19 +80,16 @@ impl CacheService {
             let misses = join_all(forwards)
                 .await
                 .into_iter()
-                .zip(&batch.sent)
-                .filter_map(|(forward, member)| Some((member.clone(), forward.ok()?)))
-                .collect::<Vec<_>>();
+                .enumerate()
+                .filter_map(|(index, forward)| Some((index, forward.ok()?)))
+                .collect();
             let _ = outer.context.insert(
                 CacheMetricContextKey::new(outer.subgraph_name.clone()),
                 std::mem::take(&mut *counts.lock()),
             );
-            forward_misses(self.service, outer, misses).await
+            forward_misses(self.service, outer, &batch.sent, misses).await
         };
-        let ((mut response, retry), replies) = futures::join!(gather, join_all(replies));
-        if retry {
-            return Ok(response);
-        }
+        let (mut response, replies) = futures::join!(gather, join_all(replies));
         merge_members(&mut response, &batch.sent, replies)?;
         Ok(response)
     }
@@ -100,8 +98,9 @@ impl CacheService {
 async fn forward_misses(
     mut service: subgraph::BoxCloneService,
     mut outer: subgraph::Request,
-    misses: Vec<(Arc<BatchMember>, Forward)>,
-) -> (subgraph::Response, bool) {
+    members: &[Arc<BatchMember>],
+    misses: Vec<(usize, Forward)>,
+) -> subgraph::Response {
     let mut response = subgraph::Response::new_from_response(
         http::Response::default(),
         outer.context.clone(),
@@ -109,14 +108,21 @@ async fn forward_misses(
         outer.id.clone(),
     );
     if misses.is_empty() {
-        return (response.answered_by_router(), false);
+        return response.answered_by_router();
     }
 
     let (mut requests, forwarded): (Vec<_>, Vec<_>) = misses
         .into_iter()
-        .map(|(member, (request, reply))| {
+        .map(|(index, (request, reply))| {
             let variables = request.subgraph_request.into_body().variables;
-            ((member.clone(), variables), (member, request.id, reply))
+            let entities = variables
+                .get(REPRESENTATIONS)
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            (
+                (members[index].clone(), variables),
+                (index, request.id, reply, entities),
+            )
         })
         .unzip();
     let sent = if let [(member, variables)] = requests.as_mut_slice() {
@@ -143,27 +149,34 @@ async fn forward_misses(
         (Ok(()), None) => service.call(outer).await,
         (Err(reason), _) => Err(anyhow::anyhow!(reason).into()),
     };
-    let members = forwarded.iter().map(|(member, _, _)| Some(member.as_ref()));
-    match result.map_to_graphql_error(response.subgraph_name.clone(), &Path::default()) {
+    let sent = forwarded
+        .iter()
+        .map(|(index, ..)| Some(members[*index].as_ref()));
+    let retry = match result.map_to_graphql_error(response.subgraph_name.clone(), &Path::default())
+    {
         Ok(upstream) => {
             response.context = upstream.context;
             response.response = upstream.response;
-            if response.response.status().is_success()
-                && blamed_members(members.clone(), response.response.body()).is_some()
-            {
-                return (response, true);
+            let body = response.response.body();
+            if response.response.status().is_success() || matches!(body.data, Some(Value::Null)) {
+                blamed_members(sent.clone(), body)
+            } else {
+                None
             }
         }
-        Err(error) => response.response.body_mut().errors.push(error),
-    }
-    let blocked = !succeeded_without_errors(&response.response)
-        || response
-            .response
-            .body()
-            .data
-            .as_ref()
-            .is_none_or(Value::is_null);
-    let (parts, mut outer_body) = std::mem::take(&mut response.response).into_parts();
+        Err(error) => {
+            response.response.body_mut().errors.push(error);
+            None
+        }
+    };
+    let retry_alone = retry
+        .as_ref()
+        .is_some_and(|blamed| blamed.iter().filter(|&&blamed| blamed).count() != 1);
+    let mut blamed_members = vec![None; members.len()];
+    let (mut parts, mut outer_body) = std::mem::take(&mut response.response).into_parts();
+    let blocked = !parts.status.is_success()
+        || !outer_body.errors.is_empty()
+        || outer_body.data.as_ref().is_none_or(Value::is_null);
     let mut member_parts = parts.clone();
     if blocked {
         member_parts.extensions.insert(BlockBatchStore);
@@ -175,19 +188,22 @@ async fn forward_misses(
         ..Default::default()
     };
     let responses = if forwarded.len() > 1 {
-        split_by_member(members, body)
+        split_by_member(sent, body)
     } else {
         vec![body]
     };
     let tags = (forwarded.len() > 1).then(|| batch_tags(&outer_body.extensions));
-    for ((_, id, reply), mut body) in forwarded.into_iter().zip(responses) {
+    for (position, ((index, id, reply, entities), mut body)) in
+        forwarded.into_iter().zip(responses).enumerate()
+    {
+        if let Some(blamed) = &retry {
+            let blamed = blamed[position];
+            blamed_members[index] = Some(blamed);
+            if !blamed || retry_alone {
+                body.errors.clear();
+            }
+        }
         if let Some(tags) = &tags {
-            let entities = body
-                .data
-                .as_ref()
-                .and_then(|data| data.get(ENTITIES))
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
             body.extensions = outer_body.extensions.clone();
             body.extensions.insert(
                 GRAPHQL_RESPONSE_EXTENSION_ROOT_FIELDS_CACHE_TAGS,
@@ -206,8 +222,11 @@ async fn forward_misses(
         );
         let _ = reply.send(member);
     }
+    if retry.is_some() {
+        parts.extensions.insert(BatchRetry(blamed_members));
+    }
     response.response = http::Response::from_parts(parts, outer_body);
-    (response, false)
+    response
 }
 
 fn batch_tags(extensions: &Object) -> Value {
@@ -236,17 +255,14 @@ fn merge_members(
 ) -> Result<(), BoxError> {
     let mut data = Object::new();
     let mut errors = Vec::new();
-    let mut control = None;
+    let mut control = CacheControl::default();
     for (member, reply) in members.iter().zip(replies) {
         let reply = reply.map_to_graphql_error(outer.subgraph_name.clone(), &Path::default());
         let member_control = reply.as_ref().map_or_else(
             |_| Ok(CacheControl::default_no_store()),
             |reply| CacheControl::try_from(reply.response.headers()),
         )?;
-        control = Some(match control {
-            None => member_control,
-            Some(previous) => CacheControl::merge(&previous, &member_control),
-        });
+        control = control.merge(&member_control);
         let member_body = match reply {
             Ok(reply) => reply.response.into_body(),
             Err(error) => graphql::Response::builder().error(error).build(),
@@ -270,9 +286,8 @@ fn merge_members(
             errors.push(error);
         }
     }
-    control
-        .unwrap_or_default()
-        .update_response_headers(outer.response.headers_mut())?;
+    outer.response.headers_mut().remove(http::header::AGE);
+    control.update_response_headers(outer.response.headers_mut())?;
     let body = outer.response.body_mut();
     body.data = Some(Value::Object(data));
     body.errors = errors;

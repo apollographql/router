@@ -30,7 +30,7 @@ use crate::plugins::subscription::SubscriptionConfig;
 use crate::plugins::subscription::fetch_service_handle_subscription;
 use crate::query_planner::FETCH_SPAN_NAME;
 use crate::query_planner::batch_operation::BatchMember;
-use crate::query_planner::fetch::blamed_fetches;
+use crate::query_planner::fetch::blamed_members;
 use crate::query_planner::fetch::expand_flattened_errors;
 use crate::query_planner::fetch::send_to_subgraph;
 use crate::query_planner::fetch::split_response;
@@ -436,7 +436,7 @@ impl FetchService {
         let subfetch_trace =
             SubfetchTrace::capture(body.query.as_deref().unwrap_or_default(), &body.variables);
         Box::pin(async move {
-            let response = match send_to_subgraph(
+            let (response, retry) = match send_to_subgraph(
                 service,
                 subgraph_request,
                 &service_name,
@@ -451,7 +451,14 @@ impl FetchService {
                     return Ok((Value::default(), errors.collect()));
                 }
             };
-            let Some(blamed) = blamed_fetches(&fetches, &response) else {
+            let retry = retry.map(|retry| retry.0).or_else(|| {
+                blamed_members(
+                    fetches.iter().map(|fetch| fetch.batch_member.as_deref()),
+                    &response,
+                )
+                .map(|blamed| blamed.into_iter().map(Some).collect())
+            });
+            let Some(blamed) = retry else {
                 // A fetch sent alone goes out in its own operation.
                 let shared = fetches.len() > 1;
                 return Ok(merge_responses(
@@ -466,21 +473,26 @@ impl FetchService {
             // for the data they would have had on their own. An error on a nullable field does
             // not null the response, so when several members have errors each goes out alone to
             // learn whether it was the one that did. One member with errors is the one that did.
-            let (mut failed, unaffected): (Vec<_>, Vec<_>) = fetches
-                .into_iter()
-                .zip(blamed)
-                .partition(|(_, blamed)| *blamed);
-            let mut resent: Vec<Vec<FetchWithVariables>> = Vec::new();
-            if !unaffected.is_empty() {
-                resent.push(unaffected.into_iter().map(|(fetch, _)| fetch).collect());
+            let retry_alone = blamed
+                .iter()
+                .filter(|blamed| **blamed == Some(true))
+                .count()
+                != 1;
+            let mut completed = Vec::new();
+            let mut together = Vec::new();
+            let mut resent = Vec::new();
+            for (fetch, blamed) in fetches.into_iter().zip(blamed) {
+                match blamed {
+                    Some(false) => together.push(fetch),
+                    Some(true) if retry_alone => resent.push(vec![fetch]),
+                    _ => completed.push(fetch),
+                }
             }
-            let (mut value, mut errors) = if let [_] = failed.as_slice() {
-                let failed: Vec<_> = failed.drain(..).map(|(fetch, _)| fetch).collect();
-                merge_responses(&schema, &failed, response, true, hoist_orphan_errors)
-            } else {
-                resent.extend(failed.into_iter().map(|(fetch, _)| vec![fetch]));
-                (Value::default(), Vec::new())
-            };
+            if !together.is_empty() {
+                resent.insert(0, together);
+            }
+            let (mut value, mut errors) =
+                merge_responses(&schema, &completed, response, true, hoist_orphan_errors);
             let (supergraph_request, context) = retry_request;
             let retries = resent.into_iter().map(|fetches| {
                 Self::fetch_with_subgraph_service(

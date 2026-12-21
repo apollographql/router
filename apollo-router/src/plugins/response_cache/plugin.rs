@@ -2021,7 +2021,12 @@ impl CacheService {
                 // give fresh entities the remaining lifetime of their cached siblings.
                 let mut store_cache_control = response_cache_control.clone();
                 let mut header_cache_control = match cache_result.1 {
-                    Some(control_from_cached) => response_cache_control.merge(&control_from_cached),
+                    Some(control_from_cached) => {
+                        if self.member.is_some() {
+                            response.response.headers_mut().remove(http::header::AGE);
+                        }
+                        response_cache_control.merge(&control_from_cached)
+                    }
                     None => response_cache_control,
                 };
 
@@ -2748,6 +2753,11 @@ async fn cache_store_entities_from_response(
     indexes: Arc<InvalidationIndexes>,
     cdn_invalidation_enabled: bool,
 ) -> Result<(), BoxError> {
+    let batch_store_blocked = response
+        .response
+        .extensions()
+        .get::<BlockBatchStore>()
+        .is_some();
     let mut data = response.response.body_mut().data.take();
 
     if let Some(mut entities) = data
@@ -2807,11 +2817,7 @@ async fn cache_store_entities_from_response(
             private_id,
             update_key_private,
             should_cache_private,
-            response
-                .response
-                .extensions()
-                .get::<BlockBatchStore>()
-                .is_some(),
+            batch_store_blocked,
             &response.subgraph_name,
             per_entity_surrogate_keys,
             response.context.clone(),
@@ -2828,8 +2834,11 @@ async fn cache_store_entities_from_response(
         // `new_errors` holds every subgraph error, including those with no entity slot.
         response.response.body_mut().errors = new_errors;
     } else {
-        let (new_entities, new_errors) =
-            assemble_response_from_errors(&response.response.body().errors, &mut result_from_cache);
+        let (new_entities, new_errors) = assemble_failed_entities(
+            &response.response.body().errors,
+            &mut result_from_cache,
+            batch_store_blocked,
+        );
 
         let mut data = Object::default();
         data.insert(ENTITIES, new_entities.into());
@@ -3972,6 +3981,15 @@ pub(super) fn assemble_response_from_errors(
     graphql_errors: &[Error],
     result: &mut Vec<IntermediateResult>,
 ) -> (Vec<Value>, Vec<Error>) {
+    assemble_failed_entities(graphql_errors, result, false)
+}
+
+fn assemble_failed_entities(
+    graphql_errors: &[Error],
+    result: &mut Vec<IntermediateResult>,
+    preserve_entity_paths: bool,
+) -> (Vec<Value>, Vec<Error>) {
+    let mut miss_index = 0;
     let mut new_entities = Vec::new();
     let mut new_errors = Vec::new();
 
@@ -3984,12 +4002,24 @@ pub(super) fn assemble_response_from_errors(
                 new_entities.push(Value::Null);
 
                 for mut error in graphql_errors.iter().cloned() {
-                    error.path = Some(Path(vec![
-                        PathElement::Key(ENTITIES.to_string(), None),
-                        PathElement::Index(new_entity_idx),
-                    ]));
+                    if preserve_entity_paths
+                        && let Some(index) = entity_index_from_error_path(&error)
+                    {
+                        if index != miss_index {
+                            continue;
+                        }
+                        if let Some(path) = &mut error.path {
+                            path.0[1] = PathElement::Index(new_entity_idx);
+                        }
+                    } else {
+                        error.path = Some(Path(vec![
+                            PathElement::Key(ENTITIES.to_string(), None),
+                            PathElement::Index(new_entity_idx),
+                        ]));
+                    }
                     new_errors.push(error);
                 }
+                miss_index += 1;
             }
         }
     }

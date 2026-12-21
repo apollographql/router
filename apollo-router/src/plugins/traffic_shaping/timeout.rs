@@ -5,9 +5,6 @@
 //! placed anywhere in the stack: no layer above it needs to know about the error.
 
 use std::future::Future;
-use std::future::poll_fn;
-use std::pin::pin;
-use std::task::Poll;
 use std::time::Duration;
 
 use apollo_federation::connectors::runtime::errors::Error;
@@ -37,15 +34,7 @@ impl BatchDeadline {
         context: crate::Context,
         name: String,
     ) -> subgraph::ServiceResult {
-        let mut future = pin!(tokio::time::timeout_at(self.0, future));
-        let result = poll_fn(|cx| {
-            if Instant::now() >= self.0 {
-                Poll::Ready(None)
-            } else {
-                future.as_mut().poll(cx).map(Result::ok)
-            }
-        })
-        .await;
+        let result = tokio::time::timeout_at(self.0, future).await.ok();
         result.unwrap_or_else(|| Ok(subgraph_timeout_response(context, name)))
     }
 }

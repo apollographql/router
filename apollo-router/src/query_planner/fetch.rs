@@ -412,6 +412,9 @@ fn collect_entities(
     groups
 }
 
+#[derive(Clone)]
+pub(crate) struct BatchRetry(pub Vec<Option<bool>>);
+
 #[allow(clippy::result_large_err)]
 pub(crate) async fn send_to_subgraph(
     service: BoxCloneService,
@@ -419,8 +422,8 @@ pub(crate) async fn send_to_subgraph(
     service_name: &str,
     current_dir: &Path,
     subfetch_trace: Option<&SubfetchTrace>,
-) -> Result<graphql::Response, Error> {
-    let (_parts, response) = service
+) -> Result<(graphql::Response, Option<BatchRetry>), Error> {
+    let (mut parts, response) = service
         .oneshot(subgraph_request)
         .instrument(tracing::trace_span!("subfetch_stream"))
         .await
@@ -438,7 +441,7 @@ pub(crate) async fn send_to_subgraph(
         }
         .to_graphql_error(Some(current_dir.to_owned())));
     }
-    Ok(response)
+    Ok((response, parts.extensions.remove()))
 }
 
 fn errors_by_member<'a>(
@@ -502,16 +505,6 @@ pub(crate) fn split_response(
 /// fetch owns one of its errors. None when no fetch does, since the router cannot tell which
 /// one failed. A response without data was rejected before execution, for example over an alias
 /// limit the shared operation exceeds, so every fetch is blamed and goes out again on its own.
-pub(crate) fn blamed_fetches(
-    fetches: &[FetchWithVariables],
-    response: &graphql::Response,
-) -> Option<Vec<bool>> {
-    blamed_members(
-        fetches.iter().map(|fetch| fetch.batch_member.as_deref()),
-        response,
-    )
-}
-
 pub(crate) fn blamed_members<'a>(
     members: impl ExactSizeIterator<Item = Option<&'a BatchMember>> + Clone,
     response: &graphql::Response,

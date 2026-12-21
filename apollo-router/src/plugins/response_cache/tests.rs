@@ -9088,12 +9088,13 @@ async fn batched_members_share_standalone_entries() {
                 "sentinel": "preserved",
             });
             let max_age = if body["query"].as_str().unwrap().contains("stockCount") {
-                30
+                60
             } else {
                 120
             };
             ResponseTemplate::new(200)
                 .insert_header("cache-control", format!("public, max-age={max_age}"))
+                .insert_header("age", "20")
                 .set_body_json(response)
         },
     )
@@ -9141,6 +9142,13 @@ async fn batched_members_share_standalone_entries() {
             .unwrap()
             .as_deref(),
         Some("preserved")
+    );
+    let control =
+        super::cache_control::CacheControl::try_from(response.response.headers()).unwrap();
+    assert!(
+        control
+            .max_age()
+            .is_some_and(|ttl| (38..=40).contains(&ttl))
     );
     let cold = get_cache_keys_context(&response).unwrap();
     assert_eq!(cold.len(), 4);
@@ -9240,7 +9248,11 @@ async fn batched_members_share_standalone_entries() {
     );
     let cache_control =
         super::cache_control::CacheControl::try_from(partial.response.headers()).unwrap();
-    assert!(cache_control.max_age().is_some_and(|ttl| ttl <= 30));
+    assert!(
+        cache_control
+            .max_age()
+            .is_some_and(|ttl| (35..=40).contains(&ttl))
+    );
     let partial_keys = get_cache_keys_context(&partial).unwrap();
     assert_eq!(first_response(partial).await.data, cold_response.data);
     let sent = inventory_requests(&subgraphs).await;
@@ -9487,4 +9499,102 @@ async fn batched_failure_returns_hits_without_writing_misses(#[case] timeout: bo
     let sent = inventory_requests(&subgraphs).await;
     assert_eq!(sent.len(), 3);
     assert_eq!(sent[1]["variables"], sent[2]["variables"]);
+}
+
+#[rstest]
+#[case::sole(200, false)]
+#[case::combined(200, true)]
+#[case::non_success_status(500, true)]
+#[tokio::test]
+async fn batched_null_data_preserves_cached_entity_slots(
+    #[case] status: u16,
+    #[case] combined: bool,
+) {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use crate::query_planner::batch_test_support::answer_inventory;
+    use crate::query_planner::batch_test_support::batch_harness;
+    use crate::query_planner::batch_test_support::first_response;
+    use crate::query_planner::batch_test_support::inventory_requests;
+    use crate::query_planner::batch_test_support::stock_books_and_films_plan;
+
+    let (plugin, storage) = inventory_cache(None).await;
+    let invalidation = plugin.invalidation.clone();
+    let failing = Arc::new(AtomicBool::new(false));
+    let fail_request = failing.clone();
+    let (harness, server) = batch_harness(
+        Some(stock_books_and_films_plan()),
+        serde_json::json!({}),
+        move |request: &wiremock::Request| {
+            let request = serde_json::from_slice(&request.body).unwrap();
+            if fail_request.swap(false, Ordering::Relaxed) {
+                let key = if combined { "_entities1" } else { "_entities" };
+                return ResponseTemplate::new(status)
+                    .insert_header("cache-control", "public, max-age=60")
+                    .set_body_json(serde_json::json!({
+                        "data": null,
+                        "errors": [{"message": "page missing", "path": [key, 0, "pages"]}],
+                    }));
+            }
+            ResponseTemplate::new(200)
+                .insert_header("cache-control", "public, max-age=60")
+                .set_body_json(answer_inventory(&request))
+        },
+    )
+    .await;
+    let service = harness
+        .extra_private_plugin(plugin)
+        .build_supergraph()
+        .await
+        .unwrap();
+    let cold = send_inventory_batch(&service, None).await;
+    wait_for_cache(
+        &storage,
+        expected_cached_keys(&get_cache_keys_context(&cold).unwrap()),
+    )
+    .await;
+    for tag in ["item-4", "item-2"]
+        .into_iter()
+        .take(if combined { 2 } else { 1 })
+    {
+        assert_eq!(
+            invalidation
+                .invalidate(vec![InvalidationRequest::CacheTag {
+                    scope: CacheScope::Subgraph,
+                    subgraphs: ["inventory".to_owned()].into(),
+                    cache_tag: tag.into(),
+                }])
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    failing.store(true, Ordering::Relaxed);
+    let failed = first_response(send_inventory_batch(&service, None).await).await;
+    let data = failed.data.unwrap();
+    assert_eq!(data["books"][0]["item"]["pages"], 10);
+    assert_eq!(data["films"][0]["item"]["minutes"], 90);
+    assert_eq!(data["nested"]["stockCount"], 7);
+    let paths = failed
+        .errors
+        .iter()
+        .map(|error| error.path.as_ref().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        paths.contains(&"/books/1/item/pages".to_string()),
+        "{paths:?}"
+    );
+    assert!(
+        paths.iter().all(|path| path.starts_with("/books/1/item")),
+        "{paths:?}"
+    );
+    let sent = inventory_requests(&server).await;
+    assert_eq!(sent.len(), if combined { 3 } else { 2 });
+    if combined {
+        let representations = sent[2]["variables"]["representations"].as_array().unwrap();
+        assert_eq!(representations.len(), 1);
+        assert_eq!(representations[0]["id"], "2");
+    }
 }
