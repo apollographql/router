@@ -93,8 +93,8 @@ impl FieldRoutingSearchSpace {
     }
 
     /// Find two targets whose direct edges together cover the immediate children.
-    /// Skip the split if any target serves everything or if we cannot classify
-    /// every child as directly available or reachable by a key hop.
+    /// A target that serves every child makes the split unnecessary. A target
+    /// we cannot classify does not rule out a split between other targets.
     fn key_hop_fork(
         &self,
         parent: &Selection,
@@ -109,8 +109,11 @@ impl FieldRoutingSearchSpace {
                 continue;
             };
             let Some(missing) = self.children_requiring_key_hops(target, children)? else {
-                return Ok(None);
+                continue;
             };
+            if missing.is_empty() {
+                return Ok(None);
+            }
             candidates.push((&options[index], missing));
         }
         for (primary, missing) in &candidates {
@@ -166,7 +169,7 @@ impl FieldRoutingSearchSpace {
             }
             missing.insert(index);
         }
-        Ok((!missing.is_empty()).then_some(missing))
+        Ok(Some(missing))
     }
 
     /// Query graph target node per option, `None` for options without a

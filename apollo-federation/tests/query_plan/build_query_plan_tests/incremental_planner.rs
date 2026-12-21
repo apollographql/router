@@ -9673,9 +9673,11 @@ fn compose_shareable_fork_fixture(subgraphs: &[(&str, &str)]) -> Supergraph {
     Supergraph::new_with_router_specs(&composed.schema().schema().to_string()).unwrap()
 }
 
-#[test]
-fn shareable_field_fetched_from_both_subgraphs() {
-    let supergraph = compose_shareable_fork_fixture(&[
+#[rstest::rstest]
+#[case::two_targets(false)]
+#[case::third_target_cannot_reach_either_child(true)]
+fn shareable_field_fetched_from_both_subgraphs(#[case] include_keyless_target: bool) {
+    let mut subgraphs = vec![
         (
             "r",
             r#"type Query { h: H } type H @key(fields: "id") { id: ID! }"#,
@@ -9696,7 +9698,18 @@ fn shareable_field_fetched_from_both_subgraphs() {
           type C @key(fields: "id") { id: ID! b: String }
         "#,
         ),
-    ]);
+    ];
+    if include_keyless_target {
+        subgraphs.push((
+            "s2",
+            r#"
+          type Query { root: C @shareable }
+          type H @key(fields: "id") { id: ID! c: C @shareable }
+          type C { n: Int }
+        "#,
+        ));
+    }
+    let supergraph = compose_shareable_fork_fixture(&subgraphs);
     let classic = QueryPlannerConfig::default();
     let mut default_bulb = classic.clone();
     default_bulb.incremental_planner.enabled = true;
