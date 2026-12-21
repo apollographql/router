@@ -779,6 +779,63 @@ fn merge_validations_accepts_required_inaccessible_input_field_missing_in_overri
 }
 
 #[test]
+fn merge_validations_accepts_required_inaccessible_input_field_missing_in_null_label_overridden_subgraph()
+ {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          t: T
+        }
+
+        input Filter {
+          x: Int
+          secret: Int @inaccessible
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @external
+          y: Int @requires(fields: "x(filter: { secret: 1 })")
+        }
+        "#,
+    };
+
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        input Filter {
+          x: Int
+          secret: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int @override(from: "subgraphC", label: null)
+        }
+        "#,
+    };
+
+    // A null label is the same as no label, so the planner never fetches `T.x` from subgraphC.
+    let subgraph_c = ServiceDefinition {
+        name: "subgraphC",
+        type_defs: r#"
+        input Filter {
+          x: Int
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          x(filter: Filter): Int
+        }
+        "#,
+    };
+
+    compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b, subgraph_c])
+        .expect("only subgraphB resolves T.x and it defines Filter.secret");
+}
+
+#[test]
 fn merge_validations_accepts_required_inaccessible_input_field_missing_in_overridden_subgraph_still_used()
  {
     let subgraph_a = ServiceDefinition {

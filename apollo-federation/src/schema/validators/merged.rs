@@ -23,6 +23,7 @@ use crate::error::HasLocations;
 use crate::error::Locations;
 use crate::error::SingleFederationError;
 use crate::schema::FederationSchema;
+use crate::schema::position::CompositeTypeDefinitionPosition;
 use crate::schema::position::InterfaceTypeDefinitionPosition;
 use crate::schema::position::ObjectOrInterfaceTypeDefinitionPosition;
 use crate::schema::position::ObjectTypeDefinitionPosition;
@@ -564,8 +565,8 @@ impl<'a> OtherField<'a> {
 }
 
 /// The object types in `subgraph` whose fields the query planner fetches for a field of
-/// `type_name`. For an interface these are its implementations in the supergraph, since the
-/// subgraph's interface may not declare the field and its objects may not implement the
+/// `type_name`. For an interface or union these are its possible types in the supergraph, since
+/// the subgraph's interface may not declare the field and its objects may not implement the
 /// interface there. For an object type the subgraph does not define, the `@interfaceObject` types
 /// of the interfaces it implements stand in for it. These can be interfaces other than
 /// `type_name`, and one can stand in for several implementations.
@@ -573,20 +574,20 @@ fn resolving_object_types(
     supergraph_schema: &FederationSchema,
     subgraph: &Subgraph<Validated>,
     type_name: &Name,
-) -> Vec<ObjectTypeDefinitionPosition> {
+) -> IndexSet<ObjectTypeDefinitionPosition> {
     let schema = subgraph.schema();
     if let Ok(TypeDefinitionPosition::Object(object_type)) = schema.get_type(type_name) {
-        return vec![object_type];
+        return IndexSet::from_iter([object_type]);
     }
-    let interface_type = match supergraph_schema.get_type(type_name) {
-        Ok(TypeDefinitionPosition::Interface(interface_type)) => interface_type,
-        Ok(TypeDefinitionPosition::Object(object_type)) => {
-            return interface_objects_for(supergraph_schema, subgraph, &object_type);
-        }
-        _ => return Vec::new(),
+    let Some(composite_type) = supergraph_schema
+        .get_type(type_name)
+        .ok()
+        .and_then(|type_pos| CompositeTypeDefinitionPosition::try_from(type_pos).ok())
+    else {
+        return IndexSet::default();
     };
     supergraph_schema
-        .possible_runtime_types(interface_type.into())
+        .possible_runtime_types(composite_type)
         .unwrap_or_default()
         .into_iter()
         .flat_map(
@@ -595,8 +596,6 @@ fn resolving_object_types(
                 _ => interface_objects_for(supergraph_schema, subgraph, &object_type),
             },
         )
-        .collect::<IndexSet<_>>()
-        .into_iter()
         .collect()
 }
 
@@ -634,12 +633,11 @@ fn is_overridden(
         let Ok(field) = other.schema().schema().type_field(type_name, field_name) else {
             return false;
         };
+        let federation_spec = other.metadata().federation_spec_definition();
         field.directives.get_all(&override_name).any(|directive| {
-            directive
-                .specified_argument_by_name("from")
-                .and_then(|from| from.as_str())
-                == Some(subgraph.name.as_str())
-                && directive.specified_argument_by_name("label").is_none()
+            federation_spec
+                .override_directive_arguments(directive)
+                .is_ok_and(|arguments| arguments.from == subgraph.name && arguments.label.is_none())
         })
     })
 }
@@ -673,3 +671,47 @@ static APOLLO_COMPILER_REQUIRED_ARGUMENT_PATTERN: LazyLock<Regex> = LazyLock::ne
     Regex::new(r#"^the required argument `(?-u:\w)+\.(?-u:\w)+\(((?-u:\w)+):\)` is not provided"#)
         .unwrap()
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::ValidFederationSchema;
+    use crate::subgraph::test_utils::build_and_expand;
+
+    #[test]
+    fn resolves_union_through_its_supergraph_members() {
+        let supergraph_schema = Schema::parse_and_validate(
+            r#"
+            type Query { u: U }
+            union U = X | Z
+            interface J { id: ID! }
+            type X { id: ID! }
+            type Z implements J { id: ID! }
+            "#,
+            "supergraph.graphql",
+        )
+        .expect("valid supergraph schema");
+        let supergraph_schema =
+            ValidFederationSchema::new(supergraph_schema).expect("valid federation schema");
+        let subgraph = build_and_expand(
+            r#"
+            extend schema
+              @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key", "@interfaceObject"])
+
+            type Query { u: U }
+            union U = X
+            type X { id: ID! }
+            type J @interfaceObject @key(fields: "id") { id: ID! }
+            "#,
+        )
+        .assume_upgraded()
+        .validate()
+        .expect("valid subgraph");
+
+        let type_names = resolving_object_types(&supergraph_schema, &subgraph, &name!("U"))
+            .into_iter()
+            .map(|object_type| object_type.type_name)
+            .collect::<Vec<_>>();
+        assert_eq!(type_names, [name!("X"), name!("J")]);
+    }
+}
