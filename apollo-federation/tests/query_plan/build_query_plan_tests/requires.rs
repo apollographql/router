@@ -3044,3 +3044,111 @@ fn rh1396_nested_require_when_root_is_colocated_list_entity() {
     "#
     );
 }
+
+fn plan_hand_written_supergraph(
+    supergraph: &str,
+    operation: &str,
+) -> Result<apollo_federation::query_plan::QueryPlan, apollo_federation::error::FederationError> {
+    let supergraph =
+        apollo_federation::Supergraph::new_with_router_specs(supergraph).expect("valid supergraph");
+    let planner = apollo_federation::query_plan::query_planner::QueryPlanner::new(
+        &supergraph,
+        Default::default(),
+    )
+    .expect("builds planner");
+    let document = apollo_compiler::ExecutableDocument::parse_and_validate(
+        planner.api_schema().schema(),
+        operation,
+        "operation.graphql",
+    )
+    .expect("valid operation");
+    planner.build_query_plan(&document, None, Default::default())
+}
+
+#[test]
+fn circular_requires_fails_planning_instead_of_recursing() {
+    // Composition rejects this schema, so the supergraph is written by hand.
+    let error = plan_hand_written_supergraph(
+        include_str!(
+            "../../../src/query_plan/incremental_planner/fixtures/circular_requires.graphql"
+        ),
+        "{ entity { f } }",
+    )
+    .expect_err("circular @requires cannot be planned");
+    insta::assert_snapshot!(error.to_string());
+}
+
+#[test]
+fn circular_requires_with_conditional_fails_planning_instead_of_recursing() {
+    // The conditional in each field set is added to the path context on every lap, so the
+    // context must not grow or the re-entry guard never sees the same resolution twice.
+    let error = plan_hand_written_supergraph(
+        include_str!(
+            "../../../src/query_plan/incremental_planner/fixtures/circular_requires_conditional.graphql"
+        ),
+        "{ entity { f } }",
+    )
+    .expect_err("circular @requires cannot be planned");
+    insta::assert_snapshot!(error.to_string());
+}
+
+#[test]
+fn circular_from_context_fails_planning_instead_of_recursing() {
+    // Composition rejects a context that selects its own field, so the supergraph is written by
+    // hand.
+    let error = plan_hand_written_supergraph(
+        include_str!(
+            "../../../src/query_plan/incremental_planner/fixtures/circular_from_context.graphql"
+        ),
+        "{ t { child { field } } }",
+    )
+    .expect_err("circular @fromContext cannot be planned");
+    insta::assert_snapshot!(error.to_string());
+}
+
+/// `z` in B requires `a`, and `a` in C requires `z`, which D also has. Resolving `a` cuts the
+/// inner resolution of B's `z`. If that cut outcome were cached, a later lookup of `z` would see it
+/// as unsatisfiable and the plan would depend on the order of the selected fields.
+#[test]
+fn requires_cycle_cut_does_not_leak_into_later_resolutions() {
+    let supergraph = crate::composition::compose_as_fed2_subgraphs(&[
+        crate::composition::ServiceDefinition {
+            name: "B",
+            type_defs: r#"
+            type Query { eb: E }
+            type E @key(fields: "id") {
+              id: ID!
+              a: Int @external
+              z: Int @shareable @requires(fields: "a")
+            }
+            "#,
+        },
+        crate::composition::ServiceDefinition {
+            name: "C",
+            type_defs: r#"
+            type E @key(fields: "id") @key(fields: "k2") {
+              id: ID!
+              k2: ID!
+              z: Int @external
+              a: Int @requires(fields: "z")
+            }
+            "#,
+        },
+        crate::composition::ServiceDefinition {
+            name: "D",
+            type_defs: r#"type E @key(fields: "k2") { k2: ID! z: Int @shareable }"#,
+        },
+    ])
+    .expect("composes")
+    .schema()
+    .schema()
+    .to_string();
+    let fetches_by_subgraph = |operation: &str| {
+        let plan = plan_hand_written_supergraph(&supergraph, operation).expect("plans");
+        ["B", "C", "D"].map(|subgraph| find_fetch_nodes_for_subgraph(subgraph, &plan).len())
+    };
+    assert_eq!(
+        fetches_by_subgraph("{ eb { a z } }"),
+        fetches_by_subgraph("{ eb { z a } }")
+    );
+}
