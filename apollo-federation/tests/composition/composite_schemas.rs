@@ -180,8 +180,8 @@ mod detection {
             )],
             &[(
                 "REQUIRE_INVALID_USAGE",
-                "[a] The @require directive on \"T.f(x:)\" is not allowed: requirements are \
-                 supplied when calling a @lookup field, and the schema has none.",
+                "[a] The @require directive on \"T.f(x:)\" is not allowed: the field is resolved \
+                 through a lookup of its parent, but no @lookup in this schema returns \"T\".",
             )],
         );
     }
@@ -802,8 +802,8 @@ mod require_validation {
         let not_recalled = |argument: &str, type_name: &str| {
             format!(
                 "[a] The @require directive on \"{argument}\" is not allowed: the field is \
-                 resolved through a lookup of \"{type_name}\", but no @lookup in this schema \
-                 returns it."
+                 resolved through a lookup of its parent, but no @lookup in this schema returns \
+                 \"{type_name}\"."
             )
         };
         assert_eq!(
@@ -852,8 +852,8 @@ mod require_validation {
             &[(
                 "REQUIRE_INVALID_USAGE",
                 "[a] The @require directive on \"Product.cost(weight:)\" is not allowed: the field \
-                 is resolved through a lookup of \"Product\", but no @lookup in this schema returns \
-                 it.",
+                 is resolved through a lookup of its parent, but no @lookup in this schema returns \
+                 \"Product\".",
             )],
         );
     }
@@ -893,15 +893,15 @@ mod require_validation {
             &[
                 (
                     "REQUIRE_INVALID_USAGE",
-                    "[a] The @require directive on \"Account.displayName(locale:)\" is not allowed: \
-                     the field is resolved through a lookup of \"Account\", but no @lookup in this \
-                     schema returns it, and not every type implementing it is returned by one.",
+                    "[a] The @require directive on \"Account.displayName(locale:)\" is not \
+                     allowed: the field is resolved through a lookup of its parent, but no @lookup \
+                     in this schema returns \"Bot\".",
                 ),
                 (
                     "REQUIRE_INVALID_USAGE",
-                    "[a] The @require directive on \"Bot.displayName(locale:)\" is not allowed: the \
-                     field is resolved through a lookup of \"Bot\", but no @lookup in this schema \
-                     returns it.",
+                    "[a] The @require directive on \"Bot.displayName(locale:)\" is not allowed: \
+                     the field is resolved through a lookup of its parent, but no @lookup in this \
+                     schema returns \"Bot\".",
                 ),
             ],
         );
@@ -978,8 +978,8 @@ mod require_validation {
             &[(
                 "a",
                 r#"
-                type Query { nodeById(id: ID!): Node @lookup }
-                interface Node @key(fields: "id") {
+                type Query { accountById(id: ID!): Account @lookup }
+                interface Node {
                   id: ID!
                   displayName(locale: String @require(field: "preferredLocale")): String
                 }
@@ -1656,8 +1656,8 @@ mod carve_outs {
             &[(
                 "REQUIRE_INVALID_USAGE",
                 "[shipping] The @require directive on \"Product.shippingEstimate(weight:)\" is not \
-                 allowed: requirements are supplied when calling a @lookup field, and the schema \
-                 has none.",
+                 allowed: the field is resolved through a lookup of its parent, but no @lookup in \
+                 this schema returns \"Product\".",
             )],
         );
     }

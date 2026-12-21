@@ -12,6 +12,7 @@ use apollo_compiler::ast::FieldDefinition;
 use apollo_compiler::collections::IndexMap;
 use apollo_compiler::collections::IndexSet;
 use apollo_compiler::schema::ExtendedType;
+use itertools::Itertools;
 
 use super::CompositeNames;
 use super::internal::is_internal_type;
@@ -167,9 +168,7 @@ struct SourceSchemaValidator<'a> {
     /// Whether the schema applies `@lookup` or `@require`. Only source schemas are barred from
     /// `@requires`, `@key(resolvable:)` and `@context`/`@fromContext`.
     is_source_schema: bool,
-    /// `@require` arguments are supplied through lookups, so it needs at least one.
-    applies_lookup: bool,
-    /// The types that a lookup returns, directly or as a possible type of its return type.
+    /// The object types that a lookup can return.
     recalled_types: IndexSet<Name>,
     errors: MultipleFederationErrors,
     hints: Vec<CompositionHint>,
@@ -195,7 +194,6 @@ pub(crate) fn validate_source_schema(
         schema: schema.schema(),
         names: &names,
         is_source_schema: metadata.is_composite_schema(),
-        applies_lookup: super::applies_any(schema, std::slice::from_ref(&names.lookup)),
         recalled_types: recalled_types(schema.schema(), &names.lookup),
         errors: MultipleFederationErrors { errors: Vec::new() },
         hints: Vec::new(),
@@ -205,9 +203,9 @@ pub(crate) fn validate_source_schema(
     Ok(validator.hints)
 }
 
-/// The types a lookup of `schema` returns, directly or as a possible type of its abstract return
-/// type. Declaring `@key` is not enough, since a key no lookup recalls is not resolvable (see
-/// [`super::normalize`]). Invalid lookups count, as they are reported on their own.
+/// The object types a lookup of `schema` can return. Declaring `@key` is not enough, since a key no
+/// lookup recalls is not resolvable (see [`super::normalize`]). Invalid lookups count, as they are
+/// reported on their own.
 fn recalled_types(schema: &Schema, lookup_name: &Name) -> IndexSet<Name> {
     schema
         .types
@@ -215,12 +213,7 @@ fn recalled_types(schema: &Schema, lookup_name: &Name) -> IndexSet<Name> {
         .filter_map(fields_of)
         .flat_map(|fields| fields.values())
         .filter(|field| field.directives.has(lookup_name))
-        .flat_map(|lookup| {
-            let return_type = lookup.ty.inner_named_type();
-            possible_types(schema, return_type)
-                .into_iter()
-                .chain(std::iter::once(return_type.clone()))
-        })
+        .flat_map(|lookup| possible_types(schema, lookup.ty.inner_named_type()))
         .collect()
 }
 
@@ -230,35 +223,27 @@ impl SourceSchemaValidator<'_> {
     }
 
     /// After fetching a requirement, the executor resolves the field through a lookup of its
-    /// parent, so a lookup must return the parent. An interface field is resolved for the concrete
-    /// runtime type, so lookups of every implementation also work.
+    /// parent, for an interface through a lookup of the concrete runtime type. So a lookup must
+    /// return every possible type of the parent.
     fn validate_require_parent(
         &mut self,
         type_name: &Name,
         argument_coordinate: &ArgumentCoordinate<'_>,
     ) {
-        if self.recalled_types.contains(type_name) {
-            return;
+        let missing = possible_types(self.schema, type_name)
+            .iter()
+            .filter(|possible_type| !self.recalled_types.contains(*possible_type))
+            .map(|possible_type| format!("\"{possible_type}\""))
+            .join(", ");
+        if !missing.is_empty() {
+            self.error(SingleFederationError::RequireInvalidUsage {
+                message: format!(
+                    "The @require directive on \"{argument_coordinate}\" is not allowed: the field \
+                     is resolved through a lookup of its parent, but no @lookup in this schema \
+                     returns {missing}."
+                ),
+            });
         }
-        let mut missing = "no @lookup in this schema returns it";
-        if let Some(ExtendedType::Interface(_)) = self.schema.types.get(type_name) {
-            let implementations = possible_types(self.schema, type_name);
-            if !implementations.is_empty()
-                && implementations
-                    .iter()
-                    .all(|implementation| self.recalled_types.contains(implementation))
-            {
-                return;
-            }
-            missing = "no @lookup in this schema returns it, and not every type implementing it \
-                       is returned by one";
-        }
-        self.error(SingleFederationError::RequireInvalidUsage {
-            message: format!(
-                "The @require directive on \"{argument_coordinate}\" is not allowed: the field is \
-                 resolved through a lookup of \"{type_name}\", but {missing}."
-            ),
-        });
     }
 
     fn validate(&mut self) {
@@ -539,15 +524,7 @@ impl SourceSchemaValidator<'_> {
                         ),
                     });
                 }
-                if !self.applies_lookup {
-                    self.error(SingleFederationError::RequireInvalidUsage {
-                        message: format!(
-                            "The @require directive on \"{argument_coordinate}\" is not allowed: \
-                             requirements are supplied when calling a @lookup field, and the \
-                             schema has none."
-                        ),
-                    });
-                } else if is_lookup {
+                if is_lookup {
                     self.error(SingleFederationError::RequireInvalidUsage {
                         message: format!(
                             "The @require directive on \"{argument_coordinate}\" is not allowed: \
