@@ -1172,19 +1172,6 @@ impl FetchGraph {
             .edges_directed(node_idx, Direction::Incoming)
             .collect();
         edges.reverse();
-        // A fetch can record part of a nested input after a downstream
-        // producer has recorded the rest. Materialize the upstream part
-        // first, preserving discovery order for independent producers.
-        for i in 1..edges.len() {
-            let producer = edges[i].source();
-            if let Some(j) = edges[..i].iter().position(|edge| {
-                let earlier = edge.source();
-                self.graph[producer].pipeline_depth < self.graph[earlier].pipeline_depth
-                    && self.is_reachable(producer, earlier)
-            }) {
-                edges[j..=i].rotate_right(1);
-            }
-        }
         for edge in edges {
             for input in edge
                 .weight()
@@ -1286,6 +1273,7 @@ impl FetchGraph {
             let InputContribution::Context { argument, .. } = input else {
                 continue;
             };
+            // Routed parts share an argument, so compute its rewrite paths once.
             if !seen.insert(Arc::as_ptr(argument)) {
                 continue;
             }

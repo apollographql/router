@@ -271,9 +271,7 @@ impl FetchNode {
 /// must send to the child.
 #[derive(Clone, Debug)]
 pub(crate) struct FetchEdgeWeight {
-    /// The key and requires contributions the parent's response provides as
-    /// entity representations for the child fetch. Empty for ordering-only
-    /// edges.
+    /// Entity representation fields and context data from the parent's response.
     pub(crate) inputs: Vec<InputContribution>,
 }
 

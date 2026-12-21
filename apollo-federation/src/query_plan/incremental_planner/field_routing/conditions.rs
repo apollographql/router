@@ -272,12 +272,10 @@ impl FieldRoutingSearchSpace {
         let Some(scope) = &pending.condition else {
             return Ok(());
         };
-        let Some(input) = &scope.input else {
-            return Ok(());
-        };
+        let input = &scope.input;
         let mut path = response_keys(state.graph.merge_at(fetch_node));
         path.extend(response_keys(response_path.iter()));
-        let consumer_path = response_keys(state.graph.merge_at(scope.dependent));
+        let consumer_path = response_keys(state.graph.merge_at(scope.consumer));
         let ancestor_path = match input.as_ref() {
             InputContribution::Context { argument, .. } => {
                 let Some(depth) = consumer_path.len().checked_sub(argument.parent_levels) else {
@@ -297,7 +295,7 @@ impl FieldRoutingSearchSpace {
         };
         state.graph.add_input(
             fetch_node,
-            scope.dependent,
+            scope.consumer,
             input.with_conditions(Arc::new(conditions)),
         )
     }

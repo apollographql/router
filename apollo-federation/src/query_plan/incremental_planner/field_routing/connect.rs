@@ -220,7 +220,7 @@ impl FieldRoutingSearchSpace {
                         routed_key,
                         new_group,
                         &input_path,
-                        Some(Arc::new(key_input)),
+                        Arc::new(key_input),
                     )?;
                 }
 

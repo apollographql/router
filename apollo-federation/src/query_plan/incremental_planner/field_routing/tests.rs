@@ -1224,7 +1224,7 @@ fn t_pending(
     let pending = PendingSelection::root(field_sel, t_node(space, "a"), fetch_node);
     match context {
         Some((dependent, parent_levels)) => {
-            pending.into_condition_for(dependent, Some(context_test_input(t_sel, parent_levels)))
+            pending.into_condition_for(dependent, context_test_input(t_sel, parent_levels))
         }
         None => pending,
     }
@@ -1418,15 +1418,14 @@ fn cyclic_entity_group_reuse_mints_fresh_group() {
 }
 
 /// A commit that fails on its own input cycle must not doom a sibling
-/// at the same node and fetch group that has no ordering dependent: the
+/// at the same node and fetch group that is not routing a condition: the
 /// sibling commits and only the cycling pending is dropped.
 #[test]
 fn cyclic_commit_failure_does_not_doom_context_free_sibling() {
     let space = search_space();
     let (mut state, a, b) = cyclic_fixture();
 
-    // Bottom of stack: no ordering dependent, commits on its own. Top:
-    // condition pending whose input edge back to `a` cycles.
+    // The top pending cannot supply `a` because `a` already feeds its anchor.
     let ok_pending = t_pending(&space, "y", b, None);
     let cyclic_pending = t_pending(&space, "y", b, Some((a, 0)));
     state.pending = vec![Arc::new(ok_pending), Arc::new(cyclic_pending)];

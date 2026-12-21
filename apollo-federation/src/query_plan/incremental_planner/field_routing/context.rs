@@ -273,7 +273,7 @@ pub(super) fn handle_from_context(
                 &context_selection,
                 context_fetch_node,
                 &ancestor_op_path,
-                Some(Arc::new(input)),
+                Arc::new(input),
             )?;
         }
 
