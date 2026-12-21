@@ -371,7 +371,7 @@ impl std::ops::Deref for ApiSchema {
 ///
 /// An expanded supergraph lists each connector as its own subgraph under a synthetic service
 /// name; a supergraph planned without expansion keeps the subgraph's own name. Both match.
-pub(crate) fn is_connector_subgraph(connectors: Option<&Connectors>, name: &str) -> bool {
+fn is_connector_subgraph(connectors: Option<&Connectors>, name: &str) -> bool {
     connectors.is_some_and(|connectors| {
         connectors.by_service_name.contains_key(name)
             || connectors
