@@ -8999,3 +8999,492 @@ async fn batched_context_groups_use_standalone_keys() {
     assert!(changed.errors.is_empty(), "{:?}", changed.errors);
     assert_eq!(changed.data.unwrap()["tList"][1]["uList"][0]["field"], 999);
 }
+
+async fn inventory_cache(private_id: Option<&str>) -> (ResponseCache, Storage) {
+    use crate::query_planner::batch_test_support::BATCH_SUPERGRAPH;
+
+    let schema = BATCH_SUPERGRAPH
+        .replace("scalar join__FieldSet", r#"
+            scalar join__FieldSet
+            scalar join__DirectiveArguments
+            directive @join__directive(graphs: [join__Graph!], name: String!, args: join__DirectiveArguments) repeatable on OBJECT
+        "#)
+        .replace("type Item ", r#"
+            type Item @join__directive(graphs: [INVENTORY], name: "federation__cacheTag", args: {format: "item-{$key.id}"})
+        "#);
+    let schema =
+        ValidFederationSchema::new(Schema::parse_and_validate(schema, "batch.graphql").unwrap())
+            .unwrap();
+    let (drop_tx, drop_rx) = tokio::sync::broadcast::channel(2);
+    let storage = Storage::new(&Config::test(false, &Uuid::new_v4().to_string()), drop_rx)
+        .await
+        .unwrap();
+    let mut subgraphs = create_subgraph_conf(HashMap::from([(
+        "inventory".into(),
+        Subgraph {
+            enabled: Some(true),
+            private_id: private_id.map(str::to_owned),
+            ..Default::default()
+        },
+    )]));
+    subgraphs.all.enabled = Some(false);
+    let plugin = ResponseCache::for_test(storage.clone(), subgraphs, schema, false, drop_tx, true)
+        .await
+        .unwrap();
+    (plugin, storage)
+}
+
+async fn send_inventory_batch(
+    service: &supergraph::BoxCloneService,
+    private_id: Option<&str>,
+) -> supergraph::Response {
+    use crate::query_planner::batch_test_support::STOCK_BOOKS_AND_FILMS;
+
+    let context = Context::new();
+    if let Some(id) = private_id {
+        context.insert("inventory-user", id.to_owned()).unwrap();
+    }
+    let request = supergraph::Request::fake_builder()
+        .query(STOCK_BOOKS_AND_FILMS)
+        .variables(
+            serde_json_bytes::json!({"first": 2})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .context(context)
+        .header(CACHE_DEBUG_HEADER_NAME, "true")
+        .build()
+        .unwrap();
+    service.clone().oneshot(request).await.unwrap()
+}
+
+#[tokio::test]
+async fn batched_members_share_standalone_entries() {
+    use crate::query_planner::batch_test_support::answer_inventory;
+    use crate::query_planner::batch_test_support::batch_harness;
+    use crate::query_planner::batch_test_support::first_response;
+    use crate::query_planner::batch_test_support::inventory_requests;
+    use crate::query_planner::batch_test_support::per_request;
+    use crate::query_planner::batch_test_support::stock_books_and_films_plan;
+
+    let (plugin, storage) = inventory_cache(None).await;
+    let invalidation = plugin.invalidation.clone();
+    let plan = stock_books_and_films_plan();
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    let edit = Arc::new(AtomicBool::new(false));
+    let edit_query = edit.clone();
+    let (harness, subgraphs) = batch_harness(
+        Some(plan.clone()),
+        serde_json::json!({}),
+        |request: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let mut response = answer_inventory(&body);
+            response["extensions"] = serde_json::json!({
+                "apolloCacheTags": ["stock"],
+                "apolloEntityCacheTags": [["items"]],
+                "sentinel": "preserved",
+            });
+            let max_age = if body["query"].as_str().unwrap().contains("stockCount") {
+                30
+            } else {
+                120
+            };
+            ResponseTemplate::new(200)
+                .insert_header("cache-control", format!("public, max-age={max_age}"))
+                .set_body_json(response)
+        },
+    )
+    .await;
+    let service = harness
+        .subgraph_hook(move |name, service| {
+            let inventory = name == "inventory";
+            let edit_query = edit_query.clone();
+            service
+                .map_request(move |mut request: subgraph::Request| {
+                    if inventory && edit_query.load(Ordering::Relaxed) {
+                        request
+                            .subgraph_request
+                            .body_mut()
+                            .query
+                            .as_mut()
+                            .unwrap()
+                            .push_str("\n# plugin edition");
+                    }
+                    request
+                })
+                .map_response(move |response: subgraph::Response| {
+                    if inventory
+                        && let Some(value) = response.response.body().extensions.get("sentinel")
+                    {
+                        response
+                            .context
+                            .insert("inventory-sentinel", value.clone())
+                            .unwrap();
+                    }
+                    response
+                })
+                .boxed_clone()
+        })
+        .extra_private_plugin(plugin.clone())
+        .build_supergraph()
+        .await
+        .unwrap();
+
+    let response = send_inventory_batch(&service, None).await;
+    assert_eq!(
+        response
+            .context
+            .get::<_, String>("inventory-sentinel")
+            .unwrap()
+            .as_deref(),
+        Some("preserved")
+    );
+    let cold = get_cache_keys_context(&response).unwrap();
+    assert_eq!(cold.len(), 4);
+    assert_eq!(
+        cold.iter()
+            .filter_map(|entry| entry.subgraph_request.operation_name.as_deref())
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        3
+    );
+    assert!(cold.iter().all(|entry| {
+        entry.source == CacheKeySource::Subgraph
+            && entry.invalidation_keys.iter().any(|key| key == "stock")
+            && entry.invalidation_keys.iter().any(|key| key == "items")
+    }));
+    let counts: CacheSubgraph = response
+        .context
+        .get(CacheMetricContextKey::new("inventory".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!((counts.0["Query"].miss, counts.0["Item"].miss), (1, 3));
+    let cold_response = first_response(response).await;
+    assert!(
+        cold_response.errors.is_empty(),
+        "{:?}",
+        cold_response.errors
+    );
+    wait_for_cache(&storage, expected_cached_keys(&cold)).await;
+    assert_eq!(inventory_requests(&subgraphs).await.len(), 1);
+
+    let mut standalone = plan;
+    standalone["nodes"][1] = serde_json::json!({
+        "kind": "Parallel",
+        "nodes": standalone["nodes"][1]["members"].as_array().unwrap().iter()
+            .map(|member| serde_json::json!({"kind": "Flatten", "members": [member]}))
+            .collect::<Vec<_>>()
+    });
+    let (harness, standalone_subgraphs) = batch_harness(
+        Some(standalone),
+        serde_json::json!({}),
+        per_request(answer_inventory),
+    )
+    .await;
+    let standalone = harness
+        .extra_private_plugin(plugin)
+        .build_supergraph()
+        .await
+        .unwrap();
+    assert_eq!(
+        first_response(send_inventory_batch(&standalone, None).await)
+            .await
+            .data,
+        cold_response.data
+    );
+    assert!(inventory_requests(&standalone_subgraphs).await.is_empty());
+
+    let warm = send_inventory_batch(&service, None).await;
+    assert!(
+        get_cache_keys_context(&warm)
+            .unwrap()
+            .iter()
+            .all(|entry| entry.source == CacheKeySource::Cache)
+    );
+    assert_eq!(first_response(warm).await.data, cold_response.data);
+    assert_eq!(inventory_requests(&subgraphs).await.len(), 1);
+
+    let purged = invalidation
+        .invalidate(vec![InvalidationRequest::CacheTag {
+            scope: CacheScope::Subgraph,
+            subgraphs: ["inventory".to_owned()].into(),
+            cache_tag: "item-1".into(),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(purged, 1);
+    let partial = send_inventory_batch(&service, None).await;
+    assert_eq!(
+        partial
+            .context
+            .get::<_, String>("inventory-sentinel")
+            .unwrap()
+            .as_deref(),
+        Some("preserved")
+    );
+    let counts: CacheSubgraph = partial
+        .context
+        .get(CacheMetricContextKey::new("inventory".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            counts.0["Query"].hit,
+            counts.0["Item"].hit,
+            counts.0["Item"].miss
+        ),
+        (1, 2, 1)
+    );
+    let cache_control =
+        super::cache_control::CacheControl::try_from(partial.response.headers()).unwrap();
+    assert!(cache_control.max_age().is_some_and(|ttl| ttl <= 30));
+    let partial_keys = get_cache_keys_context(&partial).unwrap();
+    assert_eq!(first_response(partial).await.data, cold_response.data);
+    let sent = inventory_requests(&subgraphs).await;
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1]["query"].as_str().unwrap().contains("_entities("));
+    assert_eq!(
+        sent[1]["variables"]["representations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    wait_for_cache(&storage, expected_cached_keys(&partial_keys)).await;
+
+    let purged = invalidation
+        .invalidate(vec![InvalidationRequest::Type {
+            subgraph: "inventory".into(),
+            r#type: "Item".into(),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(purged, 3);
+    assert_eq!(
+        first_response(send_inventory_batch(&service, None).await)
+            .await
+            .data,
+        cold_response.data
+    );
+    let sent = inventory_requests(&subgraphs).await;
+    assert_eq!(sent.len(), 3);
+    assert!(!sent[2]["query"].as_str().unwrap().contains("stockCount"));
+
+    edit.store(true, Ordering::Relaxed);
+    let edited = send_inventory_batch(&service, None).await;
+    assert!(get_cache_keys_context(&edited).is_none());
+    assert_eq!(
+        edited
+            .context
+            .get::<_, String>("inventory-sentinel")
+            .unwrap()
+            .as_deref(),
+        Some("preserved")
+    );
+    assert_eq!(first_response(edited).await.data, cold_response.data);
+    let sent = inventory_requests(&subgraphs).await;
+    assert_eq!(sent.len(), 4);
+    assert!(
+        sent[3]["query"]
+            .as_str()
+            .unwrap()
+            .ends_with("# plugin edition")
+    );
+}
+
+#[rstest]
+#[case::with_id(Some("inventory-user"), Some("a"), false, 1)]
+#[case::without_id(Some("inventory-user"), None, false, 2)]
+#[case::no_private_id_config(None, None, false, 2)]
+#[case::no_cache_keys(None, None, true, 2)]
+#[tokio::test]
+async fn batched_private_members(
+    #[case] configured_id: Option<&str>,
+    #[case] private_id: Option<&str>,
+    #[case] no_cache_keys: bool,
+    #[case] requests: usize,
+) {
+    use crate::query_planner::batch_test_support::answer_inventory;
+    use crate::query_planner::batch_test_support::batch_harness;
+    use crate::query_planner::batch_test_support::first_response;
+    use crate::query_planner::batch_test_support::inventory_requests;
+    use crate::query_planner::batch_test_support::stock_books_and_films_plan;
+
+    let (plugin, storage) = inventory_cache(configured_id).await;
+    let (harness, subgraphs) = batch_harness(
+        Some(stock_books_and_films_plan()),
+        serde_json::json!({}),
+        |request: &wiremock::Request| {
+            let body = serde_json::from_slice(&request.body).unwrap();
+            ResponseTemplate::new(200)
+                .insert_header("cache-control", "private, max-age=60")
+                .set_body_json(answer_inventory(&body))
+        },
+    )
+    .await;
+    let service = harness
+        .subgraph_hook(move |name, service| {
+            let skip_cache = no_cache_keys && name == "inventory";
+            service
+                .map_request(move |mut request: subgraph::Request| {
+                    if skip_cache {
+                        request.subgraph_request.headers_mut().insert(
+                            CACHE_CONTROL,
+                            HeaderValue::from_static("no-cache, no-store"),
+                        );
+                    }
+                    request
+                })
+                .boxed_clone()
+        })
+        .extra_private_plugin(plugin)
+        .build_supergraph()
+        .await
+        .unwrap();
+    let cold = send_inventory_batch(&service, private_id).await;
+    if no_cache_keys {
+        assert!(get_cache_keys_context(&cold).is_none());
+    }
+    if private_id.is_some() {
+        let keys = get_cache_keys_context(&cold).unwrap();
+        assert_eq!(keys.len(), 4);
+        wait_for_cache(&storage, expected_cached_keys(&keys)).await;
+    }
+    let cold = first_response(cold).await;
+    let warm = first_response(send_inventory_batch(&service, private_id).await).await;
+    assert!(warm.errors.is_empty(), "{:?}", warm.errors);
+    assert!(warm.data.is_some());
+    assert_eq!(warm.data, cold.data);
+    assert_eq!(inventory_requests(&subgraphs).await.len(), requests);
+    let cache_payloads = storage
+        .all_keys_in_namespace_for_test()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|key| key.contains(":hash:"))
+        .count();
+    assert_eq!(cache_payloads, if private_id.is_some() { 4 } else { 0 });
+    if private_id.is_some() {
+        assert_eq!(
+            first_response(send_inventory_batch(&service, Some("b")).await)
+                .await
+                .data,
+            warm.data
+        );
+        assert_eq!(inventory_requests(&subgraphs).await.len(), 2);
+    }
+}
+
+#[rstest]
+#[case::graphql_error(false)]
+#[case::timeout(true)]
+#[tokio::test]
+async fn batched_failure_returns_hits_without_writing_misses(#[case] timeout: bool) {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use crate::query_planner::batch_test_support::answer_inventory;
+    use crate::query_planner::batch_test_support::batch_harness;
+    use crate::query_planner::batch_test_support::first_response;
+    use crate::query_planner::batch_test_support::inventory_requests;
+    use crate::query_planner::batch_test_support::stock_books_and_films_plan;
+
+    let (plugin, storage) = inventory_cache(None).await;
+    let invalidation = plugin.invalidation.clone();
+    let failing = Arc::new(AtomicBool::new(false));
+    let fail_request = failing.clone();
+    let (harness, subgraphs) = batch_harness(
+        Some(stock_books_and_films_plan()),
+        serde_json::json!({"traffic_shaping": {"subgraphs": {"inventory": {"timeout": "1s"}}}}),
+        move |request: &wiremock::Request| {
+            let body = serde_json::from_slice(&request.body).unwrap();
+            let mut response = answer_inventory(&body);
+            let mut template =
+                ResponseTemplate::new(200).insert_header("cache-control", "public, max-age=60");
+            if fail_request.load(Ordering::Relaxed) {
+                if timeout {
+                    template = template.set_delay(Duration::from_secs(3));
+                } else {
+                    response["data"]["_entities1"][1]["pages"] = serde_json::Value::Null;
+                    response["errors"] = serde_json::json!([{
+                        "message": "page missing",
+                        "path": ["_entities1", 1, "pages"],
+                    }]);
+                }
+            }
+            template.set_body_json(response)
+        },
+    )
+    .await;
+    let service = harness
+        .subgraph_hook(|_, service| {
+            service
+                .map_request(|request: subgraph::Request| request.clone())
+                .boxed_clone()
+        })
+        .extra_private_plugin(plugin)
+        .build_supergraph()
+        .await
+        .unwrap();
+    let cold = send_inventory_batch(&service, None).await;
+    wait_for_cache(
+        &storage,
+        expected_cached_keys(&get_cache_keys_context(&cold).unwrap()),
+    )
+    .await;
+    let cold = first_response(cold).await;
+    invalidation
+        .invalidate(vec![InvalidationRequest::Type {
+            subgraph: "inventory".into(),
+            r#type: "Item".into(),
+        }])
+        .await
+        .unwrap();
+    let before_failure = storage.all_keys_in_namespace_for_test().await.unwrap();
+
+    failing.store(true, Ordering::Relaxed);
+    let failed = first_response(send_inventory_batch(&service, None).await).await;
+    assert_eq!(failed.data.as_ref().unwrap()["nested"]["stockCount"], 7);
+    let errors: Vec<_> = failed
+        .errors
+        .iter()
+        .map(|error| {
+            (
+                error.path.as_ref().unwrap().to_string(),
+                error.extensions.get("code").and_then(|code| code.as_str()),
+            )
+        })
+        .collect();
+    if timeout {
+        assert!(errors.iter().any(|(path, code)| path.starts_with("/books/") && *code == Some("GATEWAY_TIMEOUT")), "{errors:?}");
+        assert!(errors.iter().any(|(path, code)| path.starts_with("/films/") && *code == Some("GATEWAY_TIMEOUT")), "{errors:?}");
+        assert!(
+            errors.iter().all(|(path, _)| !path.starts_with("/nested")),
+            "{errors:?}"
+        );
+    } else {
+        assert_eq!(
+            errors
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>(),
+            ["/books/1/item/pages"]
+        );
+        assert_eq!(failed.data.unwrap()["films"][0]["item"]["minutes"], 90);
+    }
+    let mut after_failure = storage.all_keys_in_namespace_for_test().await.unwrap();
+    after_failure.sort();
+    let mut before_failure = before_failure;
+    before_failure.sort();
+    assert_eq!(after_failure, before_failure);
+
+    failing.store(false, Ordering::Relaxed);
+    let retry = first_response(send_inventory_batch(&service, None).await).await;
+    assert_eq!(retry.data, cold.data);
+    let sent = inventory_requests(&subgraphs).await;
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[1]["variables"], sent[2]["variables"]);
+}
