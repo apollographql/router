@@ -2091,6 +2091,15 @@ mod internal_merging {
             sdl.contains("input Dimension @join__type(graph: C) {\n  depth: Int!\n}"),
             "{sdl}"
         );
+        // Each graph extracts its own `Dimension`.
+        assert_eq!(
+            extracted_type(&supergraph, "a", "Dimension"),
+            "input Dimension {\n  width: Int\n}\n"
+        );
+        assert_eq!(
+            extracted_type(&supergraph, "b", "Dimension"),
+            "input Dimension {\n  length: Int!\n}\n"
+        );
     }
 
     #[test]
@@ -2529,6 +2538,43 @@ mod composition_output {
     }
 }
 
+/// One field of a subgraph extracted from the supergraph, as printed SDL.
+fn extracted_field(
+    supergraph: &Supergraph<Satisfiable>,
+    subgraph: &str,
+    type_name: &str,
+    field: &str,
+) -> String {
+    let subgraphs = super::test_helpers::extract_subgraphs_from_supergraph_result(supergraph)
+        .expect("extracts");
+    let (_, subgraph) = subgraphs
+        .into_iter()
+        .find(|(name, _)| &**name == subgraph)
+        .expect("subgraph is extracted");
+    subgraph
+        .schema
+        .schema()
+        .type_field(type_name, field)
+        .expect("field is extracted")
+        .to_string()
+}
+
+fn extracted_type(supergraph: &Supergraph<Satisfiable>, subgraph: &str, type_name: &str) -> String {
+    let subgraphs = super::test_helpers::extract_subgraphs_from_supergraph_result(supergraph)
+        .expect("extracts");
+    let (_, subgraph) = subgraphs
+        .into_iter()
+        .find(|(name, _)| &**name == subgraph)
+        .expect("subgraph is extracted");
+    subgraph
+        .schema
+        .schema()
+        .types
+        .get(type_name)
+        .expect("type is extracted")
+        .to_string()
+}
+
 /// The `@join__type` applications on `type_name` in the supergraph.
 fn join_types(supergraph: &Supergraph<Satisfiable>, type_name: &str) -> Vec<String> {
     supergraph
@@ -2545,6 +2591,153 @@ fn join_types(supergraph: &Supergraph<Satisfiable>, type_name: &str) -> Vec<Stri
 
 mod key_resolvability {
     use super::*;
+
+    const OVERRIDING: &str = r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/federation/v2.11", import: ["@key", "@override"])
+        type Query { productById(id: ID!): Product @override(from: "a") }
+        type Product @key(fields: "id") { id: ID! }
+    "#;
+
+    #[test]
+    fn key_of_a_lookup_overridden_by_another_subgraph_is_not_recalled() {
+        // Only "a" defines `name`, and the only lookup that reached it is now in "b".
+        assert_errors(
+            &[
+                (
+                    "a",
+                    r#"
+                    type Query { productById(id: ID!): Product @lookup }
+                    type Product @key(fields: "id") { id: ID! name: String }
+                    "#,
+                ),
+                ("b", OVERRIDING),
+            ],
+            &[(
+                "SATISFIABILITY_ERROR",
+                "The following supergraph API query:\n\
+                 {\n  productById(id: \"<any id>\") {\n    name\n  }\n}\n\
+                 cannot be satisfied by the subgraphs because:\n\
+                 - from subgraph \"b\":\n  \
+                 - cannot find field \"Product.name\".\n  \
+                 - cannot move to subgraph \"a\", which has field \"Product.name\", because none of the @key defined on type \"Product\" in subgraph \"a\" are resolvable (they are all declared with their \"resolvable\" argument set to false).",
+            )],
+        );
+    }
+
+    #[test]
+    fn key_of_an_overridden_internal_lookup_is_recalled() {
+        // Internal lookups are not merged, so the override does not move this one to "b".
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup @internal }
+                type Product @key(fields: "id") { id: ID! name: String }
+                "#,
+            ),
+            (
+                "b",
+                &OVERRIDING.replace("type Query {", "type Query { products: [Product]"),
+            ),
+        ])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "id")"#,
+                r#"@join__type(graph: B, key: "id")"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn source_schema_whose_only_lookup_is_overridden_has_no_entities() {
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup topProducts: [Product] }
+                type Product @key(fields: "id") { id: ID! }
+                "#,
+            ),
+            ("b", OVERRIDING),
+        ])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "id", resolvable: false)"#,
+                r#"@join__type(graph: B, key: "id")"#,
+            ]
+        );
+        assert_eq!(
+            extracted_type(&supergraph, "a", "Query"),
+            "type Query {\n  topProducts: [Product]\n  _service: _Service!\n}\n"
+        );
+    }
+
+    #[test]
+    fn key_of_a_progressively_overridden_lookup_is_recalled() {
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                type Product @key(fields: "id") { id: ID! name: String }
+                "#,
+            ),
+            (
+                "b",
+                &OVERRIDING.replace(
+                    r#"@override(from: "a")"#,
+                    r#"@override(from: "a", label: "percent(50)")"#,
+                ),
+            ),
+        ])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "id")"#,
+                r#"@join__type(graph: B, key: "id")"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn key_recalled_only_by_an_overridden_lookup_is_not_recalled() {
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query {
+                  productById(id: ID!): Product @lookup
+                  productBySku(sku: String!): Product @lookup
+                }
+                type Product @key(fields: "id") @key(fields: "sku") { id: ID! sku: String! }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                extend schema
+                  @link(url: "https://specs.apollo.dev/federation/v2.11", import: ["@key", "@override", "@shareable"])
+                type Query { productBySku(sku: String!): Product @override(from: "a") }
+                type Product @key(fields: "id") { id: ID! sku: String! @shareable }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        assert_eq!(
+            join_types(&supergraph, "Product"),
+            [
+                r#"@join__type(graph: A, key: "id")"#,
+                r#"@join__type(graph: A, key: "sku", resolvable: false)"#,
+                r#"@join__type(graph: B, key: "id")"#,
+            ]
+        );
+    }
 
     #[test]
     fn declared_key_written_differently_is_recalled() {
@@ -3297,5 +3490,951 @@ mod stable_key_arguments {
             inputs.join(" ")
         );
         assert_error_codes(&[("a", &sdl)], &["LOOKUP_TOO_MANY_KEYS"]);
+    }
+}
+
+mod extraction {
+    use super::*;
+
+    #[test]
+    fn only_source_schemas_lose_entities() {
+        let supergraph = compose_sources(&[
+            ("products", PRODUCTS),
+            ("shipping", SHIPPING),
+            ("weights", WEIGHTS),
+        ])
+        .expect("composes");
+        let subgraphs =
+            super::super::test_helpers::extract_subgraphs_from_supergraph_result(&supergraph)
+                .expect("extracts");
+        let has_entities: Vec<(String, bool)> = subgraphs
+            .into_iter()
+            .map(|(name, subgraph)| {
+                let types = &subgraph.schema.schema().types;
+                (name.to_string(), types.contains_key("_Entity"))
+            })
+            .collect();
+        assert_eq!(
+            has_entities,
+            [
+                ("products".to_string(), false),
+                ("shipping".to_string(), false),
+                ("weights".to_string(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn lookup_arguments_dropped_by_merging_are_restored() {
+        // `sku` is only in "a", so merging drops it from the supergraph field. The lookup in "a"
+        // still takes it.
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query {
+                  product(id: ID @is(field: "id"), sku: String, upc: String @is(field: "upc")): Product
+                    @lookup @shareable
+                }
+                type Product @key(fields: "id") { id: ID! sku: String! upc: String! }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { product(id: ID @is(field: "id")): Product @lookup @shareable }
+                type Product @key(fields: "id") { id: ID! name: String }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        assert_eq!(
+            extracted_field(&supergraph, "a", "Query", "product"),
+            r#"product(
+  id: ID @federation__is(field: "id"),
+  sku: String,
+  upc: String @federation__is(field: "upc"),
+): Product @shareable @federation__lookup"#
+        );
+        assert_eq!(
+            extracted_field(&supergraph, "b", "Query", "product"),
+            r#"product(
+  id: ID @federation__is(field: "id"),
+): Product @shareable @federation__lookup"#
+        );
+    }
+
+    #[test]
+    fn lookup_argument_keeps_its_recorded_type() {
+        // Merging makes the shared argument `ID!`, but "b" declares it nullable.
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { product(id: ID! @is(field: "id")): Product @lookup @shareable }
+                type Product @key(fields: "id") { id: ID! }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { product(id: ID @is(field: "id")): Product @lookup @shareable }
+                type Product @key(fields: "id") { id: ID! }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        assert_eq!(
+            extracted_field(&supergraph, "a", "Query", "product"),
+            r#"product(
+  id: ID! @federation__is(field: "id"),
+): Product @shareable @federation__lookup"#
+        );
+        assert_eq!(
+            extracted_field(&supergraph, "b", "Query", "product"),
+            r#"product(
+  id: ID @federation__is(field: "id"),
+): Product @shareable @federation__lookup"#
+        );
+    }
+
+    #[test]
+    fn internal_definitions_keep_their_descriptions() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query { lookups: Lookups! @internal topProducts: [Product] }
+            "lookups doc"
+            type Lookups @internal {
+              "lookup doc"
+              productByKey("argument doc" key: KeyInput! @is(field: "{ id }")): Product @lookup
+            }
+            "input doc"
+            input KeyInput @internal { "input field doc" id: ID! }
+            type Product @key(fields: "id") { id: ID! }
+            "#,
+        )])
+        .expect("composes");
+        let lookups = extracted_type(&supergraph, "a", "Lookups");
+        for description in ["lookups doc", "lookup doc", "argument doc"] {
+            assert!(lookups.contains(description), "{lookups}");
+        }
+        let input = extracted_type(&supergraph, "a", "KeyInput");
+        for description in ["input doc", "input field doc"] {
+            assert!(input.contains(description), "{input}");
+        }
+    }
+
+    #[test]
+    fn require_argument_default_is_recorded_as_a_value() {
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                input Dims { w: Int u: Unit }
+                enum Unit { KG LB }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  price(dims: Dims = { w: 1, u: LB } @require(field: "{ w: weight }")): Int
+                }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productByIdInB(id: ID!): Product @lookup }
+                input Dims { w: Int u: Unit }
+                enum Unit { KG LB }
+                type Product @key(fields: "id") { id: ID! weight: Int }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        let sdl = print_sdl(supergraph.schema().schema());
+        assert!(sdl.contains("default: {w: 1, u: LB}}"), "{sdl}");
+        assert_eq!(
+            extracted_field(&supergraph, "a", "Product", "price"),
+            r#"price(
+  dims: Dims = {
+    w: 1,
+    u: LB,
+  } @federation__require(field: "{ w: weight }"),
+): Int"#
+        );
+    }
+
+    #[test]
+    fn require_argument_default_value_is_restored() {
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  price(weight: Int = 3 @require(field: "weight")): Int
+                }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productByIdInB(id: ID!): Product @lookup }
+                type Product @key(fields: "id") { id: ID! weight: Int }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        assert_eq!(
+            extracted_field(&supergraph, "a", "Product", "price"),
+            r#"price(
+  weight: Int = 3 @federation__require(field: "weight"),
+): Int"#
+        );
+    }
+
+    #[test]
+    fn internal_type_keeps_its_interfaces() {
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            interface Lookups { productById(id: ID!): Product }
+            type Query {
+              productById(id: ID!): Product @lookup
+              lookups: InternalLookups! @internal
+            }
+            type InternalLookups implements Lookups @internal {
+              productById(id: ID!): Product @lookup
+            }
+            type Product @key(fields: "id") { id: ID! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            extracted_type(&supergraph, "a", "InternalLookups"),
+            "type InternalLookups implements Lookups {\n  productById(id: ID!): Product @federation__lookup\n}\n"
+        );
+    }
+
+    #[test]
+    fn internal_one_of_input_keeps_one_of() {
+        // The lookup's `@is` alternatives are only valid against a `@oneOf` input.
+        let supergraph = compose_sources(&[(
+            "a",
+            r#"
+            type Query {
+              products: [Product]
+              product(by: ProductBy! @is(field: "{ id } | { sku }")): Product @lookup @internal
+            }
+            input ProductBy @oneOf @internal { id: ID sku: String }
+            type Product @key(fields: "id") @key(fields: "sku") { id: ID! sku: String! }
+            "#,
+        )])
+        .expect("composes");
+        assert_eq!(
+            extracted_type(&supergraph, "a", "ProductBy"),
+            "input ProductBy @oneOf {\n  id: ID\n  sku: String\n}\n"
+        );
+    }
+}
+
+/// Defaults on elements removed before merging (`@require` arguments and `@internal` elements) are
+/// restored on extraction, where they must be valid for the merged input and enum types.
+mod removed_default_values {
+    use super::*;
+
+    #[test]
+    fn require_argument_default_uses_input_field_missing_from_another_graph() {
+        let errors = errors(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                input Dims { w: Int! extra: Int }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  price(d: Dims = { w: 1, extra: 2 } @require(field: "{ w: weight }")): Int
+                }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productByIdInB(id: ID!): Product @lookup  dims(d: Dims): Int }
+                input Dims { w: Int! }
+                type Product @key(fields: "id") { id: ID! weight: Int }
+                "#,
+            ),
+        ]);
+        assert_eq!(
+            errors,
+            [(
+                "FIELD_ARGUMENT_DEFAULT_MISMATCH".to_string(),
+                r#"The default value {w: 1, extra: 2} of "Product.price(d:)" in subgraph "a" is not valid for type "Dims" as merged across subgraphs."#
+                    .to_string(),
+            )]
+        );
+    }
+
+    #[test]
+    fn internal_input_field_default_uses_enum_value_missing_from_another_graph() {
+        let errors = errors(&[
+            (
+                "a",
+                r#"
+                type Query {
+                  products: [Product]
+                  product(by: By! @is(field: "{ id }")): Product @lookup @internal
+                  u(u: U): Int
+                }
+                enum U { KG LB }
+                input By @internal { id: ID! u: U = LB }
+                type Product @key(fields: "id") { id: ID! }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productInB(id: ID!): Product @lookup  u2(u: U): Int }
+                enum U { KG }
+                type Product @key(fields: "id") { id: ID! name: String }
+                "#,
+            ),
+        ]);
+        assert_eq!(
+            errors,
+            [(
+                "INPUT_FIELD_DEFAULT_MISMATCH".to_string(),
+                r#"The default value LB of "By.u" in subgraph "a" is not valid for type "U" as merged across subgraphs."#
+                    .to_string(),
+            )]
+        );
+    }
+
+    #[test]
+    fn require_argument_default_keeps_an_extra_implementing_argument_optional() {
+        // GraphQL only allows an implementing field an extra argument if it is optional, so the
+        // extracted argument needs its default.
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                interface Priced { price: Int }
+                type Product implements Priced @key(fields: "id") {
+                  id: ID!
+                  price(w: Int! = 3 @require(field: "weight")): Int
+                }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productByIdInB(id: ID!): Product @lookup }
+                type Product @key(fields: "id") { id: ID! weight: Int! }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        assert_eq!(
+            extracted_field(&supergraph, "a", "Product", "price"),
+            r#"price(
+  w: Int! = 3 @federation__require(field: "weight"),
+): Int"#
+        );
+    }
+
+    #[test]
+    fn defaults_using_types_referenced_only_by_removed_elements_compose() {
+        let supergraph = compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query {
+                  products: [Product]
+                  product(by: By! @is(field: "{ id }")): Product @lookup @internal
+                }
+                enum U { KG LB }
+                input By @internal { id: ID! u: U = LB }
+                input Dims @internal { u: U! }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  price(d: Dims = { u: KG } @require(field: "{ u: unit }")): Int
+                }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productInB(id: ID!): Product @lookup }
+                enum U { KG }
+                type Product @key(fields: "id") { id: ID! unit: U }
+                "#,
+            ),
+        ])
+        .expect("composes");
+        assert_eq!(
+            extracted_field(&supergraph, "a", "Product", "price"),
+            r#"price(
+  d: Dims = {
+    u: KG,
+  } @federation__require(field: "{ u: unit }"),
+): Int"#
+        );
+    }
+}
+
+/// `@is` and `@require` maps are restored on extraction, where they must be valid for the merged
+/// input types: merging keeps only the input fields every defining subgraph has.
+mod restored_selection_maps {
+    use super::*;
+
+    #[test]
+    fn is_alternative_uses_input_field_missing_from_another_graph() {
+        let errors = errors(&[
+            (
+                "a",
+                r#"
+                type Query { product(by: By! @is(field: "{ id } | { sku }")): Product @lookup @shareable }
+                input By @oneOf { id: ID sku: String }
+                type Product @key(fields: "id") @key(fields: "sku") { id: ID! sku: String! }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { product(by: By! @is(field: "{ id }")): Product @lookup @shareable }
+                input By @oneOf { id: ID }
+                type Product @key(fields: "id") { id: ID! name: String }
+                "#,
+            ),
+        ]);
+        assert_eq!(
+            errors,
+            [(
+                "IS_INVALID_FIELDS".to_string(),
+                r#"[a] The @is directive on "Query.product(by:)" has a field selection map "{ id } | { sku }" that is invalid for the input types as merged across subgraphs: field "sku" is not defined on input type "By"."#
+                    .to_string(),
+            )]
+        );
+    }
+
+    #[test]
+    fn require_map_uses_input_field_missing_from_another_graph() {
+        let errors = errors(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                input Dims { w: Int extra: Int }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  price(d: Dims @require(field: "{ w: weight, extra: extra }")): Int
+                }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productByIdInB(id: ID!): Product @lookup  dims(d: Dims): Int }
+                input Dims { w: Int }
+                type Product @key(fields: "id") { id: ID! weight: Int extra: Int }
+                "#,
+            ),
+        ]);
+        assert_eq!(
+            errors,
+            [(
+                "REQUIRE_INVALID_FIELDS".to_string(),
+                r#"[a] The @require directive on "Product.price(d:)" has a field selection map "{ w: weight, extra: extra }" that is invalid for the input types as merged across subgraphs: field "extra" is not defined on input type "Dims"."#
+                    .to_string(),
+            )]
+        );
+    }
+
+    #[test]
+    fn internal_lookup_map_uses_nested_input_field_missing_from_another_graph() {
+        let errors = errors(&[
+            (
+                "a",
+                r#"
+                type Query {
+                  products: [Product]
+                  productById(id: ID!): Product @lookup
+                  product(by: By! @is(field: "{ key: { id: id, sku: sku } }")): Product
+                    @lookup @internal
+                }
+                input By @internal { key: K! }
+                input K { id: ID! sku: String }
+                type Product @key(fields: "id sku") { id: ID! sku: String }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productInB(id: ID!): Product @lookup  k(k: K): Int }
+                input K { id: ID! }
+                type Product @key(fields: "id") { id: ID! name: String }
+                "#,
+            ),
+        ]);
+        assert_eq!(
+            errors,
+            [(
+                "IS_INVALID_FIELDS".to_string(),
+                r#"[a] The @is directive on "Query.product(by:)" has a field selection map "{ key: { id: id, sku: sku } }" that is invalid for the input types as merged across subgraphs: field "sku" is not defined on input type "K"."#
+                    .to_string(),
+            )]
+        );
+    }
+
+    #[test]
+    fn is_map_on_input_another_graph_marks_one_of() {
+        let errors = errors(&[
+            (
+                "a",
+                r#"
+                type Query {
+                  productById(id: ID!): Product @lookup
+                  product(key: K! @is(field: "{ id: id, sku: sku }")): Product @lookup
+                }
+                input K { id: ID sku: String }
+                type Product @key(fields: "id") { id: ID! sku: String }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productInB(id: ID!): Product @lookup  k(k: K): Int }
+                input K @oneOf { id: ID sku: String }
+                type Product @key(fields: "id") { id: ID! name: String }
+                "#,
+            ),
+        ]);
+        assert_eq!(
+            errors,
+            [(
+                "IS_INVALID_FIELDS".to_string(),
+                r#"[a] The @is directive on "Query.product(key:)" has a field selection map "{ id: id, sku: sku }" that is invalid for the input types as merged across subgraphs: a selected object value for the @oneOf input type "K" must select exactly one field."#
+                    .to_string(),
+            )]
+        );
+    }
+
+    #[test]
+    fn maps_valid_for_merged_input_types_compose() {
+        // `Dims` is only referenced by the requirement, and `By` is the same in both graphs.
+        compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { product(by: By! @is(field: "{ id } | { sku }")): Product @lookup @shareable }
+                input By @oneOf { id: ID sku: String }
+                input Dims { w: Int }
+                type Product @key(fields: "id") @key(fields: "sku") {
+                  id: ID!
+                  sku: String!
+                  price(d: Dims @require(field: "{ w: weight }")): Int
+                }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { product(by: By! @is(field: "{ id }")): Product @lookup @shareable }
+                input By @oneOf { id: ID sku: String }
+                type Product @key(fields: "id") { id: ID! weight: Int }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+}
+
+/// Hand-edited supergraphs with malformed GraphQL Federation metadata are reported as invalid
+/// supergraphs.
+mod malformed_metadata {
+    use super::*;
+
+    fn supergraph_sdl() -> String {
+        compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query {
+                  products(filter: Filter): [Product]
+                  productById(id: ID!): Product @lookup
+                  byInternal(by: In! @is(field: "{ id }")): Product @lookup @internal
+                }
+                input Filter { color: Color }
+                enum Color { RED }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  color: Color
+                  price(first: Int, w: Int = 3 @require(field: "weight")): Int
+                }
+                input In @internal { id: ID! }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productInB(id: ID!): Product @lookup }
+                type Product @key(fields: "id") { id: ID! weight: Int }
+                "#,
+            ),
+        ])
+        .expect("composes")
+        .schema()
+        .schema()
+        .to_string()
+    }
+
+    /// The `(code, message)` pairs of extracting the supergraph with `edits` applied to its SDL.
+    #[track_caller]
+    fn extraction_errors(edits: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut sdl = supergraph_sdl();
+        for (from, to) in edits {
+            assert!(sdl.contains(from), "{from} is not in:\n{sdl}");
+            sdl = sdl.replacen(from, to, 1);
+        }
+        apollo_federation::Supergraph::new(&sdl)
+            .and_then(|supergraph| supergraph.extract_subgraphs())
+            .expect_err("extraction fails")
+            .into_errors()
+            .into_iter()
+            .map(|e| (e.code().definition().code().to_string(), e.to_string()))
+            .collect()
+    }
+
+    #[track_caller]
+    fn assert_invalid(edits: &[(&str, &str)], message: &str) {
+        assert_eq!(
+            extraction_errors(edits),
+            [(
+                "INVALID_FEDERATION_SUPERGRAPH".to_string(),
+                message.to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn unedited_supergraph_extracts() {
+        apollo_federation::Supergraph::new(&supergraph_sdl())
+            .and_then(|supergraph| supergraph.extract_subgraphs())
+            .expect("extracts");
+    }
+
+    #[test]
+    fn lookups_in_a_graph_not_marked_as_a_source_schema() {
+        assert_invalid(
+            &[(
+                r#"url: "http://b", sourceSchema: true"#,
+                r#"url: "http://b""#,
+            )],
+            r#"subgraph "b" applies @lookup or @require, but @join__graph does not mark it as a source schema"#,
+        );
+    }
+
+    #[test]
+    fn source_schema_marker_on_a_graph_with_keys_but_no_lookups() {
+        let sdl = print_sdl(
+            compose_sources(&[("products", PRODUCTS), ("weights", WEIGHTS)])
+                .expect("composes")
+                .schema()
+                .schema(),
+        );
+        let from = r#"url: "http://weights")"#;
+        assert!(sdl.contains(from), "{sdl}");
+        let sdl = sdl.replacen(from, r#"url: "http://weights", sourceSchema: true)"#, 1);
+        let errors: Vec<(String, String)> = apollo_federation::Supergraph::new(&sdl)
+            .and_then(|supergraph| supergraph.extract_subgraphs())
+            .expect_err("extraction fails")
+            .into_errors()
+            .into_iter()
+            .map(|e| (e.code().definition().code().to_string(), e.to_string()))
+            .collect();
+        assert_eq!(
+            errors,
+            [(
+                "INVALID_FEDERATION_SUPERGRAPH".to_string(),
+                r#"@join__graph marks subgraph "weights" as a source schema, but it has resolvable keys and applies neither @lookup nor @require"#
+                    .to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn require_argument_of_unknown_type() {
+        assert_invalid(
+            &[(
+                r#"type: "Int", selection: "weight""#,
+                r#"type: "Nope", selection: "weight""#,
+            )],
+            r#"invalid type "Nope" for argument "w" in @join__field"#,
+        );
+    }
+
+    #[test]
+    fn require_argument_type_with_trailing_definitions() {
+        assert_invalid(
+            &[(
+                r#"type: "Int", selection: "weight""#,
+                r#"type: "Int } input X { y: Int", selection: "weight""#,
+            )],
+            r#"invalid type "Int } input X { y: Int" for argument "w" in @join__field"#,
+        );
+    }
+
+    #[test]
+    fn require_argument_named_like_an_existing_argument() {
+        assert_invalid(
+            &[(
+                r#"{name: "w", type: "Int""#,
+                r#"{name: "first", type: "Int""#,
+            )],
+            r#"duplicate argument "first" on field "price" in @join__field"#,
+        );
+    }
+
+    #[test]
+    fn require_argument_with_a_reserved_name() {
+        assert_invalid(
+            &[(r#"{name: "w", type: "Int""#, r#"{name: "__w", type: "Int""#)],
+            r#"invalid name for argument "__w" in @join__field"#,
+        );
+    }
+
+    #[test]
+    fn lookup_argument_with_a_reserved_name() {
+        assert_invalid(
+            &[(
+                r#"lookup: true, lookupArguments: [{name: "id""#,
+                r#"lookup: true, lookupArguments: [{name: "__id""#,
+            )],
+            r#"invalid name for argument "__id" in @join__field"#,
+        );
+    }
+
+    #[test]
+    fn require_argument_with_invalid_selection() {
+        assert_invalid(
+            &[(r#"selection: "weight""#, r#"selection: "weight.""#)],
+            r#"invalid selection "weight." for argument "w" in @join__field"#,
+        );
+    }
+
+    #[test]
+    fn duplicate_internal_field() {
+        assert_invalid(
+            &[(
+                r#"): Product @lookup\n}"#,
+                r#"): Product @lookup\n  byInternal: Product\n}"#,
+            )],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": field "Query.byInternal" is defined more than once"#,
+        );
+    }
+
+    #[test]
+    fn duplicate_internal_argument() {
+        assert_invalid(
+            &[(
+                r#"by: In! @is(field: \"{ id }\"),\n"#,
+                r#"by: In! @is(field: \"{ id }\"),\n    by: In!,\n"#,
+            )],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": argument "Query.byInternal(by:)" is defined more than once"#,
+        );
+    }
+
+    #[test]
+    fn internal_is_with_an_invalid_selection() {
+        assert_invalid(
+            &[(r#"@is(field: \"{ id }\")"#, r#"@is(field: \"{{{{\")"#)],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": @is on "Query.byInternal(by:)" has no valid selection map in its "field" argument"#,
+        );
+    }
+
+    #[test]
+    fn internal_is_without_a_selection() {
+        assert_invalid(
+            &[(r#"@is(field: \"{ id }\")"#, r#"@is"#)],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": @is on "Query.byInternal(by:)" has no valid selection map in its "field" argument"#,
+        );
+    }
+
+    #[test]
+    fn internal_field_with_another_directive() {
+        assert_invalid(
+            &[(
+                r#"): Product @lookup\n}"#,
+                r#"): Product @lookup @deprecated(reason: 1)\n}"#,
+            )],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": directive @deprecated on "Query.byInternal" is not allowed"#,
+        );
+    }
+
+    #[test]
+    fn internal_federation_root_field() {
+        assert_invalid(
+            &[(
+                r#"extend type Query {\n"#,
+                r#"extend type Query {\n  _service: Int\n"#,
+            )],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": field "Query._service" is reserved for federation"#,
+        );
+    }
+
+    #[test]
+    fn internal_type_with_a_reserved_name() {
+        assert_invalid(
+            &[(
+                r#"input In {"#,
+                r#"type __Foo {\n  f: Int\n}\n\ninput In {"#,
+            )],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": name "__Foo" is reserved"#,
+        );
+    }
+
+    #[test]
+    fn internal_extension_of_a_missing_type() {
+        assert_invalid(
+            &[(
+                r#"input In {"#,
+                r#"extend type Mutation {\n  m: Int\n}\n\ninput In {"#,
+            )],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": type "Mutation" is extended but not defined"#,
+        );
+    }
+
+    #[test]
+    fn internal_input_named_like_an_existing_enum() {
+        assert_invalid(
+            &[
+                (r#"by: In!"#, r#"by: Color!"#),
+                (r#"input In {"#, r#"input Color {"#),
+            ],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": type "Color" is already defined"#,
+        );
+    }
+
+    #[test]
+    fn internal_input_named_like_a_public_input() {
+        assert_invalid(
+            &[
+                (r#"by: In!"#, r#"by: Filter!"#),
+                (r#"input In {"#, r#"input Filter {"#),
+            ],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": type "Filter" is already defined"#,
+        );
+    }
+
+    #[test]
+    fn internal_object_named_like_a_public_type() {
+        assert_invalid(
+            &[(
+                r#"input In {"#,
+                r#"type Product {\n  x: Int\n}\n\ninput In {"#,
+            )],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": type "Product" is already defined"#,
+        );
+    }
+
+    #[test]
+    fn internal_field_of_unknown_type() {
+        assert_invalid(
+            &[(
+                r#"): Product @lookup\n}"#,
+                r#"): Product @lookup\n  other: Nope\n}"#,
+            )],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": Object field "Query.other"'s inner type "Nope" does not refer to an existing output type."#,
+        );
+    }
+
+    #[test]
+    fn internal_type_implementing_an_unknown_interface() {
+        assert_invalid(
+            &[(
+                r#"input In {"#,
+                r#"type Extra implements Nope {\n  f: Int\n}\n\ninput In {"#,
+            )],
+            r#"invalid @join__graph(internalDefinitions:) for subgraph "a": Object type "Extra"'s implements "Nope" does not refer to an existing interface."#,
+        );
+    }
+}
+
+mod unsupported {
+    use apollo_federation::query_plan::query_planner::QueryPlanner;
+    use apollo_federation::query_plan::query_planner::QueryPlannerConfig;
+
+    use super::*;
+
+    const PRODUCTS: &str = r#"
+        type Query { productById(id: ID!): Product @lookup topProducts: [Product!]! }
+        type Product @key(fields: "id") { id: ID! sku: String! name: String! }
+    "#;
+    const REVIEWS: &str = r#"
+        type Query { lookups: InternalLookups! @internal }
+        type InternalLookups @internal {
+          productBySku(key: String! @is(field: "sku")): Product @lookup
+        }
+        type Product @key(fields: "sku") { sku: String! @external reviewCount: Int! }
+    "#;
+
+    /// The error creating each planner for the composed sources, the legacy planner and then the
+    /// incremental one.
+    fn planner_errors(sources: &[(&str, &str)]) -> [String; 2] {
+        let supergraph = compose_sources(sources).expect("composes");
+        let sdl = print_sdl(supergraph.schema().schema());
+        let supergraph = apollo_federation::Supergraph::new(&sdl).expect("supergraph");
+        [false, true].map(|incremental| {
+            let mut config = QueryPlannerConfig::default();
+            config.incremental_planner.enabled = incremental;
+            match QueryPlanner::new(&supergraph, config) {
+                Ok(_) => panic!("expected the planner to be rejected"),
+                Err(error) => error.to_string(),
+            }
+        })
+    }
+
+    #[test]
+    fn source_schemas_cannot_be_planned() {
+        let error = "Query planning does not support the GraphQL Federation directives \
+                     (@lookup, @internal, @is, @require) yet. Subgraphs applying them: \
+                     `products`, `reviews`";
+        assert_eq!(
+            planner_errors(&[("products", PRODUCTS), ("reviews", REVIEWS)]),
+            [error, error]
+        );
+    }
+
+    #[test]
+    fn connectors_cannot_be_combined_with_source_schemas() {
+        // Satisfiability checks the supergraph with connectors expanded, and expansion re-merges
+        // the subgraphs with the legacy merger, which would lose lookups and internal elements.
+        assert_errors(
+            &[
+                ("products", PRODUCTS),
+                (
+                    "c",
+                    r#"
+                    extend schema
+                      @link(url: "https://specs.apollo.dev/federation/v2.11", import: ["@key"])
+                      @link(url: "https://specs.apollo.dev/connect/v0.1", import: ["@connect", "@source"])
+                      @source(name: "v1", http: { baseURL: "http://v1" })
+                    type Query {
+                      resources: [Resource!]!
+                        @connect(source: "v1", http: { GET: "/resources" }, selection: "id name")
+                    }
+                    type Resource { id: ID! name: String! }
+                    "#,
+                ),
+            ],
+            &[(
+                "UNSUPPORTED_FEATURE",
+                "Subgraph `products` is a GraphQL Federation source schema: connectors cannot be \
+                 expanded in a supergraph with source schemas yet",
+            )],
+        );
     }
 }

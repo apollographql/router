@@ -346,6 +346,17 @@ telemetry:
 
   A request that is cancelled before it finishes (for example, because the client disconnected) is counted under the outcome it had when it was cancelled. If a `leader` is cancelled, its request keeps running for any `follower` waiting on it, and each keeps its own outcome. A subgraph `timeout` doesn't cancel requests: every request sharing the timed-out fetch receives its error and keeps its own outcome.
 
+## Service pools
+
+Each subgraph's, connector source's and connector's request handling is kept in a pool of instances, so that concurrent requests don't wait for one another to start. A request takes an idle instance, or makes a new one if none is idle, and returns it once the request is sent. Every pool reports these metrics, with the attribute `apollo.service_pool.name` naming the pool: `subgraph:<subgraph name>`, `connector_source:<subgraph name>.<source name>`, or `connector:<subgraph name>.<source name>`. All the connectors that use one `@source` report together under its `connector:` name. A connector without a `@source` has a pool of its own, named after its subgraph and where its `@connect` sits, such as `connector:users.Query_users_0`.
+
+- `apollo.service_pool.instance.count` - An up-down counter of the instances in the pool. Attributes:
+  - `apollo.service_pool.instance.state`: `idle` for an instance waiting in the pool, or `in_use` for one held by a request that hasn't been sent yet.
+- `apollo.service_pool.acquire.duration` - A histogram, in seconds, of the time taken to get an instance ready for a request. Attributes:
+  - `apollo.service_pool.acquire.phase`: `create` for making a new instance because none was idle, or `ready` for the wait until the instance could take the request. A long `ready` time means a plugin's subgraph or connector service is slow to accept requests.
+- `apollo.service_pool.instance.dropped` - A counter of instances discarded instead of returned to the pool. Attributes:
+  - `apollo.service_pool.instance.drop_reason`: `full` when the pool already held as many idle instances as it keeps (eight for each CPU available to the router), `abandoned` when the request was cancelled before it was sent, or `failed` when the instance couldn't become ready.
+
 ## Limits
 
 - `apollo.platform.qos.limits.requests` counts requests that reach a configured [traffic-shaping rate limit](/graphos/routing/performance/traffic-shaping#rate-limiting). Each quota check increments the counter once.

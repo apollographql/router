@@ -2024,8 +2024,22 @@ impl SchemaDefinitionPosition {
             .directives
             .insert(index, directive);
         self.insert_directive_name_references(&mut schema.referencers, &name)?;
-        schema.links_metadata = LinksMetadata::from_schema(&schema.schema)?.map(Box::new);
-        Ok(())
+        match LinksMetadata::from_schema(&schema.schema) {
+            Ok(links_metadata) => {
+                schema.links_metadata = links_metadata.map(Box::new);
+                Ok(())
+            }
+            Err(error) => {
+                // A rejected `@link` must not stay in the schema, or every later metadata
+                // rebuild fails on it again and reports the same error.
+                let directives = &mut self.make_mut(&mut schema.schema).make_mut().directives;
+                directives.remove(index);
+                if !directives.iter().any(|directive| directive.name == name) {
+                    self.remove_directive_name_references(&mut schema.referencers, &name);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Remove directive applications with this name from the schema definition.
