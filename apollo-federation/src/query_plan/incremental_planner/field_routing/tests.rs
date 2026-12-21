@@ -8275,12 +8275,23 @@ fn shareable_field_forks_only_with_complementary_children() {
             .next()
             .unwrap();
         let child_pending = || pending(child, "H");
+        let anchored = child_pending()
+            .with_provides_anchor(Some(test_support::node_for(&space, "r", "H")))
+            .with_restrict_to(Some(Arc::from("s1")));
+        let cache_size = space.caches.routing_options.borrow().len();
+        let routes = space.cached_routing_options(&anchored).unwrap();
+        assert_eq!(routes.len(), 1, "{query}");
+        assert_eq!(routes[0].target_subgraph().as_ref(), "s1");
+        assert_eq!(space.caches.routing_options.borrow().len(), cache_size);
+
         let pinned_count = |subgraph| {
             let pinned = child_pending().with_restrict_to(Some(Arc::from(subgraph)));
             space.cached_routing_options(&pinned).unwrap().len()
         };
         assert_eq!(pinned_count("s0"), 1, "{query}");
         assert_eq!(pinned_count("s1"), 1, "{query}");
+
+        assert_eq!(space.caches.routing_options.borrow().len(), cache_size + 1);
 
         let options = space.cached_routing_options(&child_pending()).unwrap();
         assert_eq!(options.len(), count, "{query}");

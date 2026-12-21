@@ -1,10 +1,7 @@
-//! Forking a field across subgraphs. A keyless value type shared by several
-//! subgraphs has no key hop, so a child the chosen subgraph lacks can only
-//! be reached by fetching the parent field again elsewhere. The fork is
-//! decided where the parent field is routed: the option whose target
-//! strands part of the subtree is replaced by a [`RoutingChoice::Fork`]
-//! that commits the reachable part and re-pushes the rest, pinned to a
-//! subgraph that can serve it.
+//! A shareable field can be fetched from multiple subgraphs in parallel.
+//! If a keyless value type strands children, a fork replaces the route
+//! that cannot reach them. If a key hop can reach them, an optional fork
+//! lets the planner compare parallel fetches with the original routes.
 
 use std::sync::Arc;
 
@@ -96,7 +93,8 @@ impl FieldRoutingSearchSpace {
     }
 
     /// Find two targets whose direct edges together cover the immediate children.
-    /// Stranded-child recovery already treats children with key hops as reachable.
+    /// Skip the split if any target serves everything or if we cannot classify
+    /// every child as directly available or reachable by a key hop.
     fn key_hop_fork(
         &self,
         parent: &Selection,
