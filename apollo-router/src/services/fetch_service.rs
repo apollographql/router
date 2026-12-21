@@ -451,7 +451,9 @@ impl FetchService {
                     return Ok((Value::default(), errors.collect()));
                 }
             };
-            let retry = retry.map(|retry| retry.0).or_else(|| {
+            let (retry, counts) =
+                retry.map_or((None, None), |retry| (Some(retry.0), Some(retry.1)));
+            let retry = retry.or_else(|| {
                 blamed_members(
                     fetches.iter().map(|fetch| fetch.batch_member.as_deref()),
                     &response,
@@ -508,7 +510,11 @@ impl FetchService {
                     None,
                 )
             });
-            for retried in futures::future::join_all(retries).await {
+            let retried = futures::future::join_all(retries).await;
+            if let Some(counts) = counts {
+                counts.record(&context, &service_name);
+            }
+            for retried in retried {
                 let (retried_value, retried_errors) = retried?;
                 value.type_aware_deep_merge(retried_value, &schema);
                 errors.extend(retried_errors);

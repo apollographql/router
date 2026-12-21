@@ -451,11 +451,17 @@ pub(crate) struct Ttl(
     pub(crate) Duration,
 );
 
-#[derive(Default, Serialize, Deserialize, Debug)]
+#[derive(Clone, Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub(crate) struct CacheSubgraph(pub(crate) HashMap<String, CacheHitMiss>);
 
-#[derive(Default, Serialize, Deserialize, Debug)]
+impl CacheSubgraph {
+    pub(crate) fn record(self, context: &Context, name: &str) {
+        let _ = context.insert(CacheMetricContextKey::new(name.to_string()), self);
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub(crate) struct CacheHitMiss {
     pub(crate) hit: usize,
@@ -3534,10 +3540,7 @@ fn record_cache_counts(
             current.miss += counts.miss;
         }
     } else {
-        let _ = context.insert(
-            CacheMetricContextKey::new(name.to_string()),
-            CacheSubgraph(counts),
-        );
+        CacheSubgraph(counts).record(context, name);
     }
 }
 

@@ -9572,7 +9572,19 @@ async fn batched_null_data_preserves_cached_entity_slots(
     }
 
     failing.store(true, Ordering::Relaxed);
-    let failed = first_response(send_inventory_batch(&service, None).await).await;
+    let failed = send_inventory_batch(&service, None).await;
+    let counts: CacheSubgraph = failed
+        .context
+        .get(CacheMetricContextKey::new("inventory".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(counts.0.get("Query").map(|counts| counts.hit), Some(1));
+    let items = &counts.0["Item"];
+    assert_eq!(
+        (items.hit, items.miss),
+        if combined { (1, 2) } else { (2, 1) }
+    );
+    let failed = first_response(failed).await;
     let data = failed.data.unwrap();
     assert_eq!(data["books"][0]["item"]["pages"], 10);
     assert_eq!(data["films"][0]["item"]["minutes"], 90);

@@ -35,6 +35,7 @@ use crate::json_ext::Value;
 use crate::json_ext::ValueExt;
 use crate::plugins::authorization::AuthorizationPlugin;
 use crate::plugins::authorization::CacheKeyMetadata;
+use crate::plugins::response_cache::plugin::CacheSubgraph;
 use crate::query_planner::HashedSubgraphSchemas;
 use crate::query_planner::SubgraphSchemas;
 use crate::services::SubgraphRequest;
@@ -413,7 +414,7 @@ fn collect_entities(
 }
 
 #[derive(Clone)]
-pub(crate) struct BatchRetry(pub Vec<Option<bool>>);
+pub(crate) struct BatchRetry(pub Vec<Option<bool>>, pub CacheSubgraph);
 
 #[allow(clippy::result_large_err)]
 pub(crate) async fn send_to_subgraph(

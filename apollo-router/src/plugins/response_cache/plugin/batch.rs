@@ -83,11 +83,9 @@ impl CacheService {
                 .enumerate()
                 .filter_map(|(index, forward)| Some((index, forward.ok()?)))
                 .collect();
-            let _ = outer.context.insert(
-                CacheMetricContextKey::new(outer.subgraph_name.clone()),
-                std::mem::take(&mut *counts.lock()),
-            );
-            forward_misses(self.service, outer, &batch.sent, misses).await
+            let counts = std::mem::take(&mut *counts.lock());
+            counts.clone().record(&outer.context, &outer.subgraph_name);
+            forward_misses(self.service, outer, &batch.sent, misses, counts).await
         };
         let (mut response, replies) = futures::join!(gather, join_all(replies));
         merge_members(&mut response, &batch.sent, replies)?;
@@ -100,6 +98,7 @@ async fn forward_misses(
     mut outer: subgraph::Request,
     members: &[Arc<BatchMember>],
     misses: Vec<(usize, Forward)>,
+    counts: CacheSubgraph,
 ) -> subgraph::Response {
     let mut response = subgraph::Response::new_from_response(
         http::Response::default(),
@@ -223,7 +222,7 @@ async fn forward_misses(
         let _ = reply.send(member);
     }
     if retry.is_some() {
-        parts.extensions.insert(BatchRetry(blamed_members));
+        parts.extensions.insert(BatchRetry(blamed_members, counts));
     }
     response.response = http::Response::from_parts(parts, outer_body);
     response
