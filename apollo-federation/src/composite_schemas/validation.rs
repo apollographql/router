@@ -169,9 +169,8 @@ struct SourceSchemaValidator<'a> {
     is_source_schema: bool,
     /// `@require` arguments are supplied through lookups, so it needs at least one.
     applies_lookup: bool,
-    /// The entities of the schema: the types that declare `@key` or that a lookup returns (a key
-    /// a lookup implies may be left undeclared).
-    entities: IndexSet<Name>,
+    /// The types that a lookup returns, directly or as a possible type of its return type.
+    recalled_types: IndexSet<Name>,
     errors: MultipleFederationErrors,
     hints: Vec<CompositionHint>,
 }
@@ -197,7 +196,7 @@ pub(crate) fn validate_source_schema(
         names: &names,
         is_source_schema: metadata.is_composite_schema(),
         applies_lookup: super::applies_any(schema, std::slice::from_ref(&names.lookup)),
-        entities: entities(schema.schema(), &names),
+        recalled_types: recalled_types(schema.schema(), &names.lookup),
         errors: MultipleFederationErrors { errors: Vec::new() },
         hints: Vec::new(),
     };
@@ -206,23 +205,23 @@ pub(crate) fn validate_source_schema(
     Ok(validator.hints)
 }
 
-/// The types of `schema` that declare `@key` or that a lookup returns, directly or as a possible
-/// type of its abstract return type.
-fn entities(schema: &Schema, names: &CompositeNames) -> IndexSet<Name> {
-    let keyed = schema
+/// The types a lookup of `schema` returns, directly or as a possible type of its abstract return
+/// type. Declaring `@key` is not enough, since a key no lookup recalls is not resolvable (see
+/// [`super::normalize`]). Invalid lookups count, as they are reported on their own.
+fn recalled_types(schema: &Schema, lookup_name: &Name) -> IndexSet<Name> {
+    schema
         .types
-        .iter()
-        .filter(|(_, ty)| ty.directives().has(&names.key))
-        .map(|(name, _)| name.clone());
-    let recalled = super::lookups::collect_lookups(schema, &names.lookup, &names.is)
-        .into_iter()
+        .values()
+        .filter_map(fields_of)
+        .flat_map(|fields| fields.values())
+        .filter(|field| field.directives.has(lookup_name))
         .flat_map(|lookup| {
-            let return_type = lookup.return_type().clone();
-            possible_types(schema, &return_type)
+            let return_type = lookup.ty.inner_named_type();
+            possible_types(schema, return_type)
                 .into_iter()
-                .chain(std::iter::once(return_type))
-        });
-    keyed.chain(recalled).collect()
+                .chain(std::iter::once(return_type.clone()))
+        })
+        .collect()
 }
 
 impl SourceSchemaValidator<'_> {
@@ -230,21 +229,36 @@ impl SourceSchemaValidator<'_> {
         self.errors.push(error.into());
     }
 
-    /// Whether a field of `type_name` is resolved on an entity: `type_name` is an entity, or an
-    /// interface whose implementations all are. An interface field is resolved per implementation
-    /// (the GraphQL Federation spec allows `@require` on an interface without a key).
-    fn resolves_as_entity(&self, type_name: &Name) -> bool {
-        if self.entities.contains(type_name) {
-            return true;
+    /// After fetching a requirement, the executor resolves the field through a lookup of its
+    /// parent, so a lookup must return the parent. An interface field is resolved for the concrete
+    /// runtime type, so lookups of every implementation also work.
+    fn validate_require_parent(
+        &mut self,
+        type_name: &Name,
+        argument_coordinate: &ArgumentCoordinate<'_>,
+    ) {
+        if self.recalled_types.contains(type_name) {
+            return;
         }
-        let Some(ExtendedType::Interface(_)) = self.schema.types.get(type_name) else {
-            return false;
-        };
-        let implementations = possible_types(self.schema, type_name);
-        !implementations.is_empty()
-            && implementations
-                .iter()
-                .all(|implementation| self.entities.contains(implementation))
+        let mut missing = "no @lookup in this schema returns it";
+        if let Some(ExtendedType::Interface(_)) = self.schema.types.get(type_name) {
+            let implementations = possible_types(self.schema, type_name);
+            if !implementations.is_empty()
+                && implementations
+                    .iter()
+                    .all(|implementation| self.recalled_types.contains(implementation))
+            {
+                return;
+            }
+            missing = "no @lookup in this schema returns it, and not every type implementing it \
+                       is returned by one";
+        }
+        self.error(SingleFederationError::RequireInvalidUsage {
+            message: format!(
+                "The @require directive on \"{argument_coordinate}\" is not allowed: the field is \
+                 resolved through a lookup of \"{type_name}\", but {missing}."
+            ),
+        });
     }
 
     fn validate(&mut self) {
@@ -533,8 +547,7 @@ impl SourceSchemaValidator<'_> {
                              schema has none."
                         ),
                     });
-                }
-                if is_lookup {
+                } else if is_lookup {
                     self.error(SingleFederationError::RequireInvalidUsage {
                         message: format!(
                             "The @require directive on \"{argument_coordinate}\" is not allowed: \
@@ -542,18 +555,8 @@ impl SourceSchemaValidator<'_> {
                              be requirements."
                         ),
                     });
-                }
-                // After fetching a requirement, the executor resolves the field through a lookup
-                // of its parent, so the parent must be an entity.
-                if !is_lookup && !self.resolves_as_entity(type_name) {
-                    self.error(SingleFederationError::RequireInvalidUsage {
-                        message: format!(
-                            "The @require directive on \"{argument_coordinate}\" is not allowed: \
-                             a requirement is fetched for an entity, and \"{type_name}\" is not an \
-                             entity in this schema (it declares no @key, no @lookup returns it, \
-                             and it is not an interface implemented only by entities)."
-                        ),
-                    });
+                } else {
+                    self.validate_require_parent(type_name, &argument_coordinate);
                 }
                 if let Err(error) = parse_field_selection_map_argument(
                     require,

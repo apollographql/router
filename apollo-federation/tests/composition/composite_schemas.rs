@@ -799,12 +799,11 @@ mod require_validation {
             .iter()
             .map(|(code, message)| (code.as_str(), message.as_str()))
             .collect();
-        let not_an_entity = |argument: &str, type_name: &str| {
+        let not_recalled = |argument: &str, type_name: &str| {
             format!(
-                "[a] The @require directive on \"{argument}\" is not allowed: a requirement is \
-                 fetched for an entity, and \"{type_name}\" is not an entity in this schema (it \
-                 declares no @key, no @lookup returns it, and it is not an interface implemented \
-                 only by entities)."
+                "[a] The @require directive on \"{argument}\" is not allowed: the field is \
+                 resolved through a lookup of \"{type_name}\", but no @lookup in this schema \
+                 returns it."
             )
         };
         assert_eq!(
@@ -812,17 +811,121 @@ mod require_validation {
             [
                 (
                     "REQUIRE_INVALID_USAGE",
-                    not_an_entity("Query.greeting(name:)", "Query").as_str()
+                    not_recalled("Query.greeting(name:)", "Query").as_str()
                 ),
                 (
                     "REQUIRE_INVALID_USAGE",
-                    not_an_entity("Mutation.rename(name:)", "Mutation").as_str()
+                    not_recalled("Mutation.rename(name:)", "Mutation").as_str()
                 ),
                 (
                     "REQUIRE_INVALID_USAGE",
-                    not_an_entity("Shipping.cost(weight:)", "Shipping").as_str()
+                    not_recalled("Shipping.cost(weight:)", "Shipping").as_str()
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn require_invalid_usage_on_keyed_type_without_lookup() {
+        // The key of `Product` is not resolvable in "a", as no lookup there returns it.
+        assert_errors(
+            &[
+                (
+                    "a",
+                    r#"
+                    type Query { reviewById(id: ID!): Review @lookup }
+                    type Review @key(fields: "id") { id: ID! product: Product }
+                    type Product @key(fields: "id") {
+                      id: ID!
+                      cost(weight: Int @require(field: "weight")): Int
+                    }
+                    "#,
+                ),
+                (
+                    "b",
+                    r#"
+                    type Query { productById(id: ID!): Product @lookup @internal }
+                    type Product @key(fields: "id") { id: ID! weight: Int }
+                    "#,
+                ),
+            ],
+            &[(
+                "REQUIRE_INVALID_USAGE",
+                "[a] The @require directive on \"Product.cost(weight:)\" is not allowed: the field \
+                 is resolved through a lookup of \"Product\", but no @lookup in this schema returns \
+                 it.",
+            )],
+        );
+    }
+
+    #[test]
+    fn require_on_an_interface_needs_a_lookup_of_every_implementation() {
+        let source = |lookups: &str| {
+            format!(
+                r#"
+                type Query {{ userById(id: ID!): User @lookup {lookups} }}
+                interface Account @key(fields: "id") {{
+                  id: ID!
+                  displayName(locale: String @require(field: "preferredLocale")): String
+                }}
+                type User implements Account @key(fields: "id") {{
+                  id: ID!
+                  displayName(locale: String @require(field: "preferredLocale")): String
+                }}
+                type Bot implements Account @key(fields: "id") {{
+                  id: ID!
+                  displayName(locale: String @require(field: "preferredLocale")): String
+                }}
+                "#
+            )
+        };
+        let locales = r#"
+            type Query {
+              userByIdInB(id: ID!): User @lookup
+              botByIdInB(id: ID!): Bot @lookup
+            }
+            interface Account { id: ID! preferredLocale: String }
+            type User implements Account @key(fields: "id") { id: ID! preferredLocale: String }
+            type Bot implements Account @key(fields: "id") { id: ID! preferredLocale: String }
+        "#;
+        assert_errors(
+            &[("a", &source("")), ("b", locales)],
+            &[
+                (
+                    "REQUIRE_INVALID_USAGE",
+                    "[a] The @require directive on \"Account.displayName(locale:)\" is not allowed: \
+                     the field is resolved through a lookup of \"Account\", but no @lookup in this \
+                     schema returns it, and not every type implementing it is returned by one.",
+                ),
+                (
+                    "REQUIRE_INVALID_USAGE",
+                    "[a] The @require directive on \"Bot.displayName(locale:)\" is not allowed: the \
+                     field is resolved through a lookup of \"Bot\", but no @lookup in this schema \
+                     returns it.",
+                ),
+            ],
+        );
+        compose_sources(&[
+            ("a", &source("botById(id: ID!): Bot @lookup")),
+            ("b", locales),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
+    fn require_with_an_invalid_lookup_reports_only_the_lookup() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { productById(id: ID! @is(field: "id.")): Product @lookup }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  cost(weight: Int @require(field: "weight")): Int
+                }
+                "#,
+            )],
+            &["IS_INVALID_SYNTAX"],
         );
     }
 
@@ -875,7 +978,7 @@ mod require_validation {
             &[(
                 "a",
                 r#"
-                type Query { accountById(id: ID!): Account @lookup }
+                type Query { nodeById(id: ID!): Node @lookup }
                 interface Node @key(fields: "id") {
                   id: ID!
                   displayName(locale: String @require(field: "preferredLocale")): String
