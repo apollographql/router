@@ -423,7 +423,7 @@ impl FieldRoutingSearchSpace {
     /// Commit `choice` for `pending`, rolling the whole state back to
     /// `checkpoint` on failure. The full-state rollback matters:
     /// `commit_choice` pushes pendings mid-flight, and a graph-only rollback
-    /// would leak entries whose `ordering_dependent` names a node index the
+    /// would leak entries whose `condition_consumer` names a node index the
     /// rollback freed (StableDiGraph reuses indices). Returns whether the
     /// commit succeeded.
     fn try_commit(
@@ -599,15 +599,14 @@ struct ForcedTrail {
 }
 
 /// Identity of a pending for fail-fast: query graph node, selection name,
-/// fetch anchor, and ordering dependent. The anchor and dependent are
-/// included because an ordering cycle fails one pending's commit without
-/// saying anything about a sibling anchored or ordered elsewhere.
+/// fetch anchor, and condition consumer. An input cycle can reject one
+/// pending while a sibling with a different anchor or consumer still routes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PendingSite {
     query_graph_node: NodeIndex,
     selection: RoutingSiteKey,
     fetch_node: NodeIndex,
-    ordering_dependent: Option<NodeIndex>,
+    condition_consumer: Option<NodeIndex>,
 }
 
 fn pending_site(pending: &PendingSelection) -> PendingSite {
@@ -615,7 +614,7 @@ fn pending_site(pending: &PendingSelection) -> PendingSite {
         query_graph_node: pending.query_graph_node,
         selection: RoutingSiteKey::of(&pending.selection),
         fetch_node: pending.fetch_node,
-        ordering_dependent: pending.ordering_dependent(),
+        condition_consumer: pending.condition_consumer(),
     }
 }
 
