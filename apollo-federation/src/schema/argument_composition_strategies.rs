@@ -236,12 +236,13 @@ fn merge_nullable_values(
 /// function will now always deduplicate elements of a conjunction, whereas the JS code would only
 /// sometimes deduplicate that.
 ///
-/// Returns a `DirectiveCompositionError` if a product would exceed `MAX_DNF_ALTERNATIVES` or
-/// `MAX_DNF_NAMES`. Callers add the directive and position to its message.
+/// Returns a `DirectiveCompositionError` if a value or a product would exceed
+/// `MAX_DNF_ALTERNATIVES` or `MAX_DNF_NAMES`. Callers add the directive and position to its
+/// message.
 pub(crate) fn dnf_conjunction(values: &[Value]) -> Result<Value, FederationError> {
     // Copy the 2D arrays to sort them and remove duplicates. Note that we assume the arrays here
     // are lists-of-lists-of-values, as GraphQL validation should have already verified this.
-    let mut filtered = values
+    let filtered = values
         .iter()
         .flat_map(Value::as_list)
         .map(|disjunction| {
@@ -260,8 +261,11 @@ pub(crate) fn dnf_conjunction(values: &[Value]) -> Result<Value, FederationError
                     .collect()
             }
         })
-        .collect::<IndexSet<BTreeSet<BTreeSet<DnfMember>>>>()
-        .into_iter();
+        .collect::<IndexSet<BTreeSet<BTreeSet<DnfMember>>>>();
+    for disjunction in &filtered {
+        check_dnf_size(disjunction.len(), count_dnf_names(disjunction))?;
+    }
+    let mut filtered = filtered.into_iter();
 
     // Initialize with the first entry.
     let Some(first) = filtered
@@ -290,8 +294,10 @@ pub(crate) fn dnf_conjunction(values: &[Value]) -> Result<Value, FederationError
 
 /// Each merged value multiplies the number of alternatives, and removing subsumed alternatives is
 /// quadratic in that number. Without a limit, a few kilobytes of `@policy` or `@requiresScopes`
-/// can keep composition busy for minutes.
-const MAX_DNF_ALTERNATIVES: usize = 1_000;
+/// can keep composition busy for minutes. Each value is limited as well as each product, so
+/// removing the subsumed alternatives of a value before combining it is cheap, and a value is
+/// rejected whether or not there is anything to combine it with.
+const MAX_DNF_ALTERNATIVES: usize = 100;
 /// Bounds the total number of names across alternatives. Without it, many alternatives merged with
 /// many single-name values grow by one name per alternative per value, so the supergraph grows
 /// quadratically in the subgraph.
@@ -300,11 +306,14 @@ const MAX_DNF_NAMES: usize = 10_000;
 /// Combines two disjunctions. An alternative that contains an alternative of the other side
 /// subsumes all of its own combinations, so it is kept as is and only the remaining alternatives
 /// are combined. This keeps overlapping requirements, such as the same roles listed in several
-/// subgraphs, from counting against the limits.
+/// subgraphs, from counting against the limits. Subsumed alternatives within each side are removed
+/// first for the same reason.
 fn conjoin_disjunctions(
     left: IndexSet<BTreeSet<DnfMember>>,
     right: &BTreeSet<BTreeSet<DnfMember>>,
 ) -> Result<IndexSet<BTreeSet<DnfMember>>, FederationError> {
+    let left = deduplicate_subsumed_values(left);
+    let right = deduplicate_subsumed_values(right.iter().cloned().collect());
     let (right_kept, right_rest): (Vec<_>, Vec<_>) = right
         .iter()
         .partition(|r| left.iter().any(|l| l.is_subset(r)));
@@ -336,15 +345,19 @@ fn check_dnf_product_size(
         .len()
         .saturating_mul(right.len())
         .saturating_add(kept.len());
+    let names = count_dnf_names(left)
+        .saturating_mul(right.len())
+        .saturating_add(count_dnf_names(right.iter().copied()).saturating_mul(left.len()))
+        .saturating_add(count_dnf_names(kept));
+    check_dnf_size(alternatives, names)
+}
+
+fn check_dnf_size(alternatives: usize, names: usize) -> Result<(), FederationError> {
     if alternatives > MAX_DNF_ALTERNATIVES {
         return Err(dnf_too_large(format!(
             "{alternatives} alternatives, more than the limit of {MAX_DNF_ALTERNATIVES}"
         )));
     }
-    let names = count_dnf_names(left)
-        .saturating_mul(right.len())
-        .saturating_add(count_dnf_names(right.iter().copied()).saturating_mul(left.len()))
-        .saturating_add(count_dnf_names(kept));
     if names > MAX_DNF_NAMES {
         return Err(dnf_too_large(format!(
             "{names} scope or policy names, more than the limit of {MAX_DNF_NAMES}"
@@ -824,6 +837,56 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "combining its requirements could give up to 10001 scope or policy names, more than the limit of 10000"
+        );
+
+        let error = dnf_conjunction(&[single_alternative("a", 10_001)])
+            .expect_err("a single value with 10001 names is over the limit");
+        assert_eq!(
+            error.to_string(),
+            "combining its requirements could give up to 10001 scope or policy names, more than the limit of 10000"
+        );
+    }
+
+    /// A single value is limited too, so the cost of removing its subsumed alternatives is bounded
+    /// before it's combined with anything.
+    #[test]
+    fn dnf_conjunction_alternative_limit_on_single_value() {
+        let alternatives = |count: usize| {
+            Value::List(
+                (0..count)
+                    .map(|i| {
+                        Node::new(Value::List(vec![Node::new(Value::String(format!("s{i}")))]))
+                    })
+                    .collect(),
+            )
+        };
+
+        dnf_conjunction(&[alternatives(100)]).expect("100 alternatives are within the limit");
+
+        let error =
+            dnf_conjunction(&[alternatives(101)]).expect_err("101 alternatives are over the limit");
+        assert_eq!(
+            error.to_string(),
+            "combining its requirements could give up to 101 alternatives, more than the limit of 100"
+        );
+    }
+
+    /// `[["a"], ["a", "b0"], ..., ["a", "b98"]]` is just `[["a"]]`, so its subsumed alternatives
+    /// must not count against the limit when it's combined with another value.
+    #[test]
+    fn dnf_conjunction_ignores_subsumed_alternatives_of_each_value() {
+        let mut redundant = vec![vec!["a".to_string()]];
+        redundant.extend((0..99).map(|i| vec!["a".to_string(), format!("b{i}")]));
+        let redundant: Vec<Vec<&str>> = redundant
+            .iter()
+            .map(|alt| alt.iter().map(String::as_str).collect())
+            .collect();
+        let values = parse_into_ast_vec_value_list(vec![redundant, vec![vec!["b0"], vec!["c"]]]);
+
+        let result = dnf_conjunction(&values).expect("subsumed alternatives are removed first");
+        assert_eq!(
+            parse_into_ast_value_list(vec![vec!["a", "b0"], vec!["a", "c"]]),
+            result
         );
     }
 

@@ -274,7 +274,7 @@ impl Merger {
                 "Directive @{name} is non-repeatable but only applied once, merging application at {dest}"
             );
             let only_application = directive_counts.into_keys().next().unwrap();
-            dest.insert_directive(&mut self.merged, only_application)?;
+            self.insert_single_application(name, dest, &definition, only_application)?;
         } else if let Some(merger) =
             &directive_in_supergraph.and_then(|d| d.arguments_merger.as_ref())
         {
@@ -295,17 +295,7 @@ impl Merger {
                     .collect_vec();
                 let merged_value = match (merger.merge)(&arg_def.name, &values) {
                     Ok(merged_value) => merged_value,
-                    Err(FederationError::SingleFederationError(
-                        SingleFederationError::DirectiveCompositionError { message },
-                    )) => {
-                        self.error_reporter.add_error(
-                            CompositionError::DirectiveCompositionError {
-                                message: format!("Cannot compose @{name} on \"{dest}\": {message}"),
-                            },
-                        );
-                        return Ok(());
-                    }
-                    Err(e) => return Err(e),
+                    Err(e) => return self.report_directive_composition_error(name, dest, e),
                 };
                 if let Some(merged_value) = merged_value {
                     let merged_arg = Argument {
@@ -376,6 +366,54 @@ impl Merger {
         }
 
         Ok(())
+    }
+
+    /// Merging one application gives it back unchanged, but it must still be within the limits
+    /// merging enforces, such as the size of `@policy` and `@requiresScopes` values.
+    fn insert_single_application(
+        &mut self,
+        name: &Name,
+        dest: &DirectiveTargetPosition,
+        definition: &DirectiveDefinition,
+        application: Directive,
+    ) -> Result<(), FederationError> {
+        let error = self
+            .merged_federation_directive_in_supergraph_by_directive_name
+            .get(name)
+            .and_then(|d| d.arguments_merger.as_ref())
+            .and_then(|merger| {
+                self.directive_arguments_with_defaults(&application, definition)
+                    .into_iter()
+                    .filter_map(|(arg_name, value)| Some((arg_name, value?)))
+                    .find_map(|(arg_name, value)| {
+                        (merger.merge)(&arg_name, &[value.as_ref().clone()]).err()
+                    })
+            });
+        if let Some(error) = error {
+            return self.report_directive_composition_error(name, dest, error);
+        }
+        dest.insert_directive(&mut self.merged, application)
+    }
+
+    /// Values too large to merge fail composition with a regular error instead of an internal one.
+    fn report_directive_composition_error(
+        &mut self,
+        name: &Name,
+        dest: &DirectiveTargetPosition,
+        error: FederationError,
+    ) -> Result<(), FederationError> {
+        match error {
+            FederationError::SingleFederationError(
+                SingleFederationError::DirectiveCompositionError { message },
+            ) => {
+                self.error_reporter
+                    .add_error(CompositionError::DirectiveCompositionError {
+                        message: format!("Cannot compose @{name} on \"{dest}\": {message}"),
+                    });
+                Ok(())
+            }
+            error => Err(error),
+        }
     }
 
     fn directive_arguments_with_defaults<'dir>(

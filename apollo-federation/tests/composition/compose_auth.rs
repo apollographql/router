@@ -3990,8 +3990,8 @@ mod requirement_merge_limit {
             type T1 implements I @policy(policies: {}) {{ id: ID }}
             type T2 implements I @policy(policies: {}) {{ id: ID }}
             "#,
-            alternatives("a", 40),
-            alternatives("b", 40),
+            alternatives("a", 11),
+            alternatives("b", 10),
         );
         let result = compose_as_fed2_subgraphs(&[ServiceDefinition {
             name: "A",
@@ -4001,7 +4001,7 @@ mod requirement_merge_limit {
             &result,
             &[(
                 "DIRECTIVE_COMPOSITION_ERROR",
-                r#"Cannot compose @policy on "I": combining its requirements could give up to 1600 alternatives, more than the limit of 1000"#,
+                r#"Cannot compose @policy on "I": combining its requirements could give up to 110 alternatives, more than the limit of 100"#,
             )],
         );
     }
@@ -4015,14 +4015,14 @@ mod requirement_merge_limit {
             type T1 implements I @policy(policies: {}) {{ id: ID }}
             type T2 implements I @policy(policies: {}) {{ id: ID }}
             "#,
-            alternatives("a", 25),
-            alternatives("b", 40),
+            alternatives("a", 10),
+            alternatives("b", 10),
         );
         let result = compose_as_fed2_subgraphs(&[ServiceDefinition {
             name: "A",
             type_defs: &type_defs,
         }]);
-        result.expect("1000 alternatives are within the limit");
+        result.expect("100 alternatives are within the limit");
     }
 
     /// The same roles listed in two subgraphs, with one extra role in one of them, combine to the
@@ -4113,8 +4113,8 @@ mod requirement_merge_limit {
               f: Int @requires(fields: "x") @requiresScopes(scopes: {})
             }}
             "#,
-            alternatives("a", 40),
-            alternatives("b", 40),
+            alternatives("a", 11),
+            alternatives("b", 10),
         );
         let result = compose_as_fed2_subgraphs(&[
             ServiceDefinition {
@@ -4132,8 +4132,60 @@ mod requirement_merge_limit {
             &result,
             &[(
                 "DIRECTIVE_COMPOSITION_ERROR",
-                r#"Cannot compose @requiresScopes on "T.f": combining its requirements could give up to 1600 alternatives, more than the limit of 1000"#,
+                r#"Cannot compose @requiresScopes on "T.f": combining its requirements could give up to 110 alternatives, more than the limit of 100"#,
             )],
         );
+    }
+
+    /// A single value over the limit fails even when there's nothing to combine it with, so the
+    /// limit doesn't depend on whether a field adds its own requirements.
+    #[test]
+    fn single_value_over_limit_is_a_composition_error() {
+        let type_defs = format!(
+            r#"
+            type Query {{ t: T }}
+            type T @requiresScopes(scopes: {}) {{ id: ID }}
+            "#,
+            alternatives("s", 101),
+        );
+        let result = compose_as_fed2_subgraphs(&[ServiceDefinition {
+            name: "A",
+            type_defs: &type_defs,
+        }]);
+        assert_composition_errors(
+            &result,
+            &[(
+                "DIRECTIVE_COMPOSITION_ERROR",
+                r#"Cannot compose @requiresScopes on "T": combining its requirements could give up to 101 alternatives, more than the limit of 100"#,
+            )],
+        );
+    }
+
+    #[test]
+    fn requires_field_on_type_at_limit_composes() {
+        let type_defs_a = format!(
+            r#"
+            type Query {{ t: T }}
+            type T @key(fields: "id") @requiresScopes(scopes: {}) {{
+              id: ID!
+              x: Int @external
+              f: Int @requires(fields: "x") @requiresScopes(scopes: [["admin"]])
+            }}
+            "#,
+            alternatives("s", 100),
+        );
+        compose_as_fed2_subgraphs(&[
+            ServiceDefinition {
+                name: "A",
+                type_defs: &type_defs_a,
+            },
+            ServiceDefinition {
+                name: "B",
+                type_defs: r#"
+                type T @key(fields: "id") { id: ID! x: Int }
+                "#,
+            },
+        ])
+        .expect("a type at the limit with a single-scope field composes");
     }
 }
