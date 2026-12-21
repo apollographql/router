@@ -972,3 +972,52 @@ fn import_alias_of_another_access_control_directive_is_a_composition_error() {
         @r#"[INVALID_LINK_DIRECTIVE_USAGE] Cannot import "@policy" as "@authenticated" from feature "https://specs.apollo.dev/policy" since it was previously imported from feature "https://specs.apollo.dev/authenticated". Please rename the import to avoid conflicts via "as"."#
     );
 }
+
+#[test]
+fn import_alias_collision_is_reported_once() {
+    let a = Subgraph::parse(
+        "A",
+        "http://a",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@key", "@tag"])
+        type Query { t: T }
+        type T @key(fields: "id") @tag(name: "a") { id: ID! }
+        "#,
+    )
+    .expect("parse subgraph A");
+    let b = Subgraph::parse(
+        "B",
+        "http://b",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@key", {name: "@requiresScopes", as: "@tag"}])
+        type T @key(fields: "id") @tag(scopes: [["s"]]) { id: ID! }
+        "#,
+    )
+    .expect("parse subgraph B");
+    let c = Subgraph::parse(
+        "C",
+        "http://c",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@key", "@policy"])
+        type T @key(fields: "id") @policy(policies: [["p"]]) { id: ID! }
+        "#,
+    )
+    .expect("parse subgraph C");
+    let errors = compose(vec![a, b, c])
+        .expect_err("two spec directives cannot share a supergraph name")
+        .errors
+        .iter()
+        .map(|error| format!("[{}] {error}", error.code().definition().code()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_snapshot!(
+        errors,
+        @r#"[INVALID_LINK_DIRECTIVE_USAGE] Cannot import "@requiresScopes" as "@tag" from feature "https://specs.apollo.dev/requiresScopes" since it was previously imported from feature "https://specs.apollo.dev/tag". Please rename the import to avoid conflicts via "as"."#
+    );
+}
