@@ -27,8 +27,10 @@ use crate::composite_schemas::validation::is_federation_root_field;
 use crate::error::FederationError;
 use crate::error::SingleFederationError;
 use crate::link::federation_spec_definition::FEDERATION_FIELD_ARGUMENT_NAME;
+use crate::link::federation_spec_definition::FEDERATION_FIELDS_ARGUMENT_NAME;
 use crate::link::federation_spec_definition::FEDERATION_IS_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::federation_spec_definition::FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC;
+use crate::link::federation_spec_definition::FEDERATION_PROVIDES_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::federation_spec_definition::FEDERATION_REQUIRE_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::federation_spec_definition::FederationSpecDefinition;
 use crate::link::join_spec_definition::FieldDirectiveArguments;
@@ -437,7 +439,10 @@ fn check_internal_definitions(document: &ast::Document) -> Result<(), String> {
             check_directives(
                 &coordinate,
                 &field.directives,
-                &[FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC],
+                &[
+                    FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC,
+                    FEDERATION_PROVIDES_DIRECTIVE_NAME_IN_SPEC,
+                ],
             )?;
             for argument in &field.arguments {
                 let coordinate = format!("{coordinate}({}:)", argument.name);
@@ -463,7 +468,7 @@ fn check_name(name: &Name) -> Result<(), String> {
 }
 
 /// Only `allowed` directives may appear on `coordinate`. `@is` and `@require` take a selection
-/// map, the others no arguments.
+/// map, `@provides` a field set, the others no arguments.
 fn check_directives(
     coordinate: &str,
     directives: &ast::DirectiveList,
@@ -477,6 +482,19 @@ fn check_directives(
                 "directive @{} on \"{coordinate}\" is not allowed",
                 directive.name
             ));
+        }
+        // The field set is checked when the extracted subgraph is validated.
+        if directive.name == FEDERATION_PROVIDES_DIRECTIVE_NAME_IN_SPEC {
+            if !matches!(
+                directive.arguments.as_slice(),
+                [argument] if argument.name == FEDERATION_FIELDS_ARGUMENT_NAME
+                    && argument.value.as_str().is_some()
+            ) {
+                return Err(format!(
+                    "@provides on \"{coordinate}\" has no \"fields\" string argument"
+                ));
+            }
+            continue;
         }
         if !takes_selection {
             if !directive.arguments.is_empty() {
@@ -597,6 +615,7 @@ pub(super) fn add_internal_definitions(
     let schema = &mut subgraph.schema;
     let renames: Vec<(Name, Name)> = [
         FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC,
+        FEDERATION_PROVIDES_DIRECTIVE_NAME_IN_SPEC,
         FEDERATION_IS_DIRECTIVE_NAME_IN_SPEC,
         FEDERATION_REQUIRE_DIRECTIVE_NAME_IN_SPEC,
     ]

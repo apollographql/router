@@ -745,7 +745,9 @@ impl LinkSpecDefinition {
 
         if let Err(error) = SchemaDefinitionPosition.insert_directive(schema, Node::new(directive))
         {
-            on_apply_error(error)?;
+            // Without its `@link`, the feature's elements can't be resolved, so they are not
+            // added. This happens when the link's imports conflict with names already linked.
+            return on_apply_error(error);
         };
         feature.add_elements_to_schema(schema)?;
 

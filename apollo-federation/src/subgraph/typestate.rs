@@ -730,7 +730,16 @@ fn reject_supergraph_spec_links(
 /// Shared by Subgraph<Expanded> and Subgraph<Upgraded>
 fn validate_subgraph_schema(
     subgraph_name: &str,
+    schema: FederationSchema,
+) -> Result<(ValidFederationSchema, Vec<CompositionHint>), FederationError> {
+    validate_subgraph_schema_ignoring(subgraph_name, schema, |_| false)
+}
+
+/// [`validate_subgraph_schema`], except for the federation validation errors `ignored` matches.
+fn validate_subgraph_schema_ignoring(
+    subgraph_name: &str,
     mut schema: FederationSchema,
+    ignored: impl Fn(&SingleFederationError) -> bool,
 ) -> Result<(ValidFederationSchema, Vec<CompositionHint>), FederationError> {
     let hints = coerce_access_control_arguments(subgraph_name, &mut schema)?;
     let schema = schema.validate_or_return_self().map_err(|(schema, err)| {
@@ -744,7 +753,16 @@ fn validate_subgraph_schema(
         MultipleFederationErrors::from_iter(iter)
     })?;
 
-    FederationBlueprint::on_validation(&schema)?;
+    if let Err(error) = FederationBlueprint::on_validation(&schema) {
+        let errors: Vec<SingleFederationError> = error
+            .into_errors()
+            .into_iter()
+            .filter(|error| !ignored(error))
+            .collect();
+        if !errors.is_empty() {
+            return Err(MultipleFederationErrors::from_iter(errors).into());
+        }
+    }
     Ok((schema, hints))
 }
 
@@ -941,13 +959,23 @@ impl Subgraph<Validated> {
         if keys_changed || removed.is_some() {
             let schema = validate_without_internal_elements(&self.name, schema)?;
             let schema = FederationSchema::new(schema).map_err(to_error)?;
-            // Coercion hints were already reported when the subgraph was first validated.
-            let (schema, _) = validate_subgraph_schema(&self.name, schema).map_err(to_error)?;
-            let Some(metadata) = schema.subgraph_metadata().cloned() else {
+            // Coercion hints were already reported when the subgraph was first validated. The
+            // unmodified schema passed the same validation, and removing internal elements only
+            // removes uses of `@external` fields, such as the `@provides` of an internal lookup.
+            // Those fields are still external in the merged schema, and extraction restores what
+            // uses them.
+            let (schema, _) = validate_subgraph_schema_ignoring(&self.name, schema, |error| {
+                matches!(error, SingleFederationError::ExternalUnused { .. })
+            })
+            .map_err(to_error)?;
+            let Some(mut metadata) = schema.subgraph_metadata().cloned() else {
                 return Err(to_error(internal_error!(
                     "Subgraph metadata is missing after normalizing the source schema"
                 )));
             };
+            // Extraction restores the `@provides` of internal lookups, so the merger must see
+            // the fields they provide as resolved here.
+            metadata.add_provided_fields(&self.state.metadata);
             self.state.schema = schema;
             self.state.metadata = metadata;
         }

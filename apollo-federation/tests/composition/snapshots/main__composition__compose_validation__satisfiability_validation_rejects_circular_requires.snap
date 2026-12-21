@@ -1,0 +1,33 @@
+---
+source: apollo-federation/tests/composition/compose_validation.rs
+expression: "messages.join(\"\\n\\n\")"
+---
+The following supergraph API query:
+{
+  entity {
+    g
+  }
+}
+cannot be satisfied by the subgraphs because:
+- from subgraph "A": cannot find field "E.g".
+- from subgraph "B":
+  - field "E.g" is not resolvable because marked @external.
+  - ignoring moving to subgraph "C" using @key(fields: "id") of "E" because there is a more direct path in C that avoids B altogether.
+- from subgraph "C":
+  - cannot satisfy @requires conditions on field "E.g".
+  - ignoring moving to subgraph "B" using @key(fields: "id") of "E" because there is a more direct path in B that avoids C altogether.
+
+The following supergraph API query:
+{
+  entity {
+    f
+  }
+}
+cannot be satisfied by the subgraphs because:
+- from subgraph "A": cannot find field "E.f".
+- from subgraph "B":
+  - cannot satisfy @requires conditions on field "E.f".
+  - ignoring moving to subgraph "C" using @key(fields: "id") of "E" because there is a more direct path in C that avoids B altogether.
+- from subgraph "C":
+  - field "E.f" is not resolvable because marked @external.
+  - ignoring moving to subgraph "B" using @key(fields: "id") of "E" because there is a more direct path in B that avoids C altogether.
