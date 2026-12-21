@@ -4217,7 +4217,7 @@ mod requirement_merge_limit {
 }
 
 #[test]
-fn custom_policy_directive_is_not_propagated_to_interface() {
+fn mismatched_custom_policy_directive_is_an_error() {
     let a = Subgraph::parse(
         "A",
         "http://a",
@@ -4251,25 +4251,108 @@ fn custom_policy_directive_is_not_propagated_to_interface() {
     )
     .expect("parse subgraph B");
 
+    assert_composition_errors(
+        &compose(vec![a, b]),
+        &[(
+            "DIRECTIVE_DEFINITION_INVALID",
+            r#"[B] Directive "@policy" is defined without being imported, and its definition does not match the federation one (Invalid definition for directive "@policy": argument "policies" should have type "[[federation__Policy!]!]!" but found type "Int"). Import it from the federation spec, or fix its definition."#,
+        )],
+    );
+}
+
+#[test]
+fn mismatched_custom_authenticated_directive_is_an_error() {
+    let a = Subgraph::parse(
+        "A",
+        "http://a",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.8", import: ["@key", "@authenticated"])
+
+        type Query { a: Int @authenticated }
+        "#,
+    )
+    .expect("parse subgraph A");
+    let b = Subgraph::parse(
+        "B",
+        "http://b",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.8", import: ["@key"])
+
+        directive @authenticated(reason: String) on FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM
+
+        type Query { t: T }
+
+        type T @key(fields: "id") {
+          id: ID!
+          secret: String @authenticated(reason: "internal")
+        }
+        "#,
+    )
+    .expect("parse subgraph B");
+
+    assert_composition_errors(
+        &compose(vec![a, b]),
+        &[(
+            "DIRECTIVE_DEFINITION_INVALID",
+            r#"[B] Directive "@authenticated" is defined without being imported, and its definition does not match the federation one (Invalid definition for directive "@authenticated": unknown/unsupported argument "reason"). Import it from the federation spec, or fix its definition."#,
+        )],
+    );
+}
+
+/// Federation v2.3 doesn't define `@authenticated`, so B's definition is checked against the
+/// supergraph's.
+#[test]
+fn custom_authenticated_directive_on_older_federation_version_is_merged() {
+    let a = Subgraph::parse(
+        "A",
+        "http://a",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.5", import: ["@key", "@authenticated"])
+
+        type Query { a: Int @authenticated }
+        "#,
+    )
+    .expect("parse subgraph A");
+    let b = Subgraph::parse(
+        "B",
+        "http://b",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+
+        directive @authenticated on FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM
+
+        type Query { t: T }
+
+        type T @key(fields: "id") {
+          id: ID!
+          secret: String @authenticated
+        }
+        "#,
+    )
+    .expect("parse subgraph B");
+
     let supergraph = compose(vec![a, b]).expect("composition should succeed");
-    let schema = supergraph.schema().schema();
-    assert_snapshot!(schema.types.get("I").expect("I exists").to_string(), @r#"
-    interface I @join__type(graph: A) @join__type(graph: B) @policy(policies: [["p"]]) {
+    assert_snapshot!(supergraph.schema().schema().types.get("T").expect("T exists").to_string(), @r#"
+    type T @join__type(graph: B, key: "id") {
       id: ID!
+      secret: String @authenticated
     }
     "#);
-    assert_snapshot!(schema.types.get("U").expect("U exists").to_string(), @r#"
-    type U implements I @join__implements(graph: B, interface: "I") @join__type(graph: B, key: "id") {
-      id: ID!
-    }
-    "#);
-    let hints: Vec<&str> = supergraph
-        .hints()
-        .iter()
-        .filter(|hint| hint.code() == "IGNORED_FEDERATION_DIRECTIVE_REDEFINITION")
-        .map(|hint| hint.message.as_str())
-        .collect();
-    assert_snapshot!(hints.join("\n"), @r#"Subgraph "B" defines directive "@policy" without importing it, and its definition does not match the federation one (Invalid definition for directive "@policy": argument "policies" should have type "[[federation__Policy!]!]!" but found type "Int"). Composition ignores it and its applications in that subgraph."#);
+    assert!(
+        supergraph
+            .hints()
+            .iter()
+            .all(|hint| hint.code() != "IGNORED_FEDERATION_DIRECTIVE_REDEFINITION"),
+        "a matching definition should not be ignored"
+    );
 }
 
 #[test]

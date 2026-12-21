@@ -8,10 +8,12 @@ use tracing::trace;
 use crate::bail;
 use crate::error::CompositionError;
 use crate::error::FederationError;
+use crate::error::SingleFederationError;
 use crate::internal_error;
 use crate::link::Import;
 use crate::link::Link;
 use crate::link::authenticated_spec_definition::AUTHENTICATED_DIRECTIVE_NAME_IN_SPEC;
+use crate::link::inaccessible_spec_definition::INACCESSIBLE_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::metadata::LinkedElement;
 use crate::link::policy_spec_definition::POLICY_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::requires_scopes_spec_definition::REQUIRES_SCOPES_DIRECTIVE_NAME_IN_SPEC;
@@ -27,6 +29,15 @@ use crate::schema::type_and_directive_specification::DirectiveCompositionSpecifi
 use crate::schema::type_and_directive_specification::ResolvedArgumentSpecification;
 use crate::schema::type_and_directive_specification::ensure_same_directive_structure;
 use crate::supergraph::CompositionHint;
+
+/// Federation directives whose applications restrict access, so dropping one changes what the
+/// supergraph exposes.
+const ACCESS_CONTROL_DIRECTIVE_NAMES_IN_SPEC: [Name; 4] = [
+    INACCESSIBLE_DIRECTIVE_NAME_IN_SPEC,
+    AUTHENTICATED_DIRECTIVE_NAME_IN_SPEC,
+    REQUIRES_SCOPES_DIRECTIVE_NAME_IN_SPEC,
+    POLICY_DIRECTIVE_NAME_IN_SPEC,
+];
 
 pub(crate) struct CoreDirectiveInSubgraphs {
     url: Url,
@@ -447,6 +458,30 @@ impl Merger {
                             .insert((idx, name.clone()));
                         continue;
                     };
+                    // Dropping applications of an access control directive would quietly expose
+                    // or unprotect what the subgraph meant to restrict, so that is an error. A
+                    // directive imported from another spec is a different directive, and conflicts
+                    // with a federation one are reported by `@composeDirective` validation.
+                    let is_imported = schema
+                        .metadata()
+                        .and_then(|links| links.source_link_of_directive(name))
+                        .is_some();
+                    if is_applied
+                        && !is_imported
+                        && ACCESS_CONTROL_DIRECTIVE_NAMES_IN_SPEC
+                            .contains(&directive_info.name_in_feature)
+                    {
+                        self.error_reporter.add_error(CompositionError::SubgraphError {
+                            subgraph: subgraph.name.clone(),
+                            error: SingleFederationError::DirectiveDefinitionInvalid {
+                                message: format!(
+                                    "Directive \"@{name}\" is defined without being imported, and its definition does not match the federation one ({mismatch}). Import it from the federation spec, or fix its definition."
+                                ),
+                            },
+                            locations: subgraph.node_locations(definition),
+                        });
+                        continue;
+                    }
                     self.error_reporter.add_hint(CompositionHint {
                         definition: HintCode::IgnoredFederationDirectiveRedefinition.definition(),
                         message: format!(
@@ -470,12 +505,23 @@ impl Merger {
         definition: &DirectiveDefinition,
     ) -> Option<String> {
         let name = &definition.name;
-        let Some(expected) =
-            self.federation_definition_in_subgraph(subgraph_idx, spec_identity, name_in_feature)
-        else {
-            return Some(format!(
-                "the federation version it links does not define \"@{name}\""
-            ));
+        // A subgraph on an older federation version that predates the directive gets no
+        // definition from federation, so its own definition is checked against the supergraph one.
+        // Its argument types are named after the supergraph's specs, so they are resolved there.
+        let (expected, schema) = match self.federation_definition_in_subgraph(
+            subgraph_idx,
+            spec_identity,
+            name_in_feature,
+        ) {
+            Some(expected) => (expected, self.subgraphs[subgraph_idx].schema()),
+            None => {
+                let Some(expected) = self.merged.schema().directive_definitions.get(name) else {
+                    return Some(format!(
+                        "the federation version it links does not define \"@{name}\""
+                    ));
+                };
+                (expected, &self.merged)
+            }
         };
         let args = expected
             .arguments
@@ -492,7 +538,7 @@ impl Merger {
             &args,
             expected.repeatable,
             &expected.locations.iter().copied().collect(),
-            self.subgraphs[subgraph_idx].schema(),
+            schema,
         )
         .err()
         .map(|error| error.to_string())

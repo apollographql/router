@@ -161,8 +161,13 @@ the API schema.
 A subgraph's own definition is still merged as the federation directive when it
 matches the definition federation would give it, as checked for imported
 directives. Its access control directives now also propagate to the interfaces
-its types implement. A definition that doesn't match, or that has an executable
-location, is ignored, and composition reports an
+its types implement. A subgraph on a federation version that predates the
+directive, such as `@authenticated` with federation v2.3, is checked against
+the supergraph definition. A mismatched `@inaccessible`, `@authenticated`,
+`@requiresScopes` or `@policy` that the subgraph applies fails composition with
+`DIRECTIVE_DEFINITION_INVALID`, since dropping it would expose or unprotect
+what the subgraph restricts. Any other definition that doesn't match, or that
+has an executable location, is ignored, and composition reports an
 `IGNORED_FEDERATION_DIRECTIVE_REDEFINITION` hint. The supergraph always keeps
 the federation definition.
 

@@ -669,3 +669,46 @@ fn custom_executable_directive_does_not_remove_inaccessible() {
         .collect();
     insta::assert_snapshot!(hints.join("\n"), @r#"Subgraph "subgraphB" defines directive "@inaccessible" without importing it, and its definition does not match the federation one (Invalid definition for directive "@inaccessible": "@inaccessible" should have locations FIELD_DEFINITION, OBJECT, INTERFACE, UNION, ARGUMENT_DEFINITION, SCALAR, ENUM, ENUM_VALUE, INPUT_OBJECT, INPUT_FIELD_DEFINITION, but found (non-subset) FIELD). Composition ignores it and its applications in that subgraph."#);
 }
+
+#[test]
+fn mismatched_custom_inaccessible_directive_is_an_error() {
+    let subgraph_a = Subgraph::parse(
+        "subgraphA",
+        "http://subgraphA",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.8", import: ["@key", "@inaccessible"])
+
+        type Query { a: Int @inaccessible b: Int }
+        "#,
+    )
+    .expect("parse subgraph A");
+    let subgraph_b = Subgraph::parse(
+        "subgraphB",
+        "http://subgraphB",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.8", import: ["@key"])
+
+        directive @inaccessible(reason: String) on FIELD_DEFINITION
+
+        type Query { t: T }
+
+        type T @key(fields: "id") {
+          id: ID!
+          secret: String @inaccessible(reason: "internal")
+        }
+        "#,
+    )
+    .expect("parse subgraph B");
+
+    assert_composition_errors(
+        &compose(vec![subgraph_a, subgraph_b]),
+        &[(
+            "DIRECTIVE_DEFINITION_INVALID",
+            r#"[subgraphB] Directive "@inaccessible" is defined without being imported, and its definition does not match the federation one (Invalid definition for directive "@inaccessible": unknown/unsupported argument "reason"). Import it from the federation spec, or fix its definition."#,
+        )],
+    );
+}
