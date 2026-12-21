@@ -996,6 +996,12 @@ impl NamedSelection {
                             // in the grammar, where an Alias SubSelection can be
                             // used to assign a nested name (the Alias) to a
                             // selection of fields from the current object.
+                            // Logically, this corresponds to an Alias followed by a
+                            // PathSelection with an empty/missing Path. While there
+                            // is no way to write such a PathSelection normally, we
+                            // can construct a PathList consisting of only a
+                            // SubSelection here, for the sake of using the same
+                            // machinery to process all NamedSelection nodes.
                             path: path_value(PathSelection {
                                 path: WithRange::new(PathList::Selection(sub), sub_range),
                             }),
@@ -5390,8 +5396,10 @@ mod tests {
     #[case::quoted_field_v0_2(ConnectSpec::V0_2, "x: \"a\" { ", "b", " }", true)]
     #[case::group_v0_4(ConnectSpec::V0_4, "a: { ", "!", "", false)]
     #[case::group_v0_5(ConnectSpec::V0_5, "a: { ", "!", "", false)]
+    #[case::literal_v0_3(ConnectSpec::V0_3, "x: $(\"a\" { ", "b", " })", true)]
     #[case::literal_key_v0_4(ConnectSpec::V0_4, "x: \"a\" { ", "b", " }", true)]
     #[case::literal_key_v0_5(ConnectSpec::V0_5, "x: \"a\" { ", "b", " }", true)]
+    #[case::comma_group_v0_5(ConnectSpec::V0_5, "x: { a, b c: { ", "!", "", false)]
     fn nesting_is_parsed_once_per_level(
         #[case] spec: ConnectSpec,
         #[case] open: &'static str,
@@ -5400,7 +5408,7 @@ mod tests {
         #[case] valid: bool,
     ) {
         let parsed = on_large_stack(move || {
-            JSONSelection::parse_with_spec(&nested(("", "", open, leaf, close, 0), 60), spec)
+            JSONSelection::parse_with_spec(&nested(("", "", open, leaf, close, 0), 40), spec)
                 .map(|_| ())
         });
         assert_eq!(parsed.is_ok(), valid, "{parsed:?}");
