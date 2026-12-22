@@ -63,6 +63,7 @@ enum link__Purpose {
 
 type Query @join__type(graph: X) @join__type(graph: Y) {
   t: T @join__field(graph: X)
+  slow: String @join__field(graph: Y)
 }
 
 type T @join__type(graph: X, key: "id") {
