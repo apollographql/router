@@ -180,8 +180,8 @@ mod detection {
             )],
             &[(
                 "REQUIRE_INVALID_USAGE",
-                "[a] The @require directive on \"T.f(x:)\" is not allowed: requirements are \
-                 supplied when calling a @lookup field, and the schema has none.",
+                "[a] The @require directive on \"T.f(x:)\" is not allowed: the field is resolved \
+                 through a lookup of its parent, but no @lookup in this schema returns \"T\".",
             )],
         );
     }
@@ -768,6 +768,187 @@ mod require_validation {
             )],
             &["REQUIRE_INVALID_USAGE"],
         );
+    }
+
+    #[test]
+    fn require_invalid_usage_outside_entities() {
+        let errors = errors(&[
+            (
+                "a",
+                r#"
+                type Query {
+                  productById(id: ID!): Product @lookup
+                  greeting(name: String @require(field: "defaultName")): String
+                }
+                type Mutation { rename(name: String @require(field: "currentName")): String }
+                type Product @key(fields: "id") { id: ID! shipping: Shipping }
+                type Shipping { cost(weight: Int @require(field: "weight")): Int }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productByIdInB(id: ID!): Product @lookup defaultName: String }
+                type Mutation { currentName: String }
+                type Product @key(fields: "id") { id: ID! shipping: Shipping @shareable }
+                type Shipping { weight: Int }
+                "#,
+            ),
+        ]);
+        let errors: Vec<(&str, &str)> = errors
+            .iter()
+            .map(|(code, message)| (code.as_str(), message.as_str()))
+            .collect();
+        let not_recalled = |argument: &str, type_name: &str| {
+            format!(
+                "[a] The @require directive on \"{argument}\" is not allowed: the field is \
+                 resolved through a lookup of its parent, but no @lookup in this schema returns \
+                 \"{type_name}\"."
+            )
+        };
+        assert_eq!(
+            errors,
+            [
+                (
+                    "REQUIRE_INVALID_USAGE",
+                    not_recalled("Query.greeting(name:)", "Query").as_str()
+                ),
+                (
+                    "REQUIRE_INVALID_USAGE",
+                    not_recalled("Mutation.rename(name:)", "Mutation").as_str()
+                ),
+                (
+                    "REQUIRE_INVALID_USAGE",
+                    not_recalled("Shipping.cost(weight:)", "Shipping").as_str()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn require_invalid_usage_on_keyed_type_without_lookup() {
+        // The key of `Product` is not resolvable in "a", as no lookup there returns it.
+        assert_errors(
+            &[
+                (
+                    "a",
+                    r#"
+                    type Query { reviewById(id: ID!): Review @lookup }
+                    type Review @key(fields: "id") { id: ID! product: Product }
+                    type Product @key(fields: "id") {
+                      id: ID!
+                      cost(weight: Int @require(field: "weight")): Int
+                    }
+                    "#,
+                ),
+                (
+                    "b",
+                    r#"
+                    type Query { productById(id: ID!): Product @lookup @internal }
+                    type Product @key(fields: "id") { id: ID! weight: Int }
+                    "#,
+                ),
+            ],
+            &[(
+                "REQUIRE_INVALID_USAGE",
+                "[a] The @require directive on \"Product.cost(weight:)\" is not allowed: the field \
+                 is resolved through a lookup of its parent, but no @lookup in this schema returns \
+                 \"Product\".",
+            )],
+        );
+    }
+
+    #[test]
+    fn require_on_an_interface_needs_a_lookup_of_every_implementation() {
+        let source = |lookups: &str| {
+            format!(
+                r#"
+                type Query {{ userById(id: ID!): User @lookup {lookups} }}
+                interface Account @key(fields: "id") {{
+                  id: ID!
+                  displayName(locale: String @require(field: "preferredLocale")): String
+                }}
+                type User implements Account @key(fields: "id") {{
+                  id: ID!
+                  displayName(locale: String @require(field: "preferredLocale")): String
+                }}
+                type Bot implements Account @key(fields: "id") {{
+                  id: ID!
+                  displayName(locale: String @require(field: "preferredLocale")): String
+                }}
+                "#
+            )
+        };
+        let locales = r#"
+            type Query {
+              userByIdInB(id: ID!): User @lookup
+              botByIdInB(id: ID!): Bot @lookup
+            }
+            interface Account { id: ID! preferredLocale: String }
+            type User implements Account @key(fields: "id") { id: ID! preferredLocale: String }
+            type Bot implements Account @key(fields: "id") { id: ID! preferredLocale: String }
+        "#;
+        assert_errors(
+            &[("a", &source("")), ("b", locales)],
+            &[
+                (
+                    "REQUIRE_INVALID_USAGE",
+                    "[a] The @require directive on \"Account.displayName(locale:)\" is not \
+                     allowed: the field is resolved through a lookup of its parent, but no @lookup \
+                     in this schema returns \"Bot\".",
+                ),
+                (
+                    "REQUIRE_INVALID_USAGE",
+                    "[a] The @require directive on \"Bot.displayName(locale:)\" is not allowed: \
+                     the field is resolved through a lookup of its parent, but no @lookup in this \
+                     schema returns \"Bot\".",
+                ),
+            ],
+        );
+        compose_sources(&[
+            ("a", &source("botById(id: ID!): Bot @lookup")),
+            ("b", locales),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
+    fn require_with_an_invalid_lookup_reports_only_the_lookup() {
+        assert_error_codes(
+            &[(
+                "a",
+                r#"
+                type Query { productById(id: ID! @is(field: "id.")): Product @lookup }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  cost(weight: Int @require(field: "weight")): Int
+                }
+                "#,
+            )],
+            &["IS_INVALID_SYNTAX"],
+        );
+    }
+
+    #[test]
+    fn require_on_an_entity_recalled_only_by_a_lookup() {
+        // `Product` declares no `@key`, but the lookup makes it an entity.
+        compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query { productById(id: ID!): Product @lookup }
+                type Product { id: ID! cost(weight: Int @require(field: "weight")): Int }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productByIdInB(id: ID!): Product @lookup }
+                type Product @key(fields: "id") { id: ID! weight: Int }
+                "#,
+            ),
+        ])
+        .expect("composes");
     }
 
     #[test]
@@ -1475,8 +1656,8 @@ mod carve_outs {
             &[(
                 "REQUIRE_INVALID_USAGE",
                 "[shipping] The @require directive on \"Product.shippingEstimate(weight:)\" is not \
-                 allowed: requirements are supplied when calling a @lookup field, and the schema \
-                 has none.",
+                 allowed: the field is resolved through a lookup of its parent, but no @lookup in \
+                 this schema returns \"Product\".",
             )],
         );
     }
@@ -4490,5 +4671,176 @@ mod unsupported {
                  expanded in a supergraph with source schemas yet",
             )],
         );
+    }
+}
+
+mod satisfiability {
+    use super::*;
+
+    #[test]
+    fn entity_without_lookup_is_not_reachable() {
+        // `reviews` declares `@key(fields: "id")` but no lookup recalls `Product` there, so the key is
+        // identity only and `reviewCount` cannot be reached.
+        assert_errors(
+            &[
+                ("products", PRODUCTS),
+                (
+                    "reviews",
+                    r#"
+                    type Query { review(id: ID!): Review @lookup }
+                    type Review @key(fields: "id") { id: ID! }
+                    type Product @key(fields: "id") { id: ID! reviewCount: Int! }
+                    "#,
+                ),
+            ],
+            &[(
+                "SATISFIABILITY_ERROR",
+                r#"The following supergraph API query:
+{
+  topProducts {
+    reviewCount
+  }
+}
+cannot be satisfied by the subgraphs because:
+- from subgraph "products":
+  - cannot find field "Product.reviewCount".
+  - cannot move to subgraph "reviews", which has field "Product.reviewCount", because no @lookup field in subgraph "reviews" resolves type "Product"."#,
+            )],
+        );
+    }
+
+    #[test]
+    fn entity_with_lookup_is_reachable() {
+        compose_sources(&[
+            ("products", PRODUCTS),
+            (
+                "reviews",
+                r#"
+                type Query { productById(id: ID!): Product @lookup @internal }
+                type Product @key(fields: "id") { id: ID! reviewCount: Int! }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
+    fn provides_of_a_federation_subgraph_next_to_source_schemas() {
+        // `reviews` is a federation subgraph, so its `@provides` still makes `User.name`
+        // reachable, even though `users` cannot be entered.
+        compose_sources(&[
+            ("products", PRODUCTS),
+            (
+                "reviews",
+                r#"
+                extend schema @link(
+                  url: "https://specs.apollo.dev/federation/v2.11"
+                  import: ["@key", "@provides", "@external"]
+                )
+                type Query { reviews: [Review!]! }
+                type Review @key(fields: "id") { id: ID! author: User! @provides(fields: "name") }
+                type User @key(fields: "id", resolvable: false) { id: ID! name: String! @external }
+                "#,
+            ),
+            (
+                "users",
+                r#"
+                extend schema @link(
+                  url: "https://specs.apollo.dev/federation/v2.11"
+                  import: ["@key", "@shareable"]
+                )
+                type Query { users: [User] }
+                type User @key(fields: "id", resolvable: false) { id: ID! name: String! @shareable }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
+    fn provides_is_not_a_requirement_for_source_schemas() {
+        // `Review.author.name` is only reachable through the `@provides`: `users` has no lookup.
+        let errors = errors(&[
+            (
+                "reviews",
+                r#"
+                type Query { reviews: [Review!]! reviewById(id: ID!): Review @lookup }
+                type Review @key(fields: "id") { id: ID! author: User! @provides(fields: "name") }
+                type User @key(fields: "id") { id: ID! name: String! @external }
+                "#,
+            ),
+            (
+                "users",
+                r#"
+                type Query { thing(id: ID!): Thing @lookup }
+                type Thing @key(fields: "id") { id: ID! }
+                type User @key(fields: "id") { id: ID! name: String! @shareable }
+                "#,
+            ),
+        ]);
+        let codes: Vec<&str> = errors.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(codes, ["SATISFIABILITY_ERROR"], "{errors:#?}");
+        assert!(errors[0].1.contains("name"), "{errors:#?}");
+
+        // Control: once `users` can recall `User`, the same graph composes.
+        compose_sources(&[
+            (
+                "reviews",
+                r#"
+                type Query { reviews: [Review!]! reviewById(id: ID!): Review @lookup }
+                type Review @key(fields: "id") { id: ID! author: User! @provides(fields: "name") }
+                type User @key(fields: "id") { id: ID! name: String! @external }
+                "#,
+            ),
+            (
+                "users",
+                r#"
+                type Query { userById(id: ID!): User @lookup }
+                type User @key(fields: "id") { id: ID! name: String! @shareable }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
+    fn interface_object_without_lookup_is_not_reachable() {
+        // No field of "b" returns `Media`, so its query graph has no node for the stand-in.
+        let a = r#"
+            type Query { mediaById(id: ID!): Media @lookup topBooks: [Book] }
+            interface Media @key(fields: "id") { id: ID! }
+            type Book implements Media @key(fields: "id") { id: ID! title: String }
+        "#;
+        let b = |lookup: &str| {
+            format!(
+                r#"
+                extend schema @link(
+                  url: "https://specs.apollo.dev/federation/v3.0"
+                  import: ["@key", "@interfaceObject", "@lookup"]
+                )
+                type Query {{ thing(id: ID!): Thing @lookup {lookup} }}
+                type Thing @key(fields: "id") {{ id: ID! }}
+                type Media @interfaceObject @key(fields: "id") {{ id: ID! price: Int }}
+                "#
+            )
+        };
+        assert_errors(
+            &[("a", a), ("b", &b(""))],
+            &[(
+                "SATISFIABILITY_ERROR",
+                r#"The following supergraph API query:
+{
+  topBooks {
+    price
+  }
+}
+cannot be satisfied by the subgraphs because:
+- from subgraph "a": cannot find field "Book.price"."#,
+            )],
+        );
+
+        // Control: once "b" can recall `Media`, the same graph composes.
+        compose_sources(&[("a", a), ("b", &b("mediaByIdInB(id: ID!): Media @lookup"))])
+            .expect("composes");
     }
 }

@@ -429,12 +429,31 @@ pub(crate) fn validate_transitive_access_control_requirements_in_the_supergraph(
     // supergraph is valid.
     validator.merge_reported_errors = !errors.is_empty();
     for requires_coordinate in fields_with_requires {
-        errors.extend(validator.validate_requires(requires_coordinate)?);
+        errors.extend(report_directive_composition_error(
+            validator.validate_requires(requires_coordinate),
+        )?);
     }
     for context_coordinate in fields_with_from_context {
-        errors.extend(validator.validate_from_context(context_coordinate)?);
+        errors.extend(report_directive_composition_error(
+            validator.validate_from_context(context_coordinate),
+        )?);
     }
     Ok(())
+}
+
+/// Requirements too large to combine fail composition with a regular error instead of an internal
+/// one.
+fn report_directive_composition_error(
+    result: Result<Vec<CompositionError>, FederationError>,
+) -> Result<Vec<CompositionError>, FederationError> {
+    match result {
+        Err(FederationError::SingleFederationError(
+            SingleFederationError::DirectiveCompositionError { message },
+        )) => Ok(vec![CompositionError::DirectiveCompositionError {
+            message,
+        }]),
+        result => result,
+    }
 }
 
 struct AccessControlValidator<'validator> {
@@ -949,7 +968,15 @@ fn calculate_disjunction_value(
     if to_merge.is_empty() {
         Ok(None)
     } else {
-        let merged = dnf_conjunction(&to_merge);
+        let merged = dnf_conjunction(&to_merge).map_err(|e| match e {
+            FederationError::SingleFederationError(
+                SingleFederationError::DirectiveCompositionError { message },
+            ) => SingleFederationError::DirectiveCompositionError {
+                message: format!("Cannot compose @{directive_name} on \"{position}\": {message}"),
+            }
+            .into(),
+            e => e,
+        })?;
         Ok(Some(parse_disjunction_value(&merged)))
     }
 }

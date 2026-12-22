@@ -3966,3 +3966,252 @@ mod non_string_values {
         );
     }
 }
+
+mod requirement_merge_limit {
+    use super::ServiceDefinition;
+    use super::assert_composition_errors;
+    use super::compose_as_fed2_subgraphs;
+
+    /// A requirement list with `count` alternatives, each a single name.
+    fn alternatives(prefix: &str, count: usize) -> String {
+        let names = (0..count)
+            .map(|i| format!(r#"["{prefix}{i}"]"#))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("[{names}]")
+    }
+
+    #[test]
+    fn interface_propagation_over_limit_is_a_composition_error() {
+        let type_defs = format!(
+            r#"
+            type Query {{ i: I }}
+            interface I {{ id: ID }}
+            type T1 implements I @policy(policies: {}) {{ id: ID }}
+            type T2 implements I @policy(policies: {}) {{ id: ID }}
+            "#,
+            alternatives("a", 77),
+            alternatives("b", 13),
+        );
+        let result = compose_as_fed2_subgraphs(&[ServiceDefinition {
+            name: "A",
+            type_defs: &type_defs,
+        }]);
+        assert_composition_errors(
+            &result,
+            &[(
+                "DIRECTIVE_COMPOSITION_ERROR",
+                r#"Cannot compose @policy on "I": combining its requirements could give up to 1001 alternatives, more than the limit of 1000"#,
+            )],
+        );
+    }
+
+    #[test]
+    fn interface_propagation_at_limit_composes() {
+        let type_defs = format!(
+            r#"
+            type Query {{ i: I }}
+            interface I {{ id: ID }}
+            type T1 implements I @policy(policies: {}) {{ id: ID }}
+            type T2 implements I @policy(policies: {}) {{ id: ID }}
+            "#,
+            alternatives("a", 40),
+            alternatives("b", 25),
+        );
+        let result = compose_as_fed2_subgraphs(&[ServiceDefinition {
+            name: "A",
+            type_defs: &type_defs,
+        }]);
+        result.expect("1000 alternatives are within the limit");
+    }
+
+    /// Alternatives double with each implementation, so even a few implementations with two scopes
+    /// each need a limit well above what anyone would write by hand.
+    #[test]
+    fn interface_with_several_implementations_composes() {
+        let implementations = (0..7)
+            .map(|i| {
+                format!(
+                    r#"type T{i} implements Node @requiresScopes(scopes: [["t{i}:read"], ["t{i}:admin"]]) {{ id: ID! }}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let type_defs = format!(
+            r#"
+            type Query {{ node: Node }}
+            interface Node {{ id: ID! }}
+            {implementations}
+            "#
+        );
+        compose_as_fed2_subgraphs(&[ServiceDefinition {
+            name: "A",
+            type_defs: &type_defs,
+        }])
+        .expect("128 alternatives are within the limit");
+    }
+
+    /// The same roles listed in two subgraphs, with one extra role in one of them, combine to the
+    /// shorter list. They must not be rejected because the raw product is large.
+    #[test]
+    fn overlapping_requirements_on_shared_entity_compose() {
+        let entity = |roles: usize| {
+            format!(
+                r#"
+                type Query {{ t: T @shareable }}
+                type T @key(fields: "id") @policy(policies: {}) {{ id: ID! }}
+                "#,
+                alternatives("r", roles),
+            )
+        };
+        let (a, b) = (entity(50), entity(51));
+        let supergraph = compose_as_fed2_subgraphs(&[
+            ServiceDefinition {
+                name: "A",
+                type_defs: &a,
+            },
+            ServiceDefinition {
+                name: "B",
+                type_defs: &b,
+            },
+        ])
+        .expect("overlapping requirements compose");
+        let policies = supergraph
+            .schema()
+            .schema()
+            .types
+            .get("T")
+            .expect("T exists")
+            .directives()
+            .get("policy")
+            .expect("T has @policy")
+            .specified_argument_by_name("policies")
+            .expect("@policy has policies")
+            .as_list()
+            .expect("policies is a list")
+            .len();
+        assert_eq!(policies, 50);
+    }
+
+    #[test]
+    fn requires_field_with_subset_of_type_requirements_composes() {
+        let field_scopes = format!(
+            "[{}]",
+            (0..30)
+                .map(|i| format!(r#"["s{i}"]"#))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let type_defs_a = format!(
+            r#"
+            type Query {{ t: T }}
+            type T @key(fields: "id") @requiresScopes(scopes: {}) {{
+              id: ID!
+              x: Int @external
+              f: Int @requires(fields: "x") @requiresScopes(scopes: {field_scopes})
+            }}
+            "#,
+            alternatives("s", 40),
+        );
+        compose_as_fed2_subgraphs(&[
+            ServiceDefinition {
+                name: "A",
+                type_defs: &type_defs_a,
+            },
+            ServiceDefinition {
+                name: "B",
+                type_defs: r#"
+                type T @key(fields: "id") { id: ID! x: Int }
+                "#,
+            },
+        ])
+        .expect("a field requiring a subset of its type's scopes composes");
+    }
+
+    #[test]
+    fn requires_check_over_limit_is_a_composition_error() {
+        let type_defs_a = format!(
+            r#"
+            type Query {{ t: T }}
+            type T @key(fields: "id") @requiresScopes(scopes: {}) {{
+              id: ID!
+              x: Int @external
+              f: Int @requires(fields: "x") @requiresScopes(scopes: {})
+            }}
+            "#,
+            alternatives("a", 77),
+            alternatives("b", 13),
+        );
+        let result = compose_as_fed2_subgraphs(&[
+            ServiceDefinition {
+                name: "A",
+                type_defs: &type_defs_a,
+            },
+            ServiceDefinition {
+                name: "B",
+                type_defs: r#"
+                type T @key(fields: "id") { id: ID! x: Int }
+                "#,
+            },
+        ]);
+        assert_composition_errors(
+            &result,
+            &[(
+                "DIRECTIVE_COMPOSITION_ERROR",
+                r#"Cannot compose @requiresScopes on "T.f": combining its requirements could give up to 1001 alternatives, more than the limit of 1000"#,
+            )],
+        );
+    }
+
+    /// A single value over the limit fails even when there's nothing to combine it with, so the
+    /// limit doesn't depend on whether a field adds its own requirements.
+    #[test]
+    fn single_value_over_limit_is_a_composition_error() {
+        let type_defs = format!(
+            r#"
+            type Query {{ t: T }}
+            type T @requiresScopes(scopes: {}) {{ id: ID }}
+            "#,
+            alternatives("s", 1_001),
+        );
+        let result = compose_as_fed2_subgraphs(&[ServiceDefinition {
+            name: "A",
+            type_defs: &type_defs,
+        }]);
+        assert_composition_errors(
+            &result,
+            &[(
+                "DIRECTIVE_COMPOSITION_ERROR",
+                r#"Cannot compose @requiresScopes on "T": combining its requirements could give up to 1001 alternatives, more than the limit of 1000"#,
+            )],
+        );
+    }
+
+    #[test]
+    fn requires_field_on_type_at_limit_composes() {
+        let type_defs_a = format!(
+            r#"
+            type Query {{ t: T }}
+            type T @key(fields: "id") @requiresScopes(scopes: {}) {{
+              id: ID!
+              x: Int @external
+              f: Int @requires(fields: "x") @requiresScopes(scopes: [["admin"]])
+            }}
+            "#,
+            alternatives("s", 1_000),
+        );
+        compose_as_fed2_subgraphs(&[
+            ServiceDefinition {
+                name: "A",
+                type_defs: &type_defs_a,
+            },
+            ServiceDefinition {
+                name: "B",
+                type_defs: r#"
+                type T @key(fields: "id") { id: ID! x: Int }
+                "#,
+            },
+        ])
+        .expect("a type at the limit with a single-scope field composes");
+    }
+}
