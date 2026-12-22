@@ -8,7 +8,7 @@ type Cat {
   meow: Boolean
 }
 
-union Pet = Cat | Dog
+union Pet = Cat
 
 type Query {
   pet: Pet
