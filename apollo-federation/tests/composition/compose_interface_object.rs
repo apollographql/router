@@ -679,6 +679,135 @@ fn interface_object_field_arguments_kept_on_locally_external_field() {
     );
 }
 
+/// Composes `Book.name`, declared `@external` with `external_args`, with one subgraph per entry of
+/// `provided_args`, each providing `name` with those arguments through an `@interfaceObject`.
+fn compose_external_field_provided_by_interface_objects(
+    external_args: &str,
+    provided_args: &[&str],
+    requires: &str,
+) -> Result<Supergraph<Satisfiable>, CompositionFailure> {
+    let book = format!(
+        r#"
+        type Query {{
+          book: Book
+        }}
+
+        interface Product @key(fields: "id") {{
+          id: ID!
+        }}
+
+        type Book implements Product @key(fields: "id") {{
+          id: ID!
+          name{external_args}: String @external
+          description: String @requires(fields: "{requires}")
+        }}
+        "#
+    );
+    let providers: Vec<_> = provided_args
+        .iter()
+        .map(|args| {
+            format!(
+                r#"
+                type Product @key(fields: "id") @interfaceObject {{
+                  id: ID!
+                  name{args}: String @shareable
+                }}
+                "#
+            )
+        })
+        .collect();
+    let mut services = vec![ServiceDefinition {
+        name: "books",
+        type_defs: &book,
+    }];
+    for (name, type_defs) in ["provider1", "provider2"].into_iter().zip(&providers) {
+        services.push(ServiceDefinition { name, type_defs });
+    }
+    compose_as_fed2_subgraphs(&services)
+}
+
+fn book_name_field(supergraph: &Supergraph<Satisfiable>) -> String {
+    supergraph
+        .schema()
+        .schema()
+        .type_field("Book", "name")
+        .expect("Book.name field should exist")
+        .to_string()
+}
+
+#[test]
+fn interface_object_field_arguments_win_over_external_declaration() {
+    // The external declaration accepts more than the `@interfaceObject` field that resolves it.
+    let supergraph = compose_external_field_provided_by_interface_objects(
+        "(max: Int, unknown: Int)",
+        &["(max: Int!)"],
+        "name(max: 1)",
+    )
+    .expect("Expected composition to succeed");
+    assert_snapshot!(
+        book_name_field(&supergraph),
+        @"name(max: Int!): String @join__field(graph: BOOKS, external: true)"
+    );
+}
+
+#[test]
+fn interface_object_field_arguments_are_intersected() {
+    let supergraph = compose_external_field_provided_by_interface_objects(
+        "(max: Int, only1: Int)",
+        &["(max: Int, only1: Int)", "(max: Int)"],
+        "name(max: 1)",
+    )
+    .expect("Expected composition to succeed");
+    assert_snapshot!(
+        book_name_field(&supergraph),
+        @"name(max: Int): String @join__field(graph: BOOKS, external: true)"
+    );
+}
+
+#[test]
+fn rejects_external_declaration_missing_interface_object_field_argument() {
+    let result = compose_external_field_provided_by_interface_objects("", &["(max: Int)"], "name");
+    assert_composition_errors(
+        &result,
+        &[(
+            "EXTERNAL_ARGUMENT_MISSING",
+            r#"Field "Book.name" is missing argument "Book.name(max:)" in some subgraphs where it is marked @external: argument "Book.name(max:)" is declared in subgraph "provider1" but not in subgraph "books" (where "Book.name" is @external)."#,
+        )],
+    );
+}
+
+#[test]
+fn rejects_external_argument_type_incompatible_with_interface_object_field() {
+    let result = compose_external_field_provided_by_interface_objects(
+        "(max: String)",
+        &["(max: Int)"],
+        "name",
+    );
+    assert_composition_errors(
+        &result,
+        &[(
+            "EXTERNAL_ARGUMENT_TYPE_MISMATCH",
+            r#"Type of argument "Book.name(max:)" is incompatible across subgraphs (where "Book.name" is marked @external): it has type "Int" in subgraph "provider1" but type "String" in subgraph "books""#,
+        )],
+    );
+}
+
+#[test]
+fn rejects_external_argument_default_different_from_interface_object_field() {
+    let result = compose_external_field_provided_by_interface_objects(
+        "(max: Int = 1)",
+        &["(max: Int = 2)"],
+        "name",
+    );
+    assert_composition_errors(
+        &result,
+        &[(
+            "EXTERNAL_ARGUMENT_DEFAULT_MISMATCH",
+            r#"Argument "Book.name(max:)" has incompatible defaults across subgraphs (where "Book.name" is marked @external): it has default value 2 in subgraph "provider1" but default value 1 in subgraph "books""#,
+        )],
+    );
+}
+
 #[test]
 fn interface_with_non_resolvable_key_does_not_require_all_implementations() {
     // subgraphA defines the interface with a resolvable key and all implementations
