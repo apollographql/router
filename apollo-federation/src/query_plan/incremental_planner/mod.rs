@@ -357,6 +357,7 @@ fn run_bulb_and_finalize(
 /// so the subgraph merges repeated response keys as GraphQL execution does.
 /// Any other field is its own group.
 pub(crate) fn mutation_root_groups(
+    cached: &CachedQueryGraph,
     parameters: &QueryPlanningParameters,
     has_defers: bool,
 ) -> Result<Vec<SelectionSet>, FederationError> {
@@ -373,7 +374,7 @@ pub(crate) fn mutation_root_groups(
     {
         let owner = match grouping.then(|| root_field(&split)).flatten() {
             Some((field, guards)) if guarded_only_by_conditions(&guards) => {
-                root_field_owner(parameters, &field.field)?
+                root_field_owner(cached, parameters, &field.field)?
             }
             _ => None,
         };
@@ -419,6 +420,7 @@ fn guarded_only_by_conditions(guards: &[DirectiveList]) -> bool {
 /// The subgraph a root field must be fetched from, when exactly one
 /// non-connector subgraph can resolve it.
 fn root_field_owner(
+    cached: &CachedQueryGraph,
     parameters: &QueryPlanningParameters,
     field: &Field,
 ) -> Result<Option<Arc<str>>, FederationError> {
@@ -432,10 +434,7 @@ fn root_field_owner(
     let graph = &parameters.federated_query_graph;
     let mut owner = None;
     for edge in graph.subgraph_entering_transitions(parameters.head) {
-        if graph
-            .edge_for_field(edge.target(), field, &parameters.override_conditions)
-            .is_some()
-        {
+        if cached.edge_for_field(edge.target(), field).is_some() {
             if owner.is_some() {
                 return Ok(None);
             }

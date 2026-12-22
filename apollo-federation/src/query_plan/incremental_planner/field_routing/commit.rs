@@ -1294,7 +1294,9 @@ impl FieldRoutingSearchSpace {
             return Ok(None);
         };
         let target_subgraph = &target_data.source;
-        Ok(self.allowed_inconsistent_members(target_pos.type_name(), target_subgraph))
+        Ok(self.cached_query_graph.index.members(target_node, || {
+            self.allowed_inconsistent_members(target_pos.type_name(), target_subgraph)
+        }))
     }
 
     /// True when this field has routing options in more than one subgraph

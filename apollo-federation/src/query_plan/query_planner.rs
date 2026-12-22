@@ -1077,9 +1077,11 @@ fn compute_plan_internal(
         );
         let space = super::incremental_planner::search_space(parameters)?;
         let mut plans: Vec<Option<PlanNode>> = Vec::new();
-        for group in
-            crate::query_plan::incremental_planner::mutation_root_groups(parameters, has_defers)?
-        {
+        for group in crate::query_plan::incremental_planner::mutation_root_groups(
+            &space.cached_query_graph,
+            parameters,
+            has_defers,
+        )? {
             let bulb = crate::query_plan::incremental_planner::build_bulb_plan(
                 &space,
                 parameters,

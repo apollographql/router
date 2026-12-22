@@ -1,7 +1,4 @@
-//! Memoizing wrapper around a QueryGraph. The caches here cover the
-//! hot-path lookups (edge_for_field, edge_for_inline_fragment)
-//! that depend only on the immutable query graph, so they are valid for the
-//! entire planning session and never need checkpoint/rollback.
+//! Planner-owned routing indexes and their operation-specific override view.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -24,8 +21,6 @@ use crate::query_graph::QueryGraph;
 use crate::query_graph::QueryGraphEdgeTransition;
 use crate::schema::ValidFederationSchema;
 
-type EdgeForFieldCache = RefCell<HashMap<(NodeIndex, Name), Option<EdgeIndex>>>;
-type EdgeForFragmentCache = RefCell<HashMap<(NodeIndex, Option<Name>), Option<EdgeIndex>>>;
 type KeyExitsCache = RefCell<HashMap<NodeIndex, Arc<[KeyExit]>>>;
 
 /// A key-resolution edge leaving a node for another subgraph.
@@ -49,6 +44,13 @@ impl<T> LazySlot<T> {
 }
 
 #[derive(Default)]
+struct NodeRouting {
+    members: OnceLock<Option<Arc<HashSet<Name>>>>,
+    fields: HashMap<Name, Option<EdgeIndex>>,
+    fragments: HashMap<Name, EdgeIndex>,
+}
+
+#[derive(Default)]
 pub(super) struct TypeRouting {
     pub(super) names: OnceLock<Arc<Vec<Name>>>,
     pub(super) multiple: OnceLock<HashSet<Name>>,
@@ -60,12 +62,19 @@ pub(crate) struct RoutingIndex {
     types: Box<[LazySlot<TypeRouting>]>,
     pub(crate) requires: RequiresLookup,
     pub(crate) query_graph: Arc<QueryGraph>,
+    nodes: Box<[LazySlot<NodeRouting>]>,
 }
 
 impl RoutingIndex {
     pub(crate) fn new(query_graph: Arc<QueryGraph>, schema: &ValidFederationSchema) -> Self {
+        let nodes = query_graph
+            .graph()
+            .node_indices()
+            .map(|_| LazySlot::default())
+            .collect();
         Self {
             query_graph,
+            nodes,
             types: schema
                 .schema()
                 .types
@@ -84,27 +93,60 @@ impl RoutingIndex {
         let index = schema.schema().types.get_index_of(name)?;
         Some(self.types[index].get_or_init(Default::default))
     }
+
+    fn node(&self, node: NodeIndex) -> &NodeRouting {
+        self.nodes[node.index()].get_or_init(|| {
+            let mut routing = NodeRouting::default();
+            let edges = self.query_graph.out_edges(node);
+            for edge in edges {
+                match &edge.weight().transition {
+                    QueryGraphEdgeTransition::FieldCollection {
+                        field_definition_position,
+                        ..
+                    } => {
+                        // Multiple candidates need the graph's override-aware selection.
+                        routing
+                            .fields
+                            .entry(field_definition_position.field_name().clone())
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(Some(edge.id()));
+                    }
+                    QueryGraphEdgeTransition::Downcast {
+                        to_type_position, ..
+                    } => {
+                        routing
+                            .fragments
+                            .entry(to_type_position.type_name().clone())
+                            .or_insert(edge.id());
+                    }
+                    _ => {}
+                }
+            }
+            routing
+        })
+    }
+
+    pub(super) fn members(
+        &self,
+        node: NodeIndex,
+        compute: impl FnOnce() -> Option<Arc<HashSet<Name>>>,
+    ) -> Option<Arc<HashSet<Name>>> {
+        self.node(node).members.get_or_init(compute).clone()
+    }
 }
 
-/// Wraps an immutable `QueryGraph` with caches for lookups that recur
-/// heavily during planning. Every cache is monotonic (grow-only) and keyed
-/// on immutable query-graph data, so no rollback is needed.
 pub(crate) struct CachedQueryGraph {
     pub(super) index: Arc<RoutingIndex>,
-    override_conditions: OverrideConditions,
-    edge_for_field: EdgeForFieldCache,
-    edge_for_fragment: EdgeForFragmentCache,
     key_exits: KeyExitsCache,
+    override_conditions: OverrideConditions,
 }
 
 impl CachedQueryGraph {
     pub(crate) fn new(index: Arc<RoutingIndex>, override_conditions: OverrideConditions) -> Self {
         Self {
             index,
-            override_conditions,
-            edge_for_field: RefCell::new(HashMap::new()),
-            edge_for_fragment: RefCell::new(HashMap::new()),
             key_exits: RefCell::new(HashMap::new()),
+            override_conditions,
         }
     }
 
@@ -155,43 +197,29 @@ impl CachedQueryGraph {
         Ok(exits)
     }
 
-    /// Cached lookup: which edge from `node` resolves `field`?
-    pub(super) fn edge_for_field(&self, node: NodeIndex, field: &Field) -> Option<EdgeIndex> {
-        let field_name = field.field_position.field_name().clone();
-        let cache_key = (node, field_name);
-        if let Some(cached) = self.edge_for_field.borrow().get(&cache_key) {
-            return *cached;
-        }
-        let result = self
+    pub(crate) fn edge_for_field(&self, node: NodeIndex, field: &Field) -> Option<EdgeIndex> {
+        let Some(edge) = *self
             .index
-            .query_graph
-            .edge_for_field(node, field, &self.override_conditions);
-        self.edge_for_field.borrow_mut().insert(cache_key, result);
-        result
+            .node(node)
+            .fields
+            .get(field.field_position.field_name())?
+        else {
+            return self
+                .index
+                .query_graph
+                .edge_for_field(node, field, &self.override_conditions);
+        };
+        self.index.query_graph.graph()[edge]
+            .satisfies_override_conditions(&self.override_conditions)
+            .then_some(edge)
     }
 
-    /// Cached lookup: which Downcast edge from `node` matches the inline
-    /// fragment's type condition?
     pub(super) fn edge_for_inline_fragment(
         &self,
         node: NodeIndex,
         inline_fragment: &InlineFragment,
     ) -> Option<EdgeIndex> {
-        let cond_name = inline_fragment
-            .type_condition_position
-            .as_ref()
-            .map(|pos| pos.type_name().clone());
-        let cache_key = (node, cond_name);
-        if let Some(cached) = self.edge_for_fragment.borrow().get(&cache_key) {
-            return *cached;
-        }
-        let result = self
-            .index
-            .query_graph
-            .edge_for_inline_fragment(node, inline_fragment);
-        self.edge_for_fragment
-            .borrow_mut()
-            .insert(cache_key, result);
-        result
+        let ty = inline_fragment.type_condition_position.as_ref()?;
+        self.index.node(node).fragments.get(ty.type_name()).copied()
     }
 }

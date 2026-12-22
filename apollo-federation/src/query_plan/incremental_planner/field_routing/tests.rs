@@ -763,6 +763,26 @@ fn greedy_tiebreak_mistake_is_corrected_by_backtracking() {
 }
 
 #[test]
+fn progressive_override_is_evaluated_per_operation() {
+    let planner =
+        QueryPlanner::new(&Supergraph::new(REQUIRES_SCHEMA).unwrap(), default_config()).unwrap();
+    let doc = apollo_compiler::ExecutableDocument::parse_and_validate(
+        planner.api_schema().schema(),
+        "{ user { name handle } }",
+        "test.graphql",
+    )
+    .unwrap();
+    for active in [false, true, false] {
+        let mut options = QueryPlanOptions::default();
+        if active {
+            options.override_conditions.push("test".to_string());
+        }
+        let plan = planner.build_query_plan(&doc, None, options).unwrap();
+        assert_eq!(plan.to_string().contains("Flatten"), !active);
+    }
+}
+
+#[test]
 fn progressive_override_routes_to_overrider_when_label_active() {
     let plan_str = plan_query_with_options(
         REQUIRES_SCHEMA,
