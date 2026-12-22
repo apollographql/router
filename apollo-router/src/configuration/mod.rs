@@ -25,6 +25,7 @@ pub(crate) use persisted_queries::PersistedQueriesPrewarmQueryPlanCache;
 pub(crate) use persisted_queries::PersistedQueriesSafelist;
 use regex::Regex;
 use rustls::ServerConfig;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::PrivateKeyDer;
 use schemars::JsonSchema;
@@ -1372,10 +1373,16 @@ impl TlsSupergraph {
         let mut certificates = vec![self.certificate.clone()];
         certificates.extend(self.certificate_chain.iter().cloned());
 
-        let mut config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certificates, self.key.unredact().clone_key())
-            .map_err(ApolloRouterError::Rustls)?;
+        let mut config = ServerConfig::builder_with_provider(
+            CryptoProvider::get_default()
+                .expect("default crypto provider must be available")
+                .clone(),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("default protocol versions must be available")
+        .with_no_client_auth()
+        .with_single_cert(certificates, self.key.unredact().clone_key())
+        .map_err(ApolloRouterError::Rustls)?;
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
         Ok(Arc::new(config))

@@ -7,6 +7,7 @@ use bytes::Bytes;
 use http::response::Parts;
 use hyper_rustls::ConfigBuilderExt;
 use rustls::RootCertStore;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use serde_json_bytes::Entry;
 use serde_json_bytes::json;
@@ -75,7 +76,13 @@ pub(crate) fn generate_tls_client_config(
     tls_cert_store: Option<RootCertStore>,
     client_cert_config: Option<&TlsClientAuth>,
 ) -> Result<rustls::ClientConfig, BoxError> {
-    let tls_builder = rustls::ClientConfig::builder();
+    let tls_builder = rustls::ClientConfig::builder_with_provider(
+        CryptoProvider::get_default()
+            .expect("default crypto provider must be available")
+            .clone(),
+    )
+    .with_safe_default_protocol_versions()
+    .expect("default protocol versions must be available");
     Ok(match (tls_cert_store, client_cert_config) {
         (None, None) => tls_builder.with_native_roots()?.with_no_client_auth(),
         (Some(store), None) => tls_builder
