@@ -9,7 +9,6 @@ use apollo_compiler::executable::Field;
 use apollo_compiler::executable::FieldSet;
 use apollo_compiler::executable::Selection;
 use apollo_compiler::executable::SelectionSet;
-use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::validation::Valid;
 use regex::Regex;
 
@@ -460,62 +459,20 @@ fn validate_field_value(
                         }
                     }
                 }
-                let context_location_names: std::collections::HashSet<String> =
-                    set_context_locations
-                        .iter()
-                        .map(|name| name.as_str().to_string())
-                        .collect();
-
-                let mut has_matching_condition = false;
-                for type_condition in type_conditions {
-                    if context_location_names.contains(type_condition) {
-                        has_matching_condition = true;
-                        break;
-                    } else {
-                        // get the type
-                        let Some(type_condition_type) =
-                            schema.schema().types.get(type_condition.as_str())
-                        else {
-                            bail!("Type not found for type condition: {}", type_condition);
-                        };
-                        let interfaces = match type_condition_type {
-                            ExtendedType::Interface(intf) => intf
-                                .implements_interfaces
-                                .iter()
-                                .map(|i| Name::clone(i))
-                                .collect(),
-                            ExtendedType::Object(obj) => obj
-                                .implements_interfaces
-                                .iter()
-                                .map(|i| Name::clone(i))
-                                .collect(),
-                            _ => vec![],
-                        };
-                        if interfaces
-                            .iter()
-                            .any(|itf| context_location_names.contains(itf.as_str()))
-                        {
-                            has_matching_condition = true;
-                            break;
-                        }
-                    }
-                }
-                if !has_matching_condition && !type_conditions.is_empty() {
-                    // No type condition matches any context location
-                    let context_locations_str = set_context_locations
-                        .iter()
-                        .map(|name| name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-
+                let matches_location = schema
+                    .possible_runtime_types(location.clone())?
+                    .iter()
+                    .any(|object_type| type_conditions.contains(object_type.type_name.as_str()));
+                if !matches_location {
                     errors.push(
-                    SingleFederationError::ContextSelectionInvalid {
-                        message: format!(
-                            "Context \"{context}\" is used in \"{target}\" but the selection is invalid: no type condition matches the location \"{context_locations_str}\""
-                        ),
-                    }
-                    .into(),
-                );
+                        SingleFederationError::ContextSelectionInvalid {
+                            message: format!(
+                                "Context \"{context}\" is used in \"{target}\" but the selection is invalid: no type condition matches the location \"{location_name}\""
+                            ),
+                        }
+                        .into(),
+                    );
+                    return Ok(());
                 }
             }
             SelectionType::Error => return Ok(()),
