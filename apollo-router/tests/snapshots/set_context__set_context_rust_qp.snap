@@ -37,7 +37,7 @@ expression: response
               "operationKind": "query",
               "operationName": "set_context_rust_qp__Subgraph1__0",
               "outputRewrites": null,
-              "schemaAwareHash": "568249cbdb380636a6d3500fcc1e9d4094b09533a23e7f2c0bc45218782cc6fe",
+              "schemaAwareHash": "1f9a17e4d64af562ea70d037f063a08e73597784df2b9ad2a2ce8e0aba7734d6",
               "serviceName": "Subgraph1",
               "variableUsages": []
             },
@@ -88,7 +88,7 @@ expression: response
                     "operationKind": "query",
                     "operationName": "set_context_rust_qp__Subgraph1__1",
                     "outputRewrites": null,
-                    "schemaAwareHash": "24b56fde59f4be162b5fbfdafe764e5f575bf581973132b3d3b6807c523bbf47",
+                    "schemaAwareHash": "791e1bce2a33b470ccb683a3a5837ff4f6b551e42b0fbcfe68359d7b47266abe",
                     "serviceName": "Subgraph1",
                     "variableUsages": [
                       "contextualArgument_1_0"

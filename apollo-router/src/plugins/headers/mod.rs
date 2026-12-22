@@ -1569,7 +1569,6 @@ mod test {
             executable_document: None,
             id: SubgraphRequestId(String::new()),
             is_deferred_fetch: false,
-            is_aliased_entities_fetch: false,
             fetch_batch: None,
         };
 
@@ -1975,7 +1974,6 @@ mod test {
             executable_document: None,
             id: SubgraphRequestId(String::new()),
             is_deferred_fetch: false,
-            is_aliased_entities_fetch: false,
             fetch_batch: None,
         };
         HeadersService::<tower_test::mock::Mock<SubgraphRequest, SubgraphResponse>>::modify_subgraph_request(&service.operations, &mut request);
@@ -2049,7 +2047,6 @@ mod test {
             executable_document: None,
             id: SubgraphRequestId(String::new()),
             is_deferred_fetch: false,
-            is_aliased_entities_fetch: false,
             fetch_batch: None,
         };
         HeadersService::<tower_test::mock::Mock<SubgraphRequest, SubgraphResponse>>::modify_subgraph_request(&service.operations, &mut request);
@@ -2133,7 +2130,6 @@ mod test {
             executable_document: None,
             id: SubgraphRequestId(String::new()),
             is_deferred_fetch: false,
-            is_aliased_entities_fetch: false,
             fetch_batch: None,
         }
     }

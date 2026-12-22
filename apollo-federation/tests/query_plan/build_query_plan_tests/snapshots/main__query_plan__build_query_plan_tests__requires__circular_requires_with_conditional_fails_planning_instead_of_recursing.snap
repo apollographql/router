@@ -1,0 +1,7 @@
+---
+source: apollo-federation/tests/query_plan/build_query_plan_tests/requires.rs
+expression: error.to_string()
+---
+An internal error has occurred, please report this bug to Apollo.
+
+Details: Was not able to find any options for f: This shouldn't have happened.

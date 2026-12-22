@@ -344,7 +344,7 @@ async fn authenticated_directive_without_authorization_section() {
 
         assert_eq!(
             response.data,
-            Some(json! {{ "orga": { "id": null, "creatorUser": { "id": 0, "name": "Ada", "phone": null } } }})
+            Some(json! {{ "orga": { "id": null, "creatorUser": { "id": "0", "name": "Ada", "phone": null } } }})
         );
         assert_counter!(
             "apollo.router.operations.authorization",
@@ -1540,14 +1540,14 @@ async fn scopes_directive_with_non_list_values() {
         (
             None,
             serde_json::json!({
-                "data": { "orga": { "id": 1, "creatorUser": null } },
+                "data": { "orga": { "id": "1", "creatorUser": null } },
                 "errors": [unauthorized(&["orga", "creatorUser"])]
             }),
         ),
         (
             Some("pii"),
             serde_json::json!({
-                "data": { "orga": { "id": 1, "creatorUser": null } },
+                "data": { "orga": { "id": "1", "creatorUser": null } },
                 "errors": [unauthorized(&["orga", "creatorUser"])]
             }),
         ),
@@ -1555,21 +1555,21 @@ async fn scopes_directive_with_non_list_values() {
         (
             Some("user:read"),
             serde_json::json!({
-                "data": { "orga": { "id": 1, "creatorUser": { "id": 0, "name": "Ada", "phone": null } } },
+                "data": { "orga": { "id": "1", "creatorUser": { "id": "0", "name": "Ada", "phone": null } } },
                 "errors": [unauthorized(&["orga", "creatorUser", "phone"])]
             }),
         ),
         (
             Some("admin"),
             serde_json::json!({
-                "data": { "orga": { "id": 1, "creatorUser": { "id": 0, "name": "Ada", "phone": null } } },
+                "data": { "orga": { "id": "1", "creatorUser": { "id": "0", "name": "Ada", "phone": null } } },
                 "errors": [unauthorized(&["orga", "creatorUser", "phone"])]
             }),
         ),
         (
             Some("user:read pii"),
             serde_json::json!({
-                "data": { "orga": { "id": 1, "creatorUser": { "id": 0, "name": "Ada", "phone": "1234" } } }
+                "data": { "orga": { "id": "1", "creatorUser": { "id": "0", "name": "Ada", "phone": "1234" } } }
             }),
         ),
     ];
@@ -1593,8 +1593,8 @@ async fn scopes_directive_with_non_list_values() {
 /// for one that's weaker than what was written.
 #[tokio::test]
 async fn scopes_directive_with_non_string_values() {
-    let user = serde_json::json!({ "id": 0, "name": "Ada", "phone": "1234" });
-    let user_without_phone = serde_json::json!({ "id": 0, "name": "Ada", "phone": null });
+    let user = serde_json::json!({ "id": "0", "name": "Ada", "phone": "1234" });
+    let user_without_phone = serde_json::json!({ "id": "0", "name": "Ada", "phone": null });
     let phone_denied = unauthorized_error(&["orga", "creatorUser", "phone"]);
 
     // (the requirement on `User.phone`, the request's scopes, whether `phone` is returned)
@@ -1618,10 +1618,10 @@ async fn scopes_directive_with_non_string_values() {
         assert!(schema.contains(&format!("@requiresScopes(scopes: {scopes})")));
 
         let expected = if phone_returned {
-            serde_json::json!({ "data": { "orga": { "id": 1, "creatorUser": user } } })
+            serde_json::json!({ "data": { "orga": { "id": "1", "creatorUser": user } } })
         } else {
             serde_json::json!({
-                "data": { "orga": { "id": 1, "creatorUser": user_without_phone } },
+                "data": { "orga": { "id": "1", "creatorUser": user_without_phone } },
                 "errors": [phone_denied]
             })
         };

@@ -30,7 +30,7 @@ pub(crate) trait Target: Clone {
     /// turned away by an open circuit nor recorded.
     fn bypasses_circuit(request: &Self::Request) -> bool;
 
-    /// The answer for a request the open circuit turned away.
+    /// The answer for a request the circuit turned away: while open, or held back by its ramp.
     fn reject(&self, request: Self::Request) -> Self::Response;
 }
 
@@ -72,7 +72,8 @@ impl<T: Target, S> Layer<S> for CircuitLayer<T> {
 /// - An open circuit fails fast: `poll_ready` asks the circuit first, and readies the target's
 ///   service only when the circuit would let a request through, as apollo-qos's own service
 ///   does. A request the circuit will turn away doesn't wait behind a target's service that is
-///   not ready, such as a concurrency limit a plugin puts under the circuit.
+///   not ready, such as a concurrency limit a plugin puts under the circuit. A measuring circuit
+///   lets every request through, so the target's service is readied for each one.
 /// - The readiness `poll_ready` obtains from the target's service goes with the request
 ///   whichever way `call` sends it: to the target through the circuit, around the circuit, or
 ///   nowhere at all. None is left reserved on a service the request did not use, which a

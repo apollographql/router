@@ -25,7 +25,7 @@ use crate::schema::field_selection_map::SelectedValue;
 use crate::schema::field_selection_map::validate::has_arguments;
 use crate::schema::field_selection_map::validate::possible_types;
 use crate::schema::field_selection_map::value::Unmappable;
-use crate::schema::field_selection_map::value::check_mappable;
+use crate::schema::field_selection_map::value::map_fields;
 use crate::supergraph::CompositionHint;
 use crate::supergraph::FEDERATION_ENTITIES_FIELD_NAME;
 use crate::supergraph::FEDERATION_ENTITY_TYPE_NAME;
@@ -75,6 +75,25 @@ pub(crate) fn parse_field_selection_map_argument(
              valid field selection map: {error}."
         ))
     })
+}
+
+/// The selection map `argument` reads its key from: its `@is` map, or the field named like the
+/// argument when it has no `@is`.
+pub(crate) fn lookup_argument_map(
+    argument: &Node<ast::InputValueDefinition>,
+    is_name: &Name,
+    coordinate: &dyn std::fmt::Display,
+) -> Result<SelectedValue, SingleFederationError> {
+    match argument.directives.get(is_name) {
+        Some(is) => parse_field_selection_map_argument(
+            is,
+            "is",
+            coordinate,
+            is_invalid_field_type,
+            is_invalid_syntax,
+        ),
+        None => Ok(SelectedValue::field(argument.name.clone())),
+    }
 }
 
 fn is_invalid_field_type(message: String) -> SingleFederationError {
@@ -145,15 +164,17 @@ pub(crate) fn lookup_reachable_types(schema: &Schema) -> IndexSet<Name> {
 struct SourceSchemaValidator<'a> {
     schema: &'a Schema,
     names: &'a CompositeNames,
-    /// Whether the schema applies `@lookup`. Only source schemas are barred from `@requires`,
-    /// `@key(resolvable:)` and `@context`/`@fromContext`.
+    /// Whether the schema applies `@lookup` or `@require`. Only source schemas are barred from
+    /// `@requires`, `@key(resolvable:)` and `@context`/`@fromContext`.
     is_source_schema: bool,
+    /// `@require` arguments are supplied through lookups, so it needs at least one.
+    applies_lookup: bool,
     errors: MultipleFederationErrors,
     hints: Vec<CompositionHint>,
 }
 
 /// Validate the GraphQL Federation directives of a subgraph that applies any of them, and, for a
-/// source schema (one that applies `@lookup`), the federation directives it cannot use. Returns
+/// source schema (one that applies `@lookup` or `@require`), the federation directives it cannot use. Returns
 /// the hints (warnings) raised; errors are returned as a `FederationError`. Subgraphs that apply
 /// none of these directives are not affected.
 pub(crate) fn validate_source_schema(
@@ -172,6 +193,7 @@ pub(crate) fn validate_source_schema(
         schema: schema.schema(),
         names: &names,
         is_source_schema: metadata.is_composite_schema(),
+        applies_lookup: super::applies_any(schema, std::slice::from_ref(&names.lookup)),
         errors: MultipleFederationErrors { errors: Vec::new() },
         hints: Vec::new(),
     };
@@ -426,41 +448,32 @@ impl SourceSchemaValidator<'_> {
                     ),
                 });
             }
-            let key_map = if let Some(is) = argument.directives.get(&self.names.is) {
-                if !is_lookup {
-                    self.error(SingleFederationError::IsInvalidUsage {
-                        message: format!(
-                            "The @is directive on \"{argument_coordinate}\" can only be applied to \
-                             arguments of @lookup fields."
-                        ),
-                    });
-                }
-                match parse_field_selection_map_argument(
-                    is,
-                    "is",
-                    &argument_coordinate,
-                    is_invalid_field_type,
-                    is_invalid_syntax,
-                ) {
-                    Ok(map) => {
-                        if has_arguments(&map) {
-                            self.error(SingleFederationError::IsFieldsHasArguments {
-                                message: format!(
-                                    "The @is directive on \"{argument_coordinate}\" selects \
-                                     fields with arguments; an @is selection map must consist of \
-                                     plain field paths."
-                                ),
-                            });
-                        }
-                        Some(map)
+            if argument.directives.has(&self.names.is) && !is_lookup {
+                self.error(SingleFederationError::IsInvalidUsage {
+                    message: format!(
+                        "The @is directive on \"{argument_coordinate}\" can only be applied to \
+                         arguments of @lookup fields."
+                    ),
+                });
+            }
+            let key_map = match lookup_argument_map(argument, &self.names.is, &argument_coordinate)
+            {
+                Ok(map) => {
+                    if has_arguments(&map) {
+                        self.error(SingleFederationError::IsFieldsHasArguments {
+                            message: format!(
+                                "The @is directive on \"{argument_coordinate}\" selects \
+                                 fields with arguments; an @is selection map must consist of \
+                                 plain field paths."
+                            ),
+                        });
                     }
-                    Err(error) => {
-                        self.error(error);
-                        None
-                    }
+                    Some(map)
                 }
-            } else {
-                Some(SelectedValue::field(argument.name.clone()))
+                Err(error) => {
+                    self.error(error);
+                    None
+                }
             };
             if let Some(require) = argument.directives.get(&self.names.require) {
                 if field_is_external {
@@ -469,6 +482,15 @@ impl SourceSchemaValidator<'_> {
                             "The @{} directive on \"{argument_coordinate}\" is not allowed: \
                              the field \"{coordinate}\" is @{}, directly or through its type.",
                             self.names.require, self.names.external
+                        ),
+                    });
+                }
+                if !self.applies_lookup {
+                    self.error(SingleFederationError::RequireInvalidUsage {
+                        message: format!(
+                            "The @require directive on \"{argument_coordinate}\" is not allowed: \
+                             requirements are supplied when calling a @lookup field, and the \
+                             schema has none."
                         ),
                     });
                 }
@@ -524,6 +546,18 @@ impl SourceSchemaValidator<'_> {
                 ),
             });
         }
+        for argument in &field.arguments {
+            if argument.default_value.is_some() {
+                self.error(SingleFederationError::LookupArgumentHasDefaultValue {
+                    message: format!(
+                        "The argument \"{coordinate}({}:)\" of the @lookup field declares a \
+                         default value, but a lookup always receives every argument from the key \
+                         of the entity, so the default is never applied.",
+                        argument.name
+                    ),
+                });
+            }
+        }
         if field.ty.is_non_null() {
             self.hints.push(CompositionHint {
                 definition: HintCode::LookupReturnsNonNullableType.definition(),
@@ -577,34 +611,89 @@ impl SourceSchemaValidator<'_> {
                 field,
                 argument,
             };
+            let mut with_arguments: IndexSet<(Name, Name)> = IndexSet::default();
+            let mut abstract_typed: IndexSet<(Name, Name)> = IndexSet::default();
             for concrete in &concrete_types {
-                let Err(unmappable) = check_mappable(map, self.schema, concrete) else {
-                    continue;
-                };
-                let reason = match (argument.directives.has(&self.names.is), unmappable) {
-                    (false, _) => {
-                        format!("\"{concrete}\" has no field named \"{}\"", argument.name)
+                let mapped = map_fields(map, self.schema, concrete);
+                for (field, referenced) in mapped.referenced {
+                    if referenced.declares_arguments {
+                        with_arguments.insert(field.clone());
                     }
-                    (true, Unmappable::NotAdmitted) => format!(
-                        "no alternative of its @is selection map \"{map}\" applies to \"{concrete}\""
-                    ),
-                    (true, Unmappable::MissingField { type_name, field }) => format!(
-                        "its @is selection map \"{map}\" selects \"{type_name}.{field}\", which is \
-                         not defined"
-                    ),
-                };
-                let target = if concrete == return_type {
-                    format!("\"{concrete}\"")
-                } else {
-                    format!("the possible type \"{concrete}\" of \"{return_type}\"")
-                };
-                self.error(SingleFederationError::LookupKeyMissingForType {
-                    message: format!(
-                        "The argument \"{coordinate}\" of the @lookup field cannot be mapped for \
-                         {target}: {reason}."
-                    ),
-                });
+                    if referenced.abstract_type {
+                        abstract_typed.insert(field);
+                    }
+                }
+                if let Err(unmappable) = mapped.mappable {
+                    self.report_unmappable(&coordinate, map, concrete, unmappable);
+                }
             }
+            self.validate_key_fields(&coordinate, &with_arguments, &abstract_typed);
+        }
+    }
+
+    /// `LOOKUP_KEY_MISSING_FOR_TYPE`
+    fn report_unmappable(
+        &mut self,
+        coordinate: &ArgumentCoordinate<'_>,
+        map: &SelectedValue,
+        concrete: &Name,
+        unmappable: Unmappable,
+    ) {
+        let argument = coordinate.argument;
+        let return_type = coordinate.field.ty.inner_named_type();
+        let reason = match (argument.directives.has(&self.names.is), unmappable) {
+            (false, _) => format!("\"{concrete}\" has no field named \"{}\"", argument.name),
+            (true, Unmappable::NotAdmitted) => format!(
+                "no alternative of its @is selection map \"{map}\" applies to \"{concrete}\""
+            ),
+            (true, Unmappable::MissingField { type_name, field }) => format!(
+                "its @is selection map \"{map}\" selects \"{type_name}.{field}\", which is not \
+                 defined"
+            ),
+        };
+        let target = if concrete == return_type {
+            format!("\"{concrete}\"")
+        } else {
+            format!("the possible type \"{concrete}\" of \"{return_type}\"")
+        };
+        self.error(SingleFederationError::LookupKeyMissingForType {
+            message: format!(
+                "The argument \"{coordinate}\" of the @lookup field cannot be mapped for \
+                 {target}: {reason}."
+            ),
+        });
+    }
+
+    /// A lookup argument is a stable key, so the fields it maps to are restricted like the fields
+    /// of a `@key`. That holds for an implicit mapping (the field named like the argument) as
+    /// well.
+    /// - `IS_FIELDS_HAS_ARGUMENTS`: a field must not declare arguments, not even optional ones.
+    /// - `IS_FIELDS_SELECT_INVALID_TYPE`: a field must not be of an interface or union type.
+    fn validate_key_fields(
+        &mut self,
+        coordinate: &ArgumentCoordinate<'_>,
+        with_arguments: &IndexSet<(Name, Name)>,
+        abstract_typed: &IndexSet<(Name, Name)>,
+    ) {
+        if !with_arguments.is_empty() {
+            self.error(SingleFederationError::IsFieldsHasArguments {
+                message: format!(
+                    "The argument \"{coordinate}\" of the @lookup field maps to {}, which \
+                     declares arguments; a field that is part of a stable key must not declare \
+                     any arguments.",
+                    quoted(with_arguments)
+                ),
+            });
+        }
+        if !abstract_typed.is_empty() {
+            self.error(SingleFederationError::IsFieldsSelectInvalidType {
+                message: format!(
+                    "The argument \"{coordinate}\" of the @lookup field maps to {}, which is of \
+                     an interface or union type; a field that is part of a stable key must not \
+                     be.",
+                    quoted(abstract_typed)
+                ),
+            });
         }
     }
 
@@ -791,4 +880,13 @@ impl SourceSchemaValidator<'_> {
             }
         }
     }
+}
+
+/// `"Type.field"` for each of the fields, comma separated.
+fn quoted(fields: &IndexSet<(Name, Name)>) -> String {
+    fields
+        .iter()
+        .map(|(type_name, field)| format!("\"{type_name}.{field}\""))
+        .collect::<Vec<_>>()
+        .join(", ")
 }

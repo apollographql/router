@@ -28,6 +28,7 @@ graphql_federation = []
 ahash.workspace = true
 apollo-compiler.workspace = true
 apollo-parser.workspace = true
+base64 = "0.23.0"
 clap = { version = "4", features = ["derive"], optional = true }
 time = { version = "0.3.34", default-features = false, features = [
   "local-offset",
@@ -42,7 +43,7 @@ http.workspace = true
 hashbrown = "0.17.0"
 heck.workspace = true
 indexmap = { version = "2.2.6", features = ["serde"] }
-itertools = "0.15.0"
+itertools = "0.16.0"
 levenshtein = "1"
 multimap = "0.10.0"
 multi_try = "0.3.0"

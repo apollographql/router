@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use apollo_compiler::Name;
 use apollo_compiler::Node;
@@ -18,6 +19,7 @@ use crate::LinkSpecDefinition;
 use crate::ValidFederationSchema;
 use crate::bail;
 use crate::compat::coerce_and_validate_schema_values;
+use crate::composite_schemas::internal::NormalizedSourceSchema;
 use crate::composition::CompositionFailure;
 use crate::connectors::blueprint::ConnectorsBlueprint;
 use crate::connectors::spec::upgrade_connect_link_if_needed;
@@ -110,6 +112,9 @@ pub struct Validated {
     /// [`CompositionFailure`] instead. Connectors validation and the coercion of access control
     /// arguments are the producers today.
     hints: Vec<CompositionHint>,
+    /// For a subgraph applying the GraphQL Federation directives, once
+    /// [`Subgraph::normalize_source_schema`] ran: what it removed from `schema`.
+    source_schema: Option<Arc<NormalizedSourceSchema>>,
 }
 
 impl Expanded {
@@ -275,11 +280,11 @@ impl Subgraph<Initial> {
     }
 
     /// Given a schema that is assumed to _not_ be a fed2 schema (it does not have a `@link` to the federation spec),
-    /// converts the schema to a fed2 schema by adding `@link` to federation v2.15, the last 2.x
+    /// converts the schema to a fed2 schema by adding `@link` to federation v2.16, the last 2.x
     /// version.
     ///
     /// - It is assumed to have no `@link` to the federation spec.
-    /// - Returns an equivalent subgraph with a `@link` added to federation v2.15.
+    /// - Returns an equivalent subgraph with a `@link` added to federation v2.16.
     /// - Based on the `include_all_imports` param, we either import ALL directive definitions OR just up to fed v2.4
     /// - This is mainly for testing and not optimized.
     ///
@@ -288,9 +293,9 @@ impl Subgraph<Initial> {
     pub fn into_fed2_test_subgraph(self, include_all_imports: bool) -> Result<Self, SubgraphError> {
         let federation_spec = FederationSpecDefinition::for_version(&Version {
             major: 2,
-            minor: 15,
+            minor: 16,
         })
-        .expect("federation v2.15 is a known version");
+        .expect("federation v2.16 is a known version");
         self.into_test_subgraph(federation_spec, include_all_imports)
     }
 
@@ -666,6 +671,7 @@ impl Subgraph<Expanded> {
                 orphan_extension_types: self.state.orphan_extension_types,
                 metadata: self.state.metadata,
                 hints,
+                source_schema: None,
             },
         })
     }
@@ -724,7 +730,16 @@ fn reject_supergraph_spec_links(
 /// Shared by Subgraph<Expanded> and Subgraph<Upgraded>
 fn validate_subgraph_schema(
     subgraph_name: &str,
+    schema: FederationSchema,
+) -> Result<(ValidFederationSchema, Vec<CompositionHint>), FederationError> {
+    validate_subgraph_schema_ignoring(subgraph_name, schema, |_| false)
+}
+
+/// [`validate_subgraph_schema`], except for the federation validation errors `ignored` matches.
+fn validate_subgraph_schema_ignoring(
+    subgraph_name: &str,
     mut schema: FederationSchema,
+    ignored: impl Fn(&SingleFederationError) -> bool,
 ) -> Result<(ValidFederationSchema, Vec<CompositionHint>), FederationError> {
     let hints = coerce_access_control_arguments(subgraph_name, &mut schema)?;
     let schema = schema.validate_or_return_self().map_err(|(schema, err)| {
@@ -738,7 +753,16 @@ fn validate_subgraph_schema(
         MultipleFederationErrors::from_iter(iter)
     })?;
 
-    FederationBlueprint::on_validation(&schema)?;
+    if let Err(error) = FederationBlueprint::on_validation(&schema) {
+        let errors: Vec<SingleFederationError> = error
+            .into_errors()
+            .into_iter()
+            .filter(|error| !ignored(error))
+            .collect();
+        if !errors.is_empty() {
+            return Err(MultipleFederationErrors::from_iter(errors).into());
+        }
+    }
     Ok((schema, hints))
 }
 
@@ -821,6 +845,7 @@ impl Subgraph<Upgraded> {
                 orphan_extension_types: self.state.orphan_extension_types,
                 metadata,
                 hints,
+                source_schema: None,
             },
         })
     }
@@ -880,6 +905,11 @@ impl Subgraph<Validated> {
         &self.state.schema
     }
 
+    /// The GraphQL Federation directive names and removed elements of a normalized source schema.
+    pub(crate) fn source_schema(&self) -> Option<&NormalizedSourceSchema> {
+        self.state.source_schema.as_deref()
+    }
+
     /// Returns true if the given type name is an orphan type extension in this subgraph.
     /// - Orphan type implies that there is one or more extensions for the type, but no base
     ///   definition.
@@ -891,12 +921,18 @@ impl Subgraph<Validated> {
         std::mem::take(&mut self.state.hints)
     }
 
-    /// This subgraph without its `@internal` elements, which are local to the source schema and
-    /// are not merged (see [`crate::composite_schemas::internal`]). Unchanged when the subgraph
-    /// applies no GraphQL Federation directive.
-    pub(crate) fn without_internal_elements(self) -> Result<Self, SubgraphError> {
+    /// Rewrite a subgraph applying the GraphQL Federation directives into the shape the merger
+    /// expects: derive `@key` resolvability from lookups (see
+    /// [`crate::composite_schemas::normalize`]), then remove `@internal` elements and `@require`
+    /// arguments, which are not merged (see [`crate::composite_schemas::internal`]). Unchanged
+    /// when the subgraph applies no GraphQL Federation directive. Lookups at the `overridden`
+    /// coordinates, which another subgraph takes without a label, recall no keys.
+    pub(crate) fn normalize_source_schema(
+        mut self,
+        overridden: Option<&IndexSet<String>>,
+    ) -> Result<Self, SubgraphError> {
         let metadata = &self.state.metadata;
-        if !metadata.uses_composite_directives() {
+        if !metadata.uses_composite_directives() || self.state.source_schema.is_some() {
             return Ok(self);
         }
         let Some(names) = crate::composite_schemas::CompositeNames::new(
@@ -905,34 +941,50 @@ impl Subgraph<Validated> {
         ) else {
             return Ok(self);
         };
-        let mut schema = self.state.schema.schema().clone().into_inner();
-        if !crate::composite_schemas::internal::remove_internal_elements(
-            &mut schema,
-            &names.internal,
-            &names.require,
-        ) {
-            return Ok(self);
-        }
-        let schema = validate_without_internal_elements(&self.name, schema)?;
         let to_error = |err| SubgraphError::new_without_locations(self.name.clone(), err);
-        let schema = FederationSchema::new(schema).map_err(to_error)?;
-        // Coercion hints were already reported when the subgraph was first validated.
-        let (schema, _) = validate_subgraph_schema(&self.name, schema).map_err(to_error)?;
-        let Some(metadata) = schema.subgraph_metadata().cloned() else {
-            return Err(to_error(internal_error!(
-                "Subgraph metadata is missing after removing @internal elements"
-            )));
-        };
-        Ok(Subgraph {
-            name: self.name,
-            url: self.url,
-            state: Validated {
-                schema,
-                orphan_extension_types: self.state.orphan_extension_types,
-                metadata,
-                hints: self.state.hints,
-            },
-        })
+        let mut schema = self.state.schema.schema().clone().into_inner();
+        let mut keys_changed = false;
+        let is_source_schema = metadata.is_composite_schema();
+        if is_source_schema {
+            keys_changed = crate::composite_schemas::normalize::normalize_keys(
+                &self.state.schema,
+                &mut schema,
+                &names,
+                overridden,
+            )
+            .map_err(to_error)?;
+        }
+        let removed =
+            crate::composite_schemas::internal::remove_internal_elements(&mut schema, &names);
+        if keys_changed || removed.is_some() {
+            let schema = validate_without_internal_elements(&self.name, schema)?;
+            let schema = FederationSchema::new(schema).map_err(to_error)?;
+            // Coercion hints were already reported when the subgraph was first validated. The
+            // unmodified schema passed the same validation, and removing internal elements only
+            // removes uses of `@external` fields, such as the `@provides` of an internal lookup.
+            // Those fields are still external in the merged schema, and extraction restores what
+            // uses them.
+            let (schema, _) = validate_subgraph_schema_ignoring(&self.name, schema, |error| {
+                matches!(error, SingleFederationError::ExternalUnused { .. })
+            })
+            .map_err(to_error)?;
+            let Some(mut metadata) = schema.subgraph_metadata().cloned() else {
+                return Err(to_error(internal_error!(
+                    "Subgraph metadata is missing after normalizing the source schema"
+                )));
+            };
+            // Extraction restores the `@provides` of internal lookups, so the merger must see
+            // the fields they provide as resolved here.
+            metadata.add_provided_fields(&self.state.metadata);
+            self.state.schema = schema;
+            self.state.metadata = metadata;
+        }
+        self.state.source_schema = Some(Arc::new(NormalizedSourceSchema {
+            names,
+            removed: removed.unwrap_or_default(),
+            is_source_schema,
+        }));
+        Ok(self)
     }
 }
 

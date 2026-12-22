@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::Supergraph;
 use crate::error::FederationError;
+use crate::operation::FieldSelection;
 use crate::query_plan::TopLevelPlanNode;
 use crate::query_plan::query_planner::IncrementalPlannerConfig;
 use crate::query_plan::query_planner::QueryPlanIncrementalDeliveryConfig;
@@ -252,26 +253,6 @@ fn mutation_produces_sequential_plan() {
     assert!(
         plan_str.contains("email"),
         "Plan should fetch 'email' via entity hop: {plan_str}"
-    );
-}
-
-#[test]
-fn mutation_multiple_fields_are_not_merged() {
-    let plan_str = plan_query(
-        SCHEMA,
-        r#"mutation { createUser(name: "Alice") { id name } updateUser(id: "1", name: "Bob") { id name } }"#,
-    );
-    assert!(
-        plan_str.contains("Sequence"),
-        "Same-subgraph mutation fields get one fetch each, in sequence: {plan_str}"
-    );
-    assert!(
-        plan_str.contains("createUser"),
-        "Plan should contain createUser: {plan_str}"
-    );
-    assert!(
-        plan_str.contains("updateUser"),
-        "Plan should contain updateUser: {plan_str}"
     );
 }
 
@@ -1220,7 +1201,7 @@ fn t_pending(
     space: &FieldRoutingSearchSpace,
     field: &str,
     fetch_node: NodeIndex,
-    dependent: Option<NodeIndex>,
+    context: Option<(NodeIndex, usize)>,
 ) -> PendingSelection {
     let op = crate::operation::Operation::parse(
         space.supergraph_schema.clone(),
@@ -1241,10 +1222,88 @@ fn t_pending(
         .expect("field selection")
         .clone();
     let pending = PendingSelection::root(field_sel, t_node(space, "a"), fetch_node);
-    match dependent {
-        Some(dependent) => pending.into_condition_for(dependent, None),
+    match context {
+        Some((dependent, parent_levels)) => {
+            pending.into_condition_for(dependent, context_test_input(t_sel, parent_levels))
+        }
         None => pending,
     }
+}
+
+fn context_test_input(
+    ancestor: &FieldSelection,
+    parent_levels: usize,
+) -> Arc<crate::query_plan::incremental_planner::fetch_graph::InputContribution> {
+    use crate::query_plan::incremental_planner::fetch_graph::ContextArgument;
+    use crate::query_plan::incremental_planner::fetch_graph::InputContribution;
+
+    let selection = Arc::new(ancestor.selection_set.clone().expect("context selection"));
+    Arc::new(InputContribution::Context {
+        conditions: selection.clone(),
+        argument: Arc::new(ContextArgument {
+            selection,
+            parent_levels,
+            variable: name!("contextualArgument"),
+            variable_type: apollo_compiler::Node::new(apollo_compiler::ast::Type::Named(name!(
+                "String"
+            ))),
+        }),
+    })
+}
+
+#[test]
+fn routed_context_input_rollback_restores_graph() {
+    use crate::query_plan::FetchDataPathElement;
+    use crate::query_plan::incremental_planner::fetch_graph::InputContribution;
+
+    let space = search_space();
+    let (mut state, root, _) = cyclic_fixture();
+    let consumer = state.graph.add_entity_group(
+        &Arc::from("a"),
+        vec![FetchDataPathElement::Key(
+            name!("child"),
+            Default::default(),
+        )],
+    );
+    state.graph.add_dependency(root, consumer, vec![]);
+    let pending = Arc::new(t_pending(&space, "y", root, Some((consumer, 1))));
+    let choices = space
+        .routing_options(&pending)
+        .expect("context routing options");
+    let before = state.graph.snapshot();
+    let cp = state.checkpoint();
+
+    space
+        .commit_choice(&mut state, &pending, &choices[0])
+        .expect("route the context field");
+    let edge = state
+        .graph
+        .node_indices()
+        .filter(|&parent| parent != root)
+        .find_map(|parent| state.graph.find_edge(parent, consumer))
+        .expect("context dependency from the routed producer");
+    let [
+        InputContribution::Context {
+            conditions,
+            argument,
+        },
+    ] = state.graph.edge_weight_raw(edge).inputs.as_slice()
+    else {
+        panic!("expected one context input")
+    };
+    assert_eq!(argument.parent_levels, 1);
+    assert_eq!(conditions.selections.len(), 1);
+
+    state.rollback(cp);
+    assert_eq!(state.graph.node_count(), before.node_count());
+    assert_eq!(state.graph.edge_count(), before.edge_count());
+    assert_eq!(state.graph.cost(), before.cost());
+    assert!(state.graph.has_edge(root, consumer));
+    assert!(state.graph.incoming_inputs(consumer).next().is_none());
+    assert_eq!(
+        state.graph.node(root).selection_builder.entries().len(),
+        before.node(root).selection_builder.entries().len(),
+    );
 }
 
 /// The search enumerates options through cached_routing_options, so a fork
@@ -1313,8 +1372,7 @@ fn field_in_multiple_subgraphs_is_cached_per_type_and_field() {
     assert_eq!(cache.get(&(name!("T"), name!("y"))), Some(&false));
 }
 
-/// State with root group A feeding entity group B, so an ordering
-/// dependent of A cycles when a new group hangs beneath B.
+/// A feeds B, so a producer reached from B cannot supply an input to A.
 fn cyclic_fixture() -> (PlanState, NodeIndex, NodeIndex) {
     let mut state = PlanState::new(vec![]);
     let s1: Arc<str> = Arc::from("a");
@@ -1359,18 +1417,17 @@ fn cyclic_entity_group_reuse_mints_fresh_group() {
     assert!(state.graph.cost().is_finite());
 }
 
-/// A commit that fails on its own ordering cycle must not doom a sibling
-/// at the same node and fetch group that has no ordering dependent: the
+/// A commit that fails on its own input cycle must not doom a sibling
+/// at the same node and fetch group that is not routing a condition: the
 /// sibling commits and only the cycling pending is dropped.
 #[test]
 fn cyclic_commit_failure_does_not_doom_context_free_sibling() {
     let space = search_space();
     let (mut state, a, b) = cyclic_fixture();
 
-    // Bottom of stack: no ordering dependent, commits on its own. Top:
-    // condition pending whose ordering edge back to `a` cycles.
+    // The top pending cannot supply `a` because `a` already feeds its anchor.
     let ok_pending = t_pending(&space, "y", b, None);
-    let cyclic_pending = t_pending(&space, "y", b, Some(a));
+    let cyclic_pending = t_pending(&space, "y", b, Some((a, 0)));
     state.pending = vec![Arc::new(ok_pending), Arc::new(cyclic_pending)];
     let groups_before = state.graph.node_count();
 
@@ -1393,8 +1450,8 @@ fn exhausted_site_fails_fast_for_identical_sibling() {
     let space = search_space();
     let (mut state, a, b) = cyclic_fixture();
     state.pending = vec![
-        Arc::new(t_pending(&space, "z", b, Some(a))),
-        Arc::new(t_pending(&space, "z", b, Some(a))),
+        Arc::new(t_pending(&space, "z", b, Some((a, 0)))),
+        Arc::new(t_pending(&space, "z", b, Some((a, 0)))),
     ];
 
     space.fast_forward(&mut state).expect("fast forward runs");
@@ -1420,11 +1477,11 @@ fn exhausted_alternatives_redrive_counts_one_drop() {
 
     let (mut state, a, b) = cyclic_fixture();
 
-    // Condition pending anchored at B with ordering dependent A.
+    // Condition pending anchored at B with consumer A.
     // Routing options: key hop to b or c. Both create a new group
-    // reachable from A (via A → B → new_group), so the ordering edge
+    // reachable from A (via A → B → new_group), so the input edge
     // back to A cycles in both cases.
-    let pending = t_pending(&space, "z", b, Some(a));
+    let pending = t_pending(&space, "z", b, Some((a, 0)));
     let options = space
         .routing_options(&Arc::new(pending.clone()))
         .expect("has options");
@@ -3129,6 +3186,43 @@ fn context_from_context_produces_valid_plan() {
     );
 }
 
+/// Union members whose entity fetches merge into one must each keep their
+/// context variable and rewrite.
+#[test]
+fn merged_union_member_fetches_keep_context_arguments() {
+    let prefix = CONTEXT_SCHEMA
+        .split("type U\n")
+        .next()
+        .expect("schema prefix");
+    let schema = format!(
+        r#"{prefix}
+        union U @join__type(graph: SUBGRAPH1)
+            @join__unionMember(graph: SUBGRAPH1, member: "A")
+            @join__unionMember(graph: SUBGRAPH1, member: "B") = A | B
+        type A @join__type(graph: SUBGRAPH1, key: "id") {{
+            id: ID!
+            fieldA: Int! @join__field(graph: SUBGRAPH1, contextArguments: [{{context: "Subgraph1__context", name: "a", type: "String", selection: " {{ prop }}"}}])
+        }}
+        type B @join__type(graph: SUBGRAPH1, key: "id") {{
+            id: ID!
+            fieldB: Int! @join__field(graph: SUBGRAPH1, contextArguments: [{{context: "Subgraph1__context", name: "b", type: "String", selection: " {{ prop }}"}}])
+        }}
+    "#
+    );
+    let plan = build_plan_with_router_specs(
+        &schema,
+        "{ t { u { ... on A { fieldA } ... on B { fieldB } } } }",
+    );
+    let merged = collect_fetches(&plan)
+        .into_iter()
+        .find(|fetch| {
+            let text = fetch.operation_document.to_string();
+            text.contains("fieldA") && text.contains("fieldB")
+        })
+        .expect("one fetch for both union members");
+    assert_eq!(merged.kind.context_rewrites().len(), 2, "{plan}");
+}
+
 /// Deep keyless fork: the strand sits two keyless levels below the field
 /// with routing alternatives. Routing `conn` to A strands `Inner.b` (Inner
 /// and Conn are keyless, so no hop can recover it), so the A option becomes
@@ -3226,6 +3320,23 @@ fn plan_from_subgraph_root(
     Result<super::super::BulbPlan, FederationError>,
     crate::query_plan::query_planner::QueryPlanningStatistics,
 ) {
+    plan_with_budget(schema, Some(subgraph), query, default_config(), |config| {
+        super::super::BulbBudget::new(config)
+    })
+}
+
+/// Plans `query` from `subgraph`'s query root, or from the federated query
+/// root when `subgraph` is `None`, with the budget `budget` makes.
+fn plan_with_budget(
+    schema: &str,
+    subgraph: Option<&str>,
+    query: &str,
+    config: QueryPlannerConfig,
+    budget: impl FnOnce(&IncrementalPlannerConfig) -> super::super::BulbBudget,
+) -> (
+    Result<super::super::BulbPlan, FederationError>,
+    crate::query_plan::query_planner::QueryPlanningStatistics,
+) {
     use crate::query_plan::query_planning_traversal::QueryPlanningParameters;
     use crate::schema::position::SchemaRootDefinitionKind;
 
@@ -3243,11 +3354,14 @@ fn plan_from_subgraph_root(
         .expect("query graph"),
     );
     let statistics = crate::query_plan::query_planner::QueryPlanningStatistics::default();
-    let head = *query_graph
-        .root_kinds_to_nodes_by_source(subgraph)
-        .expect("subgraph root kinds")
+    let roots = match subgraph {
+        Some(subgraph) => query_graph.root_kinds_to_nodes_by_source(subgraph),
+        None => query_graph.root_kinds_to_nodes(),
+    };
+    let head = *roots
+        .expect("root kinds")
         .get(&SchemaRootDefinitionKind::Query)
-        .expect("subgraph query root");
+        .expect("query root");
 
     let operation =
         crate::operation::Operation::parse(supergraph.schema.clone(), query, "test.graphql")
@@ -3263,7 +3377,7 @@ fn plan_from_subgraph_root(
         head,
         head_must_be_root: true,
         abstract_types_with_inconsistent_runtime_types: Default::default(),
-        config: default_config(),
+        config,
         statistics: &statistics,
         override_conditions: crate::query_graph::OverrideConditions::new(
             &query_graph,
@@ -3275,15 +3389,26 @@ fn plan_from_subgraph_root(
         client_labels: Default::default(),
     };
 
+    let mut budget = budget(&parameters.config.incremental_planner);
     let mut naming = super::super::OperationNaming::new(false);
-    let result = super::super::build_bulb_plan(
-        &parameters,
-        &selection_set,
-        SchemaRootDefinitionKind::Query,
-        &mut naming,
-        false,
-    );
+    let result =
+        super::super::build_bulb_plan(&parameters, &selection_set, &mut naming, &mut budget, false);
     (result, statistics)
+}
+
+/// A later search that starts past the shared deadline still gets the
+/// configured timeout to find a first plan.
+#[test]
+fn search_past_the_shared_deadline_still_plans() {
+    let mut config = default_config();
+    config.incremental_planner.timeout = Some(std::time::Duration::from_secs(30));
+    let spent = |_: &_| super::super::BulbBudget {
+        fuel: 0,
+        deadline: Some(std::time::Instant::now()),
+        started: true,
+    };
+    let (result, _) = plan_with_budget(SCHEMA, None, "{ user { name email } }", config, spent);
+    result.expect("plans");
 }
 
 /// Planning from a concrete subgraph root type (a SchemaType head) seeds the
@@ -7928,4 +8053,399 @@ fn requires_split_group_after_chained_hop_routes_missing_exit_key() {
     );
     let from_identity = BTreeSet::from([("identity".to_string(), "{ upc }".to_string())]);
     assert_eq!(keys, vec![from_identity.clone(), from_identity]);
+}
+
+#[test]
+fn conditional_repeat_of_a_mutation_field_is_fetched_once() {
+    let schema = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/query_plan/supergraphs/inc_mutation_consecutive_same_subgraph_fields_share_a_fetch.graphql"
+    ));
+    let query = r#"mutation($include: Boolean!) {
+        createUser(name: "Alice") { id }
+        ... @include(if: $include) { createUser(name: "Alice") { name } }
+    }"#;
+    for config in [QueryPlannerConfig::default(), default_config()] {
+        let incremental = config.incremental_planner.enabled;
+        let plan = plan_query_with_options(schema, query, config, Default::default());
+        assert_eq!(
+            plan.matches("Fetch(service:").count(),
+            1,
+            "incremental={incremental}\n{plan}"
+        );
+    }
+}
+
+#[test]
+fn each_repeated_mutation_response_key_is_fetched_once() {
+    let schema = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/query_plan/supergraphs/inc_mutation_consecutive_same_subgraph_fields_share_a_fetch.graphql"
+    ));
+    let queries = [
+        r#"mutation { createUser(name: "Alice") { id } createUser(name: "Alice") { name } }"#,
+        r#"mutation { createUser(name: "Alice") { id } ... on Mutation { createUser(name: "Alice") { name } } }"#,
+        r#"mutation { createUser(name: "Alice") { id } ...F } fragment F on Mutation { createUser(name: "Alice") { name } }"#,
+        r#"mutation($skip: Boolean!) { createUser(name: "Alice") { id } ... @skip(if: $skip) { createUser(name: "Alice") { name } } }"#,
+        r#"mutation($include: Boolean!) { createUser(name: "Alice") { id } createUser(name: "Alice") @include(if: $include) { name } }"#,
+        r#"mutation($include: Boolean!) { ... @include(if: $include) { createUser(name: "Alice") { id } } ... @include(if: $include) { createUser(name: "Alice") { name } } }"#,
+        r#"mutation($include: Boolean!) { a: createUser(name: "Alice") { id } ... @include(if: $include) { a: createUser(name: "Alice") { name email } } }"#,
+    ];
+    let failures: Vec<_> = queries
+        .into_iter()
+        .map(|query| plan_query_with_options(schema, query, default_config(), Default::default()))
+        .filter(|plan| {
+            plan.split("Fetch(service:")
+                .filter(|fetch| fetch.contains("createUser("))
+                .count()
+                != 1
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn try_plan_with_router_specs(
+    schema: &str,
+    query: &str,
+    config: QueryPlannerConfig,
+) -> Result<crate::query_plan::QueryPlan, FederationError> {
+    let supergraph = Supergraph::new_with_router_specs(schema).expect("supergraph parse");
+    let planner = QueryPlanner::new(&supergraph, config).expect("planner creation");
+    let document = apollo_compiler::ExecutableDocument::parse_and_validate(
+        planner.api_schema().schema(),
+        query,
+        "test.graphql",
+    )
+    .expect("query parse");
+    planner.build_query_plan(&document, None, Default::default())
+}
+
+fn compose_supergraph_sdl(subgraphs: &[(&str, &str)]) -> String {
+    let parsed = subgraphs
+        .iter()
+        .map(|(name, sdl)| {
+            crate::subgraph::typestate::Subgraph::parse(name, &format!("http://{name}"), sdl)
+                .unwrap_or_else(|e| panic!("{name} parses: {e}"))
+        })
+        .collect();
+    let supergraph = crate::composition::compose(parsed, Default::default())
+        .unwrap_or_else(|e| panic!("composes: {e:?}"));
+    supergraph.schema().schema().to_string()
+}
+
+const FED_LINK: &str = r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@key", "@shareable"])"#;
+
+/// Root fields alternate between subgraphs a and d, so each runs its own
+/// search. The searches share one fuel budget.
+#[test]
+fn mutation_fields_share_one_fuel_budget() {
+    let a = format!(
+        r#"{FED_LINK}
+          type Query {{ q: Int }}
+          type Mutation {{ m1: User m3: User }}
+          type User @key(fields: "id") {{ id: ID! }}
+        "#
+    );
+    let b = format!(
+        r#"{FED_LINK}
+          type User @key(fields: "id") {{ id: ID! profile: Profile @shareable }}
+          type Profile @key(fields: "id") {{ id: ID! }}
+        "#
+    );
+    let c = format!(
+        r#"{FED_LINK}
+          type User @key(fields: "id") {{ id: ID! profile: Profile @shareable }}
+          type Profile @key(fields: "id") {{ id: ID! detail: String }}
+        "#
+    );
+    let d = format!(
+        r#"{FED_LINK}
+          type Mutation {{ n: User }}
+          type User @key(fields: "id") {{ id: ID! }}
+        "#
+    );
+    let supergraph = compose_supergraph_sdl(&[
+        ("a", a.as_str()),
+        ("b", b.as_str()),
+        ("c", c.as_str()),
+        ("d", d.as_str()),
+    ]);
+    let config = |fuel| QueryPlannerConfig {
+        incremental_planner: IncrementalPlannerConfig {
+            enabled: true,
+            beam_width: 4,
+            fuel,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let plan =
+        |query, fuel| try_plan_with_router_specs(&supergraph, query, config(fuel)).expect("plans");
+    let fetches_to_b = |plan: &crate::query_plan::QueryPlan| {
+        collect_fetches(plan)
+            .iter()
+            .filter(|fetch| &*fetch.subgraph_name == "b")
+            .count()
+    };
+    let fuel_consumed = |plan: &crate::query_plan::QueryPlan| {
+        plan.statistics
+            .fuel_consumed
+            .get()
+            .expect("fuel consumed is reported")
+    };
+
+    let one = "mutation { m1 { profile { detail } } }";
+    let three =
+        "mutation { m1 { profile { detail } } n { profile { detail } } m3 { profile { detail } } }";
+
+    let greedy = plan(one, 0);
+    assert_eq!(
+        fetches_to_b(&greedy),
+        1,
+        "greedy detours through b:\n{greedy}"
+    );
+
+    let optimized = plan(one, 100_000);
+    assert_eq!(
+        fetches_to_b(&optimized),
+        0,
+        "fuel removes the detour:\n{optimized}"
+    );
+    let one_field_fuel = fuel_consumed(&optimized) + 1;
+    let budgeted = plan(one, one_field_fuel);
+    assert_eq!(
+        fetches_to_b(&budgeted),
+        0,
+        "the budget is enough to optimize one field:\n{budgeted}"
+    );
+
+    let limited = plan(three, one_field_fuel);
+    assert!(
+        fetches_to_b(&limited) >= 1,
+        "a budget one field exhausts ({one_field_fuel}) cannot also optimize the other two:\n{limited}",
+    );
+
+    let each_alone: u64 = [
+        "mutation { m1 { profile { detail } } }",
+        "mutation { n { profile { detail } } }",
+        "mutation { m3 { profile { detail } } }",
+    ]
+    .into_iter()
+    .map(|op| fuel_consumed(&plan(op, 100_000)))
+    .sum();
+    let all = plan(three, 100_000);
+    assert_eq!(fuel_consumed(&all), each_alone);
+}
+
+fn connector_fetch_services(subgraph: &str, query: &str) -> Vec<String> {
+    let subgraph =
+        crate::subgraph::typestate::Subgraph::parse("connector", "http://connector", subgraph)
+            .expect("subgraph parses");
+    let supergraph =
+        crate::composition::compose(vec![subgraph], Default::default()).expect("composes");
+    let plan = build_plan_with_router_specs(&supergraph.schema().schema().to_string(), query);
+    collect_fetches(&plan)
+        .iter()
+        .map(|fetch| fetch.subgraph_name.to_string())
+        .collect()
+}
+
+const CONNECT_LINKS: &str = r#"
+  extend schema
+    @link(url: "https://specs.apollo.dev/federation/v2.13", import: ["@key"])
+    @link(url: "https://specs.apollo.dev/connect/v0.4", import: ["@source", "@connect"])
+    @source(name: "api", http: {baseURL: "http://connector.api"})
+"#;
+
+#[test]
+fn connector_root_field_sharing_a_name_with_its_child_serves_mapped_fields() {
+    let subgraph = format!(
+        r#"{CONNECT_LINKS}
+        type Query {{
+          owner: Product @connect(source: "api", http: {{GET: "/product"}}, selection: "id owner {{ id org {{ id }} }} name")
+        }}
+        type Product {{ id: ID owner: User name: String }}
+        type User {{ id: ID org: Org! }}
+        type Org @key(fields: "id") @connect(source: "api", http: {{GET: "/orgs/{{$this.id}}"}}, selection: "id rank") {{
+          id: ID
+          rank: Int
+        }}"#
+    );
+    assert_eq!(
+        connector_fetch_services(&subgraph, "{ owner { name } }"),
+        ["connector_Query_owner_0"],
+    );
+}
+
+#[test]
+fn entity_connector_as_root_field_sharing_a_name_with_its_child_serves_mapped_fields() {
+    let subgraph = format!(
+        r#"{CONNECT_LINKS}
+        type Query {{
+          product(id: ID!): Product @connect(source: "api", http: {{GET: "/products/{{$args.id}}"}}, selection: "id product {{ id }} name", entity: true)
+        }}
+        type Product @key(fields: "id") {{ id: ID product: Variant name: String }}
+        type Variant {{ id: ID }}"#
+    );
+    assert_eq!(
+        connector_fetch_services(&subgraph, r#"{ product(id: "1") { name } }"#),
+        ["connector_Query_product_0"],
+    );
+}
+
+#[test]
+fn implicit_resolver_sharing_a_name_with_its_child_serves_mapped_fields() {
+    let subgraph = format!(
+        r#"{CONNECT_LINKS}
+        type Query {{
+          products: [Product] @connect(source: "api", http: {{GET: "/products"}}, selection: "id")
+        }}
+        type Product @key(fields: "id") {{
+          id: ID
+          owner: User @connect(source: "api", http: {{GET: "/products/{{$this.id}}/owner"}}, selection: "id owner {{ id }} name")
+        }}
+        type User {{ id: ID owner: Thing name: String }}
+        type Thing {{ id: ID }}"#
+    );
+    assert_eq!(
+        connector_fetch_services(&subgraph, "{ products { owner { name } } }"),
+        ["connector_Query_products_0", "connector_Product_owner_0"],
+    );
+}
+
+#[test]
+fn connector_root_field_sharing_a_name_with_its_child_reroutes_unmapped_field() {
+    let subgraph = format!(
+        r#"{CONNECT_LINKS}
+        type Query {{
+          owner: Product @connect(source: "api", http: {{GET: "/product"}}, selection: "id owner {{ id email }}")
+        }}
+        type Product @key(fields: "id") @connect(source: "api", http: {{GET: "/products/{{$this.id}}"}}, selection: "id email") {{
+          id: ID
+          owner: User
+          email: String
+        }}
+        type User {{ id: ID email: String }}"#
+    );
+    assert_eq!(
+        connector_fetch_services(&subgraph, "{ owner { email } }"),
+        ["connector_Query_owner_0", "connector_Product_0"],
+    );
+}
+
+#[test]
+fn shareable_field_forks_only_with_complementary_children() {
+    let root = format!(
+        r#"{FED_LINK}
+        type Query {{ h: H }}
+        type H @key(fields: "id") {{ id: ID! }}
+    "#
+    );
+    let shareable = |child| {
+        format!(
+            r#"{FED_LINK}
+        type H @key(fields: "id") {{ id: ID! c: C @shareable }}
+        type C @key(fields: "id") {{ id: ID! {child}: String }}
+    "#
+        )
+    };
+    let schema = compose_supergraph_sdl(&[
+        ("r", &root),
+        ("s0", &shareable("a")),
+        ("s1", &shareable("b")),
+    ]);
+    let space = test_support::search_space_from_supergraph(&schema);
+    let pending = |selection: &Selection, parent_type| {
+        PendingSelection::root(
+            selection.clone(),
+            test_support::node_for(&space, "r", parent_type),
+            NodeIndex::new(0),
+        )
+    };
+
+    let alias_count = 128;
+    let aliases = (0..alias_count)
+        .map(|i| format!(" x{i}:a y{i}:b"))
+        .collect::<String>();
+    for (children, count) in [(" a", 2), (" a b", 3), (aliases.as_str(), 3)] {
+        let query = format!("{{ h {{ c {{ id{children} }} }} }}");
+        let op = crate::operation::Operation::parse(
+            space.supergraph_schema.clone(),
+            &query,
+            "op.graphql",
+        )
+        .unwrap();
+        let root = op.selection_set.selections.values().next().unwrap();
+        let root_options = space
+            .cached_routing_options(&pending(root, "Query"))
+            .unwrap();
+        assert_eq!(root_options.len(), 1, "{query}");
+
+        let child = root
+            .selection_set()
+            .unwrap()
+            .selections
+            .values()
+            .next()
+            .unwrap();
+        let child_pending = || pending(child, "H");
+        let anchored = child_pending()
+            .with_provides_anchor(Some(test_support::node_for(&space, "r", "H")))
+            .with_restrict_to(Some(Arc::from("s1")));
+        let cache_size = space.caches.routing_options.borrow().len();
+        let routes = space.cached_routing_options(&anchored).unwrap();
+        assert_eq!(routes.len(), 1, "{query}");
+        assert_eq!(routes[0].target_subgraph().as_ref(), "s1");
+        assert_eq!(space.caches.routing_options.borrow().len(), cache_size);
+
+        let pinned_count = |subgraph| {
+            let pinned = child_pending().with_restrict_to(Some(Arc::from(subgraph)));
+            space.cached_routing_options(&pinned).unwrap().len()
+        };
+        assert_eq!(pinned_count("s0"), 1, "{query}");
+        assert_eq!(pinned_count("s1"), 1, "{query}");
+
+        assert_eq!(space.caches.routing_options.borrow().len(), cache_size + 1);
+
+        let options = space.cached_routing_options(&child_pending()).unwrap();
+        assert_eq!(options.len(), count, "{query}");
+        assert_eq!(pinned_count("s0"), 1, "{query}");
+        if children == aliases {
+            let Some(RoutingChoice::Fork {
+                primary,
+                kept,
+                remainders,
+            }) = options.last()
+            else {
+                panic!("expected optional fork");
+            };
+            let [remainder] = remainders.as_slice() else {
+                panic!("expected one remainder");
+            };
+            for (target, selection, has_id) in [
+                (primary.target_subgraph(), kept, true),
+                (&remainder.target_subgraph, &remainder.selection, false),
+            ] {
+                let prefix = if target.as_ref() == "s0" { 'x' } else { 'y' };
+                let expected = has_id
+                    .then(|| "id".to_owned())
+                    .into_iter()
+                    .chain((0..alias_count).map(|index| format!("{prefix}{index}")))
+                    .collect::<Vec<_>>();
+                let actual = selection
+                    .selection_set()
+                    .unwrap()
+                    .selections
+                    .values()
+                    .map(|child| {
+                        let Selection::Field(field) = child else {
+                            panic!("expected field");
+                        };
+                        field.field.response_name().as_str()
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 }

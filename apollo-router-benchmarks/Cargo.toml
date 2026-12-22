@@ -18,8 +18,8 @@ tokio.workspace = true
 tower.workspace = true
 
 [build-dependencies]
+apollo-compiler.workspace = true
 apollo-smith.workspace = true
-apollo-parser.workspace = true
 arbitrary = "1.3.2"
 
 [[bench]]

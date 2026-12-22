@@ -197,13 +197,30 @@ pub fn merge_subgraphs(
             return Err(CompositionFailure::from_errors(errors));
         }
     }
-    // `@internal` elements are local to their source schema and are not merged.
+    // Source schemas are rewritten into the shape the merger expects: their `@key` resolvability
+    // follows their lookups, and `@internal` elements and `@require` arguments, which are local to
+    // the source schema, are not merged.
+    let overridden = if subgraphs
+        .iter()
+        .any(|subgraph| subgraph.metadata().is_composite_schema())
+    {
+        crate::composite_schemas::normalize::fields_overridden_without_label(&subgraphs).map_err(
+            |e| {
+                CompositionFailure::from_errors(vec![CompositionError::InternalError {
+                    message: e.to_string(),
+                }])
+            },
+        )?
+    } else {
+        Default::default()
+    };
     let mut errors = Vec::new();
     let subgraphs: Vec<Subgraph<Validated>> = subgraphs
         .into_iter()
         .filter_map(|subgraph| {
+            let overridden = overridden.get(&subgraph.name);
             subgraph
-                .without_internal_elements()
+                .normalize_source_schema(overridden)
                 .map_err(|e| errors.extend(e.to_composition_errors()))
                 .ok()
         })

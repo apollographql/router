@@ -53,7 +53,9 @@
 //! previous cache. Plugin instantiation, planner creation, Redis connects, and stack
 //! assembly all run from scratch, and each plugin starts from a copy of its previous
 //! state, so the old pipeline keeps serving unchanged until the state machine swaps the
-//! new one in.
+//! new one in. The exception is circuit breaking: a kept circuit is shared with the
+//! serving pipeline, so it keeps counting the old pipeline's outcomes, and a `mode`
+//! change reaches it when the new pipeline is activated.
 //!
 //! Plugin construction order (and with it, hook order at every stack above) is defined
 //! once, in [`plugins`] ([`create_plugins`]).

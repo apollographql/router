@@ -1,6 +1,5 @@
 //! Fetch request and response types.
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use serde_json_bytes::Value;
@@ -53,9 +52,11 @@ pub(crate) struct FetchWithVariables {
     /// The paths the fetch merges at that have something to fetch. An entity fetch reports
     /// errors that name no entity at each of them.
     pub(crate) paths: Vec<Path>,
-    /// The representations each of `paths` reached, as positions in `variables`. Paths with type
-    /// conditions over the same list can't tell their entities apart by path alone.
-    pub(crate) entity_ranges: Vec<Range<usize>>,
+    /// The places of the entities each of `paths` reached, when there are several: an entity
+    /// they share is sent once, so `variables` lists it under all of them. Paths with type
+    /// conditions over the same list can't tell their entities apart by path alone. Empty for a
+    /// single path, which reached every entity in `variables`.
+    pub(crate) entity_paths: Vec<Vec<Path>>,
     /// The fetch's part of the operation it shares with the other fetches of its request.
     pub(crate) batch_member: Option<Arc<BatchMember>>,
 }

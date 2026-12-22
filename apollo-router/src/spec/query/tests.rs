@@ -1266,11 +1266,7 @@ fn reformat_response_expected_types() {
                 "b": null,
                 "e": null,
                 "u": null,
-                // FIXME(@goto-bus-stop): this should be null, but we do not
-                // validate ID values today
-                "id": {
-                    "test": "test",
-                },
+                "id": null,
                 "l": null
             },
         }})
@@ -1293,6 +1289,11 @@ fn reformat_response_expected_types() {
             {
                 "message": "Invalid value found for the type Boolean",
                 "path": ["get", "b"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["get", "id"],
                 "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
             },
         /* FIXME(@TylerBloom): This, per the spec, *is* expected. However, persently, the router
@@ -1607,38 +1608,99 @@ fn reformat_response_expected_id() {
             "g": ["s"],
         }))
         .expected(json!({
-            // Note technically IDs should always be represented as a String in JSON,
-            // though the value returned from a field can be either Int or String.
-            // We do not coerce the acceptable types to strings today.
+            // IDs are serialized as strings, though a field can return either an Int or a String.
             "a": "1234",
             "b": "ABCD",
-            "c": 1234,
-            // FIXME(@goto-bus-stop): We should coerce this to string "1234" (without .0),
-            // but we don't do so today
-            "d": 1234.0,
-            // FIXME(@goto-bus-stop): We should null out all these values,
-            // but we don't validate IDs today
-            "e": false,
-            "f": 1234.5678,
-            "g": ["s"],
+            "c": "1234",
+            "d": "1234",
+            "e": null,
+            "f": null,
+            "g": null,
         }))
         .expected_errors(json!([
-            // FIXME(@goto-bus-stop): we should expect these errors:
-            // {
-            //     "message": "Invalid value found for field Query.e",
-            //     "path": ["e"],
-            //     "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
-            // },
-            // {
-            //     "message": "Invalid value found for field Query.f",
-            //     "path": ["f"],
-            //     "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
-            // },
-            // {
-            //     "message": "Invalid value found for field Query.g",
-            //     "path": ["g"],
-            //     "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
-            // },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["e"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["f"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["g"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+        ]))
+        .test();
+}
+
+#[test]
+fn reformat_response_id_numbers() {
+    // Parsed from a string because `json!` cannot hold integers beyond u64.
+    let response: serde_json_bytes::Value = serde_json::from_str(
+        r#"{
+            "negative": -5,
+            "max_u64": 18446744073709551615,
+            "below_2_53": 9007199254740991.0,
+            "at_2_53": 9007199254740993.0,
+            "beyond_u64": 123456789012345678901234567890,
+            "huge": 1e300,
+            "negative_zero": -0.0,
+            "mixed": [1, "s", true, -5]
+        }"#,
+    )
+    .expect("parse response");
+    FormatTest::builder()
+        .schema(
+            r#"
+            type Query {
+                negative: ID
+                max_u64: ID
+                below_2_53: ID
+                at_2_53: ID
+                beyond_u64: ID
+                huge: ID
+                negative_zero: ID
+                mixed: [ID]
+            }
+            "#,
+        )
+        .query("{ negative max_u64 below_2_53 at_2_53 beyond_u64 huge negative_zero mixed }")
+        .response(response)
+        .expected(json!({
+            "negative": "-5",
+            "max_u64": "18446744073709551615",
+            "below_2_53": "9007199254740991",
+            "at_2_53": null,
+            "beyond_u64": null,
+            "huge": null,
+            "negative_zero": "0",
+            "mixed": ["1", "s", null, "-5"],
+        }))
+        .expected_errors(json!([
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["at_2_53"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["beyond_u64"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["huge"],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
+            {
+                "message": "Invalid value found for the type ID",
+                "path": ["mixed", 2],
+                "extensions": { "code": "RESPONSE_VALIDATION_FAILED" }
+            },
         ]))
         .test();
 }

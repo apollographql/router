@@ -6,10 +6,13 @@ use std::sync::atomic::Ordering;
 use apollo_compiler::name;
 use apollo_federation::query_plan::requires_selection;
 use apollo_federation::query_plan::serializable_document::SerializableDocument;
+use apollo_service_pool::PooledLayer;
+use apollo_service_pool::ServicePoolConfig;
 use futures::StreamExt;
 use http::Method;
 use serde_json_bytes::json;
 use tokio_stream::wrappers::ReceiverStream;
+use tower::Layer as _;
 use tower::ServiceExt;
 
 use super::DeferredNode;
@@ -29,13 +32,14 @@ use crate::configuration::subgraph::SubgraphConfiguration;
 use crate::graphql;
 use crate::json_ext::Path;
 use crate::json_ext::PathElement;
-use crate::layers::unconstrained_buffer::UnconstrainedBuffer;
 use crate::metrics::FutureMetricsExt;
 use crate::plugin::test::MockSubgraph;
 use crate::query_planner;
 use crate::query_planner::batch_test_support::answer_inventory;
 use crate::query_planner::batch_test_support::batch_harness;
 use crate::query_planner::batch_test_support::first_response;
+use crate::query_planner::batch_test_support::inventory_requests;
+use crate::query_planner::batch_test_support::per_request;
 use crate::query_planner::batch_test_support::send;
 use crate::query_planner::fetch::EntitySelection;
 use crate::query_planner::fetch::FetchKind;
@@ -170,8 +174,8 @@ fn assert_response_diagnostics(
     );
 }
 
-/// Bare mock services keyed by subgraph name, buffered like the production stack but
-/// without its layers.
+/// Bare mock services keyed by subgraph name, pooled like the production stack but without
+/// its layers.
 fn subgraph_services(graphs: Vec<(String, subgraph::BoxCloneService)>) -> SubgraphServices {
     SubgraphServices {
         services: Arc::new(
@@ -180,7 +184,7 @@ fn subgraph_services(graphs: Vec<(String, subgraph::BoxCloneService)>) -> Subgra
                 .map(|(name, service)| {
                     (
                         name,
-                        UnconstrainedBuffer::new(service, crate::layers::DEFAULT_BUFFER_SIZE),
+                        PooledLayer::new("test", &ServicePoolConfig::default()).layer(service),
                     )
                 })
                 .collect(),
@@ -239,7 +243,6 @@ async fn fetch_includes_operation_name() {
     )]);
     let sf = FetchService::new(
         schema.clone(),
-        Default::default(),
         Arc::new(ssf),
         Arc::new(ConnectorServices::empty(schema.clone())),
         None,
@@ -297,7 +300,6 @@ async fn fetch_makes_post_requests() {
     )]);
     let sf = FetchService::new(
         schema.clone(),
-        Default::default(),
         Arc::new(ssf),
         Arc::new(ConnectorServices::empty(schema.clone())),
         None,
@@ -497,7 +499,6 @@ async fn defer() {
     ]);
     let sf = FetchService::new(
         schema.clone(),
-        Default::default(),
         Arc::new(ssf),
         Arc::new(ConnectorServices::empty(schema.clone())),
         None,
@@ -599,7 +600,6 @@ async fn defer_if_condition() {
     let ssf = subgraph_services(vec![("accounts".into(), mocked_accounts.boxed_clone())]);
     let fetch_service = FetchService::new(
         schema.clone(),
-        Default::default(),
         Arc::new(ssf),
         Arc::new(ConnectorServices::empty(schema.clone())),
         None,
@@ -759,7 +759,6 @@ async fn dependent_mutations() {
     ]);
     let sf = FetchService::new(
         schema.clone(),
-        Default::default(),
         Arc::new(ssf),
         Arc::new(ConnectorServices::empty(schema.clone())),
         None,
@@ -2228,7 +2227,6 @@ async fn defer_depends_skips_fetch_when_typename_missing() {
     ]);
     let sf = FetchService::new(
         schema.clone(),
-        Default::default(),
         Arc::new(ssf),
         Arc::new(ConnectorServices::empty(schema.clone())),
         None,
@@ -3109,14 +3107,13 @@ const STOCK_BOOKS_AND_FILMS: &str = "query Shelf($first: Int) { nested { stockCo
 async fn run_batch_plan(
     plan: serde_json::Value,
     query: &str,
-    inventory: impl Fn(&serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+    inventory: impl wiremock::Respond + 'static,
 ) -> (graphql::Response, Vec<serde_json::Value>) {
-    let (harness, received) = batch_harness(Some(plan), serde_json::json!({}), inventory);
+    let (harness, subgraphs) = batch_harness(Some(plan), serde_json::json!({}), inventory).await;
     let service = harness.build_supergraph().await.expect("a router");
     let response = send(&service, query, serde_json::json!({ "first": 2 })).await;
     let response = first_response(response).await;
-    let requests = received.lock().expect("the received requests").clone();
-    (response, requests)
+    (response, inventory_requests(&subgraphs).await)
 }
 
 /// Members' operations go out as one valid operation, each member's names tagged with its
@@ -3126,7 +3123,7 @@ async fn a_batch_goes_out_as_one_request() {
     let (response, requests) = run_batch_plan(
         stock_books_and_films_plan(),
         STOCK_BOOKS_AND_FILMS,
-        answer_inventory,
+        per_request(answer_inventory),
     )
     .await;
 
@@ -3197,6 +3194,72 @@ async fn a_batch_goes_out_as_one_request() {
     "###);
 }
 
+/// A member whose paths overlap sends each entity once, and its data and errors land once at
+/// each place it was found.
+#[tokio::test]
+async fn a_member_at_overlapping_paths_sends_each_entity_once() {
+    let plan = serde_json::json!({
+        "kind": "Sequence",
+        "nodes": [
+            catalog_fetch("{ books { item { __typename id } } nested { __typename } }"),
+            {
+                "kind": "Flatten",
+                "members": [
+                    item_member(
+                        serde_json::json!([["books", "@", "item"], ["books", 0, "item"]]),
+                        "pages",
+                    ),
+                    inventory_member(
+                        serde_json::json!([["nested"]]),
+                        "{ stockCount }",
+                        &[],
+                    ),
+                ],
+            },
+        ],
+    });
+
+    let (response, requests) = run_batch_plan(
+        plan,
+        "{ books { item { pages } } nested { stockCount } }",
+        per_request(|_| {
+            serde_json::json!({
+                "data": {
+                    "_entities0": [{ "pages": null }, { "pages": 11 }],
+                    "_r1_stockCount": 7,
+                },
+                "errors": [{ "message": "no pages", "path": ["_entities0", 0, "pages"] }],
+            })
+        }),
+    )
+    .await;
+
+    let representations: Vec<_> = requests
+        .iter()
+        .map(|request| &request["variables"]["representations0"])
+        .collect();
+    assert_eq!(
+        representations,
+        [&serde_json::json!([
+            { "__typename": "Item", "id": "1" },
+            { "__typename": "Item", "id": "4" },
+        ])]
+    );
+    let error_paths: Vec<_> = response
+        .errors
+        .iter()
+        .map(|error| error.path.as_ref().map(ToString::to_string))
+        .collect();
+    assert_eq!(error_paths, [Some("/books/0/item/pages".to_string())]);
+    assert_eq!(
+        serde_json::to_value(&response.data).expect("data serializes"),
+        serde_json::json!({
+            "books": [{ "item": { "pages": null } }, { "item": { "pages": 11 } }],
+            "nested": { "stockCount": 7 },
+        })
+    );
+}
+
 /// Where the client sees each error the subgraph returns for a batch: under its member's
 /// alias at that member's path, and without a path at every path of every member, as each
 /// fetch on its own would have reported it.
@@ -3241,7 +3304,7 @@ async fn batch_errors_reach_the_client_where_each_fetch_would_put_them() {
         let (response, _) = run_batch_plan(
             plan,
             query,
-            move |_: &serde_json::Value| serde_json::json!({ "data": {}, "errors": [error.clone()] }),
+            per_request(move |_| serde_json::json!({ "data": {}, "errors": [error.clone()] })),
         )
         .await;
         let client_paths: Vec<_> = response
@@ -3332,7 +3395,7 @@ async fn a_failed_member_reports_each_type_conditioned_entity_once() {
     let (response, _) = run_batch_plan(
         plan,
         "{ media { ... on Book { item { pages } } ... on Film { item { pages minutes } } } }",
-        |_: &serde_json::Value| serde_json::json!({ "errors": [{ "message": "inventory is down" }] }),
+        per_request(|_| serde_json::json!({ "errors": [{ "message": "inventory is down" }] })),
     )
     .await;
 
@@ -3428,7 +3491,7 @@ async fn a_failed_member_keeps_its_batch_mates_data() {
     let (response, requests) = run_batch_plan(
         plan,
         "query Shelf($first: Int) { nested { stockCount } books { item { pages(first: $first) } } }",
-        inventory,
+        per_request(inventory),
     )
     .await;
 
@@ -3442,6 +3505,40 @@ async fn a_failed_member_keeps_its_batch_mates_data() {
         .map(|error| error.message.as_str())
         .collect();
     assert!(messages.contains(&"inventory is down"), "{messages:?}");
+}
+
+/// A lone member that failed is merged from the response it shared, under its own keys only.
+#[tokio::test]
+async fn a_lone_failed_member_reports_its_error_at_its_own_path() {
+    let mut plan = stock_books_and_films_plan();
+    plan["nodes"][1]["members"]
+        .as_array_mut()
+        .expect("members")
+        .truncate(2);
+    let inventory = |request: &serde_json::Value| {
+        let query = request["query"].as_str().expect("a query");
+        if query.contains("_entities1") {
+            serde_json::json!({
+                "data": null,
+                "errors": [{ "message": "inventory is down", "path": ["_entities1", 0, "pages"] }],
+            })
+        } else {
+            answer_inventory(request)
+        }
+    };
+    let (response, _) = run_batch_plan(
+        plan,
+        "query Shelf($first: Int) { nested { stockCount } books { item { pages(first: $first) } } }",
+        per_request(inventory),
+    )
+    .await;
+
+    let paths: Vec<_> = response
+        .errors
+        .iter()
+        .map(|error| error.path.as_ref().map(|path| path.to_string()))
+        .collect();
+    assert_eq!(paths, [Some("/books/0/item/pages".to_string())]);
 }
 
 /// An error on a nullable field does not null the response, so when several members have errors
@@ -3486,7 +3583,12 @@ async fn a_fetch_at_several_paths_reports_to_its_deferred_block_once() {
                 "node": null,
             }],
         });
-        let (harness, _) = batch_harness(Some(plan), serde_json::json!({}), answer_inventory);
+        let (harness, _subgraphs) = batch_harness(
+            Some(plan),
+            serde_json::json!({}),
+            per_request(answer_inventory),
+        )
+        .await;
         let service = harness.build_supergraph().await.expect("a router");
         let context = Context::new();
         context.extensions().with_lock(|lock| {
@@ -3533,7 +3635,7 @@ async fn a_rejected_batch_sends_each_member_alone() {
     let (response, requests) = run_batch_plan(
         stock_books_and_films_plan(),
         STOCK_BOOKS_AND_FILMS,
-        inventory,
+        per_request(inventory),
     )
     .await;
 
@@ -3564,7 +3666,7 @@ async fn a_member_with_a_field_error_keeps_its_data_when_another_nulls_the_respo
     let (response, requests) = run_batch_plan(
         stock_books_and_films_plan(),
         STOCK_BOOKS_AND_FILMS,
-        inventory,
+        per_request(inventory),
     )
     .await;
 
@@ -3573,4 +3675,150 @@ async fn a_member_with_a_field_error_keeps_its_data_when_another_nulls_the_respo
     assert_eq!(data["nested"]["stockCount"], json!(7));
     assert_eq!(data["books"][0]["item"]["pages"], json!(10));
     assert_eq!(data["films"][0]["item"]["minutes"], json!(90));
+}
+
+/// A flatten of one fetch at one path reports that path on its span, as it would without a
+/// shared operation.
+#[tokio::test]
+async fn a_lone_fetch_reports_its_path_on_the_flatten_span() {
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::Context as LayerContext;
+    use tracing_subscriber::prelude::*;
+
+    struct FlattenPaths(Arc<std::sync::Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber> Layer<S> for FlattenPaths {
+        fn on_new_span(
+            &self,
+            attributes: &tracing::span::Attributes<'_>,
+            _: &tracing::Id,
+            _: LayerContext<'_, S>,
+        ) {
+            if attributes.metadata().name() != super::FLATTEN_SPAN_NAME {
+                return;
+            }
+            attributes.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    if field.name() == "graphql.path" {
+                        self.0.lock().expect("paths").push(format!("{value:?}"));
+                    }
+                },
+            );
+        }
+    }
+    let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(FlattenPaths(paths.clone())),
+    );
+    let mut plan = stock_books_and_films_plan();
+    plan["nodes"][1]["members"]
+        .as_array_mut()
+        .expect("members")
+        .truncate(1);
+    let (response, _) = run_batch_plan(
+        plan,
+        "{ nested { stockCount } }",
+        per_request(answer_inventory),
+    )
+    .await;
+
+    assert_eq!(
+        response.data.expect("data")["nested"]["stockCount"],
+        json!(7)
+    );
+    assert_eq!(*paths.lock().expect("paths"), ["/nested"]);
+}
+
+/// A fetch that reads context still goes out once per context value when its flatten has no
+/// shared operation.
+#[tokio::test]
+async fn a_context_member_without_a_shared_operation_goes_out_per_value() {
+    let mut books = inventory_member(
+        serde_json::json!([["books", "@", "item"]]),
+        "query Shelf__inventory__2($representations: [_Any!]!, $ctx: Int) { _entities(representations: $representations) { ... on Item { pages(first: $ctx) } } }",
+        &[],
+    );
+    books["fetch"]["fetchKind"]["contextRewrites"] = serde_json::json!([
+        { "kind": "KeyRenamer", "path": ["..", "item", "id"], "renameKeyTo": "ctx" }
+    ]);
+    // A deferred block waiting on a member keeps the flatten from sharing one operation.
+    let mut films = item_member(serde_json::json!([["films", "@", "item"]]), "minutes");
+    films["fetch"]["id"] = serde_json::json!("1");
+    let plan = serde_json::json!({
+        "kind": "Sequence",
+        "nodes": [
+            catalog_fetch("{ books { item { __typename id } } films { item { __typename id } } }"),
+            { "kind": "Flatten", "members": [books, films] },
+        ],
+    });
+
+    let (response, requests) = run_batch_plan(
+        plan,
+        "{ books { item { pages } } films { item { minutes } } }",
+        per_request(answer_inventory),
+    )
+    .await;
+
+    assert_eq!(response.errors, Vec::new(), "{response:?}");
+    assert_eq!(
+        serde_json::to_value(&response.data).expect("JSON"),
+        serde_json::json!({
+            "books": [{ "item": { "pages": 10 } }, { "item": { "pages": 10 } }],
+            "films": [{ "item": { "minutes": 90 } }],
+        })
+    );
+    let mut contexts: Vec<_> = requests
+        .iter()
+        .filter_map(|request| request["variables"].get("ctx").cloned())
+        .collect();
+    contexts.sort_by_key(ToString::to_string);
+    assert_eq!(contexts, [serde_json::json!("1"), serde_json::json!("4")]);
+}
+
+/// A fetch alone at one path keeps its own operation unless it reads context, whose groups of
+/// entities share one.
+#[test]
+fn only_a_lone_fetch_that_reads_context_prepares_a_shared_operation() {
+    use apollo_federation::schema::ValidFederationSchema;
+
+    let schema = apollo_compiler::Schema::parse_and_validate(
+        "scalar _Any
+         type Item { pages(first: Int): Int }
+         type Query { _entities(representations: [_Any!]!): [Item]! stock: Int }",
+        "schema.graphql",
+    )
+    .expect("valid schema");
+    let schemas = [(
+        "inventory".to_string(),
+        super::HashedSubgraphSchema::new(
+            ValidFederationSchema::new(schema).expect("valid federation schema"),
+        ),
+    )]
+    .into_iter()
+    .collect();
+    let prepared = |member: serde_json::Value| {
+        let mut plan: PlanNode = serde_json::from_value(serde_json::json!({
+            "kind": "Flatten",
+            "members": [member],
+        }))
+        .expect("a valid plan");
+        plan.init_parsed_operations_and_hash_subqueries(&schemas)
+            .expect("valid operations");
+        let PlanNode::Flatten(flatten) = plan else {
+            panic!("a flatten");
+        };
+        flatten.batch_operation.is_some()
+    };
+
+    let operation = "query($representations: [_Any!]!, $ctx: Int) { _entities(representations: $representations) { ... on Item { pages(first: $ctx) } } }";
+    let lone = inventory_member(serde_json::json!([["books", "@", "item"]]), operation, &[]);
+    let mut reads_context = lone.clone();
+    reads_context["fetch"]["fetchKind"]["contextRewrites"] = serde_json::json!([
+        { "kind": "KeyRenamer", "path": ["..", "item", "id"], "renameKeyTo": "ctx" }
+    ]);
+
+    assert!(!prepared(lone), "a lone fetch keeps its own operation");
+    assert!(
+        prepared(reads_context),
+        "a fetch that reads context shares one"
+    );
 }

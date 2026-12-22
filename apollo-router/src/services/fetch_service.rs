@@ -1,5 +1,6 @@
 //! Tower fetcher for fetch node execution.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::task::Poll;
 
@@ -23,12 +24,13 @@ use crate::http_ext;
 use crate::json_ext::Object;
 use crate::json_ext::Path;
 use crate::json_ext::ValueExt;
+use crate::plugins::batching::BatchQuery;
+use crate::plugins::batching::RequestBatchMember;
 use crate::plugins::connectors::declared_errors::ConnectorDeclaredErrors;
 use crate::plugins::subscription::SubscriptionConfig;
 use crate::plugins::subscription::fetch_service_handle_subscription;
 use crate::query_planner::FETCH_SPAN_NAME;
-use crate::query_planner::SubgraphSchemas;
-use crate::query_planner::build_operation_with_aliasing;
+use crate::query_planner::batch_operation::BatchMember;
 use crate::query_planner::fetch::FetchNode;
 use crate::query_planner::fetch::blamed_fetches;
 use crate::query_planner::fetch::expand_flattened_errors;
@@ -48,16 +50,16 @@ use crate::spec::Schema;
 pub(crate) struct FetchService {
     pub(crate) subgraph_services: Arc<SubgraphServices>,
     pub(crate) schema: Arc<Schema>,
-    pub(crate) subgraph_schemas: Arc<SubgraphSchemas>,
     pub(crate) _subscription_config: Option<SubscriptionConfig>, // TODO: add subscription support to FetchService
     pub(crate) connector_services: Arc<ConnectorServices>,
     pub(crate) hoist_orphan_errors: Arc<SubgraphConfiguration<HoistOrphanErrors>>,
+    /// Subgraphs that take batches of requests.
+    request_batches: Arc<HashSet<String>>,
 }
 
 impl FetchService {
     pub(crate) fn new(
         schema: Arc<Schema>,
-        subgraph_schemas: Arc<SubgraphSchemas>,
         subgraph_services: Arc<SubgraphServices>,
         connector_services: Arc<ConnectorServices>,
         subscription_config: Option<SubscriptionConfig>,
@@ -66,11 +68,18 @@ impl FetchService {
         Self {
             subgraph_services,
             schema,
-            subgraph_schemas,
             _subscription_config: subscription_config,
             connector_services,
             hoist_orphan_errors,
+            request_batches: Default::default(),
         }
+    }
+
+    /// Fetches a plan sends together to one of `subgraphs` go out as a batch of requests, each
+    /// fetch in its own operation.
+    pub(crate) fn with_request_batches(mut self, subgraphs: HashSet<String>) -> Self {
+        self.request_batches = Arc::new(subgraphs);
+        self
     }
 }
 
@@ -122,13 +131,30 @@ impl FetchService {
                 "apollo.subgraph.name" = connector.id.subgraph_name,
                 "apollo_private.sent_time_offset" = fetch_time_offset
             ))
+        } else if request.fetches.len() > 1
+            && self.request_batches.contains(service_name.as_ref())
+            // A request of a client's batch already joins that batch's requests to the subgraph.
+            && BatchQuery::joined_by(&request.context, &service_name).is_none()
+        {
+            Self::fetch_as_request_batch(
+                self.schema.clone(),
+                self.subgraph_services.clone(),
+                request,
+                hoist_orphan_errors,
+            )
+            .instrument(tracing::info_span!(
+                FETCH_SPAN_NAME,
+                "otel.kind" = "INTERNAL",
+                "apollo.subgraph.name" = service_name.as_ref(),
+                "apollo_private.sent_time_offset" = fetch_time_offset
+            ))
         } else {
             Self::fetch_with_subgraph_service(
                 self.schema.clone(),
                 self.subgraph_services.clone(),
-                self.subgraph_schemas.clone(),
                 request,
                 hoist_orphan_errors,
+                None,
             )
             .instrument(tracing::info_span!(
                 FETCH_SPAN_NAME,
@@ -262,7 +288,6 @@ impl FetchService {
                 &schema,
                 &current_dir,
                 &paths,
-                None, // Connectors don't use contexts
                 response,
                 hoist_orphan_errors,
             );
@@ -278,12 +303,57 @@ impl FetchService {
         })
     }
 
+    /// Each fetch goes through the subgraph's plugins on its own, and the HTTP client sends the
+    /// ones that reach it as one batch of requests.
+    fn fetch_as_request_batch(
+        schema: Arc<Schema>,
+        subgraph_services: Arc<SubgraphServices>,
+        request: FetchRequest,
+        hoist_orphan_errors: bool,
+    ) -> BoxFuture<'static, Result<FetchResponse, BoxError>> {
+        let FetchRequest {
+            fetches,
+            supergraph_request,
+            context,
+            is_deferred,
+        } = request;
+        let members = RequestBatchMember::batch(fetches.len());
+        let responses: Vec<_> = fetches
+            .into_iter()
+            .zip(members)
+            .map(|(fetch, member)| {
+                Self::fetch_with_subgraph_service(
+                    schema.clone(),
+                    subgraph_services.clone(),
+                    FetchRequest {
+                        fetches: vec![fetch],
+                        supergraph_request: supergraph_request.clone(),
+                        context: context.clone(),
+                        is_deferred,
+                    },
+                    hoist_orphan_errors,
+                    Some(member),
+                )
+            })
+            .collect();
+        Box::pin(async move {
+            let mut value = Value::default();
+            let mut errors = Vec::new();
+            for response in futures::future::join_all(responses).await {
+                let (fetched, fetch_errors) = response?;
+                value.type_aware_deep_merge(fetched, &schema);
+                errors.extend(fetch_errors);
+            }
+            Ok((value, errors))
+        })
+    }
+
     fn fetch_with_subgraph_service(
         schema: Arc<Schema>,
         subgraph_services: Arc<SubgraphServices>,
-        subgraph_schemas: Arc<SubgraphSchemas>,
         request: FetchRequest,
         hoist_orphan_errors: bool,
+        member: Option<RequestBatchMember>,
     ) -> BoxFuture<'static, Result<FetchResponse, BoxError>> {
         let FetchRequest {
             mut fetches,
@@ -324,18 +394,13 @@ impl FetchService {
         // clear that it describes *this* fetch (not a query-level flag).
         subgraph_request.is_deferred_fetch = is_deferred;
         match fetches.as_mut_slice() {
-            [fetch] if fetch.batch_member.is_none() => {
-                if let Err(reason) =
-                    use_own_operation(&mut subgraph_request, fetch, &subgraph_schemas)
-                {
-                    let error = FetchError::SubrequestHttpError {
-                        status_code: None,
-                        service: service_name.to_string(),
-                        reason,
-                    }
-                    .to_graphql_error(None);
-                    let errors = fetch.failure(&error);
-                    return Box::pin(std::future::ready(Ok((Value::default(), errors))));
+            [fetch] => {
+                use_own_operation(&mut subgraph_request, fetch);
+                if let Some(member) = member {
+                    subgraph_request
+                        .subgraph_request
+                        .extensions_mut()
+                        .insert(member);
                 }
             }
             fetches => {
@@ -393,10 +458,13 @@ impl FetchService {
                 }
             };
             let Some(blamed) = blamed_fetches(&fetches, &response) else {
+                // A fetch sent alone goes out in its own operation.
+                let shared = fetches.len() > 1;
                 return Ok(merge_responses(
                     &schema,
                     &fetches,
                     response,
+                    shared,
                     hoist_orphan_errors,
                 ));
             };
@@ -414,7 +482,7 @@ impl FetchService {
             }
             let (mut value, mut errors) = if let [_] = failed.as_slice() {
                 let failed: Vec<_> = failed.drain(..).map(|(fetch, _)| fetch).collect();
-                merge_responses(&schema, &failed, response, hoist_orphan_errors)
+                merge_responses(&schema, &failed, response, true, hoist_orphan_errors)
             } else {
                 resent.extend(failed.into_iter().map(|(fetch, _)| vec![fetch]));
                 (Value::default(), Vec::new())
@@ -424,7 +492,6 @@ impl FetchService {
                 Self::fetch_with_subgraph_service(
                     schema.clone(),
                     subgraph_services.clone(),
-                    subgraph_schemas.clone(),
                     FetchRequest {
                         fetches,
                         supergraph_request: supergraph_request.clone(),
@@ -432,6 +499,7 @@ impl FetchService {
                         is_deferred,
                     },
                     hoist_orphan_errors,
+                    None,
                 )
             });
             for retried in futures::future::join_all(retries).await {
@@ -449,61 +517,59 @@ fn merge_responses(
     schema: &Schema,
     fetches: &[FetchWithVariables],
     response: crate::graphql::Response,
+    shared: bool,
     hoist_orphan_errors: bool,
 ) -> (Value, Vec<crate::graphql::Error>) {
     let mut value = Value::default();
     let mut errors = Vec::new();
-    for (fetch, response) in fetches.iter().zip(split_response(fetches, response)) {
+    // A member's context groups each get the errors that name no entity. The member on
+    // its own would report each of those once at a path, so its later groups don't
+    // repeat one an earlier group reported there.
+    let mut member: Option<&BatchMember> = None;
+    let mut reported_by_member = HashSet::new();
+    for (fetch, response) in fetches
+        .iter()
+        .zip(split_response(fetches, response, shared))
+    {
         let (fetched, fetch_errors) = fetch.merge_response(schema, response, hoist_orphan_errors);
         value.type_aware_deep_merge(fetched, schema);
+        let this_member = fetch.batch_member.as_deref();
+        let same_member = this_member
+            .zip(member)
+            .is_some_and(|(this, last)| this.same_member(last));
+        if !same_member {
+            member = this_member;
+            reported_by_member.clear();
+        }
+        let fetch_errors: Vec<_> = fetch_errors
+            .into_iter()
+            .filter(|error| !reported_by_member.contains(&(error.apollo_id(), error.path.clone())))
+            .collect();
+        reported_by_member.extend(
+            fetch_errors
+                .iter()
+                .map(|error| (error.apollo_id(), error.path.clone())),
+        );
         errors.extend(fetch_errors);
     }
     (value, errors)
 }
 
-/// Makes `subgraph_request` the request for `fetch` alone, in its own operation, or in one
-/// aliased per context when its entities read different context values.
-fn use_own_operation(
-    subgraph_request: &mut SubgraphRequest,
-    fetch: &mut FetchWithVariables,
-    subgraph_schemas: &SubgraphSchemas,
-) -> Result<(), String> {
+/// Makes `subgraph_request` the request for `fetch` alone, in its own operation.
+fn use_own_operation(subgraph_request: &mut SubgraphRequest, fetch: &mut FetchWithVariables) {
     let FetchNode {
-        service_name,
         operation,
         operation_name,
         ..
     } = &fetch.fetch_node;
-    let query = if let Some(ctx_arg) = &fetch.variables.contextual_arguments {
-        // The entities in this fetch have different `@fromContext` values, so the operation
-        // must be rewritten into one aliased `_entities` copy per context. The variables map
-        // only holds the per-context (`_<i>`-suffixed) names at this point, so there is no
-        // operation we could fall back to if the rewrite fails: fail the fetch instead.
-        let Some(subgraph_schema) = subgraph_schemas.get(&service_name.to_string()) else {
-            let reason = format!("no schema found for subgraph '{service_name}'");
-            tracing::error!("cannot build aliased operation: {reason}");
-            return Err(reason);
-        };
-        match build_operation_with_aliasing(operation, ctx_arg, subgraph_schema.schema()) {
-            Ok(op) => op.serialize().no_indent().to_string(),
-            Err(err) => {
-                let reason = format!(
-                    "failed to build aliased operation for subgraph '{service_name}': {err:?}"
-                );
-                tracing::error!("cannot build aliased operation: {reason}");
-                return Err(reason);
-            }
-        }
-    } else {
-        operation.as_serialized().to_string()
-    };
     let body = subgraph_request.subgraph_request.body_mut();
-    body.query = Some(query);
+    body.query = Some(operation.as_serialized().to_string());
     body.operation_name = operation_name.as_ref().map(|name| name.to_string());
     body.variables = std::mem::take(&mut fetch.variables.variables);
     subgraph_request.executable_document = operation.as_parsed().ok().cloned();
     subgraph_request.query_hash = fetch.fetch_node.schema_aware_hash.clone();
     subgraph_request.authorization = fetch.fetch_node.authorization.clone();
-    subgraph_request.is_aliased_entities_fetch = fetch.variables.contextual_arguments.is_some();
-    Ok(())
 }
+
+#[cfg(test)]
+mod tests;

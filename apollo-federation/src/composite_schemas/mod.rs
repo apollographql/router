@@ -8,6 +8,9 @@
 pub(crate) mod cross_schema;
 pub(crate) mod detection;
 pub(crate) mod internal;
+pub(crate) mod lookups;
+pub(crate) mod normalize;
+pub(crate) mod restored;
 #[cfg(test)]
 mod tests;
 pub(crate) mod validation;
@@ -44,6 +47,7 @@ use crate::link::federation_spec_definition::FEDERATION_IS_DIRECTIVE_NAME_IN_SPE
 use crate::link::federation_spec_definition::FEDERATION_KEY_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::federation_spec_definition::FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::federation_spec_definition::FEDERATION_OVERRIDE_DIRECTIVE_NAME_IN_SPEC;
+use crate::link::federation_spec_definition::FEDERATION_PROVIDES_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::federation_spec_definition::FEDERATION_REQUIRE_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::federation_spec_definition::FEDERATION_REQUIRES_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::federation_spec_definition::FederationSpecDefinition;
@@ -64,11 +68,12 @@ pub(crate) fn composite_directive_names(
 }
 
 /// Whether an (expanded) subgraph schema is a GraphQL Federation source schema: it links a
-/// federation version defining the dialect's directives and applies `@lookup`.
+/// federation version defining the dialect's directives and applies `@lookup` or `@require`.
 ///
 /// A source schema resolves entities through its lookups, so it cannot use `@requires`,
-/// `@key(resolvable:)` or `@context`/`@fromContext`. A subgraph that links federation v3.0
-/// without applying `@lookup` is not a source schema.
+/// `@key(resolvable:)` or `@context`/`@fromContext`. `@require` makes a source schema too, since
+/// its arguments are supplied when calling a lookup and `_entities` has no way to pass them. A
+/// subgraph that links federation v3.0 without applying either is not a source schema.
 pub(crate) fn is_composite_schema(
     schema: &FederationSchema,
     federation_spec: &FederationSpecDefinition,
@@ -79,8 +84,13 @@ pub(crate) fn is_composite_schema(
     let Some(link) = federation_spec.link_in_schema(schema) else {
         return false;
     };
-    let lookup = link.directive_name_in_schema(&FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC);
-    applies_any(schema, std::slice::from_ref(&lookup))
+    applies_any(
+        schema,
+        &[
+            link.directive_name_in_schema(&FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC),
+            link.directive_name_in_schema(&FEDERATION_REQUIRE_DIRECTIVE_NAME_IN_SPEC),
+        ],
+    )
 }
 
 /// Whether an (expanded) subgraph schema applies any of the GraphQL Federation directives
@@ -109,6 +119,7 @@ pub(crate) struct CompositeNames {
     pub(crate) require: Name,
     pub(crate) key: Name,
     pub(crate) external: Name,
+    pub(crate) provides: Name,
     pub(crate) override_: Name,
     pub(crate) requires: Option<Name>,
     pub(crate) context: Option<Name>,
@@ -139,6 +150,7 @@ impl CompositeNames {
             require: name(&FEDERATION_REQUIRE_DIRECTIVE_NAME_IN_SPEC),
             key: name(&FEDERATION_KEY_DIRECTIVE_NAME_IN_SPEC),
             external: name(&FEDERATION_EXTERNAL_DIRECTIVE_NAME_IN_SPEC),
+            provides: name(&FEDERATION_PROVIDES_DIRECTIVE_NAME_IN_SPEC),
             override_: name(&FEDERATION_OVERRIDE_DIRECTIVE_NAME_IN_SPEC),
             requires: defined(name(&FEDERATION_REQUIRES_DIRECTIVE_NAME_IN_SPEC)),
             context: defined(name(&FEDERATION_CONTEXT_DIRECTIVE_NAME_IN_SPEC)),

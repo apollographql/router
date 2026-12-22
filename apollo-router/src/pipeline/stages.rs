@@ -2,19 +2,24 @@
 //! tower stack for each pipeline stage, built infallibly from acquired resources.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use apollo_cache_memory::InMemoryConfig;
 use apollo_federation::query_plan::query_planner::QueryPlanner;
+use apollo_service_pool::PooledLayer;
+use apollo_service_pool::ServicePoolConfig;
 use indexmap::IndexMap;
+use parking_lot::Mutex;
 use tower::BoxError;
+use tower::Layer as _;
 use tower::Service;
 use tower::ServiceBuilder;
 use tower::ServiceExt;
 use tower::layer::LayerFn;
 use tower::layer::layer_fn;
 use tower::util::BoxCloneService;
-use tower::util::BoxService;
 
 use super::acquire::HttpClientInputsMaps;
 use crate::Configuration;
@@ -23,10 +28,7 @@ use crate::cache::DeduplicatingCache;
 use crate::cache::redis::RedisCacheStorage;
 use crate::introspection;
 use crate::introspection::IntrospectionService;
-use crate::layers::DEFAULT_BUFFER_SIZE;
 use crate::layers::InternalServiceBuilderExt as _;
-use crate::layers::ServiceBuilderExt as _;
-use crate::layers::unconstrained_buffer::UnconstrainedBuffer;
 use crate::plugins::authorization::AuthorizationPlugin;
 use crate::plugins::batching::BatchingPlugin;
 use crate::plugins::circuit_breaker::CircuitBreaker;
@@ -80,7 +82,7 @@ use crate::services::router::service::DisplayRouterRequestLayer;
 use crate::services::router::service::RouterToSupergraphRequestLayer;
 use crate::services::router::tower_compat::APQCachingLayer;
 use crate::services::subgraph;
-use crate::services::subgraph::service::BufferedSubgraphService;
+use crate::services::subgraph::service::PooledSubgraphService;
 use crate::services::supergraph;
 use crate::services::supergraph::service::SupergraphService;
 use crate::spec::Schema;
@@ -229,7 +231,7 @@ pub(crate) fn build_subgraph_service(
     http_service: http::BoxCloneService,
     plugins: &Arc<Plugins>,
     configuration: &Configuration,
-) -> BufferedSubgraphService {
+) -> PooledSubgraphService {
     let subscription_config = subscription_plugin_config(plugins).map(Arc::new);
     let apq_enabled = configuration.apq.subgraph.get(name).enabled;
 
@@ -252,7 +254,7 @@ pub(crate) fn wrap_subgraph_service<S>(
     name: &str,
     transport: S,
     plugins: &Arc<Plugins>,
-) -> BufferedSubgraphService
+) -> PooledSubgraphService
 where
     S: Service<subgraph::Request, Response = subgraph::Response, Error = BoxError>
         + Clone
@@ -260,13 +262,11 @@ where
         + 'static,
     S::Future: Send + 'static,
 {
-    let target = HttpClientTarget::Subgraph(name.into());
-
     // The stack is boxed at three points, so no layer wraps a type that names the whole stack
-    // beneath it; [`box_layer`] explains why that matters. The trade-off is one boxed future
-    // per box on every fetch. The outermost box sits *inside* the per-subgraph buffer, as in
-    // [`build_connector_request_services`], so [`SubgraphServices::get`], which runs once per
-    // fetch node per request, only adds the box that erases that buffer.
+    // beneath it; [`box_clone_layer`] explains why that matters. The trade-off is one boxed future
+    // per box on every fetch. The outermost box sits *inside* the per-subgraph pool, so
+    // [`SubgraphServices::get`], which runs once per fetch node per request, only adds the box
+    // that erases the pool.
     let service = ServiceBuilder::new()
         .layer(box_clone_layer())
         .apply_required_plugin_layer(plugins, |p: &IncludeSubgraphErrors| {
@@ -275,33 +275,26 @@ where
         .apply_required_plugin_layer(plugins, |h: &Headers| h.subgraph_headers_layer(name))
         .apply_plugin_layer(plugins, Telemetry::instrument_subgraph_layer)
         .apply_plugin_layer(plugins, Telemetry::subgraph_ftv1_layer)
+        .layer(box_clone_layer())
         // Traffic shaping runs outside every plugin hook and inside telemetry, which records
-        // what it rejects. The `admission` module in traffic shaping explains the order of this
-        // buffer and the three layers after it. The buffer is placed even without shaping
-        // configuration: the rate limit can't be cloned, and the telemetry layers need a
-        // service they can clone. The timeout answers its own errors, so it doesn't depend on
+        // what it rejects. The `admission` module in traffic shaping explains the order of the
+        // two layers after this box. The timeout answers its own errors, so it doesn't depend on
         // the layers above it.
-        .buffered()
-        // The rate limit can't be cloned, so neither box beneath this buffer needs `Clone`; the
-        // buffer is what makes the stack cloneable again.
-        .layer(box_layer())
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_error_response_layer(name)
         })
-        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| t.load_shed_layer(&target))
-        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| t.rate_limit_layer(&target))
-        .layer(box_layer())
+        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
+            t.subgraph_rate_limit_layer(name)
+        })
+        .layer(box_clone_layer())
         // The circuit judges execution, never admission: what admission turns away never
         // reaches it, and the timeout and every plugin hook are beneath it, so an expired
         // timeout or a failing coprocessor counts against the subgraph.
-        .apply_plugin_layer(plugins, |c: &CircuitBreaker| c.subgraph_circuit_layer(name))
+        .apply_optional_plugin_layer(plugins, |c: &CircuitBreaker| c.subgraph_circuit_layer(name))
         // The timeout bounds the plugins and the call beneath it.
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| t.subgraph_timeout_layer(name))
         .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
             t.subgraph_compression_layer(name)
-        })
-        .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-            t.subgraph_backpressure_buffer_layer(name)
         })
         .rust_plugins(plugins.clone(), |plugin, service| {
             plugin.subgraph_service(name, service)
@@ -314,9 +307,26 @@ where
         })
         .service(transport);
 
-    // We apply the buffered() here separately so it works on an inner BoxCloneService, which makes
-    // the type easier to name
-    ServiceBuilder::new().buffered().service(service)
+    pooled_layer(format!("subgraph:{name}")).layer(service)
+}
+
+/// A pool layer named `name`, which tells its pools apart in the `apollo.service_pool.*`
+/// metrics.
+///
+/// A pool's name must live for the rest of the process, so each distinct name is kept once and
+/// reused by every later pipeline, including those built on reload.
+fn pooled_layer(name: String) -> PooledLayer {
+    static NAMES: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Default::default);
+    let mut names = NAMES.lock();
+    let name = match names.get(name.as_str()) {
+        Some(name) => *name,
+        None => {
+            let name: &'static str = name.leak();
+            names.insert(name);
+            name
+        }
+    };
+    PooledLayer::new(name, &ServicePoolConfig::default())
 }
 
 /// Builds the full service stack for every subgraph, keyed by subgraph name.
@@ -343,34 +353,26 @@ pub(crate) fn build_connector_request_services(
 ) -> ConnectorRequestServices {
     let mut map = HashMap::with_capacity(connector_http_services.len());
     for (source, http_client) in connector_http_services.into_iter() {
-        let target = HttpClientTarget::ConnectorSource(source.as_str().into());
-        // One buffer per connector source provides per-source backpressure and lets
-        // every clone from [`ConnectorRequestServices::get`] share this stack. It mirrors
-        // the per-subgraph buffer in [`build_subgraph_service`], whose comment explains the
-        // boxes.
-        let service = UnconstrainedBuffer::new(
+        // [`wrap_subgraph_service`] explains the boxes.
+        let service = pooled_layer(format!("connector_source:{source}")).layer(
             ServiceBuilder::new()
                 .layer(box_clone_layer())
                 .apply_required_plugin_layer(plugins, |h: &Headers| {
                     h.connector_headers_layer(&source)
                 })
                 .apply_plugin_layer(plugins, Telemetry::instrument_connector_layer)
-                .buffered()
-                .layer(box_layer())
+                .layer(box_clone_layer())
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
                     t.connector_source_error_response_layer(&source)
                 })
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-                    t.load_shed_layer(&target)
+                    t.connector_source_rate_limit_layer(&source)
                 })
-                .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-                    t.rate_limit_layer(&target)
-                })
+                .layer(box_clone_layer())
                 // The operation's `max_requests` is admission too: a request over it is never sent,
                 // so no plugin hook sees it.
                 .layer(RequestLimitLayer)
-                .layer(box_layer())
-                .apply_plugin_layer(plugins, |c: &CircuitBreaker| {
+                .apply_optional_plugin_layer(plugins, |c: &CircuitBreaker| {
                     c.connector_source_circuit_layer(&source)
                 })
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
@@ -379,14 +381,10 @@ pub(crate) fn build_connector_request_services(
                 .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
                     t.connector_source_compression_layer(&source)
                 })
-                .apply_required_plugin_layer(plugins, |t: &TrafficShaping| {
-                    t.connector_source_backpressure_buffer_layer(&source)
-                })
                 .rust_plugins(plugins.clone(), |plugin, service| {
                     plugin.connector_request_service(service, source.clone())
                 })
                 .service(ConnectorRequestService { http_client }.boxed_clone()),
-            DEFAULT_BUFFER_SIZE,
         );
         map.insert(source, service);
     }
@@ -396,36 +394,19 @@ pub(crate) fn build_connector_request_services(
     }
 }
 
-/// The longest type name a service may have where [`box_layer`] or [`box_clone_layer`] boxes
-/// it: well above the largest boxed type in these stacks, and far below the unboxed stack.
+/// The longest type name a service may have where [`box_clone_layer`] boxes it: well above the
+/// largest boxed type in these stacks, and far below the unboxed stack.
 const MAX_BOXED_TYPE_NAME_LEN: usize = 20_000;
 
 /// A layer that boxes a service `S` into `Boxed`.
 type BoxingLayer<S, Boxed> = LayerFn<fn(S) -> Boxed>;
 
-/// A layer that boxes the service beneath it into a [`BoxService`], so the layers above wrap a
-/// short, fixed type.
+/// A layer that boxes the service beneath it into a [`BoxCloneService`], so the layers above
+/// wrap a short, fixed type.
 ///
 /// Each optional layer is an `Either` that names the service beneath it twice, so an unboxed
 /// stack's type name grows exponentially with its layers, and with it the crate's debug info
 /// and the compiler's and linker's memory.
-///
-/// # Panics
-///
-/// In debug builds, when the stack is built, if the boxed service's type name is longer than
-/// [`MAX_BOXED_TYPE_NAME_LEN`], or if it wraps one optional layer's `Either` directly in another.
-fn box_layer<S, Req>() -> BoxingLayer<S, BoxService<Req, S::Response, S::Error>>
-where
-    S: Service<Req> + Send + 'static,
-    S::Future: Send + 'static,
-{
-    layer_fn(|service| {
-        debug_assert_boxed_type_name_bounded::<S>();
-        BoxService::new(service)
-    })
-}
-
-/// Like [`box_layer`], into a [`BoxCloneService`] for a service that can be cloned.
 ///
 /// # Panics
 ///
@@ -447,7 +428,7 @@ fn debug_assert_boxed_type_name_bounded<S>() {
     debug_assert!(
         name.len() <= MAX_BOXED_TYPE_NAME_LEN,
         "a boxed service's type name is {} bytes, over the limit of {MAX_BOXED_TYPE_NAME_LEN}; \
-         see `box_layer` and box the stack again beneath this point. The type starts: {}",
+         see `box_clone_layer` and box the stack again beneath this point. The type starts: {}",
         name.len(),
         name.get(..500).unwrap_or(name),
     );
@@ -481,12 +462,12 @@ fn build_connector_services(
 
     let mut services = HashMap::with_capacity(connectors_by_service_name.len());
     for (service_name, connector) in connectors_by_service_name.iter() {
-        let connector_request_service =
-            connector_request_services.get(connector.source_config_key());
+        let source = connector.source_config_key();
+        let connector_request_service = connector_request_services.get(source.clone());
 
         let service = ConnectorService {
             _schema: schema.clone(),
-            _subgraph_schemas: subgraph_schemas.clone(),
+            subgraph_schemas: subgraph_schemas.clone(),
             _subscription_config: subscription_config.clone(),
             connector: connector.clone(),
             connector_request_service,
@@ -500,7 +481,9 @@ fn build_connector_services(
             .boxed_clone();
         services.insert(
             service_name.to_string(),
-            UnconstrainedBuffer::new(service, DEFAULT_BUFFER_SIZE),
+            // Named by source, so a source's connectors report together and metric series
+            // grow with sources rather than connectors.
+            pooled_layer(format!("connector:{source}")).layer(service),
         );
     }
 
@@ -610,14 +593,24 @@ fn build_execution_service(
         &plugins,
     );
 
+    let request_batches = crate::layers::find_plugin::<BatchingPlugin>(&plugins)
+        .map(|batching| {
+            subgraph_services
+                .services
+                .keys()
+                .filter(|name| batching.takes_request_batches(name))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
     let fetch_service = FetchService::new(
         schema.clone(),
-        subgraph_schemas.clone(),
         Arc::new(subgraph_services),
         Arc::new(connector_services),
         subscription_plugin_conf.clone(),
         Arc::new(configuration.experimental_hoist_orphan_errors.clone()),
-    );
+    )
+    .with_request_batches(request_batches);
 
     let metrics_reference_mode = plugins
         .iter()

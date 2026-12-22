@@ -35,6 +35,7 @@ use crate::plugins::authentication::APOLLO_AUTHENTICATION_JWT_CLAIMS;
 use crate::plugins::authentication::subgraph::SigningParamsConfig;
 use crate::plugins::authorization::CacheKeyMetadata;
 use crate::plugins::batching::BatchQuery;
+use crate::plugins::batching::RequestBatchMember;
 use crate::plugins::response_cache::cache_control::CacheControl;
 use crate::query_planner::batch_operation::BatchMember;
 use crate::query_planner::batch_operation::join;
@@ -92,12 +93,6 @@ pub struct Request {
     /// selector to split primary vs deferred fetch metrics.
     pub(crate) is_deferred_fetch: bool,
 
-    /// Whether the subgraph operation was rewritten into one aliased `_entities_<i>` copy per
-    /// entity, each with its own `$representations_<i>` variable, because the entities in this
-    /// fetch have different `@fromContext` values. Populated by the fetch service. Plugins that
-    /// rely on the plain `_entities` / `representations` request and response shape (such as
-    /// response caching) must skip such requests.
-    pub(crate) is_aliased_entities_fetch: bool,
     /// The fetches of the query plan the request sends together, as one shared operation.
     pub(crate) fetch_batch: Option<Arc<FetchBatch>>,
 }
@@ -132,7 +127,6 @@ impl Request {
             executable_document,
             id: SubgraphRequestId::new(),
             is_deferred_fetch: false,
-            is_aliased_entities_fetch: false,
             fetch_batch: None,
         }
     }
@@ -224,6 +218,15 @@ impl Clone for Request {
         {
             subgraph_request.extensions_mut().insert(signing_params);
         }
+        // An APQ probe takes the fetch's place in its batch of requests.
+        if let Some(member) = self
+            .subgraph_request
+            .extensions()
+            .get::<RequestBatchMember>()
+            .cloned()
+        {
+            subgraph_request.extensions_mut().insert(member);
+        }
 
         Self {
             supergraph_request: self.supergraph_request.clone(),
@@ -237,7 +240,6 @@ impl Clone for Request {
             executable_document: self.executable_document.clone(),
             id: self.id.clone(),
             is_deferred_fetch: self.is_deferred_fetch,
-            is_aliased_entities_fetch: self.is_aliased_entities_fetch,
             fetch_batch: self.fetch_batch.clone(),
         }
     }

@@ -42,6 +42,9 @@
 //! On a single-threaded runtime or contended scenario, this is the moment where all accumulated
 //! [`Overloaded`] errors will start to show up one after another in "waves".
 //!
+//! To share a service between concurrent requests, use apollo-service-pool's `PooledLayer`
+//! instead.
+//!
 //! [`Pending`]: Poll::Pending
 //! [`Ready`]: Poll::Ready
 //! [`unconstrained`]: tokio::task::unconstrained
