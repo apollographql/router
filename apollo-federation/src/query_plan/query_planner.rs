@@ -376,6 +376,7 @@ impl std::fmt::Debug for QueryPlanOptions<'_> {
 pub struct QueryPlanner {
     config: QueryPlannerConfig,
     federated_query_graph: Arc<QueryGraph>,
+    routing_index: Option<Arc<super::incremental_planner::RoutingIndex>>,
     supergraph_schema: ValidFederationSchema,
     api_schema: ValidFederationSchema,
     /// A set of the names of interface types for which at least one subgraph use an
@@ -389,7 +390,7 @@ pub struct QueryPlanner {
     /// subgraphs.
     // PORT_NOTE: Named `inconsistentAbstractTypesRuntimes` in the JS codebase, which was slightly
     // confusing.
-    abstract_types_with_inconsistent_runtime_types: IndexSet<Name>,
+    abstract_types_with_inconsistent_runtime_types: Arc<IndexSet<Name>>,
 }
 
 /// Neither planner can fetch entities through `@lookup` fields or supply `@require` arguments
@@ -533,13 +534,23 @@ impl QueryPlanner {
             connectors_by_subgraph,
         )?);
 
+        let federated_query_graph = Arc::new(query_graph);
+        let routing_index = config.uses_incremental_planner().then(|| {
+            Arc::new(super::incremental_planner::RoutingIndex::new(
+                federated_query_graph.clone(),
+                &supergraph_schema,
+            ))
+        });
         Ok(Self {
             config,
-            federated_query_graph: Arc::new(query_graph),
+            routing_index,
+            federated_query_graph,
             supergraph_schema,
             api_schema,
             interface_types_with_interface_objects,
-            abstract_types_with_inconsistent_runtime_types,
+            abstract_types_with_inconsistent_runtime_types: Arc::new(
+                abstract_types_with_inconsistent_runtime_types,
+            ),
             connector_index,
         })
     }
@@ -656,13 +667,13 @@ impl QueryPlanner {
             statistics: &statistics,
             abstract_types_with_inconsistent_runtime_types: self
                 .abstract_types_with_inconsistent_runtime_types
-                .clone()
-                .into(),
+                .clone(),
             config: self.config.clone(),
             override_conditions: OverrideConditions::new(
                 &self.federated_query_graph,
                 &IndexSet::from_iter(options.override_conditions),
             ),
+            routing_index: self.routing_index.clone(),
             connector_index: self.connector_index.clone(),
             check_for_cooperative_cancellation: options.check_for_cooperative_cancellation,
             fetch_id_generator,
@@ -1064,11 +1075,13 @@ fn compute_plan_internal(
         let mut budget = crate::query_plan::incremental_planner::BulbBudget::new(
             &parameters.config.incremental_planner,
         );
+        let space = super::incremental_planner::search_space(parameters)?;
         let mut plans: Vec<Option<PlanNode>> = Vec::new();
         for group in
             crate::query_plan::incremental_planner::mutation_root_groups(parameters, has_defers)?
         {
             let bulb = crate::query_plan::incremental_planner::build_bulb_plan(
+                &space,
                 parameters,
                 &group,
                 &mut naming,
@@ -1125,6 +1138,7 @@ fn compute_plan_internal(
             parameters.config.generate_query_fragments,
         );
         let bulb = crate::query_plan::incremental_planner::build_bulb_plan(
+            &super::incremental_planner::search_space(parameters)?,
             parameters,
             &selection_set,
             &mut naming,

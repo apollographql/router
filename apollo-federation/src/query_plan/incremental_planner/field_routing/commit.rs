@@ -1164,13 +1164,17 @@ impl FieldRoutingSearchSpace {
     }
 
     /// Sorted possible runtime type names of a composite type in the
-    /// supergraph schema, cached per session (see
-    /// `PlannerCaches::possible_type_names`).
+    /// supergraph schema.
     fn possible_type_names(
         &self,
         ty: &CompositeTypeDefinitionPosition,
     ) -> Result<Arc<Vec<Name>>, FederationError> {
-        if let Some(cached) = self.caches.possible_type_names.borrow().get(ty.type_name()) {
+        let slot = self
+            .cached_query_graph
+            .index
+            .type_routing(&self.supergraph_schema, ty.type_name())
+            .map(|ty| &ty.names);
+        if let Some(cached) = slot.and_then(|slot| slot.get()) {
             return Ok(cached.clone());
         }
         let mut names: Vec<Name> = self
@@ -1181,10 +1185,9 @@ impl FieldRoutingSearchSpace {
             .collect();
         names.sort();
         let names = Arc::new(names);
-        self.caches
-            .possible_type_names
-            .borrow_mut()
-            .insert(ty.type_name().clone(), names.clone());
+        if let Some(slot) = slot {
+            return Ok(slot.get_or_init(|| names).clone());
+        }
         Ok(names)
     }
 
@@ -1347,42 +1350,54 @@ impl FieldRoutingSearchSpace {
         };
         let parent_type_name = source_pos.type_name();
         let field_name = field_sel.field.field_position.field_name();
-        let key = (parent_type_name.clone(), field_name.clone());
-        if let Some(&cached) = self.caches.fields_in_multiple_subgraphs.borrow().get(&key) {
-            return Ok(cached);
-        }
-        let mut count = 0u32;
-        for (_source, schema) in self.qg().subgraph_schemas() {
-            let Ok(parent_type) = schema.get_type(parent_type_name) else {
+        let Some(ty) = self
+            .cached_query_graph
+            .index
+            .type_routing(&self.supergraph_schema, parent_type_name)
+        else {
+            return Ok(self.multiple_fields(parent_type_name).contains(field_name));
+        };
+        Ok(ty
+            .multiple
+            .get_or_init(|| self.multiple_fields(parent_type_name))
+            .contains(field_name))
+    }
+
+    fn multiple_fields(&self, parent: &Name) -> HashSet<Name> {
+        let mut seen = HashSet::new();
+        let mut multiple = HashSet::new();
+        for schema in self.qg().subgraph_schemas().values() {
+            let Some(ty) = schema.try_get_type(parent) else {
                 continue;
             };
-            let Ok(composite): Result<CompositeTypeDefinitionPosition, _> = parent_type.try_into()
-            else {
+            let Ok(composite) = CompositeTypeDefinitionPosition::try_from(ty) else {
                 continue;
             };
-            let Ok(field_pos) = composite.field(field_name.clone()) else {
-                continue;
+            let fields = match schema.schema().types.get(parent) {
+                Some(apollo_compiler::schema::ExtendedType::Object(obj)) => Some(&obj.fields),
+                Some(apollo_compiler::schema::ExtendedType::Interface(itf)) => Some(&itf.fields),
+                _ => None,
             };
-            if field_pos.get(schema.schema()).is_err() {
-                continue;
-            }
-            if schema
-                .subgraph_metadata()
-                .is_some_and(|meta| meta.is_field_external(&field_pos))
+            for name in fields
+                .into_iter()
+                .flat_map(|fields| fields.keys())
+                .chain(std::iter::once(&crate::operation::TYPENAME_FIELD))
             {
-                continue;
-            }
-            count += 1;
-            if count > 1 {
-                break;
+                let Ok(pos) = composite.field(name.clone()) else {
+                    continue;
+                };
+                if schema
+                    .subgraph_metadata()
+                    .is_some_and(|meta| meta.is_field_external(&pos))
+                {
+                    continue;
+                }
+                if !seen.insert(name.clone()) {
+                    multiple.insert(name.clone());
+                }
             }
         }
-        let in_multiple = count > 1;
-        self.caches
-            .fields_in_multiple_subgraphs
-            .borrow_mut()
-            .insert(key, in_multiple);
-        Ok(in_multiple)
+        multiple
     }
 
     /// Shareable-fork propagation for children: whether some field on this

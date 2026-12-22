@@ -4,7 +4,9 @@
 //! entire planning session and never need checkpoint/rollback.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use apollo_compiler::Name;
 use hashbrown::HashMap;
@@ -12,6 +14,7 @@ use petgraph::graph::EdgeIndex;
 use petgraph::graph::NodeIndex;
 use petgraph::visit::EdgeRef;
 
+use super::response_keys::RequiresLookup;
 use crate::error::FederationError;
 use crate::operation::Field;
 use crate::operation::InlineFragment;
@@ -19,6 +22,7 @@ use crate::operation::SelectionSet;
 use crate::query_graph::OverrideConditions;
 use crate::query_graph::QueryGraph;
 use crate::query_graph::QueryGraphEdgeTransition;
+use crate::schema::ValidFederationSchema;
 
 type EdgeForFieldCache = RefCell<HashMap<(NodeIndex, Name), Option<EdgeIndex>>>;
 type EdgeForFragmentCache = RefCell<HashMap<(NodeIndex, Option<Name>), Option<EdgeIndex>>>;
@@ -34,11 +38,59 @@ pub(crate) struct KeyExit {
     pub(crate) conditions: Option<Arc<SelectionSet>>,
 }
 
+/// Each untouched slot costs one pointer, even for large routing tables.
+#[derive(Default)]
+struct LazySlot<T>(OnceLock<Box<T>>);
+
+impl<T> LazySlot<T> {
+    fn get_or_init(&self, init: impl FnOnce() -> T) -> &T {
+        self.0.get_or_init(|| Box::new(init()))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TypeRouting {
+    pub(super) names: OnceLock<Arc<Vec<Name>>>,
+    pub(super) multiple: OnceLock<HashSet<Name>>,
+}
+
+/// The graph and schema are immutable for a planner's lifetime. Dense slots
+/// avoid storing names twice and allocate routing data only for visited nodes.
+pub(crate) struct RoutingIndex {
+    types: Box<[LazySlot<TypeRouting>]>,
+    pub(crate) requires: RequiresLookup,
+    pub(crate) query_graph: Arc<QueryGraph>,
+}
+
+impl RoutingIndex {
+    pub(crate) fn new(query_graph: Arc<QueryGraph>, schema: &ValidFederationSchema) -> Self {
+        Self {
+            query_graph,
+            types: schema
+                .schema()
+                .types
+                .keys()
+                .map(|_| LazySlot::default())
+                .collect(),
+            requires: RequiresLookup::new(schema),
+        }
+    }
+
+    pub(super) fn type_routing(
+        &self,
+        schema: &ValidFederationSchema,
+        name: &Name,
+    ) -> Option<&TypeRouting> {
+        let index = schema.schema().types.get_index_of(name)?;
+        Some(self.types[index].get_or_init(Default::default))
+    }
+}
+
 /// Wraps an immutable `QueryGraph` with caches for lookups that recur
 /// heavily during planning. Every cache is monotonic (grow-only) and keyed
 /// on immutable query-graph data, so no rollback is needed.
 pub(crate) struct CachedQueryGraph {
-    pub(crate) query_graph: Arc<QueryGraph>,
+    pub(super) index: Arc<RoutingIndex>,
     override_conditions: OverrideConditions,
     edge_for_field: EdgeForFieldCache,
     edge_for_fragment: EdgeForFragmentCache,
@@ -46,12 +98,9 @@ pub(crate) struct CachedQueryGraph {
 }
 
 impl CachedQueryGraph {
-    pub(crate) fn new(
-        query_graph: Arc<QueryGraph>,
-        override_conditions: OverrideConditions,
-    ) -> Self {
+    pub(crate) fn new(index: Arc<RoutingIndex>, override_conditions: OverrideConditions) -> Self {
         Self {
-            query_graph,
+            index,
             override_conditions,
             edge_for_field: RefCell::new(HashMap::new()),
             edge_for_fragment: RefCell::new(HashMap::new()),
@@ -62,14 +111,15 @@ impl CachedQueryGraph {
     /// Slots for [`Self::subgraph_index`]: one per subgraph schema, plus one
     /// for the federated root source, the only source without one.
     pub(super) fn subgraph_count(&self) -> usize {
-        self.query_graph.subgraph_schemas().len() + 1
+        self.index.query_graph.subgraph_schemas().len() + 1
     }
 
     pub(super) fn subgraph_index(&self, source: &str) -> usize {
-        self.query_graph
+        self.index
+            .query_graph
             .subgraph_schemas()
             .get_index_of(source)
-            .unwrap_or(self.query_graph.subgraph_schemas().len())
+            .unwrap_or(self.index.query_graph.subgraph_schemas().len())
     }
 
     /// Key-resolution edges out of `node` into other nodes, in edge order.
@@ -80,6 +130,7 @@ impl CachedQueryGraph {
             return Ok(cached.clone());
         }
         let exits: Arc<[KeyExit]> = self
+            .index
             .query_graph
             .out_edges(node)
             .into_iter()
@@ -91,7 +142,7 @@ impl CachedQueryGraph {
             })
             .map(|edge| {
                 let target = edge.target();
-                let source = &self.query_graph.node_weight(target)?.source;
+                let source = &self.index.query_graph.node_weight(target)?.source;
                 Ok(KeyExit {
                     target,
                     subgraph: self.subgraph_index(source),
@@ -112,6 +163,7 @@ impl CachedQueryGraph {
             return *cached;
         }
         let result = self
+            .index
             .query_graph
             .edge_for_field(node, field, &self.override_conditions);
         self.edge_for_field.borrow_mut().insert(cache_key, result);
@@ -134,6 +186,7 @@ impl CachedQueryGraph {
             return *cached;
         }
         let result = self
+            .index
             .query_graph
             .edge_for_inline_fragment(node, inline_fragment);
         self.edge_for_fragment

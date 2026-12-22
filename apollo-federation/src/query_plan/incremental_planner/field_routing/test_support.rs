@@ -61,7 +61,13 @@ pub(super) fn connector_search_space(sdl: &str) -> FieldRoutingSearchSpace {
         crate::connectors::index::ConnectorIndex::from_subgraphs(connectors_by_subgraph)
             .expect("connector index");
     FieldRoutingSearchSpace {
-        cached_query_graph: CachedQueryGraph::new(Arc::new(query_graph), Default::default()),
+        cached_query_graph: CachedQueryGraph::new(
+            Arc::new(super::super::RoutingIndex::new(
+                Arc::new(query_graph),
+                &schema,
+            )),
+            Default::default(),
+        ),
         supergraph_schema: schema,
         inconsistent_abstract_types: Default::default(),
         connector_index: Arc::new(connector_index),
@@ -75,7 +81,13 @@ fn space_for(schema: ValidFederationSchema, api: ValidFederationSchema) -> Field
     let query_graph =
         build_federated_query_graph(schema.clone(), api, None, None).expect("query graph");
     FieldRoutingSearchSpace {
-        cached_query_graph: CachedQueryGraph::new(Arc::new(query_graph), Default::default()),
+        cached_query_graph: CachedQueryGraph::new(
+            Arc::new(super::super::RoutingIndex::new(
+                Arc::new(query_graph),
+                &schema,
+            )),
+            Default::default(),
+        ),
         supergraph_schema: schema,
         inconsistent_abstract_types: Default::default(),
         connector_index: Default::default(),
@@ -92,16 +104,11 @@ pub(super) fn node_for(
     type_name: &str,
 ) -> NodeIndex {
     space
-        .cached_query_graph
-        .query_graph
+        .qg()
         .graph()
         .node_indices()
         .find(|&idx| {
-            let node = space
-                .cached_query_graph
-                .query_graph
-                .node_weight(idx)
-                .expect("node weight exists");
+            let node = space.qg().node_weight(idx).expect("node weight exists");
             node.source.as_ref() == subgraph && node.type_.to_string() == type_name
         })
         .unwrap_or_else(|| panic!("{subgraph} has a {type_name} node"))

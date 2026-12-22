@@ -147,14 +147,6 @@ pub(super) struct PlannerCaches {
     pub(super) stranded: StrandedCache,
     pub(super) key_hops_in_flight: RefCell<HashSet<(NodeIndex, RoutingSiteKey)>>,
     pub(super) guard_hits: std::cell::Cell<u64>,
-    /// Sorted possible runtime type names per composite type in the
-    /// supergraph schema, for narrowing. Computed on demand, immutable per
-    /// session; `child_possible_types` runs on every dispatch, so building
-    /// the sorted Vec fresh each time dominated allocation on small graphs.
-    pub(super) possible_type_names: RefCell<HashMap<Name, Arc<Vec<Name>>>>,
-    /// Whether a field resolves in more than one subgraph, by (parent
-    /// type, field). Asked on every dispatch along a shareable path.
-    pub(super) fields_in_multiple_subgraphs: RefCell<HashMap<(Name, Name), bool>>,
 }
 
 impl PlannerCaches {
@@ -167,8 +159,6 @@ impl PlannerCaches {
             stranded: RefCell::new(HashMap::new()),
             key_hops_in_flight: RefCell::new(HashSet::new()),
             guard_hits: std::cell::Cell::new(0),
-            possible_type_names: RefCell::new(HashMap::new()),
-            fields_in_multiple_subgraphs: RefCell::new(HashMap::new()),
         }
     }
 }
@@ -224,7 +214,7 @@ impl RoutingSiteKey {
 
 impl FieldRoutingSearchSpace {
     pub(super) fn qg(&self) -> &crate::query_graph::QueryGraph {
-        &self.cached_query_graph.query_graph
+        &self.cached_query_graph.index.query_graph
     }
 
     pub(super) fn node_source(&self, node: NodeIndex) -> Result<NodeSource, FederationError> {

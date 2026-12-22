@@ -1216,8 +1216,7 @@ impl FieldRoutingSearchSpace {
 
     /// Whether `subgraph`'s extracted schema defines the `_Entity` union.
     fn subgraph_hosts_entity_fetches(&self, subgraph: &str) -> bool {
-        self.cached_query_graph
-            .query_graph
+        self.qg()
             .schema_by_source(subgraph)
             .ok()
             .and_then(|schema| schema.entity_type().ok().flatten())
@@ -1557,7 +1556,7 @@ impl FieldRoutingSearchSpace {
                     {
                         None => return Ok(false),
                         Some(edge_idx) => {
-                            let edge = self.cached_query_graph.query_graph.edge_weight(edge_idx)?;
+                            let edge = self.qg().edge_weight(edge_idx)?;
                             if !edge.required_contexts.is_empty() {
                                 return Ok(false);
                             }
@@ -1671,8 +1670,7 @@ mod tests {
 
     fn key_selection(space: &FieldRoutingSearchSpace, text: &str) -> Arc<SelectionSet> {
         let schema = space
-            .cached_query_graph
-            .query_graph
+            .qg()
             .schema_by_source("S1")
             .expect("S1 schema")
             .clone();
@@ -1686,13 +1684,12 @@ mod tests {
 
     fn any_key_edge(space: &FieldRoutingSearchSpace) -> EdgeIndex {
         space
-            .cached_query_graph
-            .query_graph
+            .qg()
             .graph()
             .edge_indices()
             .find(|&idx| {
                 matches!(
-                    space.cached_query_graph.query_graph.graph()[idx].transition,
+                    space.qg().graph()[idx].transition,
                     QueryGraphEdgeTransition::KeyResolution,
                 )
             })

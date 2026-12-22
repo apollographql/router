@@ -45,6 +45,8 @@ use bulb_search::BulbTermination;
 use bulb_search::bulb_search;
 use fetch_graph::FetchGraph;
 use field_routing::FieldRoutingSearchSpace;
+use field_routing::cached_query_graph::CachedQueryGraph;
+pub(crate) use field_routing::cached_query_graph::RoutingIndex;
 use field_routing::state::PendingSelection;
 use field_routing::state::PlanState;
 use petgraph::graph::NodeIndex;
@@ -116,31 +118,21 @@ impl BulbBudget {
     }
 }
 
-/// Entry point for the field-routing BULB planner: drives query planning
-/// field-by-field via BULB on the `FieldRoutingSearchSpace`.
-#[tracing::instrument(level = "debug", skip_all, name = "build_bulb_plan")]
-pub(crate) fn build_bulb_plan(
+pub(crate) fn search_space(
     parameters: &QueryPlanningParameters,
-    selection_set: &SelectionSet,
-    naming: &mut OperationNaming,
-    budget: &mut BulbBudget,
-    has_defers: bool,
-) -> Result<BulbPlan, FederationError> {
-    debug!(
-        selections = selection_set.selections.len(),
-        root_kind = ?parameters.operation.root_kind,
-        "entering build_bulb_plan",
-    );
-
-    let query_graph = &parameters.federated_query_graph;
+) -> Result<FieldRoutingSearchSpace, FederationError> {
+    let index = parameters
+        .routing_index
+        .as_ref()
+        .ok_or_else(|| FederationError::internal("Missing incremental routing index"))?;
     let supergraph_schema = &parameters.supergraph_schema;
 
     // Normalization skips the sibling-typename strip for the incremental
     // planner (see `normalize_operation`), so __typename selections arrive
     // inline and route like any other field.
-    let search_space = FieldRoutingSearchSpace {
-        cached_query_graph: field_routing::cached_query_graph::CachedQueryGraph::new(
-            query_graph.clone(),
+    Ok(FieldRoutingSearchSpace {
+        cached_query_graph: CachedQueryGraph::new(
+            index.clone(),
             parameters.override_conditions.clone(),
         ),
         supergraph_schema: supergraph_schema.clone(),
@@ -154,10 +146,29 @@ pub(crate) fn build_bulb_plan(
         // planning runs one search per group of root fields.
         response_keys: field_routing::response_keys::OperationResponseKeys::new(
             &parameters.operation.selection_set,
-            supergraph_schema,
+            &index.requires,
         ),
-    };
+    })
+}
 
+/// Entry point for the field-routing BULB planner: drives query planning
+/// field-by-field via BULB on the `FieldRoutingSearchSpace`.
+#[tracing::instrument(level = "debug", skip_all, name = "build_bulb_plan")]
+pub(crate) fn build_bulb_plan(
+    search_space: &FieldRoutingSearchSpace,
+    parameters: &QueryPlanningParameters,
+    selection_set: &SelectionSet,
+    naming: &mut OperationNaming,
+    budget: &mut BulbBudget,
+    has_defers: bool,
+) -> Result<BulbPlan, FederationError> {
+    debug!(
+        selections = selection_set.selections.len(),
+        root_kind = ?parameters.operation.root_kind,
+        "entering build_bulb_plan",
+    );
+
+    let query_graph = &parameters.federated_query_graph;
     let root_qg_node = parameters.head;
     let root_node_data = query_graph.node_weight(root_qg_node)?;
     let initial = match &root_node_data.type_ {
@@ -178,7 +189,7 @@ pub(crate) fn build_bulb_plan(
         )),
     };
     run_bulb_and_finalize(
-        &search_space,
+        search_space,
         parameters,
         selection_set,
         initial,

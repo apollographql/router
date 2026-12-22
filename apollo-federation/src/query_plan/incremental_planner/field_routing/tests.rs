@@ -1265,10 +1265,8 @@ fn restrict_to_filters_enumerated_options() {
     assert!(none.is_empty(), "restrict_to must drop every other option");
 }
 
-/// Shareable-fork detection asks this for every dispatch on a shareable
-/// path, so the per-subgraph schema scan is cached by (type, field).
 #[test]
-fn field_in_multiple_subgraphs_is_cached_per_type_and_field() {
+fn field_in_multiple_subgraphs_distinguishes_fields_on_the_same_type() {
     let space = search_space();
     let fetch_node = NodeIndex::new(0);
     let in_both = t_pending(&space, "z", fetch_node, None);
@@ -1288,9 +1286,6 @@ fn field_in_multiple_subgraphs_is_cached_per_type_and_field() {
             .field_in_multiple_subgraphs(&field(&only_b), only_b.query_graph_node)
             .expect("lookup succeeds")
     );
-    let cache = space.caches.fields_in_multiple_subgraphs.borrow();
-    assert_eq!(cache.get(&(name!("T"), name!("z"))), Some(&true));
-    assert_eq!(cache.get(&(name!("T"), name!("y"))), Some(&false));
 }
 
 /// State with root group A feeding entity group B, so an ordering
@@ -3255,6 +3250,10 @@ fn plan_with_budget(
     let selection_set = operation.selection_set.clone();
     let parameters = QueryPlanningParameters {
         supergraph_schema: supergraph.schema.clone(),
+        routing_index: Some(Arc::new(super::super::RoutingIndex::new(
+            query_graph.clone(),
+            &supergraph.schema,
+        ))),
         federated_query_graph: query_graph.clone(),
         operation: Arc::new(operation),
         fetch_id_generator: Arc::new(
@@ -3277,8 +3276,14 @@ fn plan_with_budget(
 
     let mut budget = budget(&parameters.config.incremental_planner);
     let mut naming = super::super::OperationNaming::new(false);
-    let result =
-        super::super::build_bulb_plan(&parameters, &selection_set, &mut naming, &mut budget, false);
+    let result = super::super::build_bulb_plan(
+        &super::super::search_space(&parameters).unwrap(),
+        &parameters,
+        &selection_set,
+        &mut naming,
+        &mut budget,
+        false,
+    );
     (result, statistics)
 }
 
@@ -7300,7 +7305,7 @@ fn product_key_edge(
     from: &str,
     to: &str,
 ) -> (NodeIndex, Arc<SelectionSet>) {
-    let qg = &space.cached_query_graph.query_graph;
+    let qg = space.qg();
     let from_node = test_support::node_for(space, from, "Product");
     let to_node = test_support::node_for(space, to, "Product");
     let edge = qg
