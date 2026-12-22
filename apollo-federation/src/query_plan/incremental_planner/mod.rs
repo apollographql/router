@@ -340,7 +340,7 @@ fn run_bulb_and_finalize(
         .to_query_plan_with_defer(&mut build_ctx, defer_info.as_ref())?;
     #[cfg(test)]
     assert!(
-        (score.2 - cost).abs() < 1e-6,
+        (score.primary.2 - cost).abs() < 1e-6,
         "score {score:?} vs plan {cost}"
     );
     naming.counter = build_ctx.operation_counter;
