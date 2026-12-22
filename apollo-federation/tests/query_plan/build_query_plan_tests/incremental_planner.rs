@@ -9992,7 +9992,7 @@ const FRAGMENT_SUBGRAPHS: &[(&str, &str)] = &[
         "s0",
         r#"
           type Query { root: V @shareable }
-          type V @key(fields: "k") { k: ID! item: Item }
+          type V @key(fields: "k") { k: ID! item: Item book: Book }
           union Item = Book | Other
           interface Named { name: String }
           type Book implements Named @key(fields: "id") { id: ID! name: String }
@@ -10047,6 +10047,41 @@ fn shareable_field_forks_pin_concrete_fragment_remainders() {
     assert_plans_like_classic(
         FRAGMENT_SUBGRAPHS,
         "{ root { a x:a y:a b item { ... on Named { name } ... on Other { id } } } }",
+        (1, 3),
+    );
+}
+
+#[test]
+fn shareable_field_forks_across_conditional_roots() {
+    assert_plans_like_classic(
+        FRAGMENT_SUBGRAPHS,
+        "query($show: Boolean!, $more: Boolean!) {
+            root { item { ... on Named { name } } a b }
+            root @include(if: $show) { item { ... on Other { id } } a }
+            root @include(if: $more) { item { ... on Named { name } } b }
+        }",
+        (1, 3),
+    );
+}
+
+#[test]
+fn shareable_field_forks_keep_siblings_and_fragment_conditions() {
+    assert_plans_like_classic(
+        FRAGMENT_SUBGRAPHS,
+        "query($show: Boolean!) {
+            extra: root { a }
+            root { item { ... on Named { name } } a b }
+            ... @include(if: $show) { root { item { ... on Other { id } } b } }
+        }",
+        (1, 3),
+    );
+}
+
+#[test]
+fn shareable_field_forks_with_vacuous_and_partial_conditions() {
+    assert_plans_like_classic(
+        FRAGMENT_SUBGRAPHS,
+        "query($show: Boolean!) { root { item { ... on Named { name } } book { ... on Named @include(if: $show) { name } } a b } }",
         (1, 3),
     );
 }

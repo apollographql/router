@@ -10,6 +10,7 @@ use tracing::trace;
 use super::FieldRoutingSearchSpace;
 use super::RoutingSiteKey;
 use super::fork::ForkRemainder;
+use super::fork::RootPartition;
 use super::state::PendingSelection;
 use crate::connectors::EntityResolver;
 use crate::connectors::index::IndexedConnector;
@@ -72,11 +73,20 @@ pub(crate) enum RoutingChoice {
     /// Direct edge in the current subgraph.
     Local(EdgeInfo),
     /// Key hop whose @key conditions are locally available.
-    KeyHopWithLocalKey { edge: EdgeInfo, key: KeyHopInfo },
+    KeyHopWithLocalKey {
+        edge: EdgeInfo,
+        key: KeyHopInfo,
+    },
     /// Key hop whose @key conditions are covered by an ancestor @provides.
-    KeyHopWithProvidedKey { edge: EdgeInfo, key: KeyHopInfo },
+    KeyHopWithProvidedKey {
+        edge: EdgeInfo,
+        key: KeyHopInfo,
+    },
     /// Key hop whose @key conditions must be fetched from other subgraphs.
-    KeyHopWithExternalKey { edge: EdgeInfo, key: KeyHopInfo },
+    KeyHopWithExternalKey {
+        edge: EdgeInfo,
+        key: KeyHopInfo,
+    },
     /// Hop to the root type of another subgraph.
     RootHop(EdgeInfo),
     /// Multi-hop key chain through intermediate subgraphs.
@@ -92,7 +102,9 @@ pub(crate) enum RoutingChoice {
         intermediate_hops: Vec<IntermediateKeyHop>,
     },
     /// Connector resolving the field directly (no key hop).
-    ConnectorDirect { entry: Arc<IndexedConnector> },
+    ConnectorDirect {
+        entry: Arc<IndexedConnector>,
+    },
     /// Connector reached through entity resolution.
     ConnectorEntityResolver {
         entry: Arc<IndexedConnector>,
@@ -102,6 +114,7 @@ pub(crate) enum RoutingChoice {
     StripFragment,
     /// Per-concrete-type explosion at an abstract position.
     TypeExplosion,
+    RootPartition(Arc<RootPartition>),
     /// The primary edge choice, fetching `kept`, plus the children its
     /// remainders fetch under the same field in other subgraphs.
     Fork {
@@ -124,6 +137,7 @@ impl RoutingChoice {
             | Self::KeyHopWithExternalKey { edge: e, .. }
             | Self::ChainedKeyHop { edge: e, .. }
             | Self::CircularKeyHop { edge: e, .. } => Some(e),
+            Self::RootPartition(partition) => Some(&partition.primary),
             Self::Fork { primary, .. } => primary.edge(),
             Self::ConnectorDirect { .. }
             | Self::ConnectorEntityResolver { .. }
@@ -251,7 +265,7 @@ impl RoutingChoice {
         let variant = match self {
             Self::Fork { primary, .. } => return primary.rank(),
             Self::Provides(_) => 0,
-            Self::Local(_) => 1,
+            Self::Local(_) | Self::RootPartition(_) => 1,
             // Same-subgraph entity re-entry for in-place-unresolvable @requires
             // ranks above regular key hops but below direct local.
             Self::KeyHopWithLocalKey { key, .. } if key.self_entity_reentry => 2,

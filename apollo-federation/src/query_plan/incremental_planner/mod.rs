@@ -176,11 +176,15 @@ pub(crate) fn build_bulb_plan(
         // A FederatedRootType head fans out to per-subgraph roots via
         // SubgraphEnteringTransition edges; commit_choice creates the root
         // fetch group from the chosen subgraph, so the placeholder is unused.
-        QueryGraphNodeType::FederatedRootType(_) => PlanState::new(root_pending_selections(
-            selection_set,
-            root_qg_node,
-            NodeIndex::end(),
-        )),
+        QueryGraphNodeType::FederatedRootType(kind) => {
+            let pending = root_pending_selections(selection_set, root_qg_node, NodeIndex::end());
+            let initial = PlanState::new(pending);
+            if *kind == crate::schema::position::SchemaRootDefinitionKind::Query && !has_defers {
+                search_space.with_root_partitions(initial)?
+            } else {
+                initial
+            }
+        }
     };
     run_bulb_and_finalize(
         &search_space,
