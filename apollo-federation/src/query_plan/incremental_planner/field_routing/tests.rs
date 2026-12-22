@@ -8473,3 +8473,34 @@ fn completed_search_cost_accounts_for_delayed_batches() {
     assert!(space.cost(&alternative) < space.cost(&state));
     assert!(!space.prefer_complete(&alternative, &state));
 }
+
+#[test]
+fn equal_primary_scores_prefer_less_deferred_work() {
+    let space = search_space();
+    let (state, root, _) = cyclic_fixture();
+    let schema = space.qg().schema_by_source(&Arc::from("b")).unwrap();
+    let parent = schema.entity_type().unwrap().unwrap().into();
+    let fields = SelectionSet::parse(schema.clone(), parent, "... on T { y }").unwrap();
+    let mut alternative = state.snapshot();
+    let deferred = alternative.graph.add_entity_group_with_defer(
+        &Arc::from("b"),
+        vec![],
+        Some("later".to_owned()),
+    );
+    alternative
+        .graph
+        .append_selection(deferred, &SharedPath::new(), Some(&Arc::new(fields)));
+    alternative.graph.add_dependency(root, deferred, vec![]);
+    let sibling = alternative.graph.add_entity_group_with_defer(
+        &Arc::from("b"),
+        vec![crate::query_plan::FetchDataPathElement::Key(
+            name!("other"),
+            Default::default(),
+        )],
+        Some("later".to_owned()),
+    );
+    alternative.graph.add_dependency(deferred, sibling, vec![]);
+    assert!(alternative.graph.may_rebatch(false));
+    assert!(space.prefer_complete(&state, &alternative));
+    assert!(!space.prefer_complete(&alternative, &state));
+}

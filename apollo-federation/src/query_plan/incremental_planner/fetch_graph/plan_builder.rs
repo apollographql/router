@@ -82,6 +82,13 @@ pub(crate) struct PlanBuildContext<'a> {
     pub(crate) skip_validation: bool,
 }
 
+/// Deferred work breaks ties without changing the reported primary cost.
+#[derive(Debug, Default, PartialEq, PartialOrd)]
+pub(crate) struct CompletedPlanScore {
+    pub(crate) primary: (u32, usize, QueryPlanCost),
+    deferred: (u32, usize, QueryPlanCost),
+}
+
 struct ContextInputs {
     variables: Vec<(Name, Node<apollo_compiler::ast::Type>)>,
     rewrites: Vec<Arc<FetchDataRewrite>>,
@@ -462,15 +469,11 @@ impl FetchGraph {
         &self,
         query_graph: &QueryGraph,
         index: &super::ConnectorIndex,
-    ) -> Result<(u32, usize, QueryPlanCost), FederationError> {
+    ) -> Result<CompletedPlanScore, FederationError> {
         let mut graph = self.snapshot();
         graph.prepare_for_plan(index);
-        // Only the primary block contributes to the reported plan cost.
         let mut selections = NodeSelections::new();
         for node in graph.graph.node_indices() {
-            if graph.graph[node].defer_ref.is_some() {
-                continue;
-            }
             let (schema, parent) = graph.selection_parent(query_graph, node)?;
             let (fields, conditions) = graph.node_selection(node, schema, &parent)?;
             if !fields.selections.is_empty() && conditions != Conditions::Boolean(false) {
@@ -480,29 +483,26 @@ impl FetchGraph {
         let nodes: Vec<_> = selections.keys().copied().collect();
         let units = graph.units(&nodes, &selections);
         let depths = graph.pipeline_depths()?;
-        let cost = units
-            .members
-            .values()
-            .map(|members| {
-                let depth = members
-                    .iter()
-                    .map(|node| depths[node.index()])
-                    .max()
-                    .unwrap_or_default();
-                let fields: f64 = members.iter().map(|n| selections[n].0.cost(1.0)).sum();
-                (FETCH_COST + fields + (members.len() - 1) as f64 * MEMBER_COST)
-                    * pipelining_factor(depth)
-            })
-            .sum();
-        Ok((
-            nodes
+        let mut score = CompletedPlanScore::default();
+        // Batch members share a defer scope, so each request belongs to one block.
+        for (unit, members) in &units.members {
+            let block = if graph.graph[*unit].defer_ref.is_some() {
+                &mut score.deferred
+            } else {
+                &mut score.primary
+            };
+            let depth = members
                 .iter()
                 .map(|n| depths[n.index()])
                 .max()
-                .unwrap_or_default(),
-            units.members.len(),
-            cost,
-        ))
+                .unwrap_or_default();
+            let fields: f64 = members.iter().map(|n| selections[n].0.cost(1.0)).sum();
+            block.0 = block.0.max(depth);
+            block.1 += 1;
+            block.2 += (FETCH_COST + fields + (members.len() - 1) as f64 * MEMBER_COST)
+                * pipelining_factor(depth);
+        }
+        Ok(score)
     }
 
     fn units(&self, nodes: &[NodeIndex], selections: &NodeSelections) -> Units {
@@ -2008,7 +2008,8 @@ mod tests {
         assert!(graph.may_rebatch(true));
         let (_, requests, cost) = graph
             .completed_plan_score(&qg, &Default::default())
-            .unwrap();
+            .unwrap()
+            .primary;
         assert_eq!(requests, 3);
         assert!(cost > graph.cost());
     }
@@ -2038,7 +2039,8 @@ mod tests {
         add_keyed_entity_dependency(&mut graph, middle, deep, &supergraph_schema);
         let (depth, requests, scored) = graph
             .completed_plan_score(&qg, &Default::default())
-            .unwrap();
+            .unwrap()
+            .primary;
         assert_eq!((depth, requests), (2, 3));
         graph.merge_and_batch();
         assert!(graph.batch_members(deep).unwrap().contains(&shallow));
