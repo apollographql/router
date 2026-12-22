@@ -248,7 +248,7 @@ fn unused_or_unshared_directive_names_are_not_hinted() {
     assert_eq!(collision_hints(&supergraph), "");
 }
 
-const UNLINKED_CUSTOM_HINT: &str = r#"Directive "@custom" in subgraph "B" is not merged into the "@custom" directive of the supergraph, because the subgraph does not import it from the same spec with "@link"."#;
+const IGNORED_CUSTOM_HINT: &str = r#"Directive "@custom" in subgraph "B" is not merged into the "@custom" directive of the supergraph, because the subgraph does not import it from the same spec with "@link"."#;
 
 const COMPOSED_CUSTOM: &str = r#"
     extend schema
@@ -261,11 +261,11 @@ const COMPOSED_CUSTOM: &str = r#"
 #[rstest]
 #[case::unlinked(
     "directive @custom on FIELD_DEFINITION type Query { b: Int @custom }",
-    UNLINKED_CUSTOM_HINT
+    IGNORED_CUSTOM_HINT
 )]
 #[case::executable(
     "directive @custom on FIELD type Query { b: Int }",
-    UNLINKED_CUSTOM_HINT
+    IGNORED_CUSTOM_HINT
 )]
 #[case::other_spec(
     r#"
@@ -273,7 +273,7 @@ const COMPOSED_CUSTOM: &str = r#"
     directive @custom on FIELD_DEFINITION
     type Query { b: Int @custom }
     "#,
-    UNLINKED_CUSTOM_HINT
+    IGNORED_CUSTOM_HINT
 )]
 #[case::linked_but_not_composed(
     r#"

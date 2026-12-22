@@ -32,7 +32,7 @@ impl Merger {
         for (idx, subgraph) in self.subgraphs.iter().enumerate() {
             let source = self.merged_type_in_subgraph(subgraph, type_def);
             if source.is_none()
-                && let Some(unmerged) = subgraph.schema().try_get_type(type_def)
+                && let Some(ignored) = subgraph.schema().try_get_type(type_def)
             {
                 self.error_reporter.add_hint(CompositionHint {
                     definition: HintCode::IgnoredSubgraphElement.definition(),
@@ -40,7 +40,7 @@ impl Merger {
                         "Type \"{type_def}\" in subgraph \"{}\" is not merged into the \"{type_def}\" type of the supergraph, because the subgraph imports it from a spec with \"@link\".",
                         subgraph.name
                     ),
-                    locations: unmerged.locations(subgraph),
+                    locations: ignored.locations(subgraph),
                 });
             }
             sources.insert(idx, source);

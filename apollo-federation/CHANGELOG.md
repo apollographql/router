@@ -39,6 +39,18 @@ The same hint is reported when a subgraph has a type or directive that is not
 merged while the supergraph has a different one with that name, including
 directives composed with `@composeDirective`.
 
+This also fixes these name collisions:
+
+- A subgraph's own `@context(name: Int)` no longer makes composition panic when
+  another subgraph imports `@context`.
+- An executable directive such as `directive @inaccessible on FIELD` no longer
+  removes the federation directive and its applications from the supergraph.
+- Importing a federation type such as `Policy` or `FieldSet` no longer fails
+  composition with an internal error when another subgraph defines its own type
+  with that name. The imported type is not merged with it.
+- A subgraph's own `@cacheTag` no longer fails composition with an internal error
+  when another subgraph imports `@cacheTag`.
+
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11133>
 
 ## 🚀 Features
@@ -173,20 +185,6 @@ the other side are kept without being combined, so overlapping requirements,
 such as the same roles listed in several subgraphs, don't multiply.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11134>
-
-### Fix name collisions between subgraph and spec elements ([PR #11133](https://github.com/apollographql/router/pull/11133))
-
-- A subgraph's own `@context(name: Int)` no longer makes composition panic when
-  another subgraph imports `@context`.
-- An executable directive such as `directive @inaccessible on FIELD` no longer
-  removes the federation directive and its applications from the supergraph.
-- Importing a federation type such as `Policy` or `FieldSet` no longer fails
-  composition with an internal error when another subgraph defines its own type
-  with that name. The imported type is not merged with it.
-- A subgraph's own `@cacheTag` no longer fails composition with an internal error
-  when another subgraph imports `@cacheTag`.
-
-By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11133>
 
 # [2.x](unreleased) - Unreleased
 

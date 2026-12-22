@@ -590,7 +590,7 @@ impl Merger {
             });
         }
 
-        self.hint_on_unmerged_directive_name_collisions();
+        self.hint_on_ignored_directives();
 
         // Create empty objects for all types and directive definitions
         trace!("Adding shallow types and directives to merged schema");
@@ -1098,13 +1098,13 @@ impl Merger {
     /// Hints about directives that composition drops from a subgraph while the supergraph has a
     /// different directive with the same name, since reading the supergraph would suggest they
     /// were merged.
-    fn hint_on_unmerged_directive_name_collisions(&mut self) {
+    fn hint_on_ignored_directives(&mut self) {
         for subgraph in &self.subgraphs {
             for (name, definition) in &subgraph.schema().schema().directive_definitions {
                 if !self.is_reserved_directive_name(name) {
                     continue;
                 }
-                if let Some(reason) = self.unmerged_directive_reason(subgraph, definition) {
+                if let Some(reason) = self.ignored_directive_reason(subgraph, definition) {
                     self.error_reporter.add_hint(CompositionHint {
                         definition: HintCode::IgnoredSubgraphElement.definition(),
                         message: format!(
@@ -1120,7 +1120,7 @@ impl Merger {
 
     /// Why a subgraph's directive with a reserved name is dropped, or `None` if it is merged or
     /// if there is nothing to drop.
-    fn unmerged_directive_reason(
+    fn ignored_directive_reason(
         &self,
         subgraph: &Subgraph<Validated>,
         definition: &DirectiveDefinition,
