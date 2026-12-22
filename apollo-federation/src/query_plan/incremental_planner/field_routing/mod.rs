@@ -124,8 +124,7 @@ type RoutingOptionsCache = RefCell<
     >,
 >;
 
-type KeyHopCache = RefCell<HashMap<(NodeIndex, RoutingSiteKey), Arc<Vec<RoutingChoice>>>>;
-type CanSatisfyCache = RefCell<HashMap<(ConditionsKey, Name, Arc<str>), bool>>;
+type KeyHopCache = RefCell<HashMap<(NodeIndex, RoutingSiteKey), Arc<[RoutingChoice]>>>;
 type ConditionsRoutableCache =
     RefCell<HashMap<(NodeIndex, ArcKey<crate::operation::SelectionMap>), bool>>;
 type StrandedCache =
@@ -138,7 +137,6 @@ type StrandedCache =
 pub(super) struct PlannerCaches {
     pub(super) routing_options: RoutingOptionsCache,
     key_hops: KeyHopCache,
-    pub(super) can_satisfy: CanSatisfyCache,
     pub(super) conditions_routable: ConditionsRoutableCache,
     /// Stranded parts of a selection set at a query graph node, for
     /// `fork_stranded_children`. The walk recurses through keyless
@@ -154,7 +152,6 @@ impl PlannerCaches {
         Self {
             routing_options: RefCell::new(HashMap::new()),
             key_hops: RefCell::new(HashMap::new()),
-            can_satisfy: RefCell::new(HashMap::new()),
             conditions_routable: RefCell::new(HashMap::new()),
             stranded: RefCell::new(HashMap::new()),
             key_hops_in_flight: RefCell::new(HashSet::new()),
@@ -169,7 +166,6 @@ impl PlannerCaches {
 
 /// Type position and schema at a query graph node.
 pub(super) struct NodeSource {
-    pub(super) subgraph: Arc<str>,
     pub(super) type_pos: CompositeTypeDefinitionPosition,
     pub(super) schema: ValidFederationSchema,
 }
@@ -220,7 +216,6 @@ impl FieldRoutingSearchSpace {
     pub(super) fn node_source(&self, node: NodeIndex) -> Result<NodeSource, FederationError> {
         let data = self.qg().node_weight(node)?;
         Ok(NodeSource {
-            subgraph: data.source.clone(),
             type_pos: data.type_.clone().try_into()?,
             schema: self.qg().schema_by_source(&data.source)?.clone(),
         })
@@ -290,12 +285,11 @@ impl FieldRoutingSearchSpace {
         conditions: &Arc<SelectionSet>,
         source: &NodeSource,
     ) -> Result<bool, FederationError> {
-        let satisfiable = self.cached_can_satisfy(
-            conditions,
-            &source.type_pos,
-            &source.subgraph,
-            &source.schema,
-        ) || self.conditions_resolvable_at_node(node, conditions)?;
+        let satisfiable = self
+            .cached_query_graph
+            .index
+            .can_satisfy(node, conditions, source)
+            || self.conditions_resolvable_at_node(node, conditions)?;
         Ok(satisfiable && !self.conditions_have_requires(node, conditions)?)
     }
 

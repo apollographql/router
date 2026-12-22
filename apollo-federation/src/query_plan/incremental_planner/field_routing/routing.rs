@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use apollo_compiler::Name;
+use parking_lot::RwLock;
 use petgraph::graph::EdgeIndex;
 use petgraph::graph::NodeIndex;
 use petgraph::visit::EdgeRef as _;
@@ -10,6 +11,7 @@ use tracing::trace;
 use super::FieldRoutingSearchSpace;
 use super::RoutingSiteKey;
 use super::cached_query_graph::Hop;
+use super::cached_query_graph::NodeResults;
 use super::fork::ForkRemainder;
 use super::state::PendingSelection;
 use crate::connectors::EntityResolver;
@@ -23,6 +25,32 @@ use crate::operation::TYPENAME_FIELD;
 use crate::query_graph::QueryGraphEdgeTransition;
 use crate::query_graph::QueryGraphNodeType;
 use crate::schema::position::CompositeTypeDefinitionPosition;
+
+enum RouteCache<'a> {
+    Shared(&'a RwLock<NodeResults>),
+    Local,
+    Skip,
+}
+
+struct RouteLookup<'a> {
+    cache: RouteCache<'a>,
+    outermost: bool,
+    guard_hits: u64,
+}
+
+impl<'a> RouteLookup<'a> {
+    /// A cycle can truncate a nested lookup. Only the outermost answer is
+    /// complete, and it depends on where this search entered the cycle.
+    fn destination(self, space: &FieldRoutingSearchSpace) -> RouteCache<'a> {
+        if self.guard_hits == space.caches.guard_hits.get() {
+            self.cache
+        } else if self.outermost && !matches!(self.cache, RouteCache::Skip) {
+            RouteCache::Local
+        } else {
+            RouteCache::Skip
+        }
+    }
+}
 
 /// Longest key-hop chain the BFS explores before pruning. Five hops
 /// covers realistic federation graphs, where entities rarely need more
@@ -1239,26 +1267,52 @@ impl FieldRoutingSearchSpace {
         });
     }
 
-    /// Cached key hop enumeration with integrated cycle guard. The guard
-    /// breaks mutual recursion with `conditions_routable`: re-entering a
-    /// (node, key) already on the call stack returns empty (circular).
-    /// Results are cached only when the guard did not fire (or this is
-    /// the outermost call, whose result is the stable fixpoint). The
-    /// provides_anchor path bypasses the cache because the same (node,
-    /// key) pair yields different hops under different ancestors.
+    fn route_lookup(&self, node: NodeIndex, provides_anchor: Option<NodeIndex>) -> RouteLookup<'_> {
+        let guard_hits = self.caches.guard_hits.get();
+        let cache = if provides_anchor.is_some() {
+            RouteCache::Skip
+        } else if guard_hits == 0
+            && self.disabled_subgraphs.is_empty()
+            && self.cached_query_graph.default_overrides
+        {
+            RouteCache::Shared(self.cached_query_graph.index.results(node))
+        } else {
+            // Once a cycle has been seen, later lookups may depend on its local answer.
+            RouteCache::Local
+        };
+        RouteLookup {
+            cache,
+            outermost: self.caches.key_hops_in_flight.borrow().is_empty(),
+            guard_hits,
+        }
+    }
+
+    /// Never hold a shared lock during enumeration. Conditions can recurse
+    /// into another hop at the same node.
     pub(super) fn cached_key_hops(
         &self,
         node: NodeIndex,
         provides_anchor: Option<NodeIndex>,
         key: RoutingSiteKey,
         edge_finder: impl Fn(NodeIndex) -> Option<EdgeIndex>,
-    ) -> Result<Arc<Vec<RoutingChoice>>, FederationError> {
-        if provides_anchor.is_none()
-            && let Some(cached) = self.caches.key_hops.borrow().get(&(node, key.clone()))
-        {
-            return Ok(cached.clone());
+    ) -> Result<Arc<[RoutingChoice]>, FederationError> {
+        if !self.cached_query_graph.index.has_hops(node) {
+            return Ok(Arc::default());
         }
-        let outermost = self.caches.key_hops_in_flight.borrow().is_empty();
+        let lookup = self.route_lookup(node, provides_anchor);
+        let cached = match lookup.cache {
+            RouteCache::Shared(results) => results.read().hops.get(&key).cloned(),
+            RouteCache::Local => self
+                .caches
+                .key_hops
+                .borrow()
+                .get(&(node, key.clone()))
+                .cloned(),
+            RouteCache::Skip => None,
+        };
+        if let Some(hops) = cached {
+            return Ok(hops);
+        }
         if !self
             .caches
             .key_hops_in_flight
@@ -1271,9 +1325,8 @@ impl FieldRoutingSearchSpace {
                 ?key,
                 "key-hop cycle guard hit: circular key resolves to no hops"
             );
-            return Ok(Arc::new(Vec::new()));
+            return Ok(Arc::default());
         }
-        let hits_before = self.caches.guard_hits.get();
         let mut hops = Vec::new();
         let result =
             self.append_key_hop_options_inner(node, provides_anchor, &mut hops, &edge_finder);
@@ -1282,12 +1335,18 @@ impl FieldRoutingSearchSpace {
             .borrow_mut()
             .remove(&(node, key.clone()));
         result?;
-        let hops = Arc::new(hops);
-        if provides_anchor.is_none() && (outermost || self.caches.guard_hits.get() == hits_before) {
-            self.caches
-                .key_hops
-                .borrow_mut()
-                .insert((node, key), hops.clone());
+        let hops: Arc<[RoutingChoice]> = hops.into();
+        match lookup.destination(self) {
+            RouteCache::Shared(results) => {
+                results.write().hops.insert(key, hops.clone());
+            }
+            RouteCache::Local => {
+                self.caches
+                    .key_hops
+                    .borrow_mut()
+                    .insert((node, key), hops.clone());
+            }
+            RouteCache::Skip => {}
         }
         Ok(hops)
     }
@@ -1320,12 +1379,21 @@ impl FieldRoutingSearchSpace {
         node: NodeIndex,
         conditions: &SelectionSet,
     ) -> Result<bool, FederationError> {
-        let cache_key = (node, super::ArcKey::new(&conditions.selections));
-        if let Some(&cached) = self.caches.conditions_routable.borrow().get(&cache_key) {
-            return Ok(cached);
+        let key = super::ArcKey::new(&conditions.selections);
+        let lookup = self.route_lookup(node, None);
+        let cached = match lookup.cache {
+            RouteCache::Shared(results) => results.read().routable.get(&key).copied(),
+            RouteCache::Local => self
+                .caches
+                .conditions_routable
+                .borrow()
+                .get(&(node, key.clone()))
+                .copied(),
+            RouteCache::Skip => None,
+        };
+        if let Some(result) = cached {
+            return Ok(result);
         }
-        let outermost = self.caches.key_hops_in_flight.borrow().is_empty();
-        let hits_before = self.caches.guard_hits.get();
         let mut result = true;
         for sel in conditions.selections.values() {
             let routable = match sel {
@@ -1339,15 +1407,17 @@ impl FieldRoutingSearchSpace {
                 break;
             }
         }
-        // Cache when no guard fired during this evaluation, or when this
-        // is the outermost call (no key hop enumeration in progress). The
-        // outermost result is the deterministic fixpoint a fresh call would
-        // recompute, so it is safe to memoize even if guards fired inside.
-        if outermost || self.caches.guard_hits.get() == hits_before {
-            self.caches
-                .conditions_routable
-                .borrow_mut()
-                .insert(cache_key, result);
+        match lookup.destination(self) {
+            RouteCache::Shared(results) => {
+                results.write().routable.insert(key, result);
+            }
+            RouteCache::Local => {
+                self.caches
+                    .conditions_routable
+                    .borrow_mut()
+                    .insert((node, key), result);
+            }
+            RouteCache::Skip => {}
         }
         Ok(result)
     }
@@ -1607,6 +1677,31 @@ mod tests {
             space.cached_query_graph.index.root_targets(node),
             &[test_support::node_for(&space, "b", "Query")]
         );
+    }
+
+    #[test]
+    fn recursive_lookups_do_not_publish_partial_routes() {
+        let space = search_space();
+        let node = test_support::node_for(&space, "S1", "T");
+        let site = RoutingSiteKey::Field(name!("y"));
+        let outer = space.route_lookup(node, None);
+        assert!(matches!(outer.cache, RouteCache::Shared(_)));
+        space
+            .cached_key_hops(node, None, site.clone(), |_| {
+                let nested = space.route_lookup(node, None);
+                let guarded = space
+                    .cached_key_hops(node, None, site.clone(), |_| unreachable!())
+                    .unwrap();
+                assert!(guarded.is_empty());
+                assert!(matches!(nested.destination(&space), RouteCache::Skip));
+                None
+            })
+            .unwrap();
+        assert!(matches!(outer.destination(&space), RouteCache::Local));
+        assert!(matches!(
+            space.route_lookup(node, None).cache,
+            RouteCache::Local
+        ));
     }
 
     #[test]

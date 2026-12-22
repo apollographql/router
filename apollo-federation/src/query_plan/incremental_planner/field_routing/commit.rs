@@ -481,7 +481,11 @@ impl FieldRoutingSearchSpace {
         new_group: NodeIndex,
         key_input: Option<Arc<InputContribution>>,
     ) -> Result<(), FederationError> {
-        if !self.can_satisfy(key_conditions, &source.type_pos, &source.schema) {
+        if !self.cached_query_graph.index.can_satisfy(
+            pending.query_graph_node,
+            key_conditions,
+            source,
+        ) {
             return Err(FederationError::internal(format!(
                 "circular key conditions unsatisfiable at {}: {}",
                 source.type_pos.type_name(),

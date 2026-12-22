@@ -783,6 +783,28 @@ fn progressive_override_is_evaluated_per_operation() {
 }
 
 #[test]
+fn warmed_planner_matches_fresh_plans_across_operations() {
+    let planner =
+        QueryPlanner::new(&Supergraph::new(REQUIRES_SCHEMA).unwrap(), default_config()).unwrap();
+    for query in [
+        "{ product { shippingCost } user { profile { id } } }",
+        "{ productInB { cost: shippingCost } user { profile { detail } } }",
+        "{ product { weight: id shippingCost } user { p: profile { id } } }",
+    ] {
+        let doc = apollo_compiler::ExecutableDocument::parse_and_validate(
+            planner.api_schema().schema(),
+            query,
+            "test.graphql",
+        )
+        .unwrap();
+        let plan = planner
+            .build_query_plan(&doc, None, Default::default())
+            .unwrap();
+        assert_eq!(plan.to_string(), plan_query(REQUIRES_SCHEMA, query));
+    }
+}
+
+#[test]
 fn progressive_override_routes_to_overrider_when_label_active() {
     let plan_str = plan_query_with_options(
         REQUIRES_SCHEMA,

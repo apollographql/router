@@ -233,7 +233,7 @@ impl FieldRoutingSearchSpace {
         &self,
         node: NodeIndex,
         field: &Field,
-    ) -> Result<Arc<Vec<RoutingChoice>>, FederationError> {
+    ) -> Result<Arc<[RoutingChoice]>, FederationError> {
         let key = RoutingSiteKey::Field(field.name().clone());
         self.cached_key_hops(node, None, key, |key_target| {
             self.cached_query_graph.edge_for_field(key_target, field)

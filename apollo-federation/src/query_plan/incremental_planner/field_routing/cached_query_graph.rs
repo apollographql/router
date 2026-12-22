@@ -6,16 +6,23 @@ use std::sync::OnceLock;
 
 use apollo_compiler::Name;
 use hashbrown::HashMap;
+use parking_lot::RwLock;
 use petgraph::graph::EdgeIndex;
 use petgraph::graph::NodeIndex;
 use petgraph::visit::EdgeRef;
 
+use super::ArcKey;
+use super::ConditionsKey;
+use super::NodeSource;
+use super::RoutingSiteKey;
 use super::conditions::can_satisfy_conditions;
 use super::response_keys::RequiresLookup;
+use super::routing::RoutingChoice;
 use super::routing::selection_leaf_count;
 use crate::error::FederationError;
 use crate::operation::Field;
 use crate::operation::InlineFragment;
+use crate::operation::SelectionMap;
 use crate::operation::SelectionSet;
 use crate::query_graph::OverrideConditions;
 use crate::query_graph::QueryGraph;
@@ -54,6 +61,16 @@ struct NodeRouting {
     roots: Box<[NodeIndex]>,
     hops: Vec<Hop>,
     local_key: OnceLock<Option<(Arc<SelectionSet>, usize)>>,
+    results: LazySlot<RwLock<NodeResults>>,
+}
+
+/// Keys and conditions come from schema coordinates and planner-owned field
+/// sets. Client selections and response paths stay in the search space.
+#[derive(Default)]
+pub(super) struct NodeResults {
+    satisfiable: HashMap<ConditionsKey, bool>,
+    pub(super) hops: HashMap<RoutingSiteKey, Arc<[RoutingChoice]>>,
+    pub(super) routable: HashMap<ArcKey<SelectionMap>, bool>,
 }
 
 #[derive(Default)]
@@ -208,6 +225,40 @@ impl RoutingIndex {
         &self.node(node).hops
     }
 
+    pub(super) fn results(&self, node: NodeIndex) -> &RwLock<NodeResults> {
+        self.node(node).results.get_or_init(Default::default)
+    }
+
+    pub(super) fn has_hops(&self, node: NodeIndex) -> bool {
+        let routing = self.node(node);
+        !routing.roots.is_empty() || !routing.hops.is_empty()
+    }
+
+    /// Only keys and requirements owned by the planner can be retained here.
+    pub(super) fn can_satisfy(
+        &self,
+        node: NodeIndex,
+        conditions: &Arc<SelectionSet>,
+        source: &NodeSource,
+    ) -> bool {
+        let routing = self.node(node);
+        if let Some(hop) = routing.hops.iter().find(|h| {
+            h.conditions
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, conditions))
+        }) {
+            return hop.local;
+        }
+        let key = ConditionsKey::new(conditions);
+        let results = self.results(node);
+        if let Some(&cached) = results.read().satisfiable.get(&key) {
+            return cached;
+        }
+        let result = can_satisfy_conditions(conditions, &source.type_pos, &source.schema);
+        results.write().satisfiable.insert(key, result);
+        result
+    }
+
     pub(super) fn local_key(
         &self,
         node: NodeIndex,
@@ -230,11 +281,16 @@ impl RoutingIndex {
 pub(crate) struct CachedQueryGraph {
     pub(super) index: Arc<RoutingIndex>,
     override_conditions: OverrideConditions,
+    pub(super) default_overrides: bool,
 }
 
 impl CachedQueryGraph {
     pub(crate) fn new(index: Arc<RoutingIndex>, override_conditions: OverrideConditions) -> Self {
+        let default_overrides = override_conditions.len()
+            == index.query_graph.override_condition_labels().len()
+            && !override_conditions.values().any(|enabled| *enabled);
         Self {
+            default_overrides,
             index,
             override_conditions,
         }
