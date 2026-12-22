@@ -4678,6 +4678,53 @@ mod satisfiability {
     use super::*;
 
     #[test]
+    fn entity_without_lookup_is_not_reachable() {
+        // `reviews` declares `@key(fields: "id")` but no lookup recalls `Product` there, so the key is
+        // identity only and `reviewCount` cannot be reached.
+        assert_errors(
+            &[
+                ("products", PRODUCTS),
+                (
+                    "reviews",
+                    r#"
+                    type Query { review(id: ID!): Review @lookup }
+                    type Review @key(fields: "id") { id: ID! }
+                    type Product @key(fields: "id") { id: ID! reviewCount: Int! }
+                    "#,
+                ),
+            ],
+            &[(
+                "SATISFIABILITY_ERROR",
+                r#"The following supergraph API query:
+{
+  topProducts {
+    reviewCount
+  }
+}
+cannot be satisfied by the subgraphs because:
+- from subgraph "products":
+  - cannot find field "Product.reviewCount".
+  - cannot move to subgraph "reviews", which has field "Product.reviewCount", because no @lookup field in subgraph "reviews" resolves type "Product"."#,
+            )],
+        );
+    }
+
+    #[test]
+    fn entity_with_lookup_is_reachable() {
+        compose_sources(&[
+            ("products", PRODUCTS),
+            (
+                "reviews",
+                r#"
+                type Query { productById(id: ID!): Product @lookup @internal }
+                type Product @key(fields: "id") { id: ID! reviewCount: Int! }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
     fn provides_of_a_federation_subgraph_next_to_source_schemas() {
         // `reviews` is a federation subgraph, so its `@provides` still makes `User.name`
         // reachable, even though `users` cannot be entered.
