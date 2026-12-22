@@ -9,6 +9,7 @@ use tracing::trace;
 
 use super::FieldRoutingSearchSpace;
 use super::RoutingSiteKey;
+use super::cached_query_graph::Hop;
 use super::fork::ForkRemainder;
 use super::state::PendingSelection;
 use crate::connectors::EntityResolver;
@@ -39,6 +40,7 @@ pub(crate) struct EdgeInfo {
 /// Key-hop metadata carried by key-based routing choices.
 #[derive(Clone, Debug)]
 pub(crate) struct KeyHopInfo {
+    pub(super) leaf_count: usize,
     /// @key fields entering the target group.
     pub(crate) key_conditions: Arc<SelectionSet>,
     /// Whether the anchor fetch can select @requires conditions in place.
@@ -268,9 +270,7 @@ impl RoutingChoice {
             Self::StripFragment => 11,
             Self::TypeExplosion => 12,
         };
-        let key_size = self
-            .key_opt()
-            .map_or(0, |key| selection_leaf_count(&key.key_conditions));
+        let key_size = self.key_opt().map_or(0, |key| key.leaf_count);
         (variant, key_size)
     }
 }
@@ -365,18 +365,19 @@ impl FieldRoutingSearchSpace {
         force_hop: bool,
     ) -> Result<(), FederationError> {
         let in_place = self.requires_conditions_resolvable_in_place(node, edge_idx)?;
-        let key = self.qg().get_locally_satisfiable_key(node)?;
+        let key = self.cached_query_graph.index.local_key(node)?;
         if in_place && !(force_hop && key.is_some()) {
             options.push(self.direct_choice(edge_idx, target_subgraph.clone())?);
         }
-        if let Some(key) = key {
+        if let Some((key, leaf_count)) = key {
             options.push(RoutingChoice::KeyHopWithLocalKey {
                 edge: EdgeInfo {
                     edge_index: edge_idx,
                     target_subgraph: target_subgraph.clone(),
                 },
                 key: KeyHopInfo {
-                    key_conditions: Arc::new(key),
+                    key_conditions: key,
+                    leaf_count,
                     requires_resolvable_in_place: in_place,
                     conditions_unroutable: false,
                     self_entity_reentry: true,
@@ -395,49 +396,40 @@ impl FieldRoutingSearchSpace {
     ) -> Result<(), FederationError> {
         let current_node = self.qg().node_weight(pending_node)?;
         let current_source = current_node.source.clone();
-        let source_type: Option<CompositeTypeDefinitionPosition> =
-            current_node.type_.clone().try_into().ok();
-        let source_schema = self.qg().schema_by_source(&current_source).ok();
-
-        let mut candidates: Vec<KeyHopCandidate> = Vec::new();
-        let mut need_chain: Vec<(NodeIndex, EdgeIndex)> = Vec::new();
-
-        for key_edge_idx in self
-            .qg()
-            .out_edges(pending_node)
-            .into_iter()
-            .map(|e| e.id())
-        {
-            let key_edge = self.qg().edge_weight(key_edge_idx)?;
-            if !matches!(
-                key_edge.transition,
-                QueryGraphEdgeTransition::KeyResolution
-                    | QueryGraphEdgeTransition::RootTypeResolution { .. }
-            ) {
+        let mut candidates = Vec::new();
+        for &target in self.cached_query_graph.index.root_targets(pending_node) {
+            let Some(found_edge_idx) = edge_finder(target) else {
                 continue;
+            };
+            let source = &self.qg().graph()[target].source;
+            if *source != current_source && !self.disabled_subgraphs.contains(source) {
+                KeyHopCandidate::insert_or_replace(
+                    &mut candidates,
+                    KeyHopCandidate {
+                        found_edge_idx,
+                        target_subgraph: source.clone(),
+                        is_root: true,
+                        conditions_local: true,
+                        conditions_provided: false,
+                        key_conditions: None,
+                        key_leaf_count: 0,
+                    },
+                );
             }
-            let (_, key_target) = self.qg().edge_endpoints(key_edge_idx)?;
-            let key_target_node = self.qg().node_weight(key_target)?;
-            if key_target_node.source == current_source
-                || self.disabled_subgraphs.contains(&key_target_node.source)
+        }
+        let mut need_chain = Vec::new();
+        for hop in self.cached_query_graph.index.hops(pending_node) {
+            if hop.subgraph_name == current_source
+                || self.disabled_subgraphs.contains(&hop.subgraph_name)
             {
                 continue;
             }
-            if let Some(found_edge_idx) = edge_finder(key_target) {
-                let candidate = self.single_hop_candidate(
-                    pending_node,
-                    found_edge_idx,
-                    key_edge,
-                    key_target_node.source.clone(),
-                    provides_anchor,
-                    (&source_type, &source_schema),
-                )?;
+            if let Some(edge) = edge_finder(hop.target) {
+                let candidate =
+                    self.single_hop_candidate(pending_node, edge, hop, provides_anchor)?;
                 KeyHopCandidate::insert_or_replace(&mut candidates, candidate);
-            } else if !matches!(
-                key_edge.transition,
-                QueryGraphEdgeTransition::RootTypeResolution { .. }
-            ) {
-                need_chain.push((key_target, key_edge_idx));
+            } else if !hop.is_root {
+                need_chain.push(hop);
             }
         }
 
@@ -453,15 +445,11 @@ impl FieldRoutingSearchSpace {
             // globally shortest chains: stopping at the first first hop with
             // any chain can commit a detour through an extra subgraph.
             let mut chains = Vec::new();
-            for (key_target, key_edge_idx) in need_chain {
-                let key_edge = self.qg().edge_weight(key_edge_idx)?;
+            for hop in need_chain {
                 chains.extend(self.chained_key_hop_options(
                     pending_node,
-                    key_target,
-                    key_edge,
+                    hop,
                     &current_source,
-                    &source_type,
-                    &source_schema,
                     provides_anchor,
                     edge_finder,
                 )?);
@@ -478,42 +466,31 @@ impl FieldRoutingSearchSpace {
 
     /// Follow key edges transitively toward a node with the target field,
     /// producing multi-hop choices that capture the chain.
-    #[allow(clippy::too_many_arguments)]
     fn chained_key_hop_options(
         &self,
         origin_node: NodeIndex,
-        first_intermediate: NodeIndex,
-        first_key_edge: &crate::query_graph::QueryGraphEdge,
+        first: &Hop,
         origin_source: &Arc<str>,
-        origin_type: &Option<CompositeTypeDefinitionPosition>,
-        origin_schema: &Option<&crate::schema::ValidFederationSchema>,
         provides_anchor: Option<NodeIndex>,
         edge_finder: &impl Fn(NodeIndex) -> Option<EdgeIndex>,
     ) -> Result<Vec<RoutingChoice>, FederationError> {
-        let first_conditions_local = match (&first_key_edge.conditions, origin_type, origin_schema)
-        {
-            (Some(conds), Some(st), Some(ss)) => self.can_satisfy(conds, st, ss),
-            (None, _, _) => true,
-            _ => false,
-        };
+        let first_conditions_local = first.local;
         let mut first_conditions_provided = false;
         let mut first_conditions_unroutable = false;
-        if !first_conditions_local && let Some(conds) = &first_key_edge.conditions {
+        if !first_conditions_local && let Some(conds) = &first.conditions {
             first_conditions_provided =
                 self.key_conditions_provided(origin_node, provides_anchor, conds)?;
         }
         if !first_conditions_local
             && !first_conditions_provided
-            && let Some(conds) = &first_key_edge.conditions
+            && let Some(conds) = &first.conditions
         {
             first_conditions_unroutable = !self.conditions_routable(origin_node, conds)?;
         }
 
-        let mut visited = vec![false; self.cached_query_graph.subgraph_count()];
-        visited[self.cached_query_graph.subgraph_index(origin_source)] = true;
-        visited[self
-            .cached_query_graph
-            .subgraph_index(&self.qg().node_weight(first_intermediate)?.source)] = true;
+        let mut visited = vec![false; self.cached_query_graph.index.subgraph_count()];
+        visited[self.cached_query_graph.index.subgraph_index(origin_source)] = true;
+        visited[first.subgraph] = true;
 
         // Breadth-first over key edges, each subgraph visited once, stop at
         // the first depth with hits so the returned chains are shortest.
@@ -525,8 +502,8 @@ impl FieldRoutingSearchSpace {
         // subgraph), so plain vec clones are fine.
         let mut frontier: VecDeque<Vec<IntermediateKeyHop>> =
             VecDeque::from([vec![IntermediateKeyHop {
-                target_node: first_intermediate,
-                entry_key: first_key_edge.conditions.clone(),
+                target_node: first.target,
+                entry_key: first.conditions.clone(),
             }]]);
         let mut options = Vec::new();
 
@@ -539,19 +516,16 @@ impl FieldRoutingSearchSpace {
             if hops.len() >= MAX_CHAIN_DEPTH {
                 continue;
             }
-            for next in self.chain_exits(current, &mut visited)? {
-                match edge_finder(next.target_node) {
+            for next in self.chain_exits(current, &mut visited) {
+                match edge_finder(next.target) {
                     Some(found_edge) => {
                         let edge = EdgeInfo {
                             edge_index: found_edge,
-                            target_subgraph: self
-                                .qg()
-                                .node_weight(next.target_node)?
-                                .source
-                                .clone(),
+                            target_subgraph: next.subgraph_name.clone(),
                         };
                         let key = KeyHopInfo {
-                            key_conditions: next.entry_key.ok_or_else(|| {
+                            leaf_count: next.leaf_count,
+                            key_conditions: next.conditions.clone().ok_or_else(|| {
                                 FederationError::internal("chained key hop missing entry key")
                             })?,
                             requires_resolvable_in_place: self
@@ -575,7 +549,10 @@ impl FieldRoutingSearchSpace {
                     }
                     None => {
                         let mut extended = hops.clone();
-                        extended.push(next);
+                        extended.push(IntermediateKeyHop {
+                            target_node: next.target,
+                            entry_key: next.conditions.clone(),
+                        });
                         frontier.push_back(extended);
                     }
                 }
@@ -591,23 +568,19 @@ impl FieldRoutingSearchSpace {
 
     /// Entry-keyed hops over key-resolution edges from `current` into
     /// subgraphs not yet visited and not disabled; marks them visited.
-    fn chain_exits(
-        &self,
-        current: NodeIndex,
-        visited: &mut [bool],
-    ) -> Result<Vec<IntermediateKeyHop>, FederationError> {
+    fn chain_exits(&self, current: NodeIndex, visited: &mut [bool]) -> Vec<&Hop> {
         let mut exits = Vec::new();
-        for exit in self.cached_query_graph.key_exits(current)?.iter() {
-            if visited[exit.subgraph] || self.disabled_subgraphs.contains(&exit.subgraph_name) {
+        for exit in self.cached_query_graph.index.hops(current) {
+            if exit.is_root
+                || visited[exit.subgraph]
+                || self.disabled_subgraphs.contains(&exit.subgraph_name)
+            {
                 continue;
             }
             visited[exit.subgraph] = true;
-            exits.push(IntermediateKeyHop {
-                target_node: exit.target,
-                entry_key: exit.conditions.clone(),
-            });
+            exits.push(exit);
         }
-        Ok(exits)
+        exits
     }
 
     /// Dedup candidate for a single-hop key edge whose target has the
@@ -617,50 +590,23 @@ impl FieldRoutingSearchSpace {
         &self,
         pending_node: NodeIndex,
         found_edge_idx: EdgeIndex,
-        key_edge: &crate::query_graph::QueryGraphEdge,
-        target_subgraph: Arc<str>,
+        hop: &Hop,
         provides_anchor: Option<NodeIndex>,
-        (source_type, source_schema): (
-            &Option<CompositeTypeDefinitionPosition>,
-            &Option<&crate::schema::ValidFederationSchema>,
-        ),
     ) -> Result<KeyHopCandidate, FederationError> {
-        let is_root = matches!(
-            key_edge.transition,
-            QueryGraphEdgeTransition::RootTypeResolution { .. }
-        );
-        let conditions_local = if is_root {
-            true
-        } else {
-            match (&key_edge.conditions, source_type, source_schema) {
-                (Some(conds), Some(st), Some(ss)) => self.can_satisfy(conds, st, ss),
-                (None, _, _) => true,
-                _ => false,
+        let conditions_provided = match &hop.conditions {
+            Some(conditions) if !hop.local => {
+                self.key_conditions_provided(pending_node, provides_anchor, conditions)?
             }
+            _ => false,
         };
-        let conditions_provided = if !is_root && !conditions_local {
-            match &key_edge.conditions {
-                Some(conds) => {
-                    self.key_conditions_provided(pending_node, provides_anchor, conds)?
-                }
-                None => false,
-            }
-        } else {
-            false
-        };
-        let key_leaf_count = key_edge
-            .conditions
-            .as_ref()
-            .map(|c| selection_leaf_count(c))
-            .unwrap_or(0);
         Ok(KeyHopCandidate {
             found_edge_idx,
-            target_subgraph,
-            is_root,
-            conditions_local,
+            target_subgraph: hop.subgraph_name.clone(),
+            is_root: hop.is_root,
+            conditions_local: hop.local,
             conditions_provided,
-            key_conditions: key_edge.conditions.clone(),
-            key_leaf_count,
+            key_conditions: hop.conditions.clone(),
+            key_leaf_count: hop.leaf_count,
         })
     }
 
@@ -712,6 +658,7 @@ impl FieldRoutingSearchSpace {
             );
 
             let key = KeyHopInfo {
+                leaf_count: c.key_leaf_count,
                 key_conditions,
                 requires_resolvable_in_place: self
                     .requires_conditions_resolvable_in_place(pending_node, c.found_edge_idx)?,
@@ -1645,14 +1592,34 @@ mod tests {
     }
 
     #[test]
-    fn key_exits_list_only_key_edges_into_other_subgraphs() {
+    fn root_only_nodes_skip_key_metadata() {
+        let space = test_support::search_space(&[
+            ("a", "type Query { a: Int }"),
+            ("b", "type Query { b: Int }"),
+        ]);
+        let node = test_support::node_for(&space, "a", "Query");
+        assert!(space.qg().out_edges(node).iter().any(|edge| matches!(
+            edge.weight().transition,
+            QueryGraphEdgeTransition::RootTypeResolution { .. }
+        )));
+        assert!(space.cached_query_graph.index.hops(node).is_empty());
+        assert_eq!(
+            space.cached_query_graph.index.root_targets(node),
+            &[test_support::node_for(&space, "b", "Query")]
+        );
+    }
+
+    #[test]
+    fn key_exits_describe_the_target_and_local_key() {
         let space = search_space();
-        let qg = &space.cached_query_graph;
+        let qg = &space.cached_query_graph.index;
         let s1_t = test_support::node_for(&space, "S1", "T");
         let s2_t = test_support::node_for(&space, "S2", "T");
 
-        let exits = qg.key_exits(s1_t).expect("key exits");
+        let exits = qg.hops(s1_t);
         assert_eq!(exits.len(), 1);
+        assert!(exits[0].local);
+        assert_eq!(exits[0].leaf_count, 1);
         assert_eq!(exits[0].target, s2_t);
         assert_eq!(exits[0].subgraph_name.as_ref(), "S2");
         assert_eq!(exits[0].subgraph, qg.subgraph_index("S2"));
@@ -1665,7 +1632,9 @@ mod tests {
                 .to_string(),
             "{ k }",
         );
-        assert!(Arc::ptr_eq(&exits, &qg.key_exits(s1_t).expect("key exits")));
+        let (key, count) = qg.local_key(s1_t).unwrap().unwrap();
+        assert_eq!(key.to_string(), "{ k }");
+        assert_eq!(count, 1);
     }
 
     fn key_selection(space: &FieldRoutingSearchSpace, text: &str) -> Arc<SelectionSet> {
@@ -1709,6 +1678,7 @@ mod tests {
             },
             key: KeyHopInfo {
                 key_conditions: key_selection(&space, "k x"),
+                leaf_count: 2,
                 requires_resolvable_in_place: false,
                 conditions_unroutable: false,
                 self_entity_reentry: false,
@@ -1721,6 +1691,7 @@ mod tests {
             },
             key: KeyHopInfo {
                 key_conditions: key_selection(&space, "k"),
+                leaf_count: 1,
                 requires_resolvable_in_place: false,
                 conditions_unroutable: false,
                 self_entity_reentry: false,
@@ -1733,6 +1704,7 @@ mod tests {
             },
             key: KeyHopInfo {
                 key_conditions: key_selection(&space, "k"),
+                leaf_count: 1,
                 requires_resolvable_in_place: true,
                 conditions_unroutable: false,
                 self_entity_reentry: false,
@@ -1745,6 +1717,7 @@ mod tests {
             },
             key: KeyHopInfo {
                 key_conditions: key_selection(&space, "k x"),
+                leaf_count: 2,
                 requires_resolvable_in_place: false,
                 conditions_unroutable: false,
                 self_entity_reentry: false,

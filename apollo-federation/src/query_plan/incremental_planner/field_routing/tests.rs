@@ -7362,6 +7362,7 @@ fn key_hop_info(
     conditions_unroutable: bool,
 ) -> routing::KeyHopInfo {
     routing::KeyHopInfo {
+        leaf_count: routing::selection_leaf_count(&key_conditions),
         key_conditions,
         requires_resolvable_in_place: true,
         conditions_unroutable,

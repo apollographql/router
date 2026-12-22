@@ -1,6 +1,5 @@
 //! Planner-owned routing indexes and their operation-specific override view.
 
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -11,7 +10,9 @@ use petgraph::graph::EdgeIndex;
 use petgraph::graph::NodeIndex;
 use petgraph::visit::EdgeRef;
 
+use super::conditions::can_satisfy_conditions;
 use super::response_keys::RequiresLookup;
+use super::routing::selection_leaf_count;
 use crate::error::FederationError;
 use crate::operation::Field;
 use crate::operation::InlineFragment;
@@ -20,17 +21,19 @@ use crate::query_graph::OverrideConditions;
 use crate::query_graph::QueryGraph;
 use crate::query_graph::QueryGraphEdgeTransition;
 use crate::schema::ValidFederationSchema;
+use crate::schema::position::CompositeTypeDefinitionPosition;
 
-type KeyExitsCache = RefCell<HashMap<NodeIndex, Arc<[KeyExit]>>>;
-
-/// A key-resolution edge leaving a node for another subgraph.
-pub(crate) struct KeyExit {
-    pub(crate) target: NodeIndex,
-    /// Index into [`CachedQueryGraph::subgraph_count`] slots, so visited
+/// Only schema facts belong here. Provided keys and disabled subgraphs vary by route.
+pub(super) struct Hop {
+    pub(super) is_root: bool,
+    pub(super) local: bool,
+    pub(super) leaf_count: usize,
+    pub(super) target: NodeIndex,
+    /// Index into [`RoutingIndex::subgraph_count`] slots, so visited
     /// sets can be indexed instead of comparing names.
-    pub(crate) subgraph: usize,
-    pub(crate) subgraph_name: Arc<str>,
-    pub(crate) conditions: Option<Arc<SelectionSet>>,
+    pub(super) subgraph: usize,
+    pub(super) subgraph_name: Arc<str>,
+    pub(super) conditions: Option<Arc<SelectionSet>>,
 }
 
 /// Each untouched slot costs one pointer, even for large routing tables.
@@ -48,6 +51,9 @@ struct NodeRouting {
     members: OnceLock<Option<Arc<HashSet<Name>>>>,
     fields: HashMap<Name, Option<EdgeIndex>>,
     fragments: HashMap<Name, EdgeIndex>,
+    roots: Box<[NodeIndex]>,
+    hops: Vec<Hop>,
+    local_key: OnceLock<Option<(Arc<SelectionSet>, usize)>>,
 }
 
 #[derive(Default)]
@@ -94,10 +100,32 @@ impl RoutingIndex {
         Some(self.types[index].get_or_init(Default::default))
     }
 
+    /// Slots for [`Self::subgraph_index`]: one per subgraph schema, plus one
+    /// for the federated root source, the only source without one.
+    pub(super) fn subgraph_count(&self) -> usize {
+        self.query_graph.subgraph_schemas().len() + 1
+    }
+
+    pub(super) fn subgraph_index(&self, source: &str) -> usize {
+        self.query_graph
+            .subgraph_schemas()
+            .get_index_of(source)
+            .unwrap_or(self.query_graph.subgraph_schemas().len())
+    }
+
     fn node(&self, node: NodeIndex) -> &NodeRouting {
         self.nodes[node.index()].get_or_init(|| {
             let mut routing = NodeRouting::default();
             let edges = self.query_graph.out_edges(node);
+            // Root transitions form a dense graph. Store only destinations unless
+            // keys and roots must be interleaved for deterministic tie breaking.
+            let has_keys = edges.iter().any(|edge| {
+                matches!(
+                    edge.weight().transition,
+                    QueryGraphEdgeTransition::KeyResolution
+                )
+            });
+            let mut roots = Vec::new();
             for edge in edges {
                 match &edge.weight().transition {
                     QueryGraphEdgeTransition::FieldCollection {
@@ -119,9 +147,37 @@ impl RoutingIndex {
                             .entry(to_type_position.type_name().clone())
                             .or_insert(edge.id());
                     }
+                    QueryGraphEdgeTransition::RootTypeResolution { .. } if !has_keys => {
+                        roots.push(edge.target())
+                    }
+                    QueryGraphEdgeTransition::KeyResolution
+                    | QueryGraphEdgeTransition::RootTypeResolution { .. } => {
+                        let target = edge.target();
+                        let source = &self.query_graph.graph()[target].source;
+                        let conditions = &edge.weight().conditions;
+                        let is_root = matches!(
+                            edge.weight().transition,
+                            QueryGraphEdgeTransition::RootTypeResolution { .. }
+                        );
+                        routing.hops.push(Hop {
+                            target,
+                            subgraph: self.subgraph_index(source),
+                            subgraph_name: source.clone(),
+                            conditions: conditions.clone(),
+                            is_root,
+                            local: is_root
+                                || conditions
+                                    .as_ref()
+                                    .is_none_or(|key| self.local_conditions(node, key)),
+                            leaf_count: conditions
+                                .as_ref()
+                                .map_or(0, |key| selection_leaf_count(key)),
+                        });
+                    }
                     _ => {}
                 }
             }
+            routing.roots = roots.into_boxed_slice();
             routing
         })
     }
@@ -133,11 +189,46 @@ impl RoutingIndex {
     ) -> Option<Arc<HashSet<Name>>> {
         self.node(node).members.get_or_init(compute).clone()
     }
+
+    fn local_conditions(&self, node: NodeIndex, key: &SelectionSet) -> bool {
+        let origin = &self.query_graph.graph()[node];
+        let Ok(ty) = CompositeTypeDefinitionPosition::try_from(origin.type_.clone()) else {
+            return false;
+        };
+        self.query_graph
+            .schema_by_source(&origin.source)
+            .is_ok_and(|schema| can_satisfy_conditions(key, &ty, schema))
+    }
+
+    pub(super) fn root_targets(&self, node: NodeIndex) -> &[NodeIndex] {
+        &self.node(node).roots
+    }
+
+    pub(super) fn hops(&self, node: NodeIndex) -> &[Hop] {
+        &self.node(node).hops
+    }
+
+    pub(super) fn local_key(
+        &self,
+        node: NodeIndex,
+    ) -> Result<Option<(Arc<SelectionSet>, usize)>, FederationError> {
+        let slot = &self.node(node).local_key;
+        if let Some(key) = slot.get() {
+            return Ok(key.clone());
+        }
+        let key = self
+            .query_graph
+            .get_locally_satisfiable_key(node)?
+            .map(|key| {
+                let count = selection_leaf_count(&key);
+                (Arc::new(key), count)
+            });
+        Ok(slot.get_or_init(|| key).clone())
+    }
 }
 
 pub(crate) struct CachedQueryGraph {
     pub(super) index: Arc<RoutingIndex>,
-    key_exits: KeyExitsCache,
     override_conditions: OverrideConditions,
 }
 
@@ -145,56 +236,8 @@ impl CachedQueryGraph {
     pub(crate) fn new(index: Arc<RoutingIndex>, override_conditions: OverrideConditions) -> Self {
         Self {
             index,
-            key_exits: RefCell::new(HashMap::new()),
             override_conditions,
         }
-    }
-
-    /// Slots for [`Self::subgraph_index`]: one per subgraph schema, plus one
-    /// for the federated root source, the only source without one.
-    pub(super) fn subgraph_count(&self) -> usize {
-        self.index.query_graph.subgraph_schemas().len() + 1
-    }
-
-    pub(super) fn subgraph_index(&self, source: &str) -> usize {
-        self.index
-            .query_graph
-            .subgraph_schemas()
-            .get_index_of(source)
-            .unwrap_or(self.index.query_graph.subgraph_schemas().len())
-    }
-
-    /// Key-resolution edges out of `node` into other nodes, in edge order.
-    /// Chained key-hop search walks these for every field it routes, and
-    /// scanning all of a node's out edges for them each time dominated it.
-    pub(super) fn key_exits(&self, node: NodeIndex) -> Result<Arc<[KeyExit]>, FederationError> {
-        if let Some(cached) = self.key_exits.borrow().get(&node) {
-            return Ok(cached.clone());
-        }
-        let exits: Arc<[KeyExit]> = self
-            .index
-            .query_graph
-            .out_edges(node)
-            .into_iter()
-            .filter(|edge| {
-                matches!(
-                    edge.weight().transition,
-                    QueryGraphEdgeTransition::KeyResolution
-                )
-            })
-            .map(|edge| {
-                let target = edge.target();
-                let source = &self.index.query_graph.node_weight(target)?.source;
-                Ok(KeyExit {
-                    target,
-                    subgraph: self.subgraph_index(source),
-                    subgraph_name: source.clone(),
-                    conditions: edge.weight().conditions.clone(),
-                })
-            })
-            .collect::<Result<_, FederationError>>()?;
-        self.key_exits.borrow_mut().insert(node, exits.clone());
-        Ok(exits)
     }
 
     pub(crate) fn edge_for_field(&self, node: NodeIndex, field: &Field) -> Option<EdgeIndex> {
