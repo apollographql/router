@@ -9,6 +9,8 @@ use apollo_compiler::schema::Type;
 use apollo_compiler::ty;
 use itertools::Itertools;
 
+use crate::error::FederationError;
+use crate::error::SingleFederationError;
 use crate::schema::FederationSchema;
 
 #[derive(Clone, Copy, Debug)]
@@ -78,7 +80,7 @@ impl ArgumentCompositionStrategy {
     ///   should be omitted).
     /// - PORT_NOTE: The JS implementation could handle `undefined` input values. However, in Rust,
     ///   undefined values should be omitted in `values`, instead.
-    pub(crate) fn merge_values(&self, values: &[Value]) -> Option<Value> {
+    pub(crate) fn merge_values(&self, values: &[Value]) -> Result<Option<Value>, FederationError> {
         self.get_impl().merge_values(values)
     }
 }
@@ -97,11 +99,12 @@ pub(crate) trait ArgumentComposition {
     fn is_type_supported(&self, schema: &FederationSchema, ty: &Type) -> Result<(), String>;
     /// Merges the argument values.
     /// - Assumes that schemas are validated by `is_type_supported`.
+    /// - Returns a `DirectiveCompositionError` if the merged value would be too large to build.
     /// - `None` return value indicates that the merged value is undefined (meaning the argument
     ///   should be omitted).
     /// - PORT_NOTE: The JS implementation could handle `undefined` input values. However, in Rust,
     ///   undefined values should be omitted in `values`, instead.
-    fn merge_values(&self, values: &[Value]) -> Option<Value>;
+    fn merge_values(&self, values: &[Value]) -> Result<Option<Value>, FederationError>;
 }
 
 #[derive(Clone)]
@@ -232,10 +235,14 @@ fn merge_nullable_values(
 /// data structures here have been changed to account for that. As part of this change, this
 /// function will now always deduplicate elements of a conjunction, whereas the JS code would only
 /// sometimes deduplicate that.
-pub(crate) fn dnf_conjunction(values: &[Value]) -> Value {
+///
+/// Returns a `DirectiveCompositionError` if a value or a product would exceed
+/// `MAX_DNF_ALTERNATIVES` or `MAX_DNF_NAMES`. Callers add the directive and position to its
+/// message.
+pub(crate) fn dnf_conjunction(values: &[Value]) -> Result<Value, FederationError> {
     // Copy the 2D arrays to sort them and remove duplicates. Note that we assume the arrays here
     // are lists-of-lists-of-values, as GraphQL validation should have already verified this.
-    let mut filtered = values
+    let filtered = values
         .iter()
         .flat_map(Value::as_list)
         .map(|disjunction| {
@@ -254,8 +261,11 @@ pub(crate) fn dnf_conjunction(values: &[Value]) -> Value {
                     .collect()
             }
         })
-        .collect::<IndexSet<BTreeSet<BTreeSet<DnfMember>>>>()
-        .into_iter();
+        .collect::<IndexSet<BTreeSet<BTreeSet<DnfMember>>>>();
+    for disjunction in &filtered {
+        check_dnf_size(disjunction.len(), count_dnf_names(disjunction))?;
+    }
+    let mut filtered = filtered.into_iter();
 
     // Initialize with the first entry.
     let Some(first) = filtered
@@ -263,24 +273,14 @@ pub(crate) fn dnf_conjunction(values: &[Value]) -> Value {
         .map(|first| first.into_iter().collect::<IndexSet<BTreeSet<DnfMember>>>())
     else {
         // Should never be the case this is empty, but if it occurs, we effectively echo the input.
-        return Value::List(vec![]);
+        return Ok(Value::List(vec![]));
     };
 
     // Perform cartesian product to find all possible entries
-    let result = filtered.fold(first, |result_disjunction, current_disjunction| {
-        let accumulated = result_disjunction
-            .into_iter()
-            .cartesian_product(current_disjunction.iter())
-            .map(|(result_conjunction, current_conjunction)| {
-                result_conjunction
-                    .union(current_conjunction)
-                    .cloned()
-                    .collect()
-            })
-            .collect::<IndexSet<BTreeSet<DnfMember>>>();
-        deduplicate_subsumed_values(accumulated)
-    });
-    Value::List(
+    let result = filtered.try_fold(first, |result_disjunction, current_disjunction| {
+        conjoin_disjunctions(result_disjunction, &current_disjunction)
+    })?;
+    Ok(Value::List(
         result
             .into_iter()
             .map(|conjunction| {
@@ -289,7 +289,92 @@ pub(crate) fn dnf_conjunction(values: &[Value]) -> Value {
                 ))
             })
             .collect(),
-    )
+    ))
+}
+
+/// Each merged value multiplies the number of alternatives, and removing subsumed alternatives is
+/// quadratic in that number. Without a limit, a few kilobytes of `@policy` or `@requiresScopes`
+/// can keep composition busy for minutes. Each value is limited as well as each product, so
+/// removing the subsumed alternatives of a value before combining it is cheap, and a value is
+/// rejected whether or not there is anything to combine it with.
+const MAX_DNF_ALTERNATIVES: usize = 1_000;
+/// Bounds the total number of names across alternatives. Without it, many alternatives merged with
+/// many single-name values grow by one name per alternative per value, so the supergraph grows
+/// quadratically in the subgraph.
+const MAX_DNF_NAMES: usize = 10_000;
+
+/// Combines two disjunctions. An alternative that contains an alternative of the other side
+/// subsumes all of its own combinations, so it is kept as is and only the remaining alternatives
+/// are combined. This keeps overlapping requirements, such as the same roles listed in several
+/// subgraphs, from counting against the limits. Subsumed alternatives within each side are removed
+/// first for the same reason.
+fn conjoin_disjunctions(
+    left: IndexSet<BTreeSet<DnfMember>>,
+    right: &BTreeSet<BTreeSet<DnfMember>>,
+) -> Result<IndexSet<BTreeSet<DnfMember>>, FederationError> {
+    let left = deduplicate_subsumed_values(left);
+    let right = deduplicate_subsumed_values(right.iter().cloned().collect());
+    let (right_kept, right_rest): (Vec<_>, Vec<_>) = right
+        .iter()
+        .partition(|r| left.iter().any(|l| l.is_subset(r)));
+    let (left_kept, left_rest): (Vec<_>, Vec<_>) = left
+        .into_iter()
+        .partition(|l| right.iter().any(|r| r.is_subset(l)));
+    let mut accumulated: IndexSet<BTreeSet<DnfMember>> = left_kept
+        .into_iter()
+        .chain(right_kept.into_iter().cloned())
+        .collect();
+    check_dnf_product_size(&accumulated, &left_rest, &right_rest)?;
+    accumulated.extend(
+        left_rest
+            .iter()
+            .cartesian_product(right_rest.iter())
+            .map(|(l, r)| l.union(r).cloned().collect()),
+    );
+    Ok(deduplicate_subsumed_values(accumulated))
+}
+
+/// Checks the size of a combination before building it. The counts are upper bounds, since
+/// repeated names and subsumed alternatives are only removed afterwards.
+fn check_dnf_product_size(
+    kept: &IndexSet<BTreeSet<DnfMember>>,
+    left: &[BTreeSet<DnfMember>],
+    right: &[&BTreeSet<DnfMember>],
+) -> Result<(), FederationError> {
+    let alternatives = left
+        .len()
+        .saturating_mul(right.len())
+        .saturating_add(kept.len());
+    let names = count_dnf_names(left)
+        .saturating_mul(right.len())
+        .saturating_add(count_dnf_names(right.iter().copied()).saturating_mul(left.len()))
+        .saturating_add(count_dnf_names(kept));
+    check_dnf_size(alternatives, names)
+}
+
+fn check_dnf_size(alternatives: usize, names: usize) -> Result<(), FederationError> {
+    if alternatives > MAX_DNF_ALTERNATIVES {
+        return Err(dnf_too_large(format!(
+            "{alternatives} alternatives, more than the limit of {MAX_DNF_ALTERNATIVES}"
+        )));
+    }
+    if names > MAX_DNF_NAMES {
+        return Err(dnf_too_large(format!(
+            "{names} scope or policy names, more than the limit of {MAX_DNF_NAMES}"
+        )));
+    }
+    Ok(())
+}
+
+fn count_dnf_names<'a>(disjunction: impl IntoIterator<Item = &'a BTreeSet<DnfMember>>) -> usize {
+    disjunction.into_iter().map(BTreeSet::len).sum()
+}
+
+fn dnf_too_large(size: String) -> FederationError {
+    SingleFederationError::DirectiveCompositionError {
+        message: format!("combining its requirements could give up to {size}"),
+    }
+    .into()
 }
 
 /// Deduplicate subsumed values from 2D arrays.
@@ -383,8 +468,8 @@ impl ArgumentComposition for MaxArgumentCompositionStrategy {
         self.validator.is_type_supported(schema, ty)
     }
 
-    fn merge_values(&self, values: &[Value]) -> Option<Value> {
-        max_int_value(values.iter()).into()
+    fn merge_values(&self, values: &[Value]) -> Result<Option<Value>, FederationError> {
+        Ok(max_int_value(values.iter()).into())
     }
 }
 
@@ -413,8 +498,8 @@ impl ArgumentComposition for MinArgumentCompositionStrategy {
         self.validator.is_type_supported(schema, ty)
     }
 
-    fn merge_values(&self, values: &[Value]) -> Option<Value> {
-        min_int_value(values.iter()).into()
+    fn merge_values(&self, values: &[Value]) -> Result<Option<Value>, FederationError> {
+        Ok(min_int_value(values.iter()).into())
     }
 }
 
@@ -473,10 +558,10 @@ impl ArgumentComposition for IntersectionArgumentCompositionStrategy {
         support_any_non_null_array(ty)
     }
 
-    fn merge_values(&self, values: &[Value]) -> Option<Value> {
+    fn merge_values(&self, values: &[Value]) -> Result<Option<Value>, FederationError> {
         // Each item in `values` must be a Value::List(...).
         let Some((first, rest)) = values.split_first() else {
-            return Value::List(Vec::new()).into(); // Fallback for empty list
+            return Ok(Value::List(Vec::new()).into()); // Fallback for empty list
         };
 
         let mut result = first.as_list().unwrap_or_default().to_owned();
@@ -490,7 +575,7 @@ impl ArgumentComposition for IntersectionArgumentCompositionStrategy {
                 .collect();
             result.retain(|result_item| val_set.contains(result_item.as_ref()));
         }
-        Value::List(result).into()
+        Ok(Value::List(result).into())
     }
 }
 
@@ -507,8 +592,8 @@ impl ArgumentComposition for UnionArgumentCompositionStrategy {
         support_any_non_null_array(ty)
     }
 
-    fn merge_values(&self, values: &[Value]) -> Option<Value> {
-        union_list_values(values.iter()).into()
+    fn merge_values(&self, values: &[Value]) -> Result<Option<Value>, FederationError> {
+        Ok(union_list_values(values.iter()).into())
     }
 }
 
@@ -537,8 +622,8 @@ impl ArgumentComposition for NullableAndArgumentCompositionStrategy {
         self.type_validator.is_type_supported(schema, ty)
     }
 
-    fn merge_values(&self, values: &[Value]) -> Option<Value> {
-        merge_nullable_values(values, |values| {
+    fn merge_values(&self, values: &[Value]) -> Result<Option<Value>, FederationError> {
+        Ok(merge_nullable_values(values, |values| {
             values
                 .iter()
                 .all(|v| {
@@ -549,7 +634,7 @@ impl ArgumentComposition for NullableAndArgumentCompositionStrategy {
                     }
                 })
                 .into()
-        })
+        }))
     }
 }
 
@@ -578,8 +663,10 @@ impl ArgumentComposition for NullableMaxArgumentCompositionStrategy {
         self.type_validator.is_type_supported(schema, ty)
     }
 
-    fn merge_values(&self, values: &[Value]) -> Option<Value> {
-        merge_nullable_values(values, |values| max_int_value(values.iter().copied()))
+    fn merge_values(&self, values: &[Value]) -> Result<Option<Value>, FederationError> {
+        Ok(merge_nullable_values(values, |values| {
+            max_int_value(values.iter().copied())
+        }))
     }
 }
 
@@ -596,8 +683,10 @@ impl ArgumentComposition for NullableUnionArgumentCompositionStrategy {
         support_any_array(ty)
     }
 
-    fn merge_values(&self, values: &[Value]) -> Option<Value> {
-        merge_nullable_values(values, |values| union_list_values(values.iter().copied()))
+    fn merge_values(&self, values: &[Value]) -> Result<Option<Value>, FederationError> {
+        Ok(merge_nullable_values(values, |values| {
+            union_list_values(values.iter().copied())
+        }))
     }
 }
 
@@ -614,8 +703,8 @@ impl ArgumentComposition for DnfConjunctionArgumentCompositionStrategy {
         support_any_non_null_nested_array(ty)
     }
 
-    fn merge_values(&self, values: &[Value]) -> Option<Value> {
-        dnf_conjunction(values).into()
+    fn merge_values(&self, values: &[Value]) -> Result<Option<Value>, FederationError> {
+        Ok(Some(dnf_conjunction(values)?))
     }
 }
 
@@ -632,6 +721,7 @@ mod tests {
     use crate::schema::argument_composition_strategies::DnfConjunctionArgumentCompositionStrategy;
     use crate::schema::argument_composition_strategies::DnfMember;
     use crate::schema::argument_composition_strategies::deduplicate_subsumed_values;
+    use crate::schema::argument_composition_strategies::dnf_conjunction;
     use crate::schema::argument_composition_strategies::support_any_non_null_nested_array;
 
     #[test]
@@ -695,7 +785,8 @@ mod tests {
         let strategy = DnfConjunctionArgumentCompositionStrategy {};
         let value = strategy
             .merge_values(&[])
-            .expect("successfully computed DNF conjunction value");
+            .expect("successfully computed DNF conjunction value")
+            .expect("DNF conjunction has a value");
         assert_eq!(parse_into_ast_value_list(vec![]), value);
     }
 
@@ -713,11 +804,152 @@ mod tests {
         ]);
         let result = strategy
             .merge_values(&values)
-            .expect("computed DNF conjunction value");
+            .expect("computed DNF conjunction value")
+            .expect("DNF conjunction has a value");
         assert_eq!(
             parse_into_ast_value_list(vec![vec!["A", "B", "C", "D"]]),
             result
         );
+    }
+
+    #[test]
+    fn dnf_conjunction_name_limit() {
+        // Two values of one alternative each, so only the name count can exceed its limit.
+        let single_alternative = |prefix: &str, count: usize| {
+            Value::List(vec![Node::new(Value::List(
+                (0..count)
+                    .map(|i| Node::new(Value::String(format!("{prefix}{i}"))))
+                    .collect(),
+            ))])
+        };
+
+        dnf_conjunction(&[
+            single_alternative("a", 5_000),
+            single_alternative("b", 5_000),
+        ])
+        .expect("10000 names are within the limit");
+
+        let error = dnf_conjunction(&[
+            single_alternative("a", 5_000),
+            single_alternative("b", 5_001),
+        ])
+        .expect_err("10001 names are over the limit");
+        assert_eq!(
+            error.to_string(),
+            "combining its requirements could give up to 10001 scope or policy names, more than the limit of 10000"
+        );
+
+        let error = dnf_conjunction(&[single_alternative("a", 10_001)])
+            .expect_err("a single value with 10001 names is over the limit");
+        assert_eq!(
+            error.to_string(),
+            "combining its requirements could give up to 10001 scope or policy names, more than the limit of 10000"
+        );
+    }
+
+    /// A single value is limited too, so the cost of removing its subsumed alternatives is bounded
+    /// before it's combined with anything.
+    #[test]
+    fn dnf_conjunction_alternative_limit_on_single_value() {
+        let alternatives = |count: usize| {
+            Value::List(
+                (0..count)
+                    .map(|i| {
+                        Node::new(Value::List(vec![Node::new(Value::String(format!("s{i}")))]))
+                    })
+                    .collect(),
+            )
+        };
+
+        dnf_conjunction(&[alternatives(1_000)]).expect("1000 alternatives are within the limit");
+
+        let error = dnf_conjunction(&[alternatives(1_001)])
+            .expect_err("1001 alternatives are over the limit");
+        assert_eq!(
+            error.to_string(),
+            "combining its requirements could give up to 1001 alternatives, more than the limit of 1000"
+        );
+    }
+
+    /// `[["a"], ["a", "b0"], ..., ["a", "b998"]]` is just `[["a"]]`, so its subsumed alternatives
+    /// must not count against the limit when it's combined with another value.
+    #[test]
+    fn dnf_conjunction_ignores_subsumed_alternatives_of_each_value() {
+        let mut redundant = vec![vec!["a".to_string()]];
+        redundant.extend((0..999).map(|i| vec!["a".to_string(), format!("b{i}")]));
+        let redundant: Vec<Vec<&str>> = redundant
+            .iter()
+            .map(|alt| alt.iter().map(String::as_str).collect())
+            .collect();
+        let values = parse_into_ast_vec_value_list(vec![redundant, vec![vec!["b0"], vec!["c"]]]);
+
+        let result = dnf_conjunction(&values).expect("subsumed alternatives are removed first");
+        assert_eq!(
+            parse_into_ast_value_list(vec![vec!["a", "b0"], vec!["a", "c"]]),
+            result
+        );
+    }
+
+    /// Keeping alternatives that already contain an alternative of the other side is only a
+    /// shortcut. It must give what the full product gives once subsumed alternatives are removed.
+    #[test]
+    fn dnf_conjunction_matches_full_product() {
+        type Dnf = BTreeSet<BTreeSet<String>>;
+        let to_dnf = |value: &[Vec<&str>]| -> Dnf {
+            value
+                .iter()
+                .map(|alt| alt.iter().map(|name| name.to_string()).collect())
+                .collect()
+        };
+        let full_product = |values: &[Vec<Vec<&str>>]| -> Dnf {
+            let mut values = values.iter().map(|value| to_dnf(value));
+            let first = values.next().expect("at least one value");
+            values.fold(first, |left, right| {
+                let product: Dnf = left
+                    .iter()
+                    .flat_map(|l| right.iter().map(move |r| l.union(r).cloned().collect()))
+                    .collect();
+                product
+                    .iter()
+                    .filter(|alt| !product.iter().any(|o| o != *alt && o.is_subset(alt)))
+                    .cloned()
+                    .collect()
+            })
+        };
+        let from_value = |value: Value| -> Dnf {
+            value
+                .as_list()
+                .expect("list of alternatives")
+                .iter()
+                .map(|alt| {
+                    alt.as_list()
+                        .expect("list of names")
+                        .iter()
+                        .map(|name| name.as_str().expect("string name").to_string())
+                        .collect()
+                })
+                .collect()
+        };
+        let cases: Vec<Vec<Vec<Vec<&str>>>> = vec![
+            vec![vec![vec!["a"], vec!["b"]], vec![vec!["a"], vec!["c"]]],
+            vec![
+                vec![vec!["a"], vec!["b", "c"]],
+                vec![vec!["a", "b"], vec!["c"]],
+            ],
+            vec![vec![vec!["a", "b"]], vec![vec!["a"], vec!["b"], vec!["c"]]],
+            vec![vec![vec![]], vec![vec!["a"], vec!["b"]]],
+            vec![vec![vec!["a"], vec!["b"]], vec![vec!["c"], vec!["d"]]],
+            vec![
+                vec![vec!["a"], vec!["b"], vec!["c", "d"]],
+                vec![vec!["b", "c"], vec!["d"]],
+                vec![vec!["a", "d"], vec!["c"]],
+            ],
+        ];
+        for case in cases {
+            let values = parse_into_ast_vec_value_list(case.clone());
+            let result = dnf_conjunction(&values).expect("within the limits");
+            assert_eq!(from_value(result), full_product(&case), "for {case:?}");
+        }
     }
 
     fn parse_into_ast_vec_value_list(values: Vec<Vec<Vec<&str>>>) -> Vec<Value> {
