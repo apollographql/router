@@ -4681,25 +4681,31 @@ mod satisfiability {
     fn entity_without_lookup_is_not_reachable() {
         // `reviews` declares `@key(fields: "id")` but no lookup recalls `Product` there, so the key is
         // identity only and `reviewCount` cannot be reached.
-        let errors = errors(&[
-            ("products", PRODUCTS),
-            (
-                "reviews",
-                r#"
-                type Query { review(id: ID!): Review @lookup }
-                type Review @key(fields: "id") { id: ID! }
-                type Product @key(fields: "id") { id: ID! reviewCount: Int! }
-                "#,
-            ),
-        ]);
-        let codes: Vec<&str> = errors.iter().map(|(c, _)| c.as_str()).collect();
-        assert_eq!(codes, ["SATISFIABILITY_ERROR"], "{errors:#?}");
-        assert!(errors[0].1.contains("reviewCount"), "{errors:#?}");
-        assert!(
-            errors[0]
-                .1
-                .contains("no @lookup field in subgraph \"reviews\" resolves type \"Product\""),
-            "{errors:#?}"
+        assert_errors(
+            &[
+                ("products", PRODUCTS),
+                (
+                    "reviews",
+                    r#"
+                    type Query { review(id: ID!): Review @lookup }
+                    type Review @key(fields: "id") { id: ID! }
+                    type Product @key(fields: "id") { id: ID! reviewCount: Int! }
+                    "#,
+                ),
+            ],
+            &[(
+                "SATISFIABILITY_ERROR",
+                r#"The following supergraph API query:
+{
+  topProducts {
+    reviewCount
+  }
+}
+cannot be satisfied by the subgraphs because:
+- from subgraph "products":
+  - cannot find field "Product.reviewCount".
+  - cannot move to subgraph "reviews", which has field "Product.reviewCount", because no @lookup field in subgraph "reviews" resolves type "Product"."#,
+            )],
         );
     }
 
