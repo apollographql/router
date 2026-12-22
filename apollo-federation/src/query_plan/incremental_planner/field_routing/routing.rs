@@ -1046,7 +1046,14 @@ impl FieldRoutingSearchSpace {
             return Ok(options);
         };
 
-        if self.is_vacuous_type_condition(pending.query_graph_node, type_cond)? {
+        // Exploding a field on an interface with one local implementation
+        // yields a vacuous fragment on that implementation. Stripping its
+        // condition would only lead back to the same field at the same node.
+        // The downcast covers the same objects, so it is the only option needed.
+        let has_concrete_downcast = !options.is_empty() && !type_cond.is_abstract_type();
+        if !has_concrete_downcast
+            && self.is_vacuous_type_condition(pending.query_graph_node, type_cond)?
+        {
             options.push(RoutingChoice::StripFragment);
         }
 
