@@ -10212,6 +10212,16 @@ fn shareable_field_forks_across_three_entity_fetches() {
         type C @key(fields: "id") { id: ID! d: String }"#,
     ));
     assert_plans_like_classic(&subgraphs, "{ h { c { a b d } } }", (2, 4));
+    assert_plans_like_classic(
+        &subgraphs,
+        "query($v: Boolean!) { h { c { a b d @include(if: $v) } } }",
+        (2, 4),
+    );
+    assert_plans_like_classic(
+        &subgraphs,
+        "query($v: Boolean!) { o: h @include(if: $v) { id } h { c { a b d } } }",
+        (2, 4),
+    );
 }
 
 #[test]
@@ -10263,6 +10273,57 @@ fn shareable_field_forks_keep_conditional_fetches_parallel() {
             }
         }
     }",
+        (2, 4),
+    );
+}
+
+#[test]
+fn shareable_field_prefers_direct_subtree_over_key_hop() {
+    assert_plans_like_classic(
+        &[
+            (
+                "s0",
+                r#"
+                type Query { h: H @shareable }
+                type H @key(fields: "id") { id: ID! c: C @shareable a: String }
+                type C @key(fields: "id") { id: ID! }
+            "#,
+            ),
+            (
+                "s1",
+                r#"
+                type Query { h: H @shareable }
+                type H @key(fields: "id") { id: ID! c: C @shareable b: String }
+                type C @key(fields: "id") { id: ID! x: String }
+            "#,
+            ),
+        ],
+        "{ h { a b c { x } } }",
+        (1, 2),
+    );
+}
+
+#[test]
+fn shareable_field_forks_union_value_type() {
+    let sdl = |field: &str| {
+        format!(
+            r#"type H @key(fields: "id") {{ id: ID! u: U @shareable }}
+            union U = T | O
+            type O {{ o: Int @shareable }}
+            type T {{ {field}: String }}"#
+        )
+    };
+    assert_plans_like_classic(
+        &[
+            (
+                "r",
+                r#"type Query { h: H } type H @key(fields: "id") { id: ID! }"#,
+            ),
+            ("s0", &sdl("a")),
+            ("s1", &sdl("b")),
+            ("s2", &sdl("d")),
+        ],
+        "{ h { u { ... on T { a b d } } } }",
         (2, 4),
     );
 }

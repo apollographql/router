@@ -10,7 +10,6 @@ use petgraph::graph::NodeIndex;
 use super::ArcKey;
 use super::FieldRoutingSearchSpace;
 use super::RoutingSiteKey;
-use super::routing::EdgeInfo;
 use super::routing::RoutingChoice;
 use super::selection_label;
 use super::state::PendingSelection;
@@ -32,143 +31,18 @@ pub(crate) struct ForkRemainder {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Coverage {
+pub(super) enum Coverage {
     Missing,
     Direct,
+    /// The target covers the fragment only after expanding its abstract
+    /// condition into concrete types. Routing must preserve that expansion.
     Expanded,
 }
 
 type ChildIndices = hashbrown::HashSet<usize>;
 type ForkCandidate<'a> = (&'a RoutingChoice, ChildIndices);
 
-#[derive(Clone, Debug)]
-pub(crate) struct RootPartition {
-    pub(super) primary: EdgeInfo,
-    kept: Selection,
-    branches: Vec<PendingSelection>,
-    siblings: Vec<Arc<PendingSelection>>,
-}
-
 impl FieldRoutingSearchSpace {
-    pub(crate) fn with_root_partitions(
-        &self,
-        initial: PlanState,
-    ) -> Result<PlanState, FederationError> {
-        if !self.has_conditional_selections || self.single_root {
-            return Ok(initial);
-        }
-
-        let mut stack = initial.snapshot();
-        let mut roots = Vec::new();
-        while let Some(root) = stack.pop_pending() {
-            match &root.selection {
-                Selection::Field(_) => roots.push(root.as_ref().clone()),
-                Selection::InlineFragment(_) => {
-                    self.commit_choice(&mut stack, &root, &RoutingChoice::StripFragment)?
-                }
-            }
-        }
-        roots.reverse();
-        let state = PlanState::new(roots);
-        let mut groups = hashbrown::HashMap::new();
-        for root in state.pending.iter().rev() {
-            if let Selection::Field(field) = &root.selection {
-                groups
-                    .entry(field.field.response_name().clone())
-                    .or_insert_with(Vec::new)
-                    .push(root.clone());
-            }
-        }
-        let mut offered = false;
-        for group in groups.values() {
-            if let Some(partition) = self.root_partition(group)? {
-                let first = &group[0];
-                let mut choices = self.routing_options(first)?;
-                choices.insert(0, RoutingChoice::RootPartition(Arc::new(partition)));
-                offered |= first.routing_options_memo.set(Arc::new(choices)).is_ok();
-            }
-        }
-        Ok(if offered { state } else { initial })
-    }
-
-    fn root_partition(
-        &self,
-        roots: &[Arc<PendingSelection>],
-    ) -> Result<Option<RootPartition>, FederationError> {
-        let options = self.federated_root_options(&roots[0])?;
-        if options.len() < 2 || !options.iter().all(|o| matches!(o, RoutingChoice::Local(_))) {
-            return Ok(None);
-        }
-        let targets = self.option_targets(&options)?;
-        let mut expanded = false;
-        let mut branches = Vec::new();
-        for root in roots {
-            let Some(children) = root.selection.selection_set() else {
-                return Ok(None);
-            };
-            let mut direct = Vec::new();
-            for (option, target) in options.iter().zip(&targets) {
-                let Some(target) = target else {
-                    return Ok(None);
-                };
-                let Some((_, missing)) =
-                    self.children_requiring_key_hops(*target, children, &mut expanded)?
-                else {
-                    return Ok(None);
-                };
-                direct.push((option, missing));
-            }
-            let Some(groups) = Self::cover_groups(&root.selection, children, &direct)? else {
-                return Ok(None);
-            };
-            for (option, selection) in groups {
-                branches.push((root.fork(selection), option));
-            }
-        }
-        if !expanded {
-            return Ok(None);
-        }
-        let mut branches = branches.into_iter();
-        let Some((first, RoutingChoice::Local(primary))) = branches.next() else {
-            return Ok(None);
-        };
-        let branches = branches
-            .map(|(mut branch, option)| {
-                branch.routing_options_memo = Arc::new(vec![option.clone()]).into();
-                branch
-            })
-            .collect();
-        Ok(Some(RootPartition {
-            primary: primary.clone(),
-            kept: first.selection,
-            branches,
-            siblings: roots[1..].to_vec(),
-        }))
-    }
-
-    pub(super) fn commit_root_partition(
-        &self,
-        state: &mut PlanState,
-        pending: &PendingSelection,
-        partition: &RootPartition,
-    ) -> Result<(), FederationError> {
-        for sibling in &partition.siblings {
-            let Some(index) = state.pending.iter().rposition(|p| Arc::ptr_eq(p, sibling)) else {
-                return Err(FederationError::internal("missing root partition sibling"));
-            };
-            state.lift_pending(index);
-            state.pop_pending();
-        }
-        for branch in partition.branches.iter().rev() {
-            state.push_pending(branch.clone());
-        }
-        self.commit_choice(
-            state,
-            &pending.fork(partition.kept.clone()),
-            &RoutingChoice::Local(partition.primary.clone()),
-        )
-    }
-
     /// Replace every edge option whose target strands part of `pending`'s
     /// subtree with a fork, when another option's target can serve the
     /// stranded part. Options that strand nothing recoverable stay as they
@@ -198,9 +72,10 @@ impl FieldRoutingSearchSpace {
                 continue;
             };
             let stranded = self.stranded_at(target, sub_ss)?;
+            // A pinned branch can satisfy an abstract condition by expanding
+            // it locally. Forking it again would send it back to a sibling.
             if stranded.is_empty()
-                || ((!self.has_conditional_selections || self.single_root)
-                    && pending.restrict_to.is_some()
+                || (pending.restrict_to.is_some()
                     && self.coverage(target, sub_ss)? == Coverage::Expanded)
             {
                 continue;
@@ -230,7 +105,6 @@ impl FieldRoutingSearchSpace {
             ));
         }
         if pending.restrict_to.is_none()
-            && (stranded_forks.is_empty() || !self.has_conditional_selections || self.single_root)
             && let Some(fork) = self.optional_fork(
                 &pending.selection,
                 sub_ss,
@@ -417,22 +291,18 @@ impl FieldRoutingSearchSpace {
         if has_stranded && !expanded {
             return Ok(None);
         }
-        if !has_stranded
-            && shallow.iter().all(|(_, missing)| !missing.is_empty())
-            && let Some(pair) = Self::fork_pair(parent, children, &shallow)?
-        {
-            return Ok(Some(pair));
-        }
-        if self.has_conditional_selections && (!self.single_root || !expanded) {
-            return Ok(None);
-        }
+        // A shallow split may still need an entity hop below a shared child.
         let mut subgraphs = hashbrown::HashSet::new();
         direct.retain(|(option, _)| subgraphs.insert(option.target_subgraph()));
-        let pair = Self::fork_pair(parent, children, &direct)?;
-        if pair.is_some() || direct.len() < 3 {
-            return Ok(pair);
+        if direct.len() > 1
+            && let Some(fork) = Self::fork_cover(parent, children, &direct)?
+        {
+            return Ok(Some(fork));
         }
-        Self::fork_cover(parent, children, &direct)
+        if !has_stranded && shallow.iter().all(|(_, missing)| !missing.is_empty()) {
+            return Self::fork_pair(parent, children, &shallow);
+        }
+        Ok(None)
     }
 
     fn fork_pair(
@@ -561,6 +431,21 @@ impl FieldRoutingSearchSpace {
     }
 
     fn coverage(
+        &self,
+        node: NodeIndex,
+        children: &SelectionSet,
+    ) -> Result<Coverage, FederationError> {
+        // Each nested fork revisits the suffix already checked by its parent.
+        let key = (node, ArcKey::new(&children.selections));
+        if let Some(&cached) = self.caches.coverage.borrow().get(&key) {
+            return Ok(cached);
+        }
+        let result = self.compute_coverage(node, children)?;
+        self.caches.coverage.borrow_mut().insert(key, result);
+        Ok(result)
+    }
+
+    fn compute_coverage(
         &self,
         node: NodeIndex,
         children: &SelectionSet,
