@@ -53,7 +53,7 @@ pub(crate) struct RootPartition {
 
 impl FieldRoutingSearchSpace {
     pub(crate) fn with_root_partitions(
-        &self,
+        &mut self,
         initial: PlanState,
     ) -> Result<PlanState, FederationError> {
         if !self.has_conditional_selections {
@@ -82,11 +82,13 @@ impl FieldRoutingSearchSpace {
             }
         }
         let mut offered = false;
-        // Occurrences with the same response key can share fetches even
-        // when their directives differ. Choosing each route independently
-        // can commit an earlier occurrence to an unnecessary key hop.
-        for group in groups.values().filter(|group| group.len() > 1) {
-            if let Some(partition) = self.root_partition(group)? {
+        // Even a single occurrence can need a pinned route when its
+        // abstract fragment is only available through concrete types.
+        for (key, group) in groups {
+            if group.len() > 1 {
+                self.repeated_root_keys.insert(key);
+            }
+            if let Some(partition) = self.root_partition(&group)? {
                 let first = &group[0];
                 let mut choices = self.routing_options(first)?;
                 choices.insert(0, RoutingChoice::RootPartition(Arc::new(partition)));
@@ -426,6 +428,7 @@ impl FieldRoutingSearchSpace {
         let mut subgraphs = hashbrown::HashSet::new();
         direct.retain(|(option, _)| subgraphs.insert(option.target_subgraph()));
         if direct.len() > 1
+            && self.allow_direct_cover(parent, children, &direct, expanded)
             && let Some(fork) = Self::fork_cover(parent, children, &direct)?
         {
             return Ok(Some(fork));
@@ -434,6 +437,40 @@ impl FieldRoutingSearchSpace {
             return Self::fork_pair(parent, children, &shallow);
         }
         Ok(None)
+    }
+
+    fn allow_direct_cover(
+        &self,
+        parent: &Selection,
+        children: &SelectionSet,
+        candidates: &[ForkCandidate<'_>],
+        expanded: bool,
+    ) -> bool {
+        let Selection::Field(field) = parent else {
+            return true;
+        };
+        if !self
+            .repeated_root_keys
+            .contains(field.field.response_name())
+            || candidates.iter().any(|(option, _)| !option.is_direct())
+            || children
+                .selections
+                .values()
+                .all(|child| child.selection_set().is_none())
+        {
+            return true;
+        }
+
+        // Splitting each occurrence independently can duplicate entity fetches.
+        // Keep the joint partition unless a single root directive gates the
+        // entire expansion, in which case both branches run together.
+        let directives = &field.field.directives;
+        expanded
+            && (directives.has("include") || directives.has("skip"))
+            && !children.any_element(&mut |element| {
+                let directives = element.directives();
+                directives.has("include") || directives.has("skip")
+            })
     }
 
     fn fork_pair(

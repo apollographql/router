@@ -8504,3 +8504,105 @@ fn equal_primary_scores_prefer_less_deferred_work() {
     assert!(space.prefer_complete(&state, &alternative));
     assert!(!space.prefer_complete(&alternative, &state));
 }
+
+fn expanded_root_choices(query: &str) -> Arc<Vec<RoutingChoice>> {
+    let books = format!(
+        r#"{FED_LINK}
+        type Query {{ root: V @shareable }}
+        type V @key(fields: "id") {{ id: ID! item: Item }}
+        union Item = Book | Other
+        interface Named {{ name: String }}
+        type Book implements Named {{ name: String }}
+        type Film implements Named {{ name: String }}
+        type Other {{ id: ID! }}
+    "#
+    );
+    let other = format!(
+        r#"{FED_LINK}
+        type Query {{ root: V @shareable }}
+        type V @key(fields: "id") {{ id: ID! a: String }}
+    "#
+    );
+    let mut space = test_support::search_space(&[("books", &books), ("other", &other)]);
+    space.has_conditional_selections = true;
+    let op =
+        crate::operation::Operation::parse(space.supergraph_schema.clone(), query, "op.graphql")
+            .unwrap();
+    let head = space.qg().root_kinds_to_nodes().unwrap()
+        [&crate::schema::position::SchemaRootDefinitionKind::Query];
+    let initial = PlanState::new(super::super::root_pending_selections(
+        &op.selection_set,
+        head,
+        NodeIndex::end(),
+    ));
+    let state = space.with_root_partitions(initial).unwrap();
+    space
+        .cached_routing_options(state.pending.last().unwrap())
+        .unwrap()
+}
+
+#[test]
+fn conditional_root_can_pin_a_single_expanded_fragment() {
+    let choices = expanded_root_choices(
+        "query($show: Boolean!) { root @include(if: $show) { item { ... on Named { name } } } }",
+    );
+    assert!(matches!(
+        choices.first(),
+        Some(RoutingChoice::RootPartition(_))
+    ));
+}
+
+#[test]
+fn conditional_root_can_pair_an_expanded_fragment_with_a_sibling() {
+    let choices = expanded_root_choices(
+        "query($show: Boolean!) {
+            root @include(if: $show) { item { ... on Named { name } } a }
+            root { a }
+        }",
+    );
+    // The joint route and the two original choices also remain available.
+    assert_eq!(choices.len(), 4);
+    assert!(matches!(choices.last(), Some(RoutingChoice::Fork { .. })));
+}
+
+#[test]
+fn conditional_root_cover_is_scoped_to_its_response_key() {
+    let subgraph = |field| {
+        format!(
+            r#"{FED_LINK}
+        type Query {{ root: V @shareable }}
+        type V @key(fields: "id") {{ id: ID! {field}: Value }}
+        type Value {{ value: String @shareable }}
+    "#
+        )
+    };
+    let mut space = test_support::search_space(&[
+        ("a", &subgraph("a")),
+        ("b", &subgraph("b")),
+        ("c", &subgraph("c")),
+    ]);
+    space.has_conditional_selections = true;
+    let op = crate::operation::Operation::parse(
+        space.supergraph_schema.clone(),
+        "query($show: Boolean!) {
+            root { a { value } b { value } c { value } }
+            root @include(if: $show) { b { value } }
+            other: root { a { value } b { value } c { value } }
+        }",
+        "op.graphql",
+    )
+    .unwrap();
+    let head = space.qg().root_kinds_to_nodes().unwrap()
+        [&crate::schema::position::SchemaRootDefinitionKind::Query];
+    let initial = PlanState::new(super::super::root_pending_selections(
+        &op.selection_set,
+        head,
+        NodeIndex::end(),
+    ));
+    let state = space.with_root_partitions(initial).unwrap();
+    let has_cover = |pending: &PendingSelection| {
+        space.cached_routing_options(pending).unwrap().iter().any(|choice| matches!(choice, RoutingChoice::Fork { remainders, .. } if remainders.len() == 2))
+    };
+    assert!(has_cover(&state.pending[0]));
+    assert!(!has_cover(&state.pending[2]));
+}
