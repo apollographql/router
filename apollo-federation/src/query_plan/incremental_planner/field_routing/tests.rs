@@ -8332,3 +8332,120 @@ fn connector_root_field_sharing_a_name_with_its_child_reroutes_unmapped_field() 
         ["connector_Query_owner_0", "connector_Product_0"],
     );
 }
+
+#[test]
+fn shareable_field_forks_only_with_complementary_children() {
+    let root = format!(
+        r#"{FED_LINK}
+        type Query {{ h: H }}
+        type H @key(fields: "id") {{ id: ID! }}
+    "#
+    );
+    let shareable = |child| {
+        format!(
+            r#"{FED_LINK}
+        type H @key(fields: "id") {{ id: ID! c: C @shareable }}
+        type C @key(fields: "id") {{ id: ID! {child}: String }}
+    "#
+        )
+    };
+    let schema = compose_supergraph_sdl(&[
+        ("r", &root),
+        ("s0", &shareable("a")),
+        ("s1", &shareable("b")),
+    ]);
+    let space = test_support::search_space_from_supergraph(&schema);
+    let pending = |selection: &Selection, parent_type| {
+        PendingSelection::root(
+            selection.clone(),
+            test_support::node_for(&space, "r", parent_type),
+            NodeIndex::new(0),
+        )
+    };
+
+    let alias_count = 128;
+    let aliases = (0..alias_count)
+        .map(|i| format!(" x{i}:a y{i}:b"))
+        .collect::<String>();
+    for (children, count) in [(" a", 2), (" a b", 3), (aliases.as_str(), 3)] {
+        let query = format!("{{ h {{ c {{ id{children} }} }} }}");
+        let op = crate::operation::Operation::parse(
+            space.supergraph_schema.clone(),
+            &query,
+            "op.graphql",
+        )
+        .unwrap();
+        let root = op.selection_set.selections.values().next().unwrap();
+        let root_options = space
+            .cached_routing_options(&pending(root, "Query"))
+            .unwrap();
+        assert_eq!(root_options.len(), 1, "{query}");
+
+        let child = root
+            .selection_set()
+            .unwrap()
+            .selections
+            .values()
+            .next()
+            .unwrap();
+        let child_pending = || pending(child, "H");
+        let anchored = child_pending()
+            .with_provides_anchor(Some(test_support::node_for(&space, "r", "H")))
+            .with_restrict_to(Some(Arc::from("s1")));
+        let cache_size = space.caches.routing_options.borrow().len();
+        let routes = space.cached_routing_options(&anchored).unwrap();
+        assert_eq!(routes.len(), 1, "{query}");
+        assert_eq!(routes[0].target_subgraph().as_ref(), "s1");
+        assert_eq!(space.caches.routing_options.borrow().len(), cache_size);
+
+        let pinned_count = |subgraph| {
+            let pinned = child_pending().with_restrict_to(Some(Arc::from(subgraph)));
+            space.cached_routing_options(&pinned).unwrap().len()
+        };
+        assert_eq!(pinned_count("s0"), 1, "{query}");
+        assert_eq!(pinned_count("s1"), 1, "{query}");
+
+        assert_eq!(space.caches.routing_options.borrow().len(), cache_size + 1);
+
+        let options = space.cached_routing_options(&child_pending()).unwrap();
+        assert_eq!(options.len(), count, "{query}");
+        assert_eq!(pinned_count("s0"), 1, "{query}");
+        if children == aliases {
+            let Some(RoutingChoice::Fork {
+                primary,
+                kept,
+                remainders,
+            }) = options.last()
+            else {
+                panic!("expected optional fork");
+            };
+            let [remainder] = remainders.as_slice() else {
+                panic!("expected one remainder");
+            };
+            for (target, selection, has_id) in [
+                (primary.target_subgraph(), kept, true),
+                (&remainder.target_subgraph, &remainder.selection, false),
+            ] {
+                let prefix = if target.as_ref() == "s0" { 'x' } else { 'y' };
+                let expected = has_id
+                    .then(|| "id".to_owned())
+                    .into_iter()
+                    .chain((0..alias_count).map(|index| format!("{prefix}{index}")))
+                    .collect::<Vec<_>>();
+                let actual = selection
+                    .selection_set()
+                    .unwrap()
+                    .selections
+                    .values()
+                    .map(|child| {
+                        let Selection::Field(field) = child else {
+                            panic!("expected field");
+                        };
+                        field.field.response_name().as_str()
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+}

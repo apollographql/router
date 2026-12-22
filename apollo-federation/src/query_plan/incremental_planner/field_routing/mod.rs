@@ -119,6 +119,7 @@ type RoutingOptionsCache = RefCell<
             // Context-anchor fingerprint: enumeration consults the anchor
             // via needs_context_isolation, so it is part of the identity.
             (Option<Name>, bool),
+            bool, // Pinned selections omit optional forks.
         ),
         Arc<Vec<RoutingChoice>>,
     >,
