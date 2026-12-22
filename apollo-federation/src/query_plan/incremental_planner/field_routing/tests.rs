@@ -549,27 +549,25 @@ fn circular_requires_errors_instead_of_recursing() {
     );
 }
 
-/// `I` has one implementation in A, so `f` explodes into `... on E`. Routing
-/// should follow the downcast to `E` and not strip the condition, which would
-/// lead back to `f` on `I`. The number of cancellation checks measures how
-/// much of the search space was visited.
-#[test_log::test]
-fn single_implementation_interface_field_routes_through_downcast() {
-    let supergraph = Supergraph::new(include_str!(
-        "../fixtures/circular_requires_interface.graphql"
-    ))
-    .expect("supergraph parse");
+/// Plans with a cap on cancellation checks, which measure how much of the
+/// search space was visited, and fails if routing goes over it.
+fn plan_with_bounded_search(
+    schema: &str,
+    query: &str,
+) -> Result<crate::query_plan::QueryPlan, FederationError> {
+    const MAX_CHECKS: usize = 1_000;
+    let supergraph = Supergraph::new_with_router_specs(schema).expect("supergraph parse");
     let planner = QueryPlanner::new(&supergraph, default_config()).expect("planner creation");
     let document = apollo_compiler::ExecutableDocument::parse_and_validate(
         planner.api_schema().schema(),
-        "{ entity { f } }",
+        query,
         "test.graphql",
     )
     .expect("query parse");
     let checks = std::cell::Cell::new(0usize);
     let bounded = || {
         checks.set(checks.get() + 1);
-        if checks.get() > 1_000 {
+        if checks.get() > MAX_CHECKS {
             std::ops::ControlFlow::Break(())
         } else {
             std::ops::ControlFlow::Continue(())
@@ -583,11 +581,49 @@ fn single_implementation_interface_field_routes_through_downcast() {
             ..Default::default()
         },
     );
-    assert!(result.is_err(), "circular @requires has no plan");
     assert!(
-        checks.get() <= 1_000,
+        checks.get() <= MAX_CHECKS,
         "routing should not revisit the interface field",
     );
+    result
+}
+
+/// `I` has one implementation in A, so `f` explodes into `... on E`. Routing
+/// should follow the downcast to `E` and not strip the condition, which would
+/// lead back to `f` on `I`.
+#[test_log::test]
+fn single_implementation_interface_field_routes_through_downcast() {
+    let result = plan_with_bounded_search(
+        include_str!("../fixtures/circular_requires_interface.graphql"),
+        "{ entity { f } }",
+    );
+    assert!(result.is_err(), "circular @requires has no plan");
+}
+
+/// Both subgraphs resolve `i`, but only S2 has `y`. Routing has to give up on
+/// S1 to find the plan.
+#[test_log::test]
+fn single_implementation_interface_field_plans_from_the_subgraph_with_the_leaf() {
+    let subgraph = |leaves: &str| {
+        format!(
+            r#"{FED_LINK}
+              type Query {{ i: I @shareable }}
+              interface I {{ s: S }}
+              type T implements I @shareable {{ s: S }}
+              type S @shareable {{ {leaves} }}
+            "#
+        )
+    };
+    let schema = compose_supergraph_sdl(&[
+        ("S1", subgraph("x: Int").as_str()),
+        ("S2", subgraph("x: Int y: Int").as_str()),
+    ]);
+    let plan = plan_with_bounded_search(&schema, "{ i { s { y } } }").expect("query plan");
+    let subgraphs: Vec<_> = collect_fetches(&plan)
+        .iter()
+        .map(|fetch| fetch.subgraph_name.to_string())
+        .collect();
+    assert_eq!(subgraphs, ["S2"]);
 }
 
 /// Shared by the @requires, @override, and routing tests below; each test
