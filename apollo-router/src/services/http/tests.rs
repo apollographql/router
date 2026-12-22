@@ -24,6 +24,7 @@ use mime::APPLICATION_JSON;
 use rstest::rstest;
 use rustls::RootCertStore;
 use rustls::ServerConfig;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::PrivateKeyDer;
 use rustls::server::WebPkiClientVerifier;
@@ -224,7 +225,7 @@ async fn tls_server(
     negotiated_protocol_tracker: NegotiatedProtocolTracker,
     alpn_protocols: Vec<Vec<u8>>,
 ) {
-    let mut tls_config = ServerConfig::builder()
+    let mut tls_config = crate::tls::server_config_builder()
         .with_no_client_auth()
         .with_single_cert(certificates, key)
         .expect("built our tls config");
@@ -289,12 +290,15 @@ async fn tls_server_with_client_auth(
     let mut client_auth_roots = RootCertStore::empty();
     client_auth_roots.add(client_root).unwrap();
 
-    let client_auth = WebPkiClientVerifier::builder(Arc::new(client_auth_roots))
-        .build()
-        .unwrap();
+    let client_auth = WebPkiClientVerifier::builder_with_provider(
+        Arc::new(client_auth_roots),
+        CryptoProvider::get_default().unwrap().clone(),
+    )
+    .build()
+    .unwrap();
 
     let tls_config = Arc::new(
-        ServerConfig::builder()
+        crate::tls::server_config_builder()
             .with_client_cert_verifier(client_auth)
             .with_single_cert(certificates, key)
             .unwrap(),
@@ -486,6 +490,8 @@ mod tls {
     // If tests fail after that date, regenerate in the testdata directory:
     //   openssl x509 -req -in server_self_signed.csr -signkey server.key \
     //     -out server_self_signed.crt -extfile server.ext -days 3650
+    use rustls::crypto::CryptoProvider;
+
     use super::*;
 
     #[rstest]
@@ -623,7 +629,7 @@ mod tls {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket_addr = listener.local_addr().unwrap();
 
-        let mut server_config = ServerConfig::builder()
+        let mut server_config = crate::tls::server_config_builder()
             .with_no_client_auth()
             .with_single_cert(
                 load_certs(certificate_pem).unwrap(),
@@ -665,7 +671,7 @@ mod tls {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket_addr = listener.local_addr().unwrap();
 
-        let mut server_config = ServerConfig::builder()
+        let mut server_config = crate::tls::server_config_builder()
             .with_no_client_auth()
             .with_single_cert(server_certs, load_key(key_pem).unwrap())
             .unwrap();
@@ -716,11 +722,14 @@ mod tls {
 
         let mut client_auth_roots = RootCertStore::empty();
         client_auth_roots.add(ca_certificate).unwrap();
-        let client_auth = WebPkiClientVerifier::builder(Arc::new(client_auth_roots))
-            .build()
-            .unwrap();
+        let client_auth = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(client_auth_roots),
+            CryptoProvider::get_default().unwrap().clone(),
+        )
+        .build()
+        .unwrap();
         let server_config = Arc::new(
-            ServerConfig::builder()
+            crate::tls::server_config_builder()
                 .with_client_cert_verifier(client_auth)
                 .with_single_cert(server_certificates, load_key(server_key_pem).unwrap())
                 .unwrap(),
@@ -763,14 +772,17 @@ mod tls {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket_addr = listener.local_addr().unwrap();
 
-        let mut server_config =
-            ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-                .with_no_client_auth()
-                .with_single_cert(
-                    load_certs(certificate_pem).unwrap(),
-                    load_key(key_pem).unwrap(),
-                )
-                .unwrap();
+        let mut server_config = rustls::ServerConfig::builder_with_provider(
+            CryptoProvider::get_default().unwrap().clone(),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            load_certs(certificate_pem).unwrap(),
+            load_key(key_pem).unwrap(),
+        )
+        .unwrap();
         server_config.alpn_protocols = vec![alpn::H2.to_vec(), alpn::HTTP_1_1.to_vec()];
 
         tokio::task::spawn(tls_server_with_config(
@@ -806,14 +818,17 @@ mod tls {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket_addr = listener.local_addr().unwrap();
 
-        let mut server_config =
-            ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
-                .with_no_client_auth()
-                .with_single_cert(
-                    load_certs(certificate_pem).unwrap(),
-                    load_key(key_pem).unwrap(),
-                )
-                .unwrap();
+        let mut server_config = rustls::ServerConfig::builder_with_provider(
+            CryptoProvider::get_default().unwrap().clone(),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            load_certs(certificate_pem).unwrap(),
+            load_key(key_pem).unwrap(),
+        )
+        .unwrap();
         server_config.alpn_protocols = vec![alpn::H2.to_vec(), alpn::HTTP_1_1.to_vec()];
 
         tokio::task::spawn(tls_server_with_config(
@@ -1170,7 +1185,7 @@ mod compressed_req_res {
 
         let subgraph_service = HttpClientService::test_new(
             "test",
-            rustls::ClientConfig::builder()
+            crate::tls::client_config_builder()
                 .with_native_roots()
                 .expect("read native TLS root certificates")
                 .with_no_client_auth(),
@@ -1584,7 +1599,7 @@ mod pool_idle_timeout {
 
         let mut service = HttpClientService::test_new(
             "test",
-            rustls::ClientConfig::builder()
+            crate::tls::client_config_builder()
                 .with_native_roots()
                 .expect("read native TLS root certificates")
                 .with_no_client_auth(),
@@ -1635,7 +1650,7 @@ mod pool_idle_timeout {
         };
         let service = HttpClientService::test_new(
             "test",
-            rustls::ClientConfig::builder()
+            crate::tls::client_config_builder()
                 .with_native_roots()
                 .expect("read native TLS root certificates")
                 .with_no_client_auth(),
@@ -1700,7 +1715,7 @@ mod connection_timing_metrics {
 
             let mut service = HttpClientService::test_new(
                 "test",
-                rustls::ClientConfig::builder()
+                crate::tls::client_config_builder()
                     .with_native_roots()
                     .expect("native TLS roots")
                     .with_no_client_auth(),
@@ -1769,7 +1784,7 @@ mod connection_timing_metrics {
             let uri = Uri::from_str(&server.uri()).unwrap();
             let service = HttpClientService::test_new(
                 "test",
-                rustls::ClientConfig::builder()
+                crate::tls::client_config_builder()
                     .with_native_roots()
                     .expect("native TLS roots")
                     .with_no_client_auth(),
