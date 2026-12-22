@@ -9873,3 +9873,104 @@ fn shareable_list_from_composite_key_forks_into_parallel_fetches() {
         "###
     );
 }
+
+fn plan_depth_and_requests(nodes: &[PlanNode], parallel: bool) -> (usize, usize) {
+    nodes.iter().fold((0, 0), |(depth, requests), node| {
+        let (child_depth, child_requests) = match node {
+            PlanNode::Fetch(_) => (1, 1),
+            PlanNode::Flatten(flatten) => (1, flatten.members.len()),
+            PlanNode::Sequence(sequence) => plan_depth_and_requests(&sequence.nodes, false),
+            PlanNode::Parallel(parallel) => plan_depth_and_requests(&parallel.nodes, true),
+            _ => panic!("unexpected plan node: {node:?}"),
+        };
+        let depth = if parallel {
+            depth.max(child_depth)
+        } else {
+            depth + child_depth
+        };
+        (depth, requests + child_requests)
+    })
+}
+
+fn assert_plans_like_classic(
+    subgraphs: &[(&str, &str)],
+    operation: &str,
+    expected: (usize, usize),
+) {
+    let supergraph = compose_shareable_fork_fixture(subgraphs);
+    let classic = QueryPlannerConfig::default();
+    let mut default_bulb = classic.clone();
+    default_bulb.incremental_planner.enabled = true;
+    let mut high_fuel_bulb = default_bulb.clone();
+    high_fuel_bulb.incremental_planner.fuel = 1_000_000;
+    let planners = [classic, default_bulb, high_fuel_bulb]
+        .map(|config| QueryPlanner::new(&supergraph, config).unwrap());
+    let document = apollo_compiler::ExecutableDocument::parse_and_validate(
+        planners[0].api_schema().schema(),
+        operation,
+        "operation.graphql",
+    )
+    .unwrap();
+    let [classic, default, high] = planners.each_ref().map(|planner| {
+        let plan = planner
+            .build_query_plan(&document, None, Default::default())
+            .unwrap();
+        match plan.node.as_ref().unwrap() {
+            TopLevelPlanNode::Fetch(_) => (1, 1),
+            TopLevelPlanNode::Sequence(sequence) => plan_depth_and_requests(&sequence.nodes, false),
+            TopLevelPlanNode::Parallel(parallel) => plan_depth_and_requests(&parallel.nodes, true),
+            _ => panic!("unexpected plan: {plan}"),
+        }
+    });
+    assert_eq!(classic, expected, "classic plan for {operation}");
+    assert_eq!(default, expected, "{operation} with default fuel");
+    assert_eq!(high, expected, "{operation} with high fuel");
+}
+
+#[test]
+fn shareable_field_forks_when_a_child_needs_the_other_subgraph_below_it() {
+    assert_plans_like_classic(
+        &[
+            (
+                "s0",
+                r#"
+          type Query { root: V @shareable }
+          type V @key(fields: "k") { k: ID! z: Z @shareable }
+          type Z { zz: String yy: String @shareable }
+        "#,
+            ),
+            (
+                "s1",
+                r#"
+          type Query { root: V @shareable }
+          type V @key(fields: "k") { k: ID! a: String z: Z @shareable }
+          type Z { yy: String @shareable }
+        "#,
+            ),
+        ],
+        "{ root { a z { zz } } }",
+        (1, 2),
+    );
+}
+
+#[test]
+fn shareable_field_forks_across_three_subgraphs() {
+    assert_plans_like_classic(
+        &[
+            (
+                "s0",
+                r#"type Query { root: V @shareable } type V @key(fields: "k") { k: ID! id: ID! }"#,
+            ),
+            (
+                "s1",
+                r#"type Query { root: V @shareable } type V @key(fields: "k") { k: ID! a: String }"#,
+            ),
+            (
+                "s2",
+                r#"type Query { root: V @shareable } type V @key(fields: "k") { k: ID! c: String }"#,
+            ),
+        ],
+        "{ root { id a c } }",
+        (1, 3),
+    );
+}
