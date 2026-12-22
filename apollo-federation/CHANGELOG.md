@@ -51,7 +51,7 @@ Code that builds `CompositionOptions` with a struct literal must set
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10962>
 
-### Report unreachable fields of interfaces without implementations ([PR #PR_NUMBER](https://github.com/apollographql/router/pull/PR_NUMBER))
+### Report unreachable fields of interfaces without implementations ([PR #11162](https://github.com/apollographql/router/pull/11162))
 
 Composition didn't check the fields of an interface that no type implements, so
 a supergraph could compose although the router failed to plan any operation that
@@ -73,7 +73,7 @@ fields can be resolved.
 To migrate, remove the unreachable fields, or make them resolvable where the
 interface is returned.
 
-By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/PR_NUMBER>
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11162>
 
 ## 🚀 Features
 
