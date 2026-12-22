@@ -24,6 +24,7 @@ use crate::error::Locations;
 use crate::error::SingleFederationError;
 use crate::schema::FederationSchema;
 use crate::schema::position::CompositeTypeDefinitionPosition;
+use crate::schema::position::FieldArgumentDefinitionPosition;
 use crate::schema::position::InterfaceTypeDefinitionPosition;
 use crate::schema::position::ObjectOrInterfaceTypeDefinitionPosition;
 use crate::schema::position::ObjectTypeDefinitionPosition;
@@ -293,6 +294,17 @@ fn validate_from_context_argument_values(
         let Some(context_types) = types_by_context.get(context.as_str()) else {
             continue;
         };
+        // The planner never fetches the selection when another subgraph resolves the field.
+        if let FieldArgumentDefinitionPosition::Object(argument) = &from_context.target
+            && is_overridden(
+                subgraph,
+                subgraphs,
+                &argument.type_name,
+                &argument.field_name,
+            )
+        {
+            continue;
+        }
         let mut value_errors: IndexMap<String, Locations> = IndexMap::default();
         for context_type in context_types {
             value_errors.extend(selection_argument_errors(

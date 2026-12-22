@@ -2209,3 +2209,118 @@ fn errors_if_context_selection_uses_enum_value_not_in_implementer_of_merged_type
         )],
     );
 }
+
+#[test]
+fn accepts_context_selection_with_inaccessible_enum_value_for_overridden_field() {
+    // Subgraph3 resolves `U.field`, so the planner never fetches the selection.
+    let result = compose_as_fed2_subgraphs(&[
+        ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+            type Query {
+              t: T!
+            }
+
+            enum E {
+              V1
+              V2 @inaccessible
+            }
+
+            type T @key(fields: "id") @context(name: "context") {
+              id: ID!
+              u: U!
+              prop(arg: E): String @external
+            }
+
+            type U @key(fields: "id") {
+              id: ID!
+              field(a: String @fromContext(field: "$context { prop(arg: V2) }")): Int!
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "Subgraph2",
+            type_defs: r#"
+            enum E {
+              V1
+            }
+
+            type T @key(fields: "id") {
+              id: ID!
+              prop(arg: E): String
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "Subgraph3",
+            type_defs: r#"
+            type U @key(fields: "id") {
+              id: ID!
+              field: Int! @override(from: "Subgraph1")
+            }
+            "#,
+        },
+    ]);
+    result.expect("the context selection is not used");
+}
+
+#[test]
+fn errors_if_context_selection_for_label_overridden_field_uses_enum_value_not_in_resolving_subgraph()
+ {
+    // Subgraph1 can still resolve `U.field`, depending on the label.
+    let result = compose_as_fed2_subgraphs(&[
+        ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+            type Query {
+              t: T!
+            }
+
+            enum E {
+              V1
+              V2 @inaccessible
+            }
+
+            type T @key(fields: "id") @context(name: "context") {
+              id: ID!
+              u: U!
+              prop(arg: E): String @external
+            }
+
+            type U @key(fields: "id") {
+              id: ID!
+              field(a: String @fromContext(field: "$context { prop(arg: V2) }")): Int!
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "Subgraph2",
+            type_defs: r#"
+            enum E {
+              V1
+            }
+
+            type T @key(fields: "id") {
+              id: ID!
+              prop(arg: E): String
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "Subgraph3",
+            type_defs: r#"
+            type U @key(fields: "id") {
+              id: ID!
+              field: Int! @override(from: "Subgraph1", label: "percent(50)")
+            }
+            "#,
+        },
+    ]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "CONTEXT_SELECTION_INVALID",
+            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: the arguments of field "T.prop" are not valid in subgraph "Subgraph2": value `V2` does not exist on `E`"#,
+        )],
+    );
+}
