@@ -549,6 +549,47 @@ fn circular_requires_errors_instead_of_recursing() {
     );
 }
 
+/// `I` has one implementation in A, so `f` explodes into `... on E`. Routing
+/// should follow the downcast to `E` and not strip the condition, which would
+/// lead back to `f` on `I`. The number of cancellation checks measures how
+/// much of the search space was visited.
+#[test_log::test]
+fn single_implementation_interface_field_routes_through_downcast() {
+    let supergraph = Supergraph::new(include_str!(
+        "../fixtures/circular_requires_interface.graphql"
+    ))
+    .expect("supergraph parse");
+    let planner = QueryPlanner::new(&supergraph, default_config()).expect("planner creation");
+    let document = apollo_compiler::ExecutableDocument::parse_and_validate(
+        planner.api_schema().schema(),
+        "{ entity { f } }",
+        "test.graphql",
+    )
+    .expect("query parse");
+    let checks = std::cell::Cell::new(0usize);
+    let bounded = || {
+        checks.set(checks.get() + 1);
+        if checks.get() > 1_000 {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    };
+    let result = planner.build_query_plan(
+        &document,
+        None,
+        QueryPlanOptions {
+            check_for_cooperative_cancellation: Some(&bounded),
+            ..Default::default()
+        },
+    );
+    assert!(result.is_err(), "circular @requires has no plan");
+    assert!(
+        checks.get() <= 1_000,
+        "routing should not revisit the interface field",
+    );
+}
+
 /// Shared by the @requires, @override, and routing tests below; each test
 /// picks its slice of the schema by operation.
 const REQUIRES_SCHEMA: &str = include_str!("../fixtures/requires.graphql");
