@@ -1,10 +1,7 @@
-//! Forking a field across subgraphs. A keyless value type shared by several
-//! subgraphs has no key hop, so a child the chosen subgraph lacks can only
-//! be reached by fetching the parent field again elsewhere. The fork is
-//! decided where the parent field is routed: the option whose target
-//! strands part of the subtree is replaced by a [`RoutingChoice::Fork`]
-//! that commits the reachable part and re-pushes the rest, pinned to a
-//! subgraph that can serve it.
+//! A shareable field can be fetched from multiple subgraphs in parallel.
+//! If a keyless value type strands children, a fork replaces the route
+//! that cannot reach them. If a key hop can reach them, an optional fork
+//! lets the planner compare parallel fetches with the original routes.
 
 use std::sync::Arc;
 
@@ -36,11 +33,11 @@ impl FieldRoutingSearchSpace {
     /// Replace every edge option whose target strands part of `pending`'s
     /// subtree with a fork, when another option's target can serve the
     /// stranded part. Options that strand nothing recoverable stay as they
-    /// are, so the option count never changes and forcedness is unaffected.
+    /// are. Append a fork when it can avoid a child key hop.
     pub(super) fn fork_stranded_children(
         &self,
         pending: &PendingSelection,
-        options: &mut [RoutingChoice],
+        options: &mut Vec<RoutingChoice>,
     ) -> Result<(), FederationError> {
         let Selection::Field(field) = &pending.selection else {
             return Ok(());
@@ -48,7 +45,7 @@ impl FieldRoutingSearchSpace {
         let Some(sub_ss) = field.selection_set.as_ref().filter(|ss| !ss.is_empty()) else {
             return Ok(());
         };
-        if !self.root_may_duplicate(pending.query_graph_node)? {
+        if options.len() < 2 || !self.root_may_duplicate(pending.query_graph_node)? {
             return Ok(());
         }
         let targets = self.option_targets(options)?;
@@ -56,6 +53,7 @@ impl FieldRoutingSearchSpace {
         if distinct.len() < 2 {
             return Ok(());
         }
+        let mut allow_key_hop_fork = pending.restrict_to.is_none() && sub_ss.selections.len() > 1;
         for index in 0..options.len() {
             let Some(target) = targets[index] else {
                 continue;
@@ -79,13 +77,99 @@ impl FieldRoutingSearchSpace {
             let Some(kept) = kept else {
                 continue;
             };
+            allow_key_hop_fork = false;
             options[index] = RoutingChoice::Fork {
                 primary: Box::new(options[index].clone()),
                 kept,
                 remainders,
             };
         }
+        if allow_key_hop_fork
+            && let Some(fork) = self.key_hop_fork(&pending.selection, sub_ss, options, &targets)?
+        {
+            options.push(fork);
+        }
         Ok(())
+    }
+
+    /// Find two targets whose direct edges together cover the immediate children.
+    /// A target that serves every child makes the split unnecessary. A target
+    /// we cannot classify does not rule out a split between other targets.
+    fn key_hop_fork(
+        &self,
+        parent: &Selection,
+        children: &SelectionSet,
+        options: &[RoutingChoice],
+        targets: &[Option<NodeIndex>],
+    ) -> Result<Option<RoutingChoice>, FederationError> {
+        let mut candidates = Vec::new();
+        let mut seen = hashbrown::HashSet::new();
+        for (index, target) in targets.iter().enumerate() {
+            let Some(target) = target.filter(|target| seen.insert(*target)) else {
+                continue;
+            };
+            let Some(missing) = self.children_requiring_key_hops(target, children)? else {
+                continue;
+            };
+            if missing.is_empty() {
+                return Ok(None);
+            }
+            candidates.push((&options[index], missing));
+        }
+        for (primary, missing) in &candidates {
+            let Some((sibling, _)) = candidates.iter().find(|(other, other_missing)| {
+                primary.target_subgraph() != other.target_subgraph()
+                    && missing.is_disjoint(other_missing)
+            }) else {
+                continue;
+            };
+            let partition = |moved| {
+                let entries = children.selections.values().enumerate();
+                let entries = entries.filter(|(index, _)| missing.contains(index) == moved);
+                rewrap(parent, entries.map(|(_, child)| child.clone()))
+            };
+            return Ok(Some(RoutingChoice::Fork {
+                primary: Box::new((*primary).clone()),
+                kept: partition(false)?,
+                remainders: vec![ForkRemainder {
+                    target_subgraph: sibling.target_subgraph().clone(),
+                    selection: partition(true)?,
+                }],
+            }));
+        }
+        Ok(None)
+    }
+
+    fn children_requiring_key_hops(
+        &self,
+        target: NodeIndex,
+        children: &SelectionSet,
+    ) -> Result<Option<hashbrown::HashSet<usize>>, FederationError> {
+        let mut missing = hashbrown::HashSet::new();
+        for (index, selection) in children.selections.values().enumerate() {
+            let Selection::Field(child) = selection else {
+                return Ok(None);
+            };
+            if *child.field.name() == TYPENAME_FIELD {
+                continue;
+            }
+            if let Some(edge) = self.cached_query_graph.edge_for_field(target, &child.field) {
+                let edge = self.qg().edge_weight(edge)?;
+                if edge.conditions.is_some() || !edge.required_contexts.is_empty() {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let hops = self.field_key_hops(target, &child.field)?;
+            if !hops.iter().any(|hop| {
+                !hop.conditions_unroutable()
+                    && !self.disabled_subgraphs.contains(hop.target_subgraph())
+            }) {
+                return Ok(None);
+            }
+            missing.insert(index);
+        }
+        Ok(Some(missing))
     }
 
     /// Query graph target node per option, `None` for options without a

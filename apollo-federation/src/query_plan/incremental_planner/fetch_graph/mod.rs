@@ -38,7 +38,6 @@ use crate::operation::SelectionSet;
 use crate::operation::TYPENAME_FIELD;
 use crate::query_graph::graph_path::operation::OpGraphPathContext;
 use crate::query_graph::graph_path::operation::OpPathElement;
-use crate::query_plan::FetchDataKeyRenamer;
 use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::QueryPlanCost;
 use crate::schema::position::CompositeTypeDefinitionPosition;
@@ -86,6 +85,11 @@ pub(crate) enum FetchGroupKind {
 
 #[derive(Clone, Debug)]
 pub(crate) enum InputContribution {
+    Context {
+        /// The portion of the context selection this producer fetches.
+        conditions: Arc<SelectionSet>,
+        argument: Arc<ContextArgument>,
+    },
     /// @key fields the parent sends to enter the child; drives input
     /// rewrites on the key fetch.
     Key {
@@ -120,7 +124,20 @@ pub(crate) enum InputContribution {
     },
 }
 
+#[derive(Debug)]
+pub(crate) struct ContextArgument {
+    /// Rewrites read the complete selection from the merged response.
+    pub(crate) selection: Arc<SelectionSet>,
+    pub(crate) parent_levels: usize,
+    pub(crate) variable: Name,
+    pub(crate) variable_type: Node<apollo_compiler::ast::Type>,
+}
+
 impl InputContribution {
+    pub(crate) fn is_representation(&self) -> bool {
+        !matches!(self, Self::Context { .. })
+    }
+
     pub(crate) fn source_type_name(&self) -> &Name {
         match self {
             Self::Key {
@@ -129,12 +146,15 @@ impl InputContribution {
             | Self::Requires {
                 source_type_name, ..
             } => source_type_name,
+            Self::Context { conditions, .. } => conditions.type_position.type_name(),
         }
     }
 
     pub(crate) fn conditions(&self) -> &Arc<SelectionSet> {
         match self {
-            Self::Key { conditions, .. } | Self::Requires { conditions, .. } => conditions,
+            Self::Key { conditions, .. }
+            | Self::Requires { conditions, .. }
+            | Self::Context { conditions, .. } => conditions,
         }
     }
 
@@ -143,6 +163,7 @@ impl InputContribution {
             Self::Key { needed_under, .. } | Self::Requires { needed_under, .. } => {
                 Some(needed_under)
             }
+            Self::Context { .. } => None,
         }
     }
 
@@ -151,7 +172,9 @@ impl InputContribution {
     pub(crate) fn with_conditions(&self, conditions: Arc<SelectionSet>) -> Self {
         let mut part = self.clone();
         match &mut part {
-            Self::Key { conditions: c, .. } | Self::Requires { conditions: c, .. } => {
+            Self::Key { conditions: c, .. }
+            | Self::Requires { conditions: c, .. }
+            | Self::Context { conditions: c, .. } => {
                 *c = conditions;
             }
         }
@@ -161,13 +184,13 @@ impl InputContribution {
     pub(crate) fn rewrite_info(&self) -> Option<&InputRewriteInfo> {
         match self {
             Self::Key { rewrite_info, .. } => Some(rewrite_info),
-            Self::Requires { .. } => None,
+            Self::Requires { .. } | Self::Context { .. } => None,
         }
     }
 
     pub(crate) fn condition_alias_rewrites(&self) -> &[(Name, Name)] {
         match self {
-            Self::Key { .. } => &[],
+            Self::Key { .. } | Self::Context { .. } => &[],
             Self::Requires {
                 condition_alias_rewrites,
                 ..
@@ -200,11 +223,6 @@ pub(crate) struct FetchNode {
     /// (non-deferred) response. Fetch nodes with a defer_ref are partitioned
     /// into deferred blocks during plan generation.
     pub(crate) defer_ref: Option<String>,
-    /// @fromContext rewrite paths that rename entity data keys to
-    /// `$contextualArgument_N_M` variable names.
-    pub(crate) context_rewrites: Vec<FetchDataKeyRenamer>,
-    /// @fromContext variable definitions added to the subgraph operation.
-    pub(crate) context_variables: Vec<(Name, Node<apollo_compiler::ast::Type>)>,
     /// When set, this fetch is backed by a connector rather than a GraphQL
     /// subgraph endpoint. Plan builder maps this to `FetchProtocol::Connector`.
     pub(crate) connector: Option<Arc<crate::connectors::Connector>>,
@@ -222,8 +240,6 @@ impl FetchNode {
             kind,
             selection_builder: SelectionBuilder::default(),
             defer_ref: None,
-            context_rewrites: Vec::new(),
-            context_variables: Vec::new(),
             connector: None,
             pipeline_depth: 0,
             batch: BatchState::Solo,
@@ -255,9 +271,7 @@ impl FetchNode {
 /// must send to the child.
 #[derive(Clone, Debug)]
 pub(crate) struct FetchEdgeWeight {
-    /// The key and requires contributions the parent's response provides as
-    /// entity representations for the child fetch. Empty for ordering-only
-    /// edges.
+    /// Entity representation fields and context data from the parent's response.
     pub(crate) inputs: Vec<InputContribution>,
 }
 
@@ -286,13 +300,6 @@ enum FetchGraphOp {
     ModifySelection {
         node_index: NodeIndex,
         prev_head: SelectionCheckpoint,
-    },
-    /// @fromContext rewrites/variables were appended to a node. Undo:
-    /// truncate both vecs to their prior lengths.
-    AddContext {
-        node_index: NodeIndex,
-        prev_rewrites: usize,
-        prev_variables: usize,
     },
     /// A batch was created. Undo: pop it.
     CreateBatch,
@@ -472,15 +479,6 @@ impl FetchGraph {
                     self.graph[node_index]
                         .selection_builder
                         .restore_head(prev_head);
-                }
-                FetchGraphOp::AddContext {
-                    node_index,
-                    prev_rewrites,
-                    prev_variables,
-                } => {
-                    let fetch_node = &mut self.graph[node_index];
-                    fetch_node.context_rewrites.truncate(prev_rewrites);
-                    fetch_node.context_variables.truncate(prev_variables);
                 }
                 FetchGraphOp::DepthChange {
                     node_index,
@@ -780,26 +778,6 @@ impl FetchGraph {
         }
     }
 
-    /// Add an ordering-only dependency edge (no inputs) unless one exists.
-    /// Errors if it would create a cycle; the caller must fail the branch.
-    pub(crate) fn add_ordering_dependency(
-        &mut self,
-        parent: NodeIndex,
-        child: NodeIndex,
-    ) -> Result<(), FederationError> {
-        if parent == child || self.has_edge(parent, child) {
-            return Ok(());
-        }
-        if self.is_reachable(child, parent) {
-            return Err(FederationError::internal(format!(
-                "ordering dependency {:?} -> {:?} would create a cycle in the fetch graph",
-                parent, child,
-            )));
-        }
-        self.add_dependency(parent, child, vec![]);
-        Ok(())
-    }
-
     /// Whether the edge already carries a key input for `input`'s source
     /// type that covers it: one needed unconditionally, or under the same
     /// conditions. A key input needed under other conditions doesn't, since
@@ -880,7 +858,7 @@ impl FetchGraph {
         self.graph[edge].inputs.push(input);
     }
 
-    /// Add `input`, which `parent` selects for `child`'s representation, to
+    /// Add `input`, which `parent` selects for `child`, to
     /// the edge between them, adding the edge if there is none. Errors if the
     /// edge would create a cycle.
     pub(crate) fn add_input(
@@ -889,11 +867,16 @@ impl FetchGraph {
         child: NodeIndex,
         input: InputContribution,
     ) -> Result<(), FederationError> {
-        self.add_ordering_dependency(parent, child)?;
-        let edge = self
-            .find_edge(parent, child)
-            .ok_or_else(|| FederationError::internal("input added across a missing edge"))?;
-        self.add_input_to_edge(edge, input);
+        if let Some(edge) = self.find_edge(parent, child) {
+            self.add_input_to_edge(edge, input);
+        } else {
+            if self.is_reachable(child, parent) {
+                return Err(FederationError::internal(format!(
+                    "input dependency {parent:?} -> {child:?} would create a cycle in the fetch graph",
+                )));
+            }
+            self.add_dependency(parent, child, vec![input]);
+        }
         Ok(())
     }
 
@@ -910,41 +893,6 @@ impl FetchGraph {
             prev_head,
         });
         self.graph[node].selection_builder.insert(path, selections);
-    }
-
-    /// Append a @fromContext rewrite and variable definition to a node,
-    /// deduplicating by renamer identity / variable name.
-    pub(crate) fn add_context(
-        &mut self,
-        node: NodeIndex,
-        renamer: FetchDataKeyRenamer,
-        context_id: Name,
-        context_type: Node<apollo_compiler::ast::Type>,
-    ) {
-        let fetch_node = &mut self.graph[node];
-        let prev_rewrites = fetch_node.context_rewrites.len();
-        let prev_variables = fetch_node.context_variables.len();
-        if !fetch_node.context_rewrites.contains(&renamer) {
-            fetch_node.context_rewrites.push(renamer);
-        }
-        if !fetch_node
-            .context_variables
-            .iter()
-            .any(|(n, _)| *n == context_id)
-        {
-            fetch_node
-                .context_variables
-                .push((context_id, context_type));
-        }
-        if fetch_node.context_rewrites.len() != prev_rewrites
-            || fetch_node.context_variables.len() != prev_variables
-        {
-            self.undo_log.push(FetchGraphOp::AddContext {
-                node_index: node,
-                prev_rewrites,
-                prev_variables,
-            });
-        }
     }
 
     /// Get a reference to the node weight.
@@ -1326,7 +1274,10 @@ impl FetchGraph {
     /// selections can't be unioned.
     fn input_condition_fingerprints(&self, node: NodeIndex) -> Option<HashMap<Name, SelectionSet>> {
         let mut fingerprints: HashMap<Name, SelectionSet> = HashMap::new();
-        for input in self.incoming_inputs(node) {
+        for input in self
+            .incoming_inputs(node)
+            .filter(|input| input.is_representation())
+        {
             match fingerprints.entry(input.source_type_name().clone()) {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
                     entry.get_mut().add_selection_set(input.conditions()).ok()?;
@@ -2129,10 +2080,10 @@ mod tests {
         assert_eq!(merge_at, &user_path(None));
     }
 
-    // --- Ordering dependencies ---
+    // --- Input dependencies ---
 
     #[test]
-    fn add_ordering_dependency_rejects_cycle() {
+    fn add_input_rejects_cycle() {
         let mut g = FetchGraph::new();
         let sg: Arc<str> = Arc::from("sg");
         let root = g.get_or_create_root_group(&sg, dummy_root_type());
@@ -2142,28 +2093,28 @@ mod tests {
         g.add_dependency(mid, leaf, vec![]);
 
         // leaf transitively feeds from root, so root must not depend on leaf.
-        let result = g.add_ordering_dependency(leaf, root);
+        let result = g.add_input(leaf, root, test_input_contribution());
         assert!(result.is_err());
         assert_eq!(g.edge_count(), 2);
     }
 
     #[test]
-    fn add_ordering_dependency_noop_cases() {
+    fn add_input_creates_or_reuses_edge() {
         let mut g = FetchGraph::new();
         let sg: Arc<str> = Arc::from("sg");
         let root = g.get_or_create_root_group(&sg, dummy_root_type());
         let child = g.add_entity_group(&sg, vec![]);
         g.add_dependency(root, child, vec![]);
 
-        // Self-edge: no-op.
-        assert!(g.add_ordering_dependency(root, root).is_ok());
-        // Existing edge: no-op.
-        assert!(g.add_ordering_dependency(root, child).is_ok());
+        assert!(g.add_input(root, root, test_input_contribution()).is_err());
+        g.add_input(root, child, test_input_contribution())
+            .expect("existing edge");
         assert_eq!(g.edge_count(), 1);
+        assert_eq!(g.incoming_inputs(child).count(), 1);
 
-        // New acyclic ordering edge is created.
         let other = g.add_entity_group(&sg, user_path(None));
-        assert!(g.add_ordering_dependency(child, other).is_ok());
+        g.add_input(child, other, test_input_contribution())
+            .expect("new edge");
         assert_eq!(g.edge_count(), 2);
         assert!(g.has_edge(child, other));
     }

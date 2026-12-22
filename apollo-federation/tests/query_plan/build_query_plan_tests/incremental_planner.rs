@@ -1,4 +1,5 @@
 use apollo_compiler::Name;
+use apollo_federation::Supergraph;
 use apollo_federation::query_plan::DeferNode;
 use apollo_federation::query_plan::FetchDataPathElement;
 use apollo_federation::query_plan::FetchDataRewrite;
@@ -8,6 +9,7 @@ use apollo_federation::query_plan::TopLevelPlanNode;
 use apollo_federation::query_plan::query_planner::IncrementalPlannerConfig;
 use apollo_federation::query_plan::query_planner::QueryPlanIncrementalDeliveryConfig;
 use apollo_federation::query_plan::query_planner::QueryPlanOptions;
+use apollo_federation::query_plan::query_planner::QueryPlanner;
 use apollo_federation::query_plan::query_planner::QueryPlannerConfig;
 
 use crate::query_plan::build_query_plan_support::find_fetch_nodes_for_subgraph;
@@ -4554,6 +4556,60 @@ fn context_rewrite_path_includes_typename_equals() {
 /// below A. The planner must walk parent_types past B to find A, and the
 /// rewrite path needs Parent elements for each level of nesting.
 #[test]
+fn inc_from_context_deferred_fetch_depends_on_ancestor_producer() {
+    let planner = planner!(
+        config = incremental_defer_config(),
+        Subgraph1: r#"
+          type Query { t: T }
+          type T @context(name: "ctx") { u: U prop: String }
+          type U @key(fields: "id") { id: ID! }
+          type V @key(fields: "id") {
+            id: ID!
+            field(arg: String @fromContext(field: "$ctx { prop }")): Int
+          }
+        "#,
+        Subgraph2: r#"
+          type U @key(fields: "id") { id: ID! v: V }
+          type V @key(fields: "id") { id: ID! }
+        "#,
+    );
+    let operation = apollo_compiler::ExecutableDocument::parse_and_validate(
+        planner.api_schema().schema(),
+        "{ t { u { v { ... @defer { field } } } } }",
+        "operation.graphql",
+    )
+    .expect("valid operation");
+    let plan = planner
+        .build_query_plan(&operation, None, QueryPlanOptions::default())
+        .expect("query plan");
+    let TopLevelPlanNode::Defer(defer) = plan.node.as_ref().expect("plan node") else {
+        panic!("expected deferred plan: {plan}");
+    };
+    let producer_id = find_fetch_nodes_for_subgraph("Subgraph1", &plan)
+        .into_iter()
+        .find(|fetch| fetch.operation_document.as_serialized().contains("prop"))
+        .expect("ancestor context producer")
+        .id
+        .expect("deferred dependency ID")
+        .to_string();
+    assert!(
+        defer.deferred[0]
+            .depends
+            .iter()
+            .any(|dep| dep.id == producer_id),
+        "{plan}",
+    );
+    apollo_federation::correctness::check_plan(
+        planner.api_schema(),
+        planner.supergraph_schema(),
+        planner.subgraph_schemas(),
+        &operation,
+        &plan,
+    )
+    .expect("valid deferred context plan");
+}
+
+#[test]
 fn inc_from_context_multi_hop_ancestor() {
     let planner = planner!(
         config = incremental_config(),
@@ -7459,8 +7515,8 @@ fn inc_requires_alias_keeps_routed_nested_key_fields() {
                 __typename
                 id
                 __require_1_owner: owner {
-                  id
                   tag
+                  id
                 }
                 owner {
                   id
@@ -7479,8 +7535,8 @@ fn inc_requires_alias_keeps_routed_nested_key_fields() {
                 __typename
                 id
                 __require_0_owner: owner {
-                  id
                   tag
+                  id
                 }
                 owner {
                   id
@@ -9595,5 +9651,225 @@ fn inc_a_gated_batch_mate_does_not_wait_on_its_mates() {
       },
     }
     "###
+    );
+}
+
+fn compose_shareable_fork_fixture(subgraphs: &[(&str, &str)]) -> Supergraph {
+    let subgraphs = subgraphs
+        .iter()
+        .map(|(name, schema)| {
+            apollo_federation::subgraph::typestate::Subgraph::parse(
+                name,
+                &format!("http://{name}"),
+                &format!(
+                    r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@key", "@shareable"])
+                    {schema}"#
+                ),
+            )
+            .unwrap()
+        })
+        .collect();
+    let composed = apollo_federation::composition::compose(subgraphs, Default::default()).unwrap();
+    Supergraph::new_with_router_specs(&composed.schema().schema().to_string()).unwrap()
+}
+
+#[rstest::rstest]
+#[case::two_targets(false)]
+#[case::third_target_cannot_reach_either_child(true)]
+fn shareable_field_fetched_from_both_subgraphs(#[case] include_keyless_target: bool) {
+    let mut subgraphs = vec![
+        (
+            "r",
+            r#"type Query { h: H } type H @key(fields: "id") { id: ID! }"#,
+        ),
+        (
+            "s0",
+            r#"
+          type Query { root: C @shareable }
+          type H @key(fields: "id") { id: ID! c: C @shareable }
+          type C @key(fields: "id") { id: ID! a: String }
+        "#,
+        ),
+        (
+            "s1",
+            r#"
+          type Query { root: C @shareable }
+          type H @key(fields: "id") { id: ID! c: C @shareable }
+          type C @key(fields: "id") { id: ID! b: String }
+        "#,
+        ),
+    ];
+    if include_keyless_target {
+        subgraphs.push((
+            "s2",
+            r#"
+          type Query { root: C @shareable }
+          type H @key(fields: "id") { id: ID! c: C @shareable }
+          type C { n: Int }
+        "#,
+        ));
+    }
+    let supergraph = compose_shareable_fork_fixture(&subgraphs);
+    let classic = QueryPlannerConfig::default();
+    let mut default_bulb = classic.clone();
+    default_bulb.incremental_planner.enabled = true;
+    let mut high_fuel_bulb = default_bulb.clone();
+    high_fuel_bulb.incremental_planner.fuel = 1_000_000;
+    let planners = [classic, default_bulb, high_fuel_bulb]
+        .map(|config| QueryPlanner::new(&supergraph, config).unwrap());
+
+    fn measure(nodes: &[PlanNode], parallel: bool) -> (usize, usize) {
+        nodes.iter().fold((0, 0), |(depth, requests), node| {
+            let (child_depth, child_requests) = match node {
+                PlanNode::Fetch(_) => (1, 1),
+                PlanNode::Flatten(flatten) => (1, flatten.members.len()),
+                PlanNode::Sequence(sequence) => measure(&sequence.nodes, false),
+                PlanNode::Parallel(parallel) => measure(&parallel.nodes, true),
+                _ => panic!("unexpected plan node: {node:?}"),
+            };
+            let depth = if parallel {
+                depth.max(child_depth)
+            } else {
+                depth + child_depth
+            };
+            (depth, requests + child_requests)
+        })
+    }
+
+    for (operation, expected) in [
+        ("{ h { c { a b } } }", (2, 3)),
+        ("{ h { c { id a b } } }", (2, 3)),
+        ("{ root { a b } }", (1, 2)),
+    ] {
+        let document = apollo_compiler::ExecutableDocument::parse_and_validate(
+            planners[0].api_schema().schema(),
+            operation,
+            "operation.graphql",
+        )
+        .unwrap();
+        let [classic, default, high] = planners.each_ref().map(|planner| {
+            let plan = planner
+                .build_query_plan(&document, None, Default::default())
+                .unwrap();
+            apollo_federation::correctness::check_plan(
+                planner.api_schema(),
+                planner.supergraph_schema(),
+                planner.subgraph_schemas(),
+                &document,
+                &plan,
+            )
+            .unwrap();
+            match plan.node.as_ref().unwrap() {
+                TopLevelPlanNode::Sequence(sequence) => measure(&sequence.nodes, false),
+                TopLevelPlanNode::Parallel(parallel) => measure(&parallel.nodes, true),
+                _ => panic!("unexpected plan: {plan}"),
+            }
+        });
+        for (fuel, shape) in [("default", default), ("high", high)] {
+            assert!(
+                shape.0 <= classic.0 && shape.1 <= classic.1,
+                "{operation} with {fuel} fuel: {shape:?} vs classic {classic:?}"
+            );
+            assert_eq!(shape, expected, "{operation} with {fuel} fuel");
+        }
+    }
+}
+
+#[test]
+fn shareable_list_from_composite_key_forks_into_parallel_fetches() {
+    let supergraph = compose_shareable_fork_fixture(&[
+        (
+            "r",
+            r#"
+          type Query { wrapper: Wrapper }
+          type Wrapper { hub: Hub }
+          type Hub @key(fields: "id ref { id }", resolvable: false) { id: ID ref: Item @shareable }
+          type Item @key(fields: "id", resolvable: false) { id: ID }
+        "#,
+        ),
+        (
+            "s0",
+            r#"
+          type Hub @key(fields: "id ref { id }") { id: ID ref: Item @shareable items: [Item] @shareable }
+          type Item @key(fields: "id") { id: ID left: Boolean }
+        "#,
+        ),
+        (
+            "s1",
+            r#"
+          type Hub @key(fields: "id ref { id }") { id: ID ref: Item @shareable items: [Item] @shareable }
+          type Item @key(fields: "id") { id: ID right: Int! }
+        "#,
+        ),
+    ]);
+    let planner = QueryPlanner::new(&supergraph, incremental_config()).unwrap();
+    assert_plan!(
+        &planner,
+        r#"
+          query { wrapper { hub { ...HubItems } } }
+          fragment HubItems on Hub { items { ...ItemDetails } }
+          fragment ItemDetails on Item { left right }
+        "#,
+        @r###"
+        QueryPlan {
+          Sequence {
+            Fetch(service: "r") {
+              {
+                wrapper {
+                  hub {
+                    __typename
+                    id
+                    ref {
+                      id
+                    }
+                  }
+                }
+              }
+            },
+            Parallel {
+              Flatten(path: "wrapper.hub") {
+                Fetch(service: "s1") {
+                  {
+                    ... on Hub {
+                      __typename
+                      id
+                      ref {
+                        id
+                      }
+                    }
+                  } =>
+                  {
+                    ... on Hub {
+                      items {
+                        right
+                      }
+                    }
+                  }
+                },
+              },
+              Flatten(path: "wrapper.hub") {
+                Fetch(service: "s0") {
+                  {
+                    ... on Hub {
+                      __typename
+                      id
+                      ref {
+                        id
+                      }
+                    }
+                  } =>
+                  {
+                    ... on Hub {
+                      items {
+                        left
+                      }
+                    }
+                  }
+                },
+              },
+            },
+          },
+        }
+        "###
     );
 }

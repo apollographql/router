@@ -22,6 +22,7 @@ use super::super::defer::DeferInfo;
 use super::FETCH_COST;
 use super::FetchGraph;
 use super::FetchGroupKind;
+use super::InputContribution;
 use super::MEMBER_COST;
 use super::pipelining_factor;
 use crate::error::FederationError;
@@ -37,6 +38,7 @@ use crate::query_graph::graph_path::operation::OpGraphPathContext;
 use crate::query_plan::DeferNode;
 use crate::query_plan::DeferredDeferBlock;
 use crate::query_plan::DeferredDependency;
+use crate::query_plan::FetchDataKeyRenamer;
 use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::FetchDataRewrite;
 use crate::query_plan::NodeId;
@@ -78,6 +80,11 @@ pub(crate) struct PlanBuildContext<'a> {
     /// When true, generated subgraph operations skip document validation
     /// and selection-set validation (valid by construction).
     pub(crate) skip_validation: bool,
+}
+
+struct ContextInputs {
+    variables: Vec<(Name, Node<apollo_compiler::ast::Type>)>,
+    rewrites: Vec<Arc<FetchDataRewrite>>,
 }
 
 /// Per-node metadata for materializing one plan's slice of the graph (the
@@ -961,9 +968,11 @@ impl FetchGraph {
             (None, Vec::new())
         };
 
+        let context = self.context_inputs(node_idx, ctx.supergraph_schema)?;
+
         // 4. Collect variable definitions narrowed to those actually used.
         let (variable_definitions, variable_usages) = Self::collect_used_variable_definitions(
-            &node.context_variables,
+            &context.variables,
             ctx.variable_definitions,
             ctx.operation_directives,
             &finalized_selection,
@@ -1015,14 +1024,9 @@ impl FetchGraph {
             crate::query_plan::FetchKind::Entities(crate::query_plan::EntitySelection {
                 requires,
                 input_rewrites: Arc::new(input_rewrites),
-                context_rewrites: node
-                    .context_rewrites
-                    .iter()
-                    .cloned()
-                    .map(|r| Arc::new(r.into()))
-                    .collect(),
+                context_rewrites: context.rewrites,
             })
-        } else if node.context_rewrites.is_empty() {
+        } else if context.rewrites.is_empty() {
             crate::query_plan::FetchKind::Root
         } else {
             return Err(FederationError::internal(format!(
@@ -1169,7 +1173,12 @@ impl FetchGraph {
             .collect();
         edges.reverse();
         for edge in edges {
-            for input in &edge.weight().inputs {
+            for input in edge
+                .weight()
+                .inputs
+                .iter()
+                .filter(|input| input.is_representation())
+            {
                 let input_type: CompositeTypeDefinitionPosition = ctx
                     .supergraph_schema
                     .get_type(input.source_type_name())?
@@ -1212,7 +1221,7 @@ impl FetchGraph {
                 }
                 for (alias, original_name) in input.condition_alias_rewrites() {
                     rewrites.push(Arc::new(FetchDataRewrite::KeyRenamer(
-                        crate::query_plan::FetchDataKeyRenamer {
+                        FetchDataKeyRenamer {
                             path: vec![FetchDataPathElement::Key(
                                 alias.clone(),
                                 Default::default(),
@@ -1245,6 +1254,47 @@ impl FetchGraph {
             }
         }
         Ok((result, unique_rewrites))
+    }
+
+    fn context_inputs(
+        &self,
+        node_idx: NodeIndex,
+        schema: &ValidFederationSchema,
+    ) -> Result<ContextInputs, FederationError> {
+        let mut variables = IndexMap::new();
+        let mut rewrites = Vec::new();
+        let mut seen = HashSet::new();
+        let mut inputs: Vec<_> = self
+            .graph
+            .edges_directed(node_idx, Direction::Incoming)
+            .collect();
+        inputs.reverse();
+        for input in inputs.into_iter().flat_map(|edge| &edge.weight().inputs) {
+            let InputContribution::Context { argument, .. } = input else {
+                continue;
+            };
+            // Routed parts share an argument, so compute its rewrite paths once.
+            if !seen.insert(Arc::as_ptr(argument)) {
+                continue;
+            }
+            variables
+                .entry(argument.variable.clone())
+                .or_insert_with(|| argument.variable_type.clone());
+            for path in context_rewrite_paths(schema, &argument.selection, argument.parent_levels)?
+            {
+                let rewrite = Arc::new(FetchDataRewrite::KeyRenamer(FetchDataKeyRenamer {
+                    path,
+                    rename_key_to: argument.variable.clone(),
+                }));
+                if !rewrites.contains(&rewrite) {
+                    rewrites.push(rewrite);
+                }
+            }
+        }
+        Ok(ContextInputs {
+            variables: variables.into_iter().collect(),
+            rewrites,
+        })
     }
 
     /// Filter the operation's variable definitions to those actually
@@ -1493,6 +1543,92 @@ fn trim_requires(selection_set: &executable::SelectionSet) -> Vec<requires_selec
         .collect()
 }
 
+/// The inner selections of a context selection set relevant to one runtime
+/// type: fragments matching `type_name` are unwrapped (the typename fanout
+/// already adds the `TypenameEquals` guard); field selections apply to all
+/// types and are kept as-is.
+fn selections_for_runtime_type(selection_set: &SelectionSet, type_name: &Name) -> SelectionSet {
+    let mut merged = SelectionMap::new();
+    for selection in selection_set.selections.values() {
+        match selection {
+            Selection::Field(_) => {
+                merged.insert(selection.clone());
+            }
+            Selection::InlineFragment(frag_sel) => {
+                let matches = match &frag_sel.inline_fragment.type_condition_position {
+                    Some(tc) => tc.type_name() == type_name,
+                    None => true,
+                };
+                if matches {
+                    for inner_sel in frag_sel.selection_set.selections.values() {
+                        merged.insert(inner_sel.clone());
+                    }
+                }
+            }
+        }
+    }
+    SelectionSet {
+        schema: selection_set.schema.clone(),
+        type_position: selection_set.type_position.clone(),
+        selections: Arc::new(merged),
+    }
+}
+
+/// Build context rewrite path elements from a parsed selection set: each
+/// field becomes a `Key`, each fragment type condition a `TypenameEquals`.
+fn build_rewrite_path_from_selections(
+    selection_set: &SelectionSet,
+    path: &mut Vec<FetchDataPathElement>,
+) {
+    for selection in selection_set.selections.values() {
+        match selection {
+            Selection::Field(field_sel) => {
+                let field_name = field_sel.field.field_position.field_name().clone();
+                path.push(FetchDataPathElement::Key(field_name, Default::default()));
+                if let Some(sub) = field_sel.selection_set.as_ref() {
+                    build_rewrite_path_from_selections(sub, path);
+                }
+            }
+            Selection::InlineFragment(frag_sel) => {
+                if let Some(tc) = &frag_sel.inline_fragment.type_condition_position {
+                    path.push(FetchDataPathElement::TypenameEquals(tc.type_name().clone()));
+                }
+                build_rewrite_path_from_selections(&frag_sel.selection_set, path);
+            }
+        }
+    }
+}
+
+fn context_rewrite_paths(
+    schema: &ValidFederationSchema,
+    selection: &SelectionSet,
+    parent_levels: usize,
+) -> Result<Vec<Vec<FetchDataPathElement>>, FederationError> {
+    let mut base = vec![FetchDataPathElement::Parent; parent_levels];
+    let ancestor_type = &selection.type_position;
+    let is_query_root = schema
+        .schema()
+        .root_operation(executable::OperationType::Query)
+        .is_some_and(|root| root == ancestor_type.type_name());
+    if parent_levels == 0 || is_query_root {
+        build_rewrite_path_from_selections(selection, &mut base);
+        return Ok(vec![base]);
+    }
+    Ok(schema
+        .possible_runtime_types(ancestor_type.clone())?
+        .iter()
+        .map(|runtime_type| {
+            let mut path = base.clone();
+            path.push(FetchDataPathElement::TypenameEquals(
+                runtime_type.type_name.clone(),
+            ));
+            let inner = selections_for_runtime_type(selection, &runtime_type.type_name);
+            build_rewrite_path_from_selections(&inner, &mut path);
+            path
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use apollo_compiler::name;
@@ -1625,9 +1761,7 @@ mod tests {
             "... on T { a }",
         );
         // Ordering-only edge: no key inputs ever attached.
-        graph
-            .add_ordering_dependency(root, entity)
-            .expect("acyclic");
+        graph.add_dependency(root, entity, vec![]);
 
         let mut compression = SubgraphOperationCompression::Disabled;
         let directives = DirectiveList::default();
@@ -1932,7 +2066,7 @@ mod tests {
             "... on T { a }",
         );
         add_keyed_entity_dependency(&mut graph, r1, entity, &supergraph_schema);
-        graph.add_ordering_dependency(r2, entity).expect("acyclic");
+        graph.add_dependency(r2, entity, vec![]);
 
         let mut compression = SubgraphOperationCompression::Disabled;
         let directives = DirectiveList::default();

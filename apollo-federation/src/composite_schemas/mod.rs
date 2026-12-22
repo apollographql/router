@@ -47,6 +47,7 @@ use crate::link::federation_spec_definition::FEDERATION_IS_DIRECTIVE_NAME_IN_SPE
 use crate::link::federation_spec_definition::FEDERATION_KEY_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::federation_spec_definition::FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::federation_spec_definition::FEDERATION_OVERRIDE_DIRECTIVE_NAME_IN_SPEC;
+use crate::link::federation_spec_definition::FEDERATION_PROVIDES_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::federation_spec_definition::FEDERATION_REQUIRE_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::federation_spec_definition::FEDERATION_REQUIRES_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::federation_spec_definition::FederationSpecDefinition;
@@ -118,6 +119,7 @@ pub(crate) struct CompositeNames {
     pub(crate) require: Name,
     pub(crate) key: Name,
     pub(crate) external: Name,
+    pub(crate) provides: Name,
     pub(crate) override_: Name,
     pub(crate) requires: Option<Name>,
     pub(crate) context: Option<Name>,
@@ -148,6 +150,7 @@ impl CompositeNames {
             require: name(&FEDERATION_REQUIRE_DIRECTIVE_NAME_IN_SPEC),
             key: name(&FEDERATION_KEY_DIRECTIVE_NAME_IN_SPEC),
             external: name(&FEDERATION_EXTERNAL_DIRECTIVE_NAME_IN_SPEC),
+            provides: name(&FEDERATION_PROVIDES_DIRECTIVE_NAME_IN_SPEC),
             override_: name(&FEDERATION_OVERRIDE_DIRECTIVE_NAME_IN_SPEC),
             requires: defined(name(&FEDERATION_REQUIRES_DIRECTIVE_NAME_IN_SPEC)),
             context: defined(name(&FEDERATION_CONTEXT_DIRECTIVE_NAME_IN_SPEC)),
