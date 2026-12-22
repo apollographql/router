@@ -13,7 +13,6 @@ use serde_json_bytes::Value;
 use sha2::Digest;
 use sha2::Sha256;
 
-use crate::Context;
 use crate::cache::DeduplicatingCache;
 use crate::services::SupergraphRequest;
 use crate::services::SupergraphResponse;
@@ -94,15 +93,13 @@ impl APQExpander {
     }
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "consumed at once in call; boxing would allocate per request"
-)]
 pub(crate) enum ApqStep {
     /// The request continues (`Ok`) or is answered (`Err`) without reading the cache.
     Ready(Result<SupergraphRequest, SupergraphResponse>),
     /// The request has only a hash, so its query must be read from the cache.
     Lookup(ApqLookup),
+    /// The request registers its query, which is stored only if the response has a 2xx status.
+    Register(SupergraphRequest, PendingRegistration),
 }
 
 pub(crate) struct ApqLookup {
@@ -161,7 +158,7 @@ impl ApqLookup {
 /// If the request contains a hash and a query string, that query is added to the APQ cache.
 /// Then, the client can submit only the hash and not the query string on subsequent requests.
 /// The request is rejected if the hash does not match the query string. The query is stored
-/// only once [`complete_registration`] is called for the request.
+/// only once [`PendingRegistration::complete`] is called with a successful response.
 ///
 /// If the request contains only a hash, attempts to read the query from the APQ cache, and
 /// populates the query string in the request body.
@@ -180,11 +177,7 @@ fn apq_request(cache: &DeduplicatingCache<String, String>, request: SupergraphRe
                     query_hash,
                     query: query.to_owned(),
                 };
-                request
-                    .context
-                    .extensions()
-                    .with_lock(|lock| lock.insert(registration));
-                ApqStep::Ready(Ok(request))
+                ApqStep::Register(request, registration)
             } else {
                 tracing::debug!("apq: graphql request doesn't match provided sha256Hash");
                 let errors = vec![
@@ -214,32 +207,30 @@ fn apq_request(cache: &DeduplicatingCache<String, String>, request: SupergraphRe
 }
 
 /// A registered query whose hash matched, not yet stored.
-struct PendingRegistration {
+pub(crate) struct PendingRegistration {
     cache: DeduplicatingCache<String, String>,
     query_hash: String,
     query: String,
 }
 
-/// Stores the query this request registered with APQ, if any, and sets
-/// `apollo::apq::registered` on the request. Call it only once the query has parsed and
-/// validated: a request it is never called for stores nothing.
-pub(crate) fn complete_registration(context: &Context) {
-    let Some(registration) = context
-        .extensions()
-        .with_lock(|lock| lock.remove::<PendingRegistration>())
-    else {
-        return;
-    };
-    tracing::trace!("apq: cache insert");
-    let _ = context.insert(PERSISTED_QUERY_REGISTERED, true);
-    let PendingRegistration {
-        cache,
-        query_hash,
-        query,
-    } = registration;
-    tokio::spawn(async move {
-        cache.insert(redis_key(&query_hash), query).await;
-    });
+impl PendingRegistration {
+    /// Stores the query and sets `apollo::apq::registered` if `response` has a successful (2xx)
+    /// status.
+    pub(crate) fn complete(self, response: &SupergraphResponse) {
+        if !response.response.status().is_success() {
+            return;
+        }
+        tracing::trace!("apq: cache insert");
+        let _ = response.context.insert(PERSISTED_QUERY_REGISTERED, true);
+        let Self {
+            cache,
+            query_hash,
+            query,
+        } = self;
+        tokio::spawn(async move {
+            cache.insert(redis_key(&query_hash), query).await;
+        });
+    }
 }
 
 fn query_matches_hash(query: &str, hash: &[u8]) -> bool {
@@ -576,17 +567,20 @@ mod apq_tests {
     }
 
     #[tokio::test]
-    async fn it_stores_a_registered_query_only_if_it_parses_and_validates() {
+    async fn it_stores_a_registered_query_only_if_its_request_succeeds() {
+        let rejected = "query Rejected { __typename }";
         let (router_mock, mut router_handle) =
             tower_test::mock::pair::<SupergraphRequest, SupergraphResponse>();
         let router_driver = tokio::spawn(async move {
             while let Some((req, responder)) = router_handle.next_request().await {
-                assert_eq!(
-                    req.supergraph_request.body().query.as_deref(),
-                    Some("{__typename}")
-                );
+                let status = match req.supergraph_request.body().query.as_deref() {
+                    Some("{__typename}") => StatusCode::OK,
+                    Some(query) if query == rejected => StatusCode::UNAUTHORIZED,
+                    query => panic!("unexpected query {query:?}"),
+                };
                 responder.send_response(
                     SupergraphResponse::fake_builder()
+                        .status_code(status)
                         .context(req.context)
                         .build()
                         .expect("expecting valid request"),
@@ -646,6 +640,12 @@ mod apq_tests {
         assert!(response.contains_error_code("GRAPHQL_VALIDATION_FAILED"));
         assert_eq!(registered, None);
         let (_, _, response) = call(invalid, false).await;
+        assert!(response.contains_error_code("PERSISTED_QUERY_NOT_FOUND"));
+
+        let (status, registered, _) = call(rejected, true).await;
+        assert_eq!(StatusCode::UNAUTHORIZED, status);
+        assert_eq!(registered, None);
+        let (_, _, response) = call(rejected, false).await;
         assert!(response.contains_error_code("PERSISTED_QUERY_NOT_FOUND"));
 
         let valid = "{__typename}";

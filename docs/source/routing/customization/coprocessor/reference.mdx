@@ -416,7 +416,7 @@ The following keys are populated by the demand control plugin:
 #### Automatic persisted queries (APQ)
 
 - `apollo::apq::cache_hit` - Present if the request used APQ; true if we got a cache hit for the query ID, false otherwise
-- `apollo::apq::registered` - `true` if the request registered a query in APQ
+- `apollo::apq::registered` - `true` if the router stored the request's query in the APQ cache, which it does only after a successful (2xx) response. Available only at the `RouterResponse` stage
 
 ### Query plan exposure
 
