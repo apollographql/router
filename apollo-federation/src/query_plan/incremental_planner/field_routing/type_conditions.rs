@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use petgraph::graph::NodeIndex;
 use tracing::debug;
 use tracing::trace;
 
@@ -148,6 +149,20 @@ impl FieldRoutingSearchSpace {
         Ok(true)
     }
 
+    pub(super) fn fragment_runtime_types(
+        &self,
+        node: NodeIndex,
+        condition: &CompositeTypeDefinitionPosition,
+    ) -> Result<Vec<ObjectTypeDefinitionPosition>, FederationError> {
+        let current = self.qg().node_weight(node)?;
+        let schema = self.qg().schema_by_source(&current.source)?;
+        let local = schema.possible_runtime_types(current.type_.clone().try_into()?)?;
+        let allowed = self
+            .supergraph_schema
+            .possible_runtime_types(condition.clone())?;
+        Ok(local.intersection(&allowed).cloned().collect())
+    }
+
     /// Type explosion: the condition is an abstract type whose runtime types
     /// partially overlap the current node's, so decompose into
     /// concrete-type fragments.
@@ -159,28 +174,11 @@ impl FieldRoutingSearchSpace {
         if let Selection::InlineFragment(frag_sel) = &pending.selection
             && let Some(type_cond) = &frag_sel.inline_fragment.type_condition_position
         {
-            let current_node = self.qg().node_weight(pending.query_graph_node)?;
-            let current_type: CompositeTypeDefinitionPosition =
-                current_node.type_.clone().try_into()?;
-            let current_schema = self.qg().schema_by_source(&current_node.source)?;
-
-            let current_runtime_types =
-                current_schema.possible_runtime_types(current_type.clone())?;
-            let cond_runtime_types = self
-                .supergraph_schema
-                .possible_runtime_types(type_cond.clone())?;
-
-            let intersection: Vec<_> = current_runtime_types
-                .intersection(&cond_runtime_types)
-                .filter(|t| {
-                    pending
-                        .narrowing
-                        .intersection_filter
-                        .as_ref()
-                        .is_none_or(|filter| filter.contains(&t.type_name))
-                })
-                .cloned()
-                .collect();
+            let mut intersection =
+                self.fragment_runtime_types(pending.query_graph_node, type_cond)?;
+            if let Some(filter) = &pending.narrowing.intersection_filter {
+                intersection.retain(|t| filter.contains(&t.type_name));
+            }
 
             if intersection.is_empty() {
                 if pending.narrowing.intersection_filter.is_some() {

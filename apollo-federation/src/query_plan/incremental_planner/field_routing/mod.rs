@@ -195,6 +195,7 @@ pub(crate) struct FieldRoutingSearchSpace {
     pub(crate) inconsistent_abstract_types: Arc<apollo_compiler::collections::IndexSet<Name>>,
     pub(super) connector_index: Arc<crate::connectors::index::ConnectorIndex>,
     pub(super) caches: PlannerCaches,
+    pub(super) single_root: bool,
     pub(super) has_conditional_selections: bool,
     /// Subgraphs the caller disabled: enumeration never routes into them.
     pub(crate) disabled_subgraphs: apollo_compiler::collections::IndexSet<Arc<str>>,

@@ -9892,11 +9892,7 @@ fn plan_depth_and_requests(nodes: &[PlanNode], parallel: bool) -> (usize, usize)
     })
 }
 
-fn assert_plans_like_classic(
-    subgraphs: &[(&str, &str)],
-    operation: &str,
-    expected: (usize, usize),
-) {
+fn shareable_plan_shapes(subgraphs: &[(&str, &str)], operation: &str) -> [(usize, usize); 3] {
     let supergraph = compose_shareable_fork_fixture(subgraphs);
     let classic = QueryPlannerConfig::default();
     let mut default_bulb = classic.clone();
@@ -9911,17 +9907,33 @@ fn assert_plans_like_classic(
         "operation.graphql",
     )
     .unwrap();
-    let [classic, default, high] = planners.each_ref().map(|planner| {
+    planners.each_ref().map(|planner| {
         let plan = planner
             .build_query_plan(&document, None, Default::default())
             .unwrap();
+        apollo_federation::correctness::check_plan(
+            planner.api_schema(),
+            planner.supergraph_schema(),
+            planner.subgraph_schemas(),
+            &document,
+            &plan,
+        )
+        .unwrap();
         match plan.node.as_ref().unwrap() {
             TopLevelPlanNode::Fetch(_) => (1, 1),
             TopLevelPlanNode::Sequence(sequence) => plan_depth_and_requests(&sequence.nodes, false),
             TopLevelPlanNode::Parallel(parallel) => plan_depth_and_requests(&parallel.nodes, true),
             _ => panic!("unexpected plan: {plan}"),
         }
-    });
+    })
+}
+
+fn assert_plans_like_classic(
+    subgraphs: &[(&str, &str)],
+    operation: &str,
+    expected: (usize, usize),
+) {
+    let [classic, default, high] = shareable_plan_shapes(subgraphs, operation);
     assert_eq!(classic, expected, "classic plan for {operation}");
     assert_eq!(default, expected, "{operation} with default fuel");
     assert_eq!(high, expected, "{operation} with high fuel");
@@ -9971,6 +9983,70 @@ fn shareable_field_forks_across_three_subgraphs() {
             ),
         ],
         "{ root { id a c } }",
+        (1, 3),
+    );
+}
+
+const FRAGMENT_SUBGRAPHS: &[(&str, &str)] = &[
+    (
+        "s0",
+        r#"
+          type Query { root: V @shareable }
+          type V @key(fields: "k") { k: ID! item: Item }
+          union Item = Book | Other
+          interface Named { name: String }
+          type Book implements Named @key(fields: "id") { id: ID! name: String }
+          type Film implements Named { name: String }
+          type Other { id: ID! }
+        "#,
+    ),
+    (
+        "s1",
+        r#"
+          type Query { root: V @shareable }
+          type V @key(fields: "k") { k: ID! a: String }
+          type Book @key(fields: "id") { id: ID! rating: Int }
+        "#,
+    ),
+    (
+        "s2",
+        r#"type Query { root: V @shareable } type V @key(fields: "k") { k: ID! b: String }"#,
+    ),
+];
+
+#[test]
+fn shareable_field_forks_across_concrete_fragment_targets() {
+    assert_plans_like_classic(
+        FRAGMENT_SUBGRAPHS,
+        "{ root { item { ... on Named { name } } a b } }",
+        (1, 3),
+    );
+}
+
+#[test]
+fn shareable_field_forks_with_conditional_fragment() {
+    assert_plans_like_classic(
+        FRAGMENT_SUBGRAPHS,
+        "query($show: Boolean!) { root { item { ... on Named @include(if: $show) { name } } } root { a b } }",
+        (1, 3),
+    );
+}
+
+#[test]
+fn shareable_field_forks_keep_remote_concrete_descendants() {
+    for (depth, _) in shareable_plan_shapes(
+        FRAGMENT_SUBGRAPHS,
+        "{ root { item { ... on Named { name ... on Book { rating } } } a b } }",
+    ) {
+        assert_eq!(depth, 2);
+    }
+}
+
+#[test]
+fn shareable_field_forks_pin_concrete_fragment_remainders() {
+    assert_plans_like_classic(
+        FRAGMENT_SUBGRAPHS,
+        "{ root { a x:a y:a b item { ... on Named { name } ... on Other { id } } } }",
         (1, 3),
     );
 }

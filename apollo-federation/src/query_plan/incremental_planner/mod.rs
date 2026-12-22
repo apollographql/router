@@ -149,6 +149,7 @@ pub(crate) fn build_bulb_plan(
             .clone(),
         connector_index: parameters.connector_index.clone(),
         caches: field_routing::PlannerCaches::new(),
+        single_root: selection_set.selections.len() == 1,
         has_conditional_selections: selection_set.any_element(&mut |element| {
             let directives = element.directives();
             directives.has("include") || directives.has("skip")
