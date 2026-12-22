@@ -14,6 +14,7 @@ use std::sync::Arc;
 use apollo_compiler::Name;
 use petgraph::graph::NodeIndex;
 
+use super::super::fetch_graph::InputContribution;
 use super::super::shared_path::SharedPath;
 use super::FieldRoutingSearchSpace;
 use super::state::PendingSelection;
@@ -238,21 +239,30 @@ impl FieldRoutingSearchSpace {
         let Some(scope) = &pending.condition else {
             return Ok(());
         };
-        let Some(input) = &scope.input else {
-            return Ok(());
-        };
+        let input = &scope.input;
         let mut path = response_keys(state.graph.merge_at(fetch_node));
         path.extend(response_keys(response_path.iter()));
-        let consumer_path = response_keys(state.graph.merge_at(scope.dependent));
+        let consumer_path = response_keys(state.graph.merge_at(scope.consumer));
+        let ancestor_path = match input.as_ref() {
+            InputContribution::Context { argument, .. } => {
+                let Some(depth) = consumer_path.len().checked_sub(argument.parent_levels) else {
+                    return Err(FederationError::internal(
+                        "context ancestor is above the response root",
+                    ));
+                };
+                &consumer_path[..depth]
+            }
+            _ => consumer_path.as_slice(),
+        };
         let part = path
-            .strip_prefix(consumer_path.as_slice())
+            .strip_prefix(ancestor_path)
             .and_then(|relative| project(input.conditions(), relative, within));
         let Some(conditions) = part else {
             return Ok(());
         };
         state.graph.add_input(
             fetch_node,
-            scope.dependent,
+            scope.consumer,
             input.with_conditions(Arc::new(conditions)),
         )
     }

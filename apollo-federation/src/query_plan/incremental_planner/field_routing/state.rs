@@ -21,19 +21,12 @@ use crate::schema::position::CompositeTypeDefinitionPosition;
 /// [`ConditionScope::depth`].
 pub(super) const CONDITION_DEPTH_LIMIT: usize = 32;
 
-/// Condition bookkeeping for a pending selection that carries a
-/// @requires / @key field set.
+/// Input bookkeeping for a pending condition selection.
 #[derive(Clone, Debug)]
 pub(crate) struct ConditionScope {
-    /// The fetch group consuming the condition data through its entity
-    /// representation. Every group the condition selection (or its children)
-    /// commits into gets an ordering edge to this dependent.
-    pub(crate) dependent: NodeIndex,
-    /// The whole input the dependent declared this condition as part of, or
-    /// `None` for @fromContext data, which isn't a representation input. A
-    /// fetch the condition lands in puts its part of it on its edge to the
-    /// dependent.
-    pub(crate) input: Option<Arc<InputContribution>>,
+    pub(crate) consumer: NodeIndex,
+    /// Each producer adds its portion of this input to its edge to the consumer.
+    pub(crate) input: Arc<InputContribution>,
     /// Condition-resolution nesting level. Bounds requires-of-requires
     /// chains: mutually recursive @requires would otherwise spiral forever.
     pub(crate) depth: usize,
@@ -247,13 +240,11 @@ impl PendingSelection {
         self
     }
 
-    /// Mark this selection as condition data feeding `dependent`'s entity
-    /// representation as part of `input`, one nesting level deeper than its
-    /// anchor.
+    /// Route part of the consumer's input one nesting level below the anchor.
     pub(super) fn into_condition_for(
         mut self,
-        dependent: NodeIndex,
-        input: Option<Arc<InputContribution>>,
+        consumer: NodeIndex,
+        input: Arc<InputContribution>,
     ) -> Self {
         let ancestry = Arc::new(ConditionSite {
             query_graph_node: self.query_graph_node,
@@ -261,7 +252,7 @@ impl PendingSelection {
             parent: self.condition.as_ref().map(|c| c.ancestry.clone()),
         });
         self.condition = Some(ConditionScope {
-            dependent,
+            consumer,
             input,
             depth: self.condition_depth() + 1,
             ancestry,
@@ -271,8 +262,8 @@ impl PendingSelection {
 
     /// The fetch group consuming this selection's condition data, if it is
     /// a condition.
-    pub(crate) fn ordering_dependent(&self) -> Option<NodeIndex> {
-        self.condition.as_ref().map(|c| c.dependent)
+    pub(crate) fn condition_consumer(&self) -> Option<NodeIndex> {
+        self.condition.as_ref().map(|c| c.consumer)
     }
 
     /// Condition nesting level; 0 for ordinary query selections.

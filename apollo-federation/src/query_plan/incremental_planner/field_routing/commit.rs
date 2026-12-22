@@ -178,16 +178,6 @@ impl FieldRoutingSearchSpace {
             target = self.apply_contexts(state, &ctx, &edge.required_contexts, target)?;
         }
 
-        // Condition selections carry an ordering dependent: their consuming
-        // group must run after every group they commit into. A would-be
-        // cycle fails the commit; BULB treats that as a dead branch and
-        // backtracks.
-        if let Some(dependent) = pending.ordering_dependent() {
-            state
-                .graph
-                .add_ordering_dependency(target.fetch_node, dependent)?;
-        }
-
         self.dispatch_sub_selections(state, pending, target_qg_node, &target)
     }
 
@@ -234,7 +224,7 @@ impl FieldRoutingSearchSpace {
             root_kind,
             merge_at,
             pending.fetch_node,
-            pending.ordering_dependent(),
+            pending.condition_consumer(),
             pending.defer_ref.clone(),
         );
 
@@ -339,7 +329,7 @@ impl FieldRoutingSearchSpace {
                 first_subgraph,
                 merge_at.clone(),
                 pending.fetch_node,
-                pending.ordering_dependent(),
+                pending.condition_consumer(),
                 pending.defer_ref.clone(),
             )
         } else {
@@ -384,14 +374,16 @@ impl FieldRoutingSearchSpace {
             .zip(anchor_key.as_ref())
             .map(|(input, anchor_key)| input.with_conditions(anchor_key.clone()));
         let edge = self.wire_key_edge(state, pending.fetch_node, new_group, anchor_key_input);
-        let key_input = key_input.map(Arc::new);
 
         // Keys the current fetch cannot resolve directly are routed as
-        // pending selections; ordering edges to the new group are wired as
-        // they commit. Statically circular keys are the exception: routing
+        // pending selections that attach inputs to the new group as they
+        // commit. Statically circular keys are the exception: routing
         // their conditions would recurse without progress, so the anchor
         // must resolve the whole key itself or the commit fails.
         if let Some(routed_key) = &routed_key {
+            let key_input = Arc::new(key_input.ok_or_else(|| {
+                FederationError::internal("routed key must have an input contribution")
+            })?);
             if matches!(choice, RoutingChoice::CircularKeyHop { .. }) {
                 // A routed part of a locally resolvable key is what a
                 // connector anchor's selection doesn't map.
@@ -479,7 +471,7 @@ impl FieldRoutingSearchSpace {
         source: &NodeSource,
         anchor_path: &SharedPath<Arc<OpPathElement>>,
         new_group: NodeIndex,
-        key_input: Option<Arc<InputContribution>>,
+        key_input: Arc<InputContribution>,
     ) -> Result<(), FederationError> {
         if !self.cached_query_graph.index.can_satisfy(
             pending.query_graph_node,
@@ -499,13 +491,11 @@ impl FieldRoutingSearchSpace {
             Some(key_conditions),
             source,
         );
-        if let Some(key_input) = &key_input {
-            state.graph.add_input(
-                pending.fetch_node,
-                new_group,
-                key_input.with_conditions(key_conditions.clone()),
-            )?;
-        }
+        state.graph.add_input(
+            pending.fetch_node,
+            new_group,
+            key_input.with_conditions(key_conditions.clone()),
+        )?;
         self.push_condition_pendings_at(
             state,
             pending,
@@ -555,7 +545,7 @@ impl FieldRoutingSearchSpace {
                     next_subgraph,
                     merge_at.clone(),
                     prev_group,
-                    pending.ordering_dependent(),
+                    pending.condition_consumer(),
                     pending.defer_ref.clone(),
                 )
             };
@@ -600,7 +590,7 @@ impl FieldRoutingSearchSpace {
                         routed,
                         next_group,
                         &hop_path,
-                        Some(Arc::new(key_input)),
+                        Arc::new(key_input),
                     )?;
                 }
             }
@@ -634,7 +624,7 @@ impl FieldRoutingSearchSpace {
                 subgraph,
                 merge_at,
                 anchor_fetch,
-                pending.ordering_dependent(),
+                pending.condition_consumer(),
                 pending.defer_ref.clone(),
             ));
         }
@@ -662,7 +652,7 @@ impl FieldRoutingSearchSpace {
         subgraph: &Arc<str>,
         merge_at: Vec<FetchDataPathElement>,
         anchor_fetch: NodeIndex,
-        ordering_dependent: Option<NodeIndex>,
+        condition_consumer: Option<NodeIndex>,
         defer_ref: Option<String>,
     ) -> NodeIndex {
         let group = state.graph.get_or_create_entity_group_with_defer(
@@ -670,7 +660,7 @@ impl FieldRoutingSearchSpace {
             merge_at.clone(),
             defer_ref.clone(),
         );
-        if Self::group_reusable(state, group, anchor_fetch, ordering_dependent) {
+        if Self::group_reusable(state, group, anchor_fetch, condition_consumer) {
             return group;
         }
         state
@@ -690,7 +680,7 @@ impl FieldRoutingSearchSpace {
         root_kind: SchemaRootDefinitionKind,
         merge_at: Vec<FetchDataPathElement>,
         anchor_fetch: NodeIndex,
-        ordering_dependent: Option<NodeIndex>,
+        condition_consumer: Option<NodeIndex>,
         defer_ref: Option<String>,
     ) -> NodeIndex {
         let group = state.graph.get_or_create_root_hop_group(
@@ -700,7 +690,7 @@ impl FieldRoutingSearchSpace {
             merge_at.clone(),
             defer_ref.clone(),
         );
-        if Self::group_reusable(state, group, anchor_fetch, ordering_dependent) {
+        if Self::group_reusable(state, group, anchor_fetch, condition_consumer) {
             return group;
         }
         state
@@ -708,18 +698,17 @@ impl FieldRoutingSearchSpace {
             .add_root_hop_group(subgraph, root_type, root_kind, merge_at, defer_ref)
     }
 
-    /// Whether an existing group can take a dependency edge from
-    /// `anchor_fetch` without creating a cycle, and can still run before an
-    /// ordering dependent.
+    /// Whether the group can depend on `anchor_fetch` and supply the
+    /// condition consumer without forming a cycle.
     fn group_reusable(
         state: &PlanState,
         group: NodeIndex,
         anchor_fetch: NodeIndex,
-        ordering_dependent: Option<NodeIndex>,
+        condition_consumer: Option<NodeIndex>,
     ) -> bool {
-        let conflicts_with_dependent = ordering_dependent
-            .is_some_and(|dep| group == dep || state.graph.is_reachable(dep, group));
-        !conflicts_with_dependent && !state.graph.is_reachable(group, anchor_fetch)
+        let conflicts_with_consumer = condition_consumer
+            .is_some_and(|consumer| group == consumer || state.graph.is_reachable(consumer, group));
+        !conflicts_with_consumer && !state.graph.is_reachable(group, anchor_fetch)
     }
 
     /// Find or create the anchor->group dependency edge and attach the key
@@ -1035,7 +1024,7 @@ impl FieldRoutingSearchSpace {
             &subgraph,
             merge_at,
             pending.fetch_node,
-            pending.ordering_dependent(),
+            pending.condition_consumer(),
             pending.defer_ref.clone(),
         );
 
@@ -1077,7 +1066,7 @@ impl FieldRoutingSearchSpace {
             root_kind,
             merge_at,
             pending.fetch_node,
-            pending.ordering_dependent(),
+            pending.condition_consumer(),
             pending.defer_ref.clone(),
         );
         let edge = self.wire_key_edge(state, pending.fetch_node, new_group, None);
@@ -1481,16 +1470,16 @@ impl FieldRoutingSearchSpace {
         })
     }
 
-    /// Route the conditions `dependent` reads from `anchor` as pendings at
+    /// Route the conditions `consumer` reads from `anchor` as pendings at
     /// `input_path`.
     pub(super) fn push_condition_pendings_at(
         &self,
         state: &mut PlanState,
         anchor: &PendingSelection,
         conditions_arc: &Arc<SelectionSet>,
-        dependent: NodeIndex,
+        consumer: NodeIndex,
         input_path: &SharedPath<Arc<OpPathElement>>,
-        input: Option<Arc<InputContribution>>,
+        input: Arc<InputContribution>,
     ) -> Result<(), FederationError> {
         let conditions: &SelectionSet = conditions_arc;
         // Bound requires-of-requires nesting: mutually recursive @requires
@@ -1516,15 +1505,11 @@ impl FieldRoutingSearchSpace {
                 selection_label(sel),
             )));
         }
-        // Conditions resolve in the anchor group's defer scope, not the
-        // dependent's: keys for a deferred fetch merge into the fetches the
-        // enclosing scope already makes instead of duplicating them in the
-        // deferred section.
+        // Resolving in the anchor's defer scope lets keys for deferred
+        // fetches reuse work in the enclosing scope.
         let anchor_defer = state.graph.node(anchor.fetch_node).defer_ref.clone();
         for sel in conditions.selections.values().rev().cloned() {
-            let mut forked = anchor
-                .fork(sel)
-                .into_condition_for(dependent, input.clone());
+            let mut forked = anchor.fork(sel).into_condition_for(consumer, input.clone());
             forked.op_path = input_path.clone();
             forked.defer_ref = anchor_defer.clone();
             state.push_pending(forked);

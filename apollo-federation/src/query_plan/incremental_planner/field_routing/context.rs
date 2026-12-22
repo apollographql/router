@@ -1,9 +1,8 @@
 //! @context / @fromContext helpers for the BULB planner: classify how a
 //! field with `required_contexts` is isolated (the isolating hop itself is a
 //! generic self-key-hop [`super::routing::RoutingChoice`], committed by the
-//! ordinary key-hop path), add context selections to the parent fetch, build
-//! context rewrite paths, and splice `$contextualArgument_N_M` variables
-//! into field arguments.
+//! ordinary key-hop path), attach context inputs to the fetch that selects
+//! them, and splice `$contextualArgument_N_M` variables into field arguments.
 //!
 //! ## Why context selections are direct appends, not condition pendings
 //!
@@ -38,6 +37,8 @@ use apollo_compiler::executable::Argument;
 use apollo_compiler::executable::Value;
 use petgraph::graph::NodeIndex;
 
+use super::super::fetch_graph::ContextArgument;
+use super::super::fetch_graph::InputContribution;
 use super::super::shared_path::SharedPath;
 use super::FieldRoutingSearchSpace;
 use super::PlanState;
@@ -49,7 +50,6 @@ use crate::operation::SelectionSet;
 use crate::query_graph::ContextCondition;
 use crate::query_graph::QueryGraphNodeType;
 use crate::query_graph::graph_path::operation::OpPathElement;
-use crate::query_plan::FetchDataKeyRenamer;
 use crate::query_plan::FetchDataPathElement;
 use crate::schema::ValidFederationSchema;
 use crate::schema::position::CompositeTypeDefinitionPosition;
@@ -59,7 +59,7 @@ use crate::schema::position::CompositeTypeDefinitionPosition;
 /// conditions that do not intersect the parent type are kept rather than
 /// rejected: the context selection string may contain fragments for
 /// multiple runtime types (e.g. `$ctx ... on A { prop } ... on B { prop }`),
-/// and `selections_for_runtime_type` filters to the relevant one later.
+/// and plan building filters to the relevant one later.
 pub(super) fn parse_context_selection(
     schema: &ValidFederationSchema,
     parent_type: &CompositeTypeDefinitionPosition,
@@ -107,62 +107,6 @@ fn applicable_context_selection(
         type_position: selection_set.type_position.clone(),
         selections: Arc::new(kept),
     })
-}
-
-/// The inner selections of a context selection set relevant to one runtime
-/// type: fragments matching `type_name` are unwrapped (the typename fanout
-/// already adds the `TypenameEquals` guard); field selections apply to all
-/// types and are kept as-is.
-fn selections_for_runtime_type(selection_set: &SelectionSet, type_name: &Name) -> SelectionSet {
-    let mut merged = SelectionMap::new();
-    for selection in selection_set.selections.values() {
-        match selection {
-            Selection::Field(_) => {
-                merged.insert(selection.clone());
-            }
-            Selection::InlineFragment(frag_sel) => {
-                let matches = match &frag_sel.inline_fragment.type_condition_position {
-                    Some(tc) => tc.type_name() == type_name,
-                    None => true,
-                };
-                if matches {
-                    for inner_sel in frag_sel.selection_set.selections.values() {
-                        merged.insert(inner_sel.clone());
-                    }
-                }
-            }
-        }
-    }
-    SelectionSet {
-        schema: selection_set.schema.clone(),
-        type_position: selection_set.type_position.clone(),
-        selections: Arc::new(merged),
-    }
-}
-
-/// Build context rewrite path elements from a parsed selection set: each
-/// field becomes a `Key`, each fragment type condition a `TypenameEquals`.
-pub(super) fn build_rewrite_path_from_selections(
-    selection_set: &SelectionSet,
-    path: &mut Vec<FetchDataPathElement>,
-) {
-    for selection in selection_set.selections.values() {
-        match selection {
-            Selection::Field(field_sel) => {
-                let field_name = field_sel.field.field_position.field_name().clone();
-                path.push(FetchDataPathElement::Key(field_name, Default::default()));
-                if let Some(sub) = field_sel.selection_set.as_ref() {
-                    build_rewrite_path_from_selections(sub, path);
-                }
-            }
-            Selection::InlineFragment(frag_sel) => {
-                if let Some(tc) = &frag_sel.inline_fragment.type_condition_position {
-                    path.push(FetchDataPathElement::TypenameEquals(tc.type_name().clone()));
-                }
-                build_rewrite_path_from_selections(&frag_sel.selection_set, path);
-            }
-        }
-    }
 }
 
 /// How a @fromContext field is isolated from siblings that would see
@@ -259,7 +203,7 @@ pub(super) fn handle_from_context(
                 )?
             };
 
-        let context_selection = applicable_context_selection(
+        let context_selection = Arc::new(applicable_context_selection(
             &search_space.supergraph_schema,
             &parse_context_selection(
                 &search_space.supergraph_schema,
@@ -267,7 +211,16 @@ pub(super) fn handle_from_context(
                 &cond.selection,
             )?,
             &ancestor_type,
-        )?;
+        )?);
+        let input = InputContribution::Context {
+            conditions: context_selection.clone(),
+            argument: Arc::new(ContextArgument {
+                selection: context_selection.clone(),
+                parent_levels: levels_in_data_path,
+                variable: context_id.clone(),
+                variable_type: cond.argument_type().clone(),
+            }),
+        };
 
         // Verify that the subgraph receiving this context selection can
         // actually resolve the fields. Context selections are parsed against
@@ -286,8 +239,11 @@ pub(super) fn handle_from_context(
             state.graph.append_selection(
                 append_fetch_node,
                 &ancestor_op_path,
-                Some(&Arc::new(context_selection.clone())),
+                Some(&context_selection),
             );
+            state
+                .graph
+                .add_input(append_fetch_node, context_fetch_node, input)?;
         } else {
             // Route the context fields like any other requirement instead,
             // so a key hop can fetch them from a subgraph that resolves them.
@@ -314,23 +270,12 @@ pub(super) fn handle_from_context(
             search_space.push_condition_pendings_at(
                 state,
                 &anchor,
-                &Arc::new(context_selection.clone()),
+                &context_selection,
                 context_fetch_node,
                 &ancestor_op_path,
-                None,
+                Arc::new(input),
             )?;
         }
-
-        add_context_renamers(
-            search_space,
-            state,
-            context_fetch_node,
-            &ancestor_type,
-            &context_selection,
-            levels_in_data_path,
-            context_id,
-            cond,
-        )?;
 
         context_args.push((cond.argument_name().clone(), context_id.clone()));
     }
@@ -594,65 +539,6 @@ fn op_path_prefix(
         prefix = prefix.pushed(element.clone());
     }
     prefix
-}
-
-/// Emit the context rewrite(s) and variable definition on the context
-/// fetch: Parent elements up the data path, then the context field path.
-/// With Parent elements and a non-Query ancestor, fan out over all runtime
-/// types with a TypenameEquals guard each (mirroring
-/// `query_planner.rs::add_context_renamers_for_selection_set`).
-#[allow(clippy::too_many_arguments)]
-fn add_context_renamers(
-    search_space: &FieldRoutingSearchSpace,
-    state: &mut PlanState,
-    context_fetch_node: NodeIndex,
-    ancestor_type: &CompositeTypeDefinitionPosition,
-    context_selection: &SelectionSet,
-    levels_in_data_path: usize,
-    context_id: &Name,
-    cond: &ContextCondition,
-) -> Result<(), FederationError> {
-    let base_rewrite_path: Vec<FetchDataPathElement> =
-        std::iter::repeat_n(FetchDataPathElement::Parent, levels_in_data_path).collect();
-
-    let add_renamer = |state: &mut PlanState, rewrite_path: Vec<FetchDataPathElement>| {
-        let renamer = FetchDataKeyRenamer {
-            path: rewrite_path,
-            rename_key_to: context_id.clone(),
-        };
-        state.graph.add_context(
-            context_fetch_node,
-            renamer,
-            context_id.clone(),
-            cond.argument_type().clone(),
-        );
-    };
-
-    let is_root_type = search_space
-        .supergraph_schema
-        .schema()
-        .root_operation(apollo_compiler::executable::OperationType::Query)
-        .is_some_and(|root| root == ancestor_type.type_name());
-    let needs_typename_fanout = levels_in_data_path > 0 && !is_root_type;
-    if needs_typename_fanout {
-        let runtime_types = search_space
-            .supergraph_schema
-            .possible_runtime_types(ancestor_type.clone())?;
-        for runtime_type in runtime_types {
-            let mut rewrite_path = base_rewrite_path.clone();
-            rewrite_path.push(FetchDataPathElement::TypenameEquals(
-                runtime_type.type_name.clone(),
-            ));
-            let inner = selections_for_runtime_type(context_selection, &runtime_type.type_name);
-            build_rewrite_path_from_selections(&inner, &mut rewrite_path);
-            add_renamer(state, rewrite_path);
-        }
-    } else {
-        let mut rewrite_path = base_rewrite_path;
-        build_rewrite_path_from_selections(context_selection, &mut rewrite_path);
-        add_renamer(state, rewrite_path);
-    }
-    Ok(())
 }
 
 /// Push `last` onto `base`, splicing `$contextualArgument` variables into

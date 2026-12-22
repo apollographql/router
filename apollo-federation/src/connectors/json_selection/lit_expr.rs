@@ -38,6 +38,7 @@ use super::parser::key_start_char;
 use super::parser::nom_fail_message;
 use super::parser::parse_string_literal;
 use super::parser::propagate_recursion_error;
+use super::parser::starts_with_brace;
 use crate::connectors::spec::ConnectSpec;
 
 /// Keys that begin with (or are prefixes of) `true`/`false`/`null`, all of
@@ -236,7 +237,16 @@ impl LitExpr {
                 // We begin parsing the path at depth 1 rather than 0 because
                 // we've already parsed the initial literal at depth 0, so the
                 // subpath should obey the parsing rules for for depth > 0.
-                match propagate_recursion_error(PathList::parse_with_depth(suffix.clone(), 1))? {
+                let key_before_brace = Self::key_before_brace(&input, &suffix);
+                let subpath_result = match &key_before_brace {
+                    // Parse the tail as PathSelection::parse would after the
+                    // key, so the SubSelection is parsed once rather than
+                    // again below, which would double the work at every
+                    // nesting level.
+                    Some(_) => PathList::parse_rest(suffix.clone(), 0),
+                    None => PathList::parse_with_depth(suffix.clone(), 1),
+                };
+                match propagate_recursion_error(subpath_result)? {
                     Ok((remainder, subpath)) => {
                         if matches!(subpath.as_ref(), PathList::Empty) {
                             return Ok((remainder, initial_literal));
@@ -255,6 +265,15 @@ impl LitExpr {
                         // See the README section "Literals followed by a
                         // SubSelection". Wrap the literal in `$(...)` to force
                         // the LitExpr-then-trailing-`{...}` reading.
+                        if let Some(key) = key_before_brace
+                            && matches!(subpath.as_ref(), PathList::Selection(_))
+                        {
+                            let range = merge_ranges(key.range(), subpath.range());
+                            let path = PathSelection {
+                                path: WithRange::new(PathList::Key(key, subpath), range.clone()),
+                            };
+                            return Ok((remainder, WithRange::new(Self::Path(path), range)));
+                        }
                         if matches!(subpath.as_ref(), PathList::Selection(_)) {
                             return PathSelection::parse(input.clone()).map(|(remainder, path)| {
                                 let range = path.range();
@@ -287,6 +306,20 @@ impl LitExpr {
                 (remainder, WithRange::new(Self::Path(path), range))
             }),
         }
+    }
+
+    // The key that PathSelection::parse would read from the literal's source
+    // token, when a SubSelection follows it. In connect/v0.2 such a key path
+    // is rejected without parsing the SubSelection, so it is left to
+    // PathSelection::parse.
+    fn key_before_brace<'a>(input: &Span<'a>, suffix: &Span<'a>) -> Option<WithRange<Key>> {
+        if input.extra.spec < ConnectSpec::V0_3 || !starts_with_brace(suffix.clone()) {
+            return None;
+        }
+        Key::parse(input.clone())
+            .ok()
+            .filter(|(after_key, _)| after_key.location_offset() == suffix.location_offset())
+            .map(|(_, key)| key)
     }
 
     fn parse_binary_operator(input: Span) -> ParseResult<WithRange<LitOp>> {
