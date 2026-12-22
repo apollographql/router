@@ -12,6 +12,35 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 > Important: X breaking changes below, indicated by **BREAKING**
 
 ## ❗ BREAKING CHANGES ❗
+### Only merge federation directives that a subgraph links ([PR #11133](https://github.com/apollographql/router/pull/11133))
+
+Composition merged a directive as a federation directive when any subgraph
+imported it, even in subgraphs that defined their own directive with the same
+name without importing it. Composition now merges it only in subgraphs that link
+it, either by importing it or with the `@federation__` prefix.
+
+If a subgraph defines `@authenticated`, `@requiresScopes`, `@policy`,
+`@inaccessible`, `@tag` or another federation directive itself without importing
+it, its applications are no longer in the supergraph. **For access control
+directives and `@inaccessible`, this means the elements are no longer protected
+or hidden.** This includes federation 1 subgraphs that define `@authenticated`,
+`@requiresScopes` or `@policy`. Their `@tag` and `@inaccessible` applications
+are still merged.
+
+Composition reports these cases with an `UNMERGED_ELEMENT_NAME_COLLISION`
+warning. To migrate, import the directive from the federation spec:
+
+```graphql
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.12", import: ["@key", "@authenticated"])
+```
+
+The same hint is reported when a subgraph has a type or directive that is not
+merged while the supergraph has a different one with that name, including
+directives composed with `@composeDirective`.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11133>
+
 ## 🚀 Features
 ## 🐛 Fixes
 ## 🛠 Maintenance
@@ -145,31 +174,15 @@ such as the same roles listed in several subgraphs, don't multiply.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11134>
 
-### Don't merge a subgraph's own directive as a federation directive unless its definition matches ([PR #11133](https://github.com/apollographql/router/pull/11133))
+### Fix name collisions between subgraph and spec elements ([PR #11133](https://github.com/apollographql/router/pull/11133))
 
-Composition merged applications of a federation directive by name, even from a
-subgraph that defined its own directive with that name instead of importing it.
-When that definition had different argument types, composition could panic (for
-example a custom `@context(name: Int)`) or copy invalid applications into the
-supergraph (for example `@policy(policies: 5)`). When the definition had an
-executable location, such as `directive @inaccessible on FIELD`, composition
-intersected its locations with the federation definition, found none in common,
-and removed the federation directive from the supergraph together with every
-application. Fields marked `@inaccessible` in other subgraphs then appeared in
-the API schema.
-
-A subgraph's own definition is still merged as the federation directive when it
-matches the definition federation would give it, as checked for imported
-directives. Its access control directives now also propagate to the interfaces
-its types implement. A subgraph on a federation version that predates the
-directive, such as `@authenticated` with federation v2.3, is checked against
-the supergraph definition. A mismatched `@inaccessible`, `@authenticated`,
-`@requiresScopes` or `@policy` that the subgraph applies fails composition with
-`DIRECTIVE_DEFINITION_INVALID`, since dropping it would expose or unprotect
-what the subgraph restricts. Any other definition that doesn't match, or that
-has an executable location, is ignored, and composition reports an
-`IGNORED_FEDERATION_DIRECTIVE_REDEFINITION` hint. The supergraph always keeps
-the federation definition.
+- A subgraph's own `@context(name: Int)` no longer makes composition panic when
+  another subgraph imports `@context`.
+- An executable directive such as `directive @inaccessible on FIELD` no longer
+  removes the federation directive and its applications from the supergraph.
+- Importing a federation type such as `Policy` or `FieldSet` no longer fails
+  composition with an internal error when another subgraph defines its own type
+  with that name. The imported type is not merged with it.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11133>
 

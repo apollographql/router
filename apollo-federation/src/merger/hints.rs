@@ -45,7 +45,7 @@ pub enum HintCode {
     InterfaceKeyMissingImplementationType,
     LookupReturnsNonNullableType,
     ImplicitlyCoercedAccessControlArgument,
-    IgnoredFederationDirectiveRedefinition,
+    UnmergedElementNameCollision,
 }
 
 impl HintCode {
@@ -118,9 +118,7 @@ impl HintCode {
             HintCode::ImplicitlyCoercedAccessControlArgument => {
                 &IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT
             }
-            HintCode::IgnoredFederationDirectiveRedefinition => {
-                &IGNORED_FEDERATION_DIRECTIVE_REDEFINITION
-            }
+            HintCode::UnmergedElementNameCollision => &UNMERGED_ELEMENT_NAME_COLLISION,
         }
     }
 
@@ -457,14 +455,15 @@ pub(crate) static IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT: LazyLock<HintCodeD
         )
     });
 
-pub(crate) static IGNORED_FEDERATION_DIRECTIVE_REDEFINITION: LazyLock<HintCodeDefinition> =
-    LazyLock::new(|| {
+pub(crate) static UNMERGED_ELEMENT_NAME_COLLISION: LazyLock<HintCodeDefinition> = LazyLock::new(
+    || {
         HintCodeDefinition::new(
-            "IGNORED_FEDERATION_DIRECTIVE_REDEFINITION",
+            "UNMERGED_ELEMENT_NAME_COLLISION",
             HintLevel::Warn,
-            "A subgraph defines a directive with the name of a federation directive without importing it, and its definition does not match the federation one, so its applications are not part of the supergraph",
+            "A type or directive of a subgraph is not merged into the supergraph, but the supergraph has a different element with the same name",
         )
-    });
+    },
+);
 
 pub(crate) static DEPRECATED_REASON_NULL: LazyLock<HintCodeDefinition> = LazyLock::new(|| {
     HintCodeDefinition::new(

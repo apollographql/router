@@ -10,11 +10,13 @@ use crate::error::HasLocations;
 use crate::link::federation_spec_definition::FEDERATION_EXTENDS_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::federation_spec_definition::FEDERATION_FIELDS_ARGUMENT_NAME;
 use crate::link::federation_spec_definition::FEDERATION_RESOLVABLE_ARGUMENT_NAME;
+use crate::merger::hints::HintCode;
 use crate::merger::merge::Merger;
 use crate::merger::merge::Sources;
 use crate::merger::merge::map_sources_with_index;
 use crate::schema::position::HasAppliedDirectives;
 use crate::schema::position::TypeDefinitionPosition;
+use crate::supergraph::CompositionHint;
 
 impl Merger {
     #[instrument(skip(self))]
@@ -28,7 +30,19 @@ impl Merger {
         let mut sources =
             IndexMap::with_capacity_and_hasher(self.subgraphs.len(), Default::default());
         for (idx, subgraph) in self.subgraphs.iter().enumerate() {
-            let source = subgraph.schema().try_get_type(type_def);
+            let source = self.merged_type_in_subgraph(subgraph, type_def);
+            if source.is_none()
+                && let Some(unmerged) = subgraph.schema().try_get_type(type_def)
+            {
+                self.error_reporter.add_hint(CompositionHint {
+                    definition: HintCode::UnmergedElementNameCollision.definition(),
+                    message: format!(
+                        "Type \"{type_def}\" in subgraph \"{}\" is not merged into the \"{type_def}\" type of the supergraph, because the subgraph imports it from a spec with \"@link\".",
+                        subgraph.name
+                    ),
+                    locations: unmerged.locations(subgraph),
+                });
+            }
             sources.insert(idx, source);
         }
 

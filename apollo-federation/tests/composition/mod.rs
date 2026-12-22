@@ -25,6 +25,7 @@ mod override_directive;
 mod subscription;
 mod supergraph_reversibility;
 mod supergraph_spec_links;
+mod unmerged_name_collisions;
 mod validation_errors;
 
 pub(crate) mod test_helpers {

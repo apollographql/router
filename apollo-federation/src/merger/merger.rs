@@ -157,9 +157,9 @@ pub(crate) struct Merger {
     pub(in crate::merger) merged: FederationSchema,
     pub(in crate::merger) subgraph_names_to_join_spec_name: IndexMap<String, Name>,
     pub(in crate::merger) merged_federation_directive_names: HashSet<String>,
-    /// Federation directive names that a subgraph defines itself, without importing them, with a
-    /// definition matching the federation one. Keyed by subgraph index.
-    pub(in crate::merger) matching_unlinked_federation_directives: HashSet<(usize, Name)>,
+    /// Directive names the supergraph gets from a spec or from `@composeDirective`. Executable
+    /// directive definitions with these names are not merged.
+    pub(in crate::merger) reserved_directive_names: HashSet<Name>,
     pub(in crate::merger) merged_federation_directive_in_supergraph_by_directive_name:
         HashMap<Name, MergedDirectiveInfo>,
     pub(in crate::merger) enum_usages: HashMap<String, EnumTypeUsage>,
@@ -230,7 +230,7 @@ impl Merger {
             merged,
             subgraph_names_to_join_spec_name: Default::default(),
             merged_federation_directive_names: HashSet::new(),
-            matching_unlinked_federation_directives: HashSet::new(),
+            reserved_directive_names: HashSet::new(),
             merged_federation_directive_in_supergraph_by_directive_name: HashMap::new(),
             enum_usages: HashMap::new(),
             fields_with_from_context,
@@ -489,7 +489,6 @@ impl Merger {
 
         // Now that we've tracked @link conflicts, we can start adding specs to the schema.
         self.maybe_add_specs(&supergraph_info_by_identity)?;
-        self.collect_matching_unlinked_federation_directives(&supergraph_info_by_identity);
 
         // Populate the graph enum with subgraph information and store the mapping
         self.subgraph_names_to_join_spec_name = self
@@ -595,6 +594,9 @@ impl Merger {
                 hints,
             });
         }
+
+        self.collect_reserved_directive_names();
+        self.hint_on_unmerged_directive_name_collisions();
 
         // Create empty objects for all types and directive definitions
         trace!("Adding shallow types and directives to merged schema");
@@ -992,6 +994,20 @@ impl Merger {
         !exists_and_is_excluded
     }
 
+    /// The type a subgraph contributes to the supergraph under this name. A type the subgraph
+    /// imports from a spec such as federation is not merged, even when another subgraph defines
+    /// its own type with the same name.
+    pub(in crate::merger) fn merged_type_in_subgraph(
+        &self,
+        subgraph: &Subgraph<Validated>,
+        type_name: &Name,
+    ) -> Option<TypeDefinitionPosition> {
+        subgraph
+            .schema()
+            .try_get_type(type_name)
+            .filter(|type_| self.is_merged_type(subgraph, type_))
+    }
+
     fn report_mismatched_type_definitions(
         &mut self,
         mismatched_type: &TypeDefinitionPosition,
@@ -1001,7 +1017,12 @@ impl Merger {
             .subgraphs
             .iter()
             .enumerate()
-            .map(|(idx, sg)| (idx, sg.schema().try_get_type(mismatched_type.type_name())))
+            .map(|(idx, sg)| {
+                (
+                    idx,
+                    self.merged_type_in_subgraph(sg, mismatched_type.type_name()),
+                )
+            })
             .collect();
         let type_kind_to_string = |idx: usize, type_def: &TypeDefinitionPosition| {
             let type_kind_description =
@@ -1062,6 +1083,93 @@ impl Merger {
         Ok(())
     }
 
+    fn collect_reserved_directive_names(&mut self) {
+        let composed = self.compose_directive_manager.composed_directive_names();
+        self.reserved_directive_names = self
+            .merged
+            .get_directive_definitions()
+            .map(|pos| pos.directive_name)
+            .chain(composed.cloned())
+            .filter(|name| !GRAPHQL_BUILT_IN_DIRECTIVES.contains(&name.as_str()))
+            .collect();
+    }
+
+    /// Hints about directives that composition drops from a subgraph while the supergraph has a
+    /// different directive with the same name, since reading the supergraph would suggest they
+    /// were merged.
+    fn hint_on_unmerged_directive_name_collisions(&mut self) {
+        for subgraph in &self.subgraphs {
+            for (name, definition) in &subgraph.schema().schema().directive_definitions {
+                if !self.reserved_directive_names.contains(name) {
+                    continue;
+                }
+                if let Some(reason) = self.unmerged_directive_reason(subgraph, definition) {
+                    self.error_reporter.add_hint(CompositionHint {
+                        definition: HintCode::UnmergedElementNameCollision.definition(),
+                        message: format!(
+                            "Directive \"@{name}\" in subgraph \"{}\" is not merged into the \"@{name}\" directive of the supergraph, because {reason}.",
+                            subgraph.name
+                        ),
+                        locations: subgraph.node_locations(definition),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Why a subgraph's directive with a reserved name is dropped, or `None` if it is merged or
+    /// if there is nothing to drop.
+    fn unmerged_directive_reason(
+        &self,
+        subgraph: &Subgraph<Validated>,
+        definition: &DirectiveDefinition,
+    ) -> Option<&'static str> {
+        let name = &definition.name;
+        if self
+            .compose_directive_manager
+            .should_compose_directive(&subgraph.name, name)
+            || self.links_directive_to_spec(subgraph, name)
+        {
+            return None;
+        }
+        let is_applied = subgraph
+            .schema()
+            .referencers()
+            .directives
+            .get(name)
+            .is_some_and(|referencers| !referencers.is_empty());
+        let is_composed = self
+            .compose_directive_manager
+            .directive_exists_in_supergraph(name);
+        if self.links_same_spec_as_supergraph(subgraph, name) {
+            // The definition is the supergraph's, so only applications can be lost.
+            return (is_composed && is_applied)
+                .then_some("the subgraph does not compose it with \"@composeDirective\"");
+        }
+        // Executable directives are never applied in the schema, but clients could expect them.
+        let is_executable = definition
+            .locations
+            .iter()
+            .any(|location| location.is_executable_location());
+        (is_applied || is_executable)
+            .then_some("the subgraph does not import it from the same spec with \"@link\"")
+    }
+
+    fn links_same_spec_as_supergraph(
+        &self,
+        subgraph: &Subgraph<Validated>,
+        directive_name: &Name,
+    ) -> bool {
+        let spec_identity = |schema: &FederationSchema| {
+            schema
+                .metadata()
+                .and_then(|links| links.source_link_of_directive(directive_name))
+                .map(|element| element.link.url.identity.clone())
+        };
+        let in_supergraph = spec_identity(&self.merged);
+        in_supergraph.is_some() && in_supergraph == spec_identity(subgraph.schema())
+    }
+
     pub(in crate::merger) fn is_merged_directive(
         &self,
         subgraph_idx: usize,
@@ -1087,19 +1195,16 @@ impl Merger {
             .merged_federation_directive_names
             .contains(directive_name.as_str())
         {
-            return self.links_directive_to_spec(&self.subgraphs[subgraph_idx], directive_name)
-                || self
-                    .matching_unlinked_federation_directives
-                    .contains(&(subgraph_idx, directive_name.clone()));
+            return self.links_directive_to_spec(&self.subgraphs[subgraph_idx], directive_name);
         }
 
         GRAPHQL_BUILT_IN_DIRECTIVES.contains(&directive_name.as_str())
     }
 
     /// Federation directive names are collected across all subgraphs, but a subgraph that does
-    /// not import a directive may define its own directive under the same name. Its applications
-    /// only follow the spec definition when that definition matches, which
-    /// `collect_matching_unlinked_federation_directives` checks.
+    /// not link a directive may define its own directive under the same name. Only the link says
+    /// which one it is. Comparing definitions instead would make the meaning of a subgraph depend
+    /// on the other subgraphs it is composed with.
     pub(in crate::merger) fn links_directive_to_spec(
         &self,
         subgraph: &Subgraph<Validated>,
@@ -1132,13 +1237,10 @@ impl Merger {
             return true;
         }
 
-        // The supergraph definition of a merged federation directive comes from its spec. A
-        // subgraph that does not import it can still define an executable directive with the
-        // same name, and merging that one would intersect the spec locations away.
+        // Merging an executable directive into one that comes from a spec would intersect the
+        // spec locations away and remove it.
         !GRAPHQL_BUILT_IN_DIRECTIVES.contains(&definition.name.as_str())
-            && !self
-                .merged_federation_directive_names
-                .contains(definition.name.as_str())
+            && !self.reserved_directive_names.contains(&definition.name)
             && definition
                 .locations
                 .iter()

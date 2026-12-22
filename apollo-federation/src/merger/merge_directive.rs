@@ -162,8 +162,8 @@ impl Merger {
                     return vec![];
                 };
 
-                // Another subgraph applying a merged directive is not enough. This subgraph must
-                // import the directive or define it to match the federation definition.
+                // Another subgraph applying a merged directive is not enough, since this subgraph
+                // may use the same name for a directive of its own.
                 if !self.is_merged_directive(*idx, name) {
                     return vec![];
                 }
@@ -777,25 +777,6 @@ impl Merger {
         Ok(())
     }
 
-    /// A subgraph that defines an access control directive itself, with a definition matching the
-    /// federation one, has its applications merged like the federation directive's. They must
-    /// also propagate to interfaces, or an interface would require less than its implementations.
-    fn matching_unlinked_access_control_directive(
-        &self,
-        subgraph_idx: usize,
-        name_in_spec: &Name,
-    ) -> Option<Name> {
-        self.access_control_directives_in_supergraph
-            .iter()
-            .find(|(spec_name, _)| spec_name == name_in_spec)
-            .map(|(_, name_in_supergraph)| name_in_supergraph)
-            .filter(|name_in_supergraph| {
-                self.matching_unlinked_federation_directives
-                    .contains(&(subgraph_idx, (*name_in_supergraph).clone()))
-            })
-            .cloned()
-    }
-
     pub(crate) fn access_control_additional_sources(
         &self,
     ) -> Result<&HashMap<String, AdditionalDirectiveSources>, FederationError> {
@@ -810,18 +791,10 @@ impl Merger {
                     &REQUIRES_SCOPES_DIRECTIVE_NAME_IN_SPEC,
                     &POLICY_DIRECTIVE_NAME_IN_SPEC,
                 ] {
-                    let directive_name = self
-                        .matching_unlinked_access_control_directive(index, access_control_directive)
-                        .or_else(|| {
-                            federation_spec
-                                .try_directive_definition(
-                                    subgraph.schema(),
-                                    access_control_directive,
-                                )
-                                .map(|directive| directive.name.clone())
-                        });
-                    if let Some(directive_name) = directive_name {
-                        let referencers = subgraph_referencers.get_directive(&directive_name);
+                    let directive = federation_spec
+                        .try_directive_definition(subgraph.schema(), access_control_directive);
+                    if let Some(directive) = directive {
+                        let referencers = subgraph_referencers.get_directive(&directive.name);
                         for type_position in &referencers.object_types {
                             // we will be propagating access control from objects up to the interfaces
                             let object_type = type_position.get(self.merged.schema())?;
