@@ -8449,3 +8449,27 @@ fn shareable_field_forks_only_with_complementary_children() {
         }
     }
 }
+
+#[test]
+fn completed_search_cost_accounts_for_delayed_batches() {
+    let space = search_space();
+    let (mut state, root, middle) = cyclic_fixture();
+    let subgraph = Arc::from("b");
+    let shallow = state.graph.add_entity_group(&subgraph, vec![]);
+    let deep = state.graph.add_entity_group(
+        &subgraph,
+        vec![crate::query_plan::FetchDataPathElement::Key(
+            name!("t"),
+            Default::default(),
+        )],
+    );
+    state.graph.add_dependency(root, shallow, vec![]);
+    state.graph.add_dependency(middle, deep, vec![]);
+    let mut finalized = state.graph.snapshot();
+    finalized.merge_and_batch();
+    assert!(finalized.batch_members(deep).unwrap().contains(&shallow));
+    let mut alternative = state.snapshot();
+    alternative.graph = finalized;
+    assert!(space.cost(&alternative) < space.cost(&state));
+    assert!(!space.prefer_complete(&alternative, &state));
+}
