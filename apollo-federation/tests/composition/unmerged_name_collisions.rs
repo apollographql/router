@@ -191,6 +191,40 @@ fn unlinked_executable_directive_does_not_remove_inaccessible() {
     );
 }
 
+/// `@cacheTag` is carried by `@join__directive` instead of being merged under its own name.
+#[rstest]
+#[case::matching_definition(
+    r#"
+    directive @cacheTag(format: String!) repeatable on OBJECT | FIELD_DEFINITION
+    type Query { b: Int @cacheTag(format: "b") }
+    "#
+)]
+#[case::mismatched_definition(
+    r#"
+    directive @cacheTag(ttl: Int) on FIELD_DEFINITION
+    type Query { b: Int @cacheTag(ttl: 5) }
+    "#
+)]
+#[case::executable("directive @cacheTag on FIELD type Query { b: Int }")]
+fn unlinked_cache_tag_is_not_carried_by_join_directive(#[case] type_defs: &str) {
+    let a = subgraph(
+        "A",
+        "v2.12",
+        r#""@cacheTag""#,
+        r#"type Query { a: Int @cacheTag(format: "a") }"#,
+    );
+    let b = subgraph("B", "v2.12", "", type_defs);
+
+    let supergraph = compose(vec![a, b]).expect("composition should succeed");
+    assert_snapshot!(supergraph.schema().schema().types["Query"], @r#"
+    type Query @join__type(graph: A) @join__type(graph: B) {
+      a: Int @join__field(graph: A) @join__directive(name: "federation__cacheTag", graphs: [A], args: {format: "a"})
+      b: Int @join__field(graph: B)
+    }
+    "#);
+    assert_snapshot!(collision_hints(&supergraph), @r#"Directive "@cacheTag" in subgraph "B" is not merged into the "@cacheTag" directive of the supergraph, because the subgraph does not import it from the same spec with "@link"."#);
+}
+
 #[test]
 fn unused_or_unshared_directive_names_are_not_hinted() {
     let a = subgraph(

@@ -163,10 +163,6 @@ impl ComposeDirectiveManager {
             .collect()
     }
 
-    pub(crate) fn composed_directive_names(&self) -> impl Iterator<Item = &Name> {
-        self.directive_identity_map.keys()
-    }
-
     pub(crate) fn directive_exists_in_supergraph(&self, directive_name: &Name) -> bool {
         self.directive_identity_map.contains_key(directive_name)
     }

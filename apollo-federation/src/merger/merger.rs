@@ -57,7 +57,6 @@ use crate::link::link_spec_definition::LINK_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::link_spec_definition::LINK_DIRECTIVE_URL_ARGUMENT_NAME;
 use crate::link::link_spec_definition::LINK_VERSIONS;
 use crate::link::metadata::ImportConflictsByIdentity;
-use crate::link::metadata::LinkedElement;
 use crate::link::metadata::LinksMetadata;
 use crate::link::metadata::SpecConflictInfo;
 use crate::link::metadata::UniqueSpecNameInSchema;
@@ -157,9 +156,6 @@ pub(crate) struct Merger {
     pub(in crate::merger) merged: FederationSchema,
     pub(in crate::merger) subgraph_names_to_join_spec_name: IndexMap<String, Name>,
     pub(in crate::merger) merged_federation_directive_names: HashSet<String>,
-    /// Directive names the supergraph gets from a spec or from `@composeDirective`. Executable
-    /// directive definitions with these names are not merged.
-    pub(in crate::merger) reserved_directive_names: HashSet<Name>,
     pub(in crate::merger) merged_federation_directive_in_supergraph_by_directive_name:
         HashMap<Name, MergedDirectiveInfo>,
     pub(in crate::merger) enum_usages: HashMap<String, EnumTypeUsage>,
@@ -230,7 +226,6 @@ impl Merger {
             merged,
             subgraph_names_to_join_spec_name: Default::default(),
             merged_federation_directive_names: HashSet::new(),
-            reserved_directive_names: HashSet::new(),
             merged_federation_directive_in_supergraph_by_directive_name: HashMap::new(),
             enum_usages: HashMap::new(),
             fields_with_from_context,
@@ -595,7 +590,6 @@ impl Merger {
             });
         }
 
-        self.collect_reserved_directive_names();
         self.hint_on_unmerged_directive_name_collisions();
 
         // Create empty objects for all types and directive definitions
@@ -1083,15 +1077,22 @@ impl Merger {
         Ok(())
     }
 
-    fn collect_reserved_directive_names(&mut self) {
-        let composed = self.compose_directive_manager.composed_directive_names();
-        self.reserved_directive_names = self
-            .merged
-            .get_directive_definitions()
-            .map(|pos| pos.directive_name)
-            .chain(composed.cloned())
-            .filter(|name| !GRAPHQL_BUILT_IN_DIRECTIVES.contains(&name.as_str()))
-            .collect();
+    /// Whether the supergraph gets a directive with this name from a spec or from
+    /// `@composeDirective`.
+    fn is_reserved_directive_name(&self, name: &Name) -> bool {
+        self.merged_federation_directive_names
+            .contains(name.as_str())
+            || self
+                .compose_directive_manager
+                .directive_exists_in_supergraph(name)
+            || self
+                .link_spec_definition
+                .is_spec_directive_name(&self.merged, name)
+                .is_ok_and(|b| b)
+            || self
+                .join_spec_definition
+                .is_spec_directive_name(&self.merged, name)
+                .is_ok_and(|b| b)
     }
 
     /// Hints about directives that composition drops from a subgraph while the supergraph has a
@@ -1100,7 +1101,7 @@ impl Merger {
     fn hint_on_unmerged_directive_name_collisions(&mut self) {
         for subgraph in &self.subgraphs {
             for (name, definition) in &subgraph.schema().schema().directive_definitions {
-                if !self.reserved_directive_names.contains(name) {
+                if !self.is_reserved_directive_name(name) {
                     continue;
                 }
                 if let Some(reason) = self.unmerged_directive_reason(subgraph, definition) {
@@ -1210,18 +1211,13 @@ impl Merger {
         subgraph: &Subgraph<Validated>,
         directive_name: &Name,
     ) -> bool {
-        let Some(LinkedElement {
-            link,
-            name_in_spec: Some(name_in_spec),
-        }) = subgraph
+        subgraph
             .schema()
             .metadata()
             .and_then(|links| links.source_link_of_directive(directive_name))
-        else {
-            return false;
-        };
-        SPEC_REGISTRY
-            .get_composition_spec(&link, &name_in_spec)
+            .and_then(|element| {
+                SPEC_REGISTRY.get_composition_spec(&element.link, &element.name_in_spec?)
+            })
             .is_some()
     }
 
@@ -1240,7 +1236,7 @@ impl Merger {
         // Merging an executable directive into one that comes from a spec would intersect the
         // spec locations away and remove it.
         !GRAPHQL_BUILT_IN_DIRECTIVES.contains(&definition.name.as_str())
-            && !self.reserved_directive_names.contains(&definition.name)
+            && !self.is_reserved_directive_name(&definition.name)
             && definition
                 .locations
                 .iter()
@@ -2915,23 +2911,20 @@ format!("Field \"{field}\" of {} type \"{}\" is defined in some but not all subg
                 } else if self
                     .directives_using_join_directive
                     .contains(&directive.name)
+                    && self.links_directive_to_spec(&self.subgraphs[*idx], &directive.name)
+                    && let Some(source_link) = source_link
+                    && let Some(name_in_spec) = &source_link.name_in_spec
                 {
-                    if let Some(source_link) = source_link
-                        && let Some(name_in_spec) = &source_link.name_in_spec
-                    {
-                        // Compute the fully qualified directive name in the subgraph schema without using
-                        // `import`, so it can be referenced in the extracted subgraph schema via
-                        // `@join__directive`.
-                        Some(Link::directive_name_in_schema_for_core_arguments(
-                            &source_link.link.url,
-                            // For Apollo specs, their names are valid GraphQL, so this is fine.
-                            &Name::new_unchecked(&source_link.link.url.identity.name),
-                            &[],
-                            name_in_spec,
-                        ))
-                    } else {
-                        Some(directive.name.clone())
-                    }
+                    // Compute the fully qualified directive name in the subgraph schema without using
+                    // `import`, so it can be referenced in the extracted subgraph schema via
+                    // `@join__directive`.
+                    Some(Link::directive_name_in_schema_for_core_arguments(
+                        &source_link.link.url,
+                        // For Apollo specs, their names are valid GraphQL, so this is fine.
+                        &Name::new_unchecked(&source_link.link.url.identity.name),
+                        &[],
+                        name_in_spec,
+                    ))
                 } else {
                     None
                 };

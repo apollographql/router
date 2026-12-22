@@ -183,6 +183,8 @@ By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollogra
 - Importing a federation type such as `Policy` or `FieldSet` no longer fails
   composition with an internal error when another subgraph defines its own type
   with that name. The imported type is not merged with it.
+- A subgraph's own `@cacheTag` no longer fails composition with an internal error
+  when another subgraph imports `@cacheTag`.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11133>
 
