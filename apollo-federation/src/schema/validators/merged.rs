@@ -386,12 +386,44 @@ fn selection_argument_errors(
     errors
 }
 
-/// A field definition in a subgraph that does not accept the arguments of a selection.
-struct Rejection<'a> {
+/// A subgraph's definition of a field selected in a `@requires` or `@fromContext` selection.
+#[derive(Clone)]
+struct FieldCandidate<'a> {
     subgraph: &'a Subgraph<Validated>,
-    /// The type the definition is on, when the subgraph resolves the field through it.
-    resolving_type: Option<Name>,
+    /// The object type the definition is on. It differs from the type the selection names when
+    /// that is abstract, or when an `@interfaceObject` stands in for it.
+    type_name: Name,
     definition: &'a Node<FieldDefinition>,
+    /// Whether the planner can fetch this definition, and so send the argument values to it.
+    resolves: bool,
+}
+
+fn field_candidates<'a>(
+    supergraph_schema: &FederationSchema,
+    subgraphs: &'a [Subgraph<Validated>],
+    type_name: &Name,
+    field_name: &Name,
+) -> Vec<FieldCandidate<'a>> {
+    let mut candidates = Vec::new();
+    for subgraph in subgraphs {
+        for object_type in resolving_object_types(supergraph_schema, subgraph, type_name) {
+            let field_pos = object_type.field(field_name.clone());
+            let Some(definition) = field_pos.try_get(subgraph.schema().schema()) else {
+                continue;
+            };
+            let resolves = !subgraph
+                .metadata()
+                .is_field_fully_external(&field_pos.into())
+                && !is_overridden(subgraph, subgraphs, &object_type.type_name, field_name);
+            candidates.push(FieldCandidate {
+                subgraph,
+                type_name: object_type.type_name,
+                definition,
+                resolves,
+            });
+        }
+    }
+    candidates
 }
 
 /// The problems with the arguments of `field`, with the definitions causing each one. There are
@@ -402,36 +434,15 @@ fn field_argument_problems<'a>(
     subgraphs: &'a [Subgraph<Validated>],
     type_name: &Name,
     field: &Field,
-) -> IndexMap<ArgumentProblem, Vec<Rejection<'a>>> {
-    let mut problems: IndexMap<ArgumentProblem, Vec<Rejection>> = IndexMap::default();
-    let other_fields = subgraphs
-        .iter()
-        .map(|subgraph| {
-            OtherField::new(
-                supergraph_schema,
-                subgraph,
-                subgraphs,
-                type_name,
-                &field.name,
-            )
-        })
-        .collect::<Vec<_>>();
-    for other_field in &other_fields {
-        let schema = other_field.subgraph.validated_schema().schema();
-        for (object_type, definition) in &other_field.resolved {
-            for problem in argument_problems(schema, object_type, definition, field) {
-                problems.entry(problem).or_default().push(Rejection {
-                    subgraph: other_field.subgraph,
-                    resolving_type: Some(object_type.clone()),
-                    definition,
-                });
-            }
-        }
-    }
+) -> IndexMap<ArgumentProblem, Vec<FieldCandidate<'a>>> {
+    let (resolving, unresolving): (Vec<_>, Vec<_>) =
+        field_candidates(supergraph_schema, subgraphs, type_name, &field.name)
+            .into_iter()
+            .partition(|candidate| candidate.resolves);
+    let problems = candidate_problems(resolving, field);
     if !problems.is_empty() {
         return problems;
     }
-
     // Input types are also merged from subgraphs that do not resolve the field, so the supergraph
     // can reject a value that every resolving subgraph accepts. Blame the subgraphs that reject it
     // for the same reason.
@@ -439,24 +450,26 @@ fn field_argument_problems<'a>(
     let Ok(supergraph_definition) = supergraph.type_field(type_name, &field.name) else {
         return problems;
     };
-    for problem in argument_problems(supergraph, type_name, supergraph_definition, field) {
-        problems.insert(problem, Vec::new());
-    }
-    if problems.is_empty() {
-        return problems;
-    }
-    for other_field in &other_fields {
-        let schema = other_field.subgraph.validated_schema().schema();
-        for (object_type, definition) in &other_field.unresolved {
-            for problem in argument_problems(schema, object_type, definition, field) {
-                if let Some(rejections) = problems.get_mut(&problem) {
-                    rejections.push(Rejection {
-                        subgraph: other_field.subgraph,
-                        resolving_type: None,
-                        definition,
-                    });
-                }
-            }
+    let mut blamed = candidate_problems(unresolving, field);
+    argument_problems(supergraph, type_name, supergraph_definition, field)
+        .into_iter()
+        .map(|problem| {
+            let candidates = blamed.swap_remove(&problem).unwrap_or_default();
+            (problem, candidates)
+        })
+        .collect()
+}
+
+fn candidate_problems<'a>(
+    candidates: Vec<FieldCandidate<'a>>,
+    field: &Field,
+) -> IndexMap<ArgumentProblem, Vec<FieldCandidate<'a>>> {
+    let mut problems: IndexMap<_, Vec<_>> = IndexMap::default();
+    for candidate in candidates {
+        let schema = candidate.subgraph.validated_schema().schema();
+        for problem in argument_problems(schema, &candidate.type_name, candidate.definition, field)
+        {
+            problems.entry(problem).or_default().push(candidate.clone());
         }
     }
     problems
@@ -502,7 +515,11 @@ fn argument_problems(
 /// Names the subgraphs rejecting an argument for an error message. A subgraph can lack the field
 /// on the type the selection names and still resolve it through other types, such as the
 /// implementations of an interface, so those are named too to explain why it is blamed.
-fn describe_rejections(rejections: &[Rejection], type_name: &Name, field_name: &Name) -> String {
+fn describe_rejections(
+    rejections: &[FieldCandidate],
+    type_name: &Name,
+    field_name: &Name,
+) -> String {
     let subgraph_names = rejections
         .iter()
         .map(|rejection| rejection.subgraph.name.as_str())
@@ -518,8 +535,8 @@ fn describe_rejections(rejections: &[Rejection], type_name: &Name, field_name: &
     let subgraphs = human_readable_subgraph_names(subgraph_names.into_iter());
     let resolving_types = rejections
         .iter()
-        .filter_map(|rejection| rejection.resolving_type.as_ref())
-        .filter(|resolving_type| *resolving_type != type_name)
+        .filter(|rejection| rejection.resolves && rejection.type_name != *type_name)
+        .map(|rejection| &rejection.type_name)
         .collect::<IndexSet<_>>();
     if resolving_types.is_empty() {
         return subgraphs;
@@ -531,49 +548,6 @@ fn describe_rejections(rejections: &[Rejection], type_name: &Name, field_name: &
         Default::default(),
     );
     format!("{subgraphs}, which {verb} \"{type_name}.{field_name}\" through {coordinates}")
-}
-
-/// A field of a `@requires` or `@fromContext` selection as another subgraph defines it.
-struct OtherField<'a> {
-    subgraph: &'a Subgraph<Validated>,
-    /// The definitions of the field in this subgraph that the query planner can fetch, and so
-    /// send the argument values to, with the object types defining them.
-    resolved: Vec<(Name, &'a Node<FieldDefinition>)>,
-    /// The definitions of the field in this subgraph that it does not resolve.
-    unresolved: Vec<(Name, &'a Node<FieldDefinition>)>,
-}
-
-impl<'a> OtherField<'a> {
-    fn new(
-        supergraph_schema: &FederationSchema,
-        subgraph: &'a Subgraph<Validated>,
-        subgraphs: &[Subgraph<Validated>],
-        type_name: &Name,
-        field_name: &Name,
-    ) -> Self {
-        let mut other_field = Self {
-            subgraph,
-            resolved: Vec::new(),
-            unresolved: Vec::new(),
-        };
-        for object_type in resolving_object_types(supergraph_schema, subgraph, type_name) {
-            let field_pos = object_type.field(field_name.clone());
-            let Some(definition) = field_pos.try_get(subgraph.schema().schema()) else {
-                continue;
-            };
-            let resolves = !subgraph
-                .metadata()
-                .is_field_fully_external(&field_pos.into())
-                && !is_overridden(subgraph, subgraphs, &object_type.type_name, field_name);
-            let definitions = if resolves {
-                &mut other_field.resolved
-            } else {
-                &mut other_field.unresolved
-            };
-            definitions.push((object_type.type_name, definition));
-        }
-        other_field
-    }
 }
 
 /// The object types in `subgraph` whose fields the query planner fetches for a field of
