@@ -94,17 +94,26 @@ By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollogra
 
 ## 🐛 Fixes
 
-### Keep the arguments of fields provided through `@interfaceObject` and declared `@external`
+### Take the type and arguments of `@external` fields from the `@interfaceObject` providing them ([PR #11108](https://github.com/apollographql/router/pull/11108))
 
 An implementation type can declare a field `@external` so a `@requires` can
 reference it, while an `@interfaceObject` for its interface provides the
-field. Composition merged the field's type from those `@external` declarations
-but dropped its arguments, so the supergraph field had none. A `@requires` that
-passed an argument to it, such as `@requires(fields: "name(format: LONG)")`,
-failed composition with an internal error. The arguments are now merged from
-the same declarations as the type.
+field. Composition dropped the arguments of such a field from the supergraph,
+so a `@requires` passing an argument to it, such as
+`@requires(fields: "name(format: LONG)")`, failed with an internal error even
+when every subgraph accepted the value. Composition also took the field's type
+from the `@external` declaration, so the supergraph could promise `String!`
+when the `@interfaceObject` field returns `String`.
 
-By [@dariuszkuc](https://github.com/dariuszkuc)
+The type and arguments are now taken from the `@interfaceObject` field, and the
+`@external` declaration is checked against them like any other `@external`
+field. An incompatible field type is reported as `EXTERNAL_TYPE_MISMATCH`. An
+argument that is missing, or has an incompatible type or a different default,
+is reported as `EXTERNAL_ARGUMENT_MISSING`, `EXTERNAL_ARGUMENT_TYPE_MISMATCH`,
+or `EXTERNAL_ARGUMENT_DEFAULT_MISMATCH`. Some schemas that composed before now
+fail with these errors.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11108>
 
 # [2.x](unreleased) - Unreleased
 

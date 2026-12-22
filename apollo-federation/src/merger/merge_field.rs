@@ -317,34 +317,21 @@ impl Merger {
         // But because the first subgraph is the only one to have `T` and `x` is
         // external there, `withoutExternal` will be false.
         //
-        // Anyway, we still need to merge a type in the supergraph, so in that case
-        // we use merge the external declarations directly.
+        // The @interfaceObject fields are what resolves the field in that case, so its type and
+        // arguments come from them and not from the external declarations.
+        let interface_object_sources =
+            if Self::some_sources(&without_external, |source, _| source.is_some()) {
+                None
+            } else {
+                Some(self.interface_object_field_sources(sources, dest)?)
+            };
+        let resolving_sources = interface_object_sources
+            .as_ref()
+            .unwrap_or(&without_external);
 
-        // Use sources with defined values if available, otherwise fall back to original sources
-        // This mirrors the TypeScript logic: someSources(withoutExternal, isDefined) ? withoutExternal : sources
-        let is_defined_without_external =
-            Self::some_sources(&without_external, |source, _| source.is_some());
-        let sources_for_type_merge = if is_defined_without_external {
-            &without_external
-        } else {
-            sources
-        };
-
-        // The @interfaceObject fields are what resolves the field in that case, so the arguments
-        // come from them and not from the external declarations.
-        let interface_object_sources = if is_defined_without_external {
-            Default::default()
-        } else {
-            self.interface_object_field_sources(sources, dest)?
-        };
-        let sources_for_argument_merge = if is_defined_without_external {
-            &without_external
-        } else {
-            &interface_object_sources
-        };
-        let arg_names = self.add_arguments_shallow(sources_for_argument_merge, dest)?;
+        let arg_names = self.add_arguments_shallow(resolving_sources, dest)?;
         for arg_name in arg_names {
-            let subgraph_args = map_sources(sources_for_argument_merge, |field| {
+            let subgraph_args = map_sources(resolving_sources, |field| {
                 field
                     .as_ref()
                     .map(|f| f.argument_position(arg_name.clone()))
@@ -353,16 +340,16 @@ impl Merger {
             self.merge_argument(&subgraph_args, &dest_arg)?;
         }
 
-        let all_types_equal = self.merge_type_reference(sources_for_type_merge, dest, false)?;
+        let all_types_equal = self.merge_type_reference(resolving_sources, dest, false)?;
 
         // Convert to FieldDefinitionPosition types for external field validation
         let field_sources: Sources<FieldDefinitionPosition> = sources
             .iter()
             .map(|(idx, source)| {
-                // Mismatch errors should also name the subgraphs the merged arguments come from.
+                // Mismatch errors should also name the subgraphs that resolve the field.
                 let source = source
                     .as_ref()
-                    .or_else(|| interface_object_sources.get(idx)?.as_ref());
+                    .or_else(|| interface_object_sources.as_ref()?.get(idx)?.as_ref());
                 (*idx, source.cloned().map(Into::into))
             })
             .collect();

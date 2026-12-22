@@ -808,6 +808,113 @@ fn rejects_external_argument_default_different_from_interface_object_field() {
     );
 }
 
+/// Composes `Book.pet`, declared `@external` with `external_type`, with one subgraph per entry of
+/// `provided_types`, each providing `pet` with that type through an `@interfaceObject`.
+fn compose_external_field_type_provided_by_interface_objects(
+    external_type: &str,
+    provided_types: &[&str],
+) -> Result<Supergraph<Satisfiable>, CompositionFailure> {
+    let pets = r#"
+        interface Animal {
+          name: String
+        }
+
+        type Dog implements Animal {
+          name: String @shareable
+        }
+    "#;
+    let books = format!(
+        r#"
+        {pets}
+
+        type Query {{
+          book: Book
+        }}
+
+        interface Product @key(fields: "id") {{
+          id: ID!
+        }}
+
+        type Book implements Product @key(fields: "id") {{
+          id: ID!
+          pet: {external_type} @external
+          description: String @requires(fields: "pet {{ name }}")
+        }}
+        "#
+    );
+    let providers: Vec<_> = provided_types
+        .iter()
+        .map(|ty| {
+            format!(
+                r#"
+                {pets}
+
+                type Product @key(fields: "id") @interfaceObject {{
+                  id: ID!
+                  pet: {ty} @shareable
+                }}
+                "#
+            )
+        })
+        .collect();
+    let mut services = vec![ServiceDefinition {
+        name: "books",
+        type_defs: &books,
+    }];
+    for (name, type_defs) in ["provider1", "provider2"].into_iter().zip(&providers) {
+        services.push(ServiceDefinition { name, type_defs });
+    }
+    compose_as_fed2_subgraphs(&services)
+}
+
+fn book_pet_field(supergraph: &Supergraph<Satisfiable>) -> String {
+    supergraph
+        .schema()
+        .schema()
+        .type_field("Book", "pet")
+        .expect("Book.pet field should exist")
+        .to_string()
+}
+
+#[test]
+fn interface_object_field_type_wins_over_narrower_external_type() {
+    // `books` never resolves `Book.pet`, so the supergraph can not promise its narrower type.
+    let supergraph =
+        compose_external_field_type_provided_by_interface_objects("Dog!", &["Dog", "Dog!"])
+            .expect("Expected composition to succeed");
+    assert_snapshot!(
+        book_pet_field(&supergraph),
+        @r#"pet: Dog @join__field(graph: BOOKS, external: true, type: "Dog!")"#
+    );
+
+    let supergraph =
+        compose_external_field_type_provided_by_interface_objects("Dog", &["Animal", "Dog"])
+            .expect("Expected composition to succeed");
+    assert_snapshot!(
+        book_pet_field(&supergraph),
+        @r#"pet: Animal @join__field(graph: BOOKS, external: true, type: "Dog")"#
+    );
+}
+
+#[test]
+fn rejects_external_type_incompatible_with_interface_object_field() {
+    for (external_type, provided_type) in [
+        ("Dog!", "Dog"),
+        ("Dog", "Dog!"),
+        ("Dog", "Animal"),
+        ("Animal", "Dog"),
+    ] {
+        let result = compose_external_field_type_provided_by_interface_objects(
+            external_type,
+            &[provided_type],
+        );
+        let message = format!(
+            r#"Type of field "Book.pet" is incompatible across subgraphs (where marked @external): it has type "{provided_type}" in subgraph "provider1" but type "{external_type}" in subgraph "books""#
+        );
+        assert_composition_errors(&result, &[("EXTERNAL_TYPE_MISMATCH", &message)]);
+    }
+}
+
 #[test]
 fn interface_with_non_resolvable_key_does_not_require_all_implementations() {
     // subgraphA defines the interface with a resolvable key and all implementations
