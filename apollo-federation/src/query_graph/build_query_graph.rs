@@ -2281,8 +2281,14 @@ impl FederatedQueryGraphBuilder {
                     .base
                     .query_graph
                     .types_to_nodes_by_source(source)?
-                    .get(&type_pos.type_name)
-                    .ok_or_else(|| SingleFederationError::Internal {
+                    .get(&type_pos.type_name);
+                // A source schema has no `_Entity` union to make every entity reachable, so a type
+                // that none of its fields return has no node and needs no self-edges.
+                if possible_nodes.is_none() && subgraph_data.is_source_schema {
+                    continue;
+                }
+                let possible_nodes =
+                    possible_nodes.ok_or_else(|| SingleFederationError::Internal {
                         message: format!(
                             "Types-to-nodes map missing type \"{type_pos}\" in subgraph \"{source}\"",
                         ),
