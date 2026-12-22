@@ -736,9 +736,15 @@ impl BulbSearchSpace for FieldRoutingSearchSpace {
             return cheaper;
         }
         match (
-            candidate.graph.completed_plan_score(self.qg()),
-            incumbent.graph.completed_plan_score(self.qg()),
+            candidate
+                .graph
+                .completed_plan_score(self.qg(), &self.connector_index),
+            incumbent
+                .graph
+                .completed_plan_score(self.qg(), &self.connector_index),
         ) {
+            // An extra sequential round trip can dominate savings from fewer
+            // parallel requests. Break depth ties by requests, then field cost.
             (Ok(a), Ok(b)) => a < b,
             _ => cheaper,
         }

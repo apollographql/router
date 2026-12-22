@@ -453,18 +453,31 @@ impl FetchGraph {
         })
     }
 
+    pub(crate) fn prepare_for_plan(&mut self, index: &super::ConnectorIndex) {
+        self.absorb_covered_connector_fetches(index);
+        self.merge_and_batch();
+    }
+
     pub(crate) fn completed_plan_score(
         &self,
         query_graph: &QueryGraph,
+        index: &super::ConnectorIndex,
     ) -> Result<(u32, usize, QueryPlanCost), FederationError> {
         let mut graph = self.snapshot();
-        graph.merge_and_batch();
-        let nodes: Vec<_> = graph.graph.node_indices().collect();
+        graph.prepare_for_plan(index);
+        // Only the primary block contributes to the reported plan cost.
         let mut selections = NodeSelections::new();
-        for &node in &nodes {
+        for node in graph.graph.node_indices() {
+            if graph.graph[node].defer_ref.is_some() {
+                continue;
+            }
             let (schema, parent) = graph.selection_parent(query_graph, node)?;
-            selections.insert(node, graph.node_selection(node, schema, &parent)?);
+            let (fields, conditions) = graph.node_selection(node, schema, &parent)?;
+            if !fields.selections.is_empty() && conditions != Conditions::Boolean(false) {
+                selections.insert(node, (fields, conditions));
+            }
         }
+        let nodes: Vec<_> = selections.keys().copied().collect();
         let units = graph.units(&nodes, &selections);
         let depths = graph.pipeline_depths()?;
         let cost = units
@@ -482,7 +495,11 @@ impl FetchGraph {
             })
             .sum();
         Ok((
-            depths.into_iter().max().unwrap_or_default(),
+            nodes
+                .iter()
+                .map(|n| depths[n.index()])
+                .max()
+                .unwrap_or_default(),
             units.members.len(),
             cost,
         ))
@@ -1989,7 +2006,9 @@ mod tests {
             add_keyed_entity_dependency(&mut graph, root, node, &supergraph_schema);
         }
         assert!(graph.may_rebatch(true));
-        let (_, requests, cost) = graph.completed_plan_score(&qg).unwrap();
+        let (_, requests, cost) = graph
+            .completed_plan_score(&qg, &Default::default())
+            .unwrap();
         assert_eq!(requests, 3);
         assert!(cost > graph.cost());
     }
@@ -2017,7 +2036,9 @@ mod tests {
         add_keyed_entity_dependency(&mut graph, root, shallow, &supergraph_schema);
         add_keyed_entity_dependency(&mut graph, root, middle, &supergraph_schema);
         add_keyed_entity_dependency(&mut graph, middle, deep, &supergraph_schema);
-        let (depth, requests, scored) = graph.completed_plan_score(&qg).unwrap();
+        let (depth, requests, scored) = graph
+            .completed_plan_score(&qg, &Default::default())
+            .unwrap();
         assert_eq!((depth, requests), (2, 3));
         graph.merge_and_batch();
         assert!(graph.batch_members(deep).unwrap().contains(&shallow));
