@@ -134,12 +134,12 @@ fn is_spec_shaped_definition(schema: &Schema, name: &Name) -> bool {
 }
 
 /// Whether `schema` is a GraphQL Federation source schema: it has no federation `@link`, it
-/// applies `@lookup`, and it does not define `@lookup`, `@internal`, `@is` or `@require` as
-/// something else.
+/// applies `@lookup` or `@require`, and it does not define `@lookup`, `@internal`, `@is` or
+/// `@require` as something else.
 ///
-/// A schema without `@lookup` stays federation (Fed 1 when unlinked), even if it applies
-/// `@internal`, `@is` or `@require`: a federation subgraph always implements `_entities`, so that
-/// default is the safe one.
+/// A schema applying neither stays federation (Fed 1 when unlinked), even if it applies
+/// `@internal` or `@is`: a federation subgraph always implements `_entities`, so that default is
+/// the safe one. `@require` arguments can only be supplied through a lookup, never `_entities`.
 pub(crate) fn is_composite_source_schema(schema: &Schema) -> bool {
     if has_federation_spec_link(schema) {
         return false;
@@ -147,7 +147,8 @@ pub(crate) fn is_composite_source_schema(schema: &Schema) -> bool {
     let used: Vec<&Name> = applied_directive_names(schema)
         .filter(|name| COMPOSITE_ONLY_DIRECTIVES.contains(name))
         .collect();
-    used.contains(&&FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC)
+    (used.contains(&&FEDERATION_LOOKUP_DIRECTIVE_NAME_IN_SPEC)
+        || used.contains(&&FEDERATION_REQUIRE_DIRECTIVE_NAME_IN_SPEC))
         && used
             .into_iter()
             .all(|name| is_spec_shaped_definition(schema, name))

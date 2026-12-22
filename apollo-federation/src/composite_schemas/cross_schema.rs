@@ -274,17 +274,81 @@ fn member<'a>(subgraph: &'a Subgraph<Validated>) -> Member<'a> {
     }
 }
 
+/// The output sides of the `@is` and `@require` selection maps of a set of subgraphs.
+pub(crate) struct MapOutputs<'a> {
+    members: Vec<Member<'a>>,
+}
+
+impl<'a> MapOutputs<'a> {
+    pub(crate) fn new(subgraphs: &'a [Subgraph<Validated>]) -> Self {
+        Self {
+            members: subgraphs.iter().map(member).collect(),
+        }
+    }
+
+    /// The output side of an `@is` map: every subgraph.
+    pub(crate) fn is(&self) -> impl OutputSchema + '_ {
+        SubgraphsOutput {
+            members: &self.members,
+            skip: None,
+            exclude_external: false,
+        }
+    }
+
+    /// The output side of a `@require` map declared in `subgraph`: the other subgraphs, without
+    /// their `@external` fields.
+    pub(crate) fn require<'s>(&'s self, subgraph: &'s str) -> impl OutputSchema + 's {
+        SubgraphsOutput {
+            members: &self.members,
+            skip: Some(subgraph),
+            exclude_external: true,
+        }
+    }
+}
+
+/// A lookup argument without `@is` maps to the field of its name, which is held to the same rules
+/// as an explicit map. It applies to each possible type of the lookup on its own, as
+/// `LOOKUP_KEY_MISSING_FOR_TYPE` does, so it is validated against each of them.
+fn validate_implicit_map(
+    coordinate: &ArgumentCoordinate<'_>,
+    names: &CompositeNames,
+    output: &impl OutputSchema,
+    schema: &Schema,
+    report: &mut impl FnMut(SingleFederationError),
+) {
+    let argument = coordinate.argument;
+    if !coordinate.field.directives.has(&names.lookup)
+        || argument.directives.has(&names.is)
+        || argument.directives.has(&names.require)
+    {
+        return;
+    }
+    let map = SelectedValue::field(argument.name.clone());
+    let mut messages: IndexSet<String> = IndexSet::default();
+    for concrete in possible_types(schema, coordinate.field.ty.inner_named_type()) {
+        for error in validate(&map, output, &concrete, schema, &argument.ty) {
+            messages.insert(error.message);
+        }
+    }
+    for message in messages {
+        report(SingleFederationError::IsInvalidFields {
+            message: format!(
+                "The argument \"{coordinate}\" of the @lookup field has no @is and maps to the \
+                 field of its name, \"{}\", which is invalid: {message}.",
+                argument.name
+            ),
+        });
+    }
+}
+
 /// Validate every `@is` and `@require` selection map of every subgraph that applies the GraphQL
 /// Federation directives against the other subgraphs.
 pub(crate) fn validate_selection_maps(subgraphs: &[Subgraph<Validated>]) -> Vec<CompositionError> {
-    let members: Vec<Member<'_>> = subgraphs.iter().map(member).collect();
-    let is_output = SubgraphsOutput {
-        members: &members,
-        skip: None,
-        exclude_external: false,
-    };
+    let outputs = MapOutputs::new(subgraphs);
+    let members = &outputs.members;
+    let is_output = outputs.is();
     let mut errors = Vec::new();
-    for (subgraph, own) in subgraphs.iter().zip(&members) {
+    for (subgraph, own) in subgraphs.iter().zip(members) {
         if !subgraph.metadata().uses_composite_directives() {
             continue;
         }
@@ -295,11 +359,7 @@ pub(crate) fn validate_selection_maps(subgraphs: &[Subgraph<Validated>]) -> Vec<
             continue;
         };
         let schema = own.schema;
-        let require_output = SubgraphsOutput {
-            members: &members,
-            skip: Some(own.name),
-            exclude_external: true,
-        };
+        let require_output = outputs.require(own.name);
         let mut report = |error: SingleFederationError| {
             errors.push(CompositionError::SubgraphError {
                 subgraph: subgraph.name.clone(),
@@ -339,6 +399,7 @@ pub(crate) fn validate_selection_maps(subgraphs: &[Subgraph<Validated>]) -> Vec<
                             });
                         }
                     }
+                    validate_implicit_map(&coordinate, &names, &is_output, schema, &mut report);
                     if let Some(require) = argument.directives.get(&names.require) {
                         let Ok(map) = parse_field_selection_map_argument(
                             require,
@@ -356,7 +417,7 @@ pub(crate) fn validate_selection_maps(subgraphs: &[Subgraph<Validated>]) -> Vec<
                             .map(|(condition, field_name)| {
                                 (condition.unwrap_or_else(|| type_name.clone()), field_name)
                             })
-                            .filter(|(owner, field_name)| own.declares(owner, field_name, &members))
+                            .filter(|(owner, field_name)| own.declares(owner, field_name, members))
                             .collect();
                         for (owner, field_name) in &locally_declared {
                             report(SingleFederationError::RequireInvalidFields {

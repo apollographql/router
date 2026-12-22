@@ -120,6 +120,8 @@ impl From<SchemaRootKind> for String {
 pub enum UnsupportedFeatureKind {
     #[strum(to_string = "alias")]
     Alias,
+    #[strum(to_string = "GraphQL Federation")]
+    GraphQLFederation,
 }
 
 /// Modeled after `SubgraphLocation` defined in `apollo_composition`, so this struct can be
@@ -911,6 +913,10 @@ pub enum SingleFederationError {
     #[error("{message}")]
     LookupReturnsList { message: String },
     #[error("{message}")]
+    LookupArgumentHasDefaultValue { message: String },
+    #[error("{message}")]
+    LookupTooManyKeys { message: String },
+    #[error("{message}")]
     LookupKeyMissingForType { message: String },
     #[error("{message}")]
     LookupNotReachable { message: String },
@@ -922,6 +928,8 @@ pub enum SingleFederationError {
     IsInvalidUsage { message: String },
     #[error("{message}")]
     IsFieldsHasArguments { message: String },
+    #[error("{message}")]
+    IsFieldsSelectInvalidType { message: String },
     #[error("{message}")]
     IsInvalidFields { message: String },
     #[error("{message}")]
@@ -1253,6 +1261,10 @@ impl SingleFederationError {
                 ErrorCode::LookupMustHaveArguments
             }
             SingleFederationError::LookupReturnsList { .. } => ErrorCode::LookupReturnsList,
+            SingleFederationError::LookupArgumentHasDefaultValue { .. } => {
+                ErrorCode::LookupArgumentHasDefaultValue
+            }
+            SingleFederationError::LookupTooManyKeys { .. } => ErrorCode::LookupTooManyKeys,
             SingleFederationError::LookupKeyMissingForType { .. } => {
                 ErrorCode::LookupKeyMissingForType
             }
@@ -1261,6 +1273,9 @@ impl SingleFederationError {
             SingleFederationError::IsInvalidFieldType { .. } => ErrorCode::IsInvalidFieldType,
             SingleFederationError::IsInvalidUsage { .. } => ErrorCode::IsInvalidUsage,
             SingleFederationError::IsFieldsHasArguments { .. } => ErrorCode::IsFieldsHasArguments,
+            SingleFederationError::IsFieldsSelectInvalidType { .. } => {
+                ErrorCode::IsFieldsSelectInvalidType
+            }
             SingleFederationError::IsInvalidFields { .. } => ErrorCode::IsInvalidFields,
             SingleFederationError::RequireInvalidSyntax { .. } => ErrorCode::RequireInvalidSyntax,
             SingleFederationError::RequireInvalidFieldType { .. } => {
@@ -2626,6 +2641,28 @@ static LOOKUP_RETURNS_LIST: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
     )
 });
 
+static LOOKUP_TOO_MANY_KEYS: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
+    ErrorCodeDefinition::new(
+        "LOOKUP_TOO_MANY_KEYS".to_owned(),
+        "A `@lookup` field recalls an entity by too many keys.".to_owned(),
+        Some(ErrorCodeMetadata {
+            added_in: "3.0.0",
+            replaces: &[],
+        }),
+    )
+});
+
+static LOOKUP_ARGUMENT_HAS_DEFAULT_VALUE: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
+    ErrorCodeDefinition::new(
+        "LOOKUP_ARGUMENT_HAS_DEFAULT_VALUE".to_owned(),
+        "A `@lookup` argument must not declare a default value.".to_owned(),
+        Some(ErrorCodeMetadata {
+            added_in: "3.0.0",
+            replaces: &[],
+        }),
+    )
+});
+
 static LOOKUP_KEY_MISSING_FOR_TYPE: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
     ErrorCodeDefinition::new(
         "LOOKUP_KEY_MISSING_FOR_TYPE".to_owned(),
@@ -2694,6 +2731,18 @@ static IS_FIELDS_HAS_ARGUMENTS: LazyLock<ErrorCodeDefinition> = LazyLock::new(||
     )
 });
 
+static IS_FIELDS_SELECT_INVALID_TYPE: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
+    ErrorCodeDefinition::new(
+        "IS_FIELDS_SELECT_INVALID_TYPE".to_owned(),
+        "The selection map of an `@is` directive selects a field of an interface or union type."
+            .to_owned(),
+        Some(ErrorCodeMetadata {
+            added_in: "3.0.0",
+            replaces: &[],
+        }),
+    )
+});
+
 static IS_INVALID_FIELDS: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
     ErrorCodeDefinition::new(
         "IS_INVALID_FIELDS".to_owned(),
@@ -2731,7 +2780,9 @@ static REQUIRE_INVALID_FIELD_TYPE: LazyLock<ErrorCodeDefinition> = LazyLock::new
 static REQUIRE_INVALID_USAGE: LazyLock<ErrorCodeDefinition> = LazyLock::new(|| {
     ErrorCodeDefinition::new(
         "REQUIRE_INVALID_USAGE".to_owned(),
-        "A `@require` directive is applied to an argument of a `@lookup` field.".to_owned(),
+        "A `@require` directive is applied to an argument of a `@lookup` field, or in a schema \
+         without `@lookup` fields."
+            .to_owned(),
         Some(ErrorCodeMetadata {
             added_in: "3.0.0",
             replaces: &[],
@@ -3170,12 +3221,15 @@ pub enum ErrorCode {
     ListSizeInvalidSizedField,
     LookupMustHaveArguments,
     LookupReturnsList,
+    LookupArgumentHasDefaultValue,
+    LookupTooManyKeys,
     LookupKeyMissingForType,
     LookupNotReachable,
     IsInvalidSyntax,
     IsInvalidFieldType,
     IsInvalidUsage,
     IsFieldsHasArguments,
+    IsFieldsSelectInvalidType,
     IsInvalidFields,
     RequireInvalidSyntax,
     RequireInvalidFieldType,
@@ -3326,12 +3380,15 @@ impl ErrorCode {
             ErrorCode::ContextNameInvalid => &CONTEXT_NAME_INVALID,
             ErrorCode::LookupMustHaveArguments => &LOOKUP_MUST_HAVE_ARGUMENTS,
             ErrorCode::LookupReturnsList => &LOOKUP_RETURNS_LIST,
+            ErrorCode::LookupArgumentHasDefaultValue => &LOOKUP_ARGUMENT_HAS_DEFAULT_VALUE,
+            ErrorCode::LookupTooManyKeys => &LOOKUP_TOO_MANY_KEYS,
             ErrorCode::LookupKeyMissingForType => &LOOKUP_KEY_MISSING_FOR_TYPE,
             ErrorCode::LookupNotReachable => &LOOKUP_NOT_REACHABLE,
             ErrorCode::IsInvalidSyntax => &IS_INVALID_SYNTAX,
             ErrorCode::IsInvalidFieldType => &IS_INVALID_FIELD_TYPE,
             ErrorCode::IsInvalidUsage => &IS_INVALID_USAGE,
             ErrorCode::IsFieldsHasArguments => &IS_FIELDS_HAS_ARGUMENTS,
+            ErrorCode::IsFieldsSelectInvalidType => &IS_FIELDS_SELECT_INVALID_TYPE,
             ErrorCode::IsInvalidFields => &IS_INVALID_FIELDS,
             ErrorCode::RequireInvalidSyntax => &REQUIRE_INVALID_SYNTAX,
             ErrorCode::RequireInvalidFieldType => &REQUIRE_INVALID_FIELD_TYPE,

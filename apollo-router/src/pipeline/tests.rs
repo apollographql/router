@@ -15,6 +15,7 @@ mod circuit_breaker;
 mod plugin_instantiation;
 mod plugin_state;
 mod query_parsing;
+mod service_pool;
 pub(crate) mod stage_stack;
 mod subgraph_apq;
 mod traffic_shaping;

@@ -5,6 +5,10 @@
 //! only and gets `resolvable: false`. A key that is only implied by a lookup's arguments is added,
 //! since the specification lets it be omitted. This runs before `@internal` elements are removed
 //! (see [`super::internal`]), as internal lookups still resolve entities.
+//!
+//! A lookup that another subgraph takes with `@override` and no label recalls nothing: the merged
+//! field no longer resolves in this subgraph. A labeled override is progressive, and the field
+//! keeps resolving here for part of the traffic.
 
 use std::sync::Arc;
 
@@ -23,49 +27,46 @@ use super::lookups::collect_lookups;
 use crate::bail;
 use crate::error::FederationError;
 use crate::error::MultipleFederationErrors;
-use crate::error::SingleFederationError;
+use crate::internal_error;
 use crate::operation::FieldSetDisplay;
 use crate::operation::SelectionSet;
 use crate::schema::ValidFederationSchema;
 use crate::schema::field_selection_map::validate::possible_types;
 use crate::schema::field_set::parse_field_set;
+use crate::subgraph::typestate::Subgraph;
+use crate::subgraph::typestate::Validated;
 
 /// Keys as parsed field sets, which compare equal however their fields are ordered.
 type Keys = IndexSet<Arc<SelectionSet>>;
 
-/// The `@key` applications of `schema` rewritten to match its lookups: for each object and
-/// interface type whose keys change, its complete new directive list.
-pub(crate) fn derive_key_resolvability(
-    schema: &ValidFederationSchema,
+/// Rewrite the `@key` applications of `schema`, a copy of the validated `validated`, to match its
+/// lookups, other than public lookups at the `overridden` coordinates. Returns whether any
+/// changed.
+pub(crate) fn normalize_keys(
+    validated: &ValidFederationSchema,
+    schema: &mut Schema,
     names: &CompositeNames,
-) -> Result<IndexMap<Name, ast::DirectiveList>, FederationError> {
-    let lookup_keys = recalled_keys_by_type(schema, names)?;
-    let mut rewritten = IndexMap::default();
-    for (type_name, ty) in &schema.schema().types {
+    overridden: Option<&IndexSet<String>>,
+) -> Result<bool, FederationError> {
+    let lookup_keys = recalled_keys_by_type(validated, names, overridden)?;
+    let mut changed = false;
+    for (type_name, ty) in &validated.schema().types {
         let Some(recalled) = recalled_keys(type_name, ty, &lookup_keys) else {
             continue;
         };
-        if let Some(directives) = rewrite_keys(schema, type_name, ty, &recalled, names)? {
-            rewritten.insert(type_name.clone(), directives);
-        }
-    }
-    Ok(rewritten)
-}
-
-/// Replace the directives of the types [`derive_key_resolvability`] rewrote.
-pub(crate) fn apply_rewritten_keys(
-    schema: &mut Schema,
-    rewritten: IndexMap<Name, ast::DirectiveList>,
-) {
-    for (type_name, directives) in rewritten {
-        match schema.types.get_mut(&type_name) {
+        let Some(directives) = rewrite_keys(validated, type_name, ty, &recalled, names)? else {
+            continue;
+        };
+        match schema.types.get_mut(type_name) {
             Some(ExtendedType::Object(object)) => object.make_mut().directives = directives,
             Some(ExtendedType::Interface(interface)) => {
                 interface.make_mut().directives = directives
             }
-            _ => {}
+            _ => continue,
         }
+        changed = true;
     }
+    Ok(changed)
 }
 
 /// The keys source schema lookups recall entities by.
@@ -83,30 +84,38 @@ struct RecalledKeys {
 fn recalled_keys_by_type(
     schema: &ValidFederationSchema,
     names: &CompositeNames,
+    overridden: Option<&IndexSet<String>>,
 ) -> Result<RecalledKeys, FederationError> {
     let mut recalled = RecalledKeys::default();
     let mut errors = Vec::new();
-    let mut reported: IndexSet<(Name, String)> = IndexSet::default();
-    for lookup in collect_lookups(schema.schema(), &names.lookup, &names.is) {
+    for lookup in collect_lookups(schema.schema(), &names.lookup, &names.is)
+        .into_iter()
+        .filter(|lookup| {
+            !overridden.is_some_and(|fields| fields.contains(lookup.coordinate()))
+                || is_internal_coordinate(schema.schema(), &names.internal, lookup.coordinate())
+        })
+    {
         let mut lookup_keys: IndexMap<Name, Keys> = IndexMap::default();
-        for LookupKey { concrete_type, key } in lookup.keys(schema.schema()) {
-            match parse_field_set(schema, concrete_type.clone(), &key, true) {
-                Ok(parsed) => {
-                    lookup_keys
-                        .entry(concrete_type)
-                        .or_default()
-                        .insert(Arc::new(parsed));
-                }
-                Err(_) if !reported.insert((concrete_type.clone(), key.clone())) => {}
-                Err(_) => errors.push(SingleFederationError::KeyInvalidFields {
-                    application: format!("@key(fields: \"{key}\")"),
-                    message: format!(
-                        "the key implied by a @lookup field is not a valid key of \"{concrete_type}\" \
-                         in this source schema; its fields must be plain values of the entity"
-                    ),
-                    target_type: concrete_type,
-                }),
+        let keys = match lookup.keys(schema.schema()) {
+            Ok(keys) => keys,
+            Err(error) => {
+                errors.push(error);
+                continue;
             }
+        };
+        for LookupKey { concrete_type, key } in keys {
+            // Source validation rejects every map whose key would not parse.
+            let parsed =
+                parse_field_set(schema, concrete_type.clone(), &key, true).map_err(|error| {
+                    internal_error!(
+                        "the key \"{key}\" implied by a @lookup field does not parse for \
+                     \"{concrete_type}\": {error}"
+                    )
+                })?;
+            lookup_keys
+                .entry(concrete_type)
+                .or_default()
+                .insert(Arc::new(parsed));
         }
         let returned = lookup.return_type();
         if matches!(
@@ -232,4 +241,54 @@ fn make_unresolvable(key: &mut Node<ast::Directive>) {
         name: name!("resolvable"),
         value: Node::new(ast::Value::Boolean(false)),
     }));
+}
+
+/// The `Type.field` coordinates each subgraph, by name, loses to an `@override` without a label in
+/// another subgraph.
+pub(crate) fn fields_overridden_without_label(
+    subgraphs: &[Subgraph<Validated>],
+) -> Result<IndexMap<String, IndexSet<String>>, FederationError> {
+    let mut overridden: IndexMap<String, IndexSet<String>> = IndexMap::default();
+    for subgraph in subgraphs {
+        let schema = subgraph.schema();
+        let federation_spec_definition = subgraph.metadata().federation_spec_definition();
+        // A subgraph that does not define `@override` cannot apply it.
+        let Ok(definition) = federation_spec_definition.override_directive_definition(schema)
+        else {
+            continue;
+        };
+        for (type_name, ty) in &schema.schema().types {
+            let ExtendedType::Object(object) = ty else {
+                continue;
+            };
+            for field in object.fields.values() {
+                for application in field.directives.get_all(&definition.name) {
+                    let arguments =
+                        federation_spec_definition.override_directive_arguments(application)?;
+                    if arguments.label.is_none() {
+                        overridden
+                            .entry(arguments.from.to_string())
+                            .or_default()
+                            .insert(format!("{type_name}.{}", field.name));
+                    }
+                }
+            }
+        }
+    }
+    Ok(overridden)
+}
+
+/// The merger skips `@internal` fields, so an `@override` targeting one changes nothing.
+fn is_internal_coordinate(schema: &Schema, internal: &Name, coordinate: &str) -> bool {
+    let Some((type_name, field_name)) = coordinate.split_once('.') else {
+        return false;
+    };
+    let Some(ExtendedType::Object(object)) = schema.types.get(type_name) else {
+        return false;
+    };
+    object.directives.has(internal)
+        || object
+            .fields
+            .get(field_name)
+            .is_some_and(|field| field.directives.has(internal))
 }
