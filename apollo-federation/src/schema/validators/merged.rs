@@ -173,7 +173,7 @@ pub(crate) fn validate_merged_schema(
                 });
             }
         }
-        validate_from_context_argument_values(supergraph_schema, subgraph, subgraphs, errors)?;
+        validate_from_context_selections(supergraph_schema, subgraph, subgraphs, errors)?;
     }
     Ok(())
 }
@@ -229,20 +229,73 @@ fn requires_field_set_errors(
     fields: &str,
     subgraphs: &[Subgraph<Validated>],
 ) -> IndexMap<String, Locations> {
-    let errors = selection_argument_errors(supergraph_schema, parent_type_name, fields, subgraphs);
+    match parse_in_supergraph(supergraph_schema, parent_type_name, fields) {
+        Ok(field_set) => field_set_errors(supergraph_schema, &field_set, subgraphs),
+        Err(errors) => errors,
+    }
+}
+
+/// Same as [`requires_field_set_errors`], for a `@fromContext` selection on a type setting the
+/// context.
+fn context_selection_errors(
+    supergraph_schema: &FederationSchema,
+    context_type_name: &Name,
+    selection: &str,
+    subgraphs: &[Subgraph<Validated>],
+) -> Result<IndexMap<String, Locations>, FederationError> {
+    let mut field_set = match parse_in_supergraph(supergraph_schema, context_type_name, selection) {
+        Ok(field_set) => field_set,
+        Err(errors) => return Ok(errors),
+    };
+    // A selection can have a fragment for each type setting the context. Like the planner, only
+    // keep those that can apply to this one, since the others would make the selection invalid.
+    let runtime_types = supergraph_schema
+        .possible_runtime_types(supergraph_schema.get_type(context_type_name)?.try_into()?)?;
+    field_set
+        .selection_set
+        .selections
+        .retain(|selection| match selection {
+            Selection::InlineFragment(fragment) => {
+                fragment.type_condition.as_ref().is_none_or(|type_name| {
+                    runtime_types.contains(&ObjectTypeDefinitionPosition::new(type_name.clone()))
+                })
+            }
+            _ => true,
+        });
+    Ok(field_set_errors(supergraph_schema, &field_set, subgraphs))
+}
+
+/// The planner parses selections against the supergraph, where a field can have a more general
+/// type than in the subgraph declaring the selection. That changes which types resolve its
+/// subselections, and can make the selection invalid.
+fn parse_in_supergraph(
+    supergraph_schema: &FederationSchema,
+    parent_type_name: &Name,
+    selection: &str,
+) -> Result<FieldSet, IndexMap<String, Locations>> {
+    FieldSet::parse(
+        Valid::assume_valid_ref(supergraph_schema.schema()),
+        parent_type_name.clone(),
+        selection,
+        FIELD_SET_PATH,
+    )
+    .map_err(|error| supergraph_errors(&error.errors))
+}
+
+fn field_set_errors(
+    supergraph_schema: &FederationSchema,
+    field_set: &FieldSet,
+    subgraphs: &[Subgraph<Validated>],
+) -> IndexMap<String, Locations> {
+    let errors = selection_argument_errors(supergraph_schema, field_set, subgraphs);
     if !errors.is_empty() {
         return errors;
     }
     // Merging can also invalidate more than arguments. For example, a fragment's type condition
     // may not overlap the merged type of the field containing it.
-    match FieldSet::parse_and_validate(
-        Valid::assume_valid_ref(supergraph_schema.schema()),
-        parent_type_name.clone(),
-        fields,
-        FIELD_SET_PATH,
-    ) {
-        Ok(_) => IndexMap::default(),
-        Err(error) => supergraph_errors(&error.errors),
+    match field_set.validate(Valid::assume_valid_ref(supergraph_schema.schema())) {
+        Ok(()) => IndexMap::default(),
+        Err(diagnostics) => supergraph_errors(&diagnostics),
     }
 }
 
@@ -258,10 +311,9 @@ fn supergraph_errors(diagnostics: &DiagnosticList) -> IndexMap<String, Locations
         .collect()
 }
 
-/// Reports parts of the `@fromContext` selection argument literals that a subgraph cannot accept.
-/// The selection is fetched like a `@requires` field set, so the same subgraphs receive the
-/// literals.
-fn validate_from_context_argument_values(
+/// Reports `@fromContext` selections that cannot be fetched. They are fetched like a `@requires`
+/// field set, so they have to be valid in the same schemas.
+fn validate_from_context_selections(
     supergraph_schema: &FederationSchema,
     subgraph: &Subgraph<Validated>,
     subgraphs: &[Subgraph<Validated>],
@@ -305,16 +357,16 @@ fn validate_from_context_argument_values(
         {
             continue;
         }
-        let mut value_errors: IndexMap<String, Locations> = IndexMap::default();
+        let mut selection_errors: IndexMap<String, Locations> = IndexMap::default();
         for context_type in context_types {
-            value_errors.extend(selection_argument_errors(
+            selection_errors.extend(context_selection_errors(
                 supergraph_schema,
                 context_type,
                 &selection,
                 subgraphs,
-            ));
+            )?);
         }
-        if value_errors.is_empty() {
+        if selection_errors.is_empty() {
             continue;
         }
         let target = &from_context.target;
@@ -326,7 +378,7 @@ fn validate_from_context_argument_values(
         {
             from_context_locations.extend(directive.locations(subgraph));
         }
-        for (message, other_locations) in value_errors {
+        for (message, other_locations) in selection_errors {
             let mut locations = from_context_locations.clone();
             locations.extend(other_locations);
             errors.push(CompositionError::SubgraphError {
@@ -348,22 +400,9 @@ fn validate_from_context_argument_values(
 /// subgraph resolving the field, so it has to be valid there and not just in the supergraph.
 fn selection_argument_errors(
     supergraph_schema: &FederationSchema,
-    parent_type_name: &Name,
-    selection: &str,
+    field_set: &FieldSet,
     subgraphs: &[Subgraph<Validated>],
 ) -> IndexMap<String, Locations> {
-    // The planner parses the selection against the supergraph, where a field can have a more
-    // general type than in the subgraph declaring the selection. That changes which types resolve
-    // its subselections, and can make the selection invalid.
-    let field_set = match FieldSet::parse(
-        Valid::assume_valid_ref(supergraph_schema.schema()),
-        parent_type_name.clone(),
-        selection,
-        FIELD_SET_PATH,
-    ) {
-        Ok(field_set) => field_set,
-        Err(error) => return supergraph_errors(&error.errors),
-    };
     let mut fields = Vec::new();
     collect_fields(&field_set.selection_set, &mut fields);
     let mut errors = IndexMap::default();

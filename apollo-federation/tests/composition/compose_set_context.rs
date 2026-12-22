@@ -2324,3 +2324,119 @@ fn errors_if_context_selection_for_label_overridden_field_uses_enum_value_not_in
         )],
     );
 }
+
+#[test]
+fn errors_if_context_selection_has_nested_fragment_that_never_applies() {
+    let result = compose_as_fed2_subgraphs(&[
+        ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+            type Query {
+              t: T!
+              b: B
+            }
+
+            type T @key(fields: "id") @context(name: "context") {
+              id: ID!
+              u: U!
+              a: A!
+            }
+
+            type A {
+              prop: String!
+            }
+
+            type B {
+              prop: String!
+            }
+
+            type U @key(fields: "id") {
+              id: ID!
+              field(a: String @fromContext(field: "$context { a { prop ... on B { prop } } }")): Int!
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "Subgraph2",
+            type_defs: r#"
+            type U @key(fields: "id") {
+              id: ID!
+            }
+            "#,
+        },
+    ]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "CONTEXT_SELECTION_INVALID",
+            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: not valid in the supergraph: inline fragment with type condition `B` cannot be applied to `A`"#,
+        )],
+    );
+}
+
+#[test]
+fn accepts_context_selection_with_invalid_value_in_fragment_that_never_applies() {
+    // `Baz` does not set the context, so the planner drops its fragment.
+    let result = compose_as_fed2_subgraphs(&[
+        ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+            type Query {
+              foo: Foo!
+              bar: Bar!
+              baz: Baz!
+            }
+
+            enum E {
+              V1
+              V2 @inaccessible
+            }
+
+            type Foo @key(fields: "id") @context(name: "context") {
+              id: ID!
+              u: U!
+              prop(arg: E): String!
+            }
+
+            type Bar @key(fields: "id") @context(name: "context") {
+              id: ID!
+              u: U!
+              prop2: String!
+            }
+
+            type Baz @key(fields: "id") {
+              id: ID!
+              prop3(arg: E): String! @shareable
+            }
+
+            type U @key(fields: "id") {
+              id: ID!
+              field(
+                a: String
+                  @fromContext(
+                    field: "$context ... on Foo { prop(arg: V2) } ... on Bar { prop2 } ... on Baz { prop3(arg: V2) }"
+                  )
+              ): Int!
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "Subgraph2",
+            type_defs: r#"
+            enum E {
+              V1
+            }
+
+            type Baz @key(fields: "id") {
+              id: ID!
+              prop3(arg: E): String! @shareable
+            }
+
+            type U @key(fields: "id") {
+              id: ID!
+            }
+            "#,
+        },
+    ]);
+    result.expect("fragments that never apply are not checked");
+}

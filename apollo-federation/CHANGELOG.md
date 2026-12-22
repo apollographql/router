@@ -122,6 +122,11 @@ the same problem, and an undefined, omitted required, or `null` non-nullable
 argument failed with an error naming no subgraph. They are now checked against
 each type setting the context and reported as `CONTEXT_SELECTION_INVALID`.
 
+The rest of a `@fromContext` selection is now also validated against the
+supergraph. A selection that is invalid there, such as one with a nested
+fragment that can never apply, failed with an `INVALID_GRAPHQL` error naming no
+subgraph and is now reported as `CONTEXT_SELECTION_INVALID`.
+
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10986>
 
 ### Report conflicting directive imports instead of an internal error ([PR #11121](https://github.com/apollographql/router/pull/11121))
