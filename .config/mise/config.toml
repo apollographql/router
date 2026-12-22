@@ -14,6 +14,6 @@ rust = { version = "1.100.1", profile = "default" }
 protoc = "37.0"
 gh = "2.108.0"
 helm = "4.3.3"
-helm-docs = "1.15.1"
+helm-docs = "1.16.1"
 yq = "4.55.1"
 jq = "1.8.2"
