@@ -136,11 +136,12 @@ grows much faster than the schema.
 
 Composition now fails with a `DIRECTIVE_COMPOSITION_ERROR` when a
 `@requiresScopes` or `@policy` value, or the result of combining values, could
-have more than 100 alternatives or more than 10,000 scope or policy names in
-total. Redundant alternatives, such as `["a", "b"]` next to `["a"]`, are removed
-before counting, and alternatives that already contain an alternative from the
-other side are kept without being combined, so overlapping requirements, such as
-the same roles listed in several subgraphs, don't count against the limits.
+have more than 1,000 alternatives or more than 10,000 scope or policy names in
+total. Each value is counted as written, including redundant alternatives such
+as `["a", "b"]` next to `["a"]`. Redundant alternatives are removed before
+counting combinations, and alternatives that already contain an alternative from
+the other side are kept without being combined, so overlapping requirements,
+such as the same roles listed in several subgraphs, don't multiply.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11134>
 

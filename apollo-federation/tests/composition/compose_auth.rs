@@ -3990,8 +3990,8 @@ mod requirement_merge_limit {
             type T1 implements I @policy(policies: {}) {{ id: ID }}
             type T2 implements I @policy(policies: {}) {{ id: ID }}
             "#,
-            alternatives("a", 11),
-            alternatives("b", 10),
+            alternatives("a", 77),
+            alternatives("b", 13),
         );
         let result = compose_as_fed2_subgraphs(&[ServiceDefinition {
             name: "A",
@@ -4001,7 +4001,7 @@ mod requirement_merge_limit {
             &result,
             &[(
                 "DIRECTIVE_COMPOSITION_ERROR",
-                r#"Cannot compose @policy on "I": combining its requirements could give up to 110 alternatives, more than the limit of 100"#,
+                r#"Cannot compose @policy on "I": combining its requirements could give up to 1001 alternatives, more than the limit of 1000"#,
             )],
         );
     }
@@ -4015,14 +4015,40 @@ mod requirement_merge_limit {
             type T1 implements I @policy(policies: {}) {{ id: ID }}
             type T2 implements I @policy(policies: {}) {{ id: ID }}
             "#,
-            alternatives("a", 10),
-            alternatives("b", 10),
+            alternatives("a", 40),
+            alternatives("b", 25),
         );
         let result = compose_as_fed2_subgraphs(&[ServiceDefinition {
             name: "A",
             type_defs: &type_defs,
         }]);
-        result.expect("100 alternatives are within the limit");
+        result.expect("1000 alternatives are within the limit");
+    }
+
+    /// Alternatives double with each implementation, so even a few implementations with two scopes
+    /// each need a limit well above what anyone would write by hand.
+    #[test]
+    fn interface_with_several_implementations_composes() {
+        let implementations = (0..7)
+            .map(|i| {
+                format!(
+                    r#"type T{i} implements Node @requiresScopes(scopes: [["t{i}:read"], ["t{i}:admin"]]) {{ id: ID! }}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let type_defs = format!(
+            r#"
+            type Query {{ node: Node }}
+            interface Node {{ id: ID! }}
+            {implementations}
+            "#
+        );
+        compose_as_fed2_subgraphs(&[ServiceDefinition {
+            name: "A",
+            type_defs: &type_defs,
+        }])
+        .expect("128 alternatives are within the limit");
     }
 
     /// The same roles listed in two subgraphs, with one extra role in one of them, combine to the
@@ -4113,8 +4139,8 @@ mod requirement_merge_limit {
               f: Int @requires(fields: "x") @requiresScopes(scopes: {})
             }}
             "#,
-            alternatives("a", 11),
-            alternatives("b", 10),
+            alternatives("a", 77),
+            alternatives("b", 13),
         );
         let result = compose_as_fed2_subgraphs(&[
             ServiceDefinition {
@@ -4132,7 +4158,7 @@ mod requirement_merge_limit {
             &result,
             &[(
                 "DIRECTIVE_COMPOSITION_ERROR",
-                r#"Cannot compose @requiresScopes on "T.f": combining its requirements could give up to 110 alternatives, more than the limit of 100"#,
+                r#"Cannot compose @requiresScopes on "T.f": combining its requirements could give up to 1001 alternatives, more than the limit of 1000"#,
             )],
         );
     }
@@ -4146,7 +4172,7 @@ mod requirement_merge_limit {
             type Query {{ t: T }}
             type T @requiresScopes(scopes: {}) {{ id: ID }}
             "#,
-            alternatives("s", 101),
+            alternatives("s", 1_001),
         );
         let result = compose_as_fed2_subgraphs(&[ServiceDefinition {
             name: "A",
@@ -4156,7 +4182,7 @@ mod requirement_merge_limit {
             &result,
             &[(
                 "DIRECTIVE_COMPOSITION_ERROR",
-                r#"Cannot compose @requiresScopes on "T": combining its requirements could give up to 101 alternatives, more than the limit of 100"#,
+                r#"Cannot compose @requiresScopes on "T": combining its requirements could give up to 1001 alternatives, more than the limit of 1000"#,
             )],
         );
     }
@@ -4172,7 +4198,7 @@ mod requirement_merge_limit {
               f: Int @requires(fields: "x") @requiresScopes(scopes: [["admin"]])
             }}
             "#,
-            alternatives("s", 100),
+            alternatives("s", 1_000),
         );
         compose_as_fed2_subgraphs(&[
             ServiceDefinition {

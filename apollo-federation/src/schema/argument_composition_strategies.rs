@@ -297,7 +297,7 @@ pub(crate) fn dnf_conjunction(values: &[Value]) -> Result<Value, FederationError
 /// can keep composition busy for minutes. Each value is limited as well as each product, so
 /// removing the subsumed alternatives of a value before combining it is cheap, and a value is
 /// rejected whether or not there is anything to combine it with.
-const MAX_DNF_ALTERNATIVES: usize = 100;
+const MAX_DNF_ALTERNATIVES: usize = 1_000;
 /// Bounds the total number of names across alternatives. Without it, many alternatives merged with
 /// many single-name values grow by one name per alternative per value, so the supergraph grows
 /// quadratically in the subgraph.
@@ -861,22 +861,22 @@ mod tests {
             )
         };
 
-        dnf_conjunction(&[alternatives(100)]).expect("100 alternatives are within the limit");
+        dnf_conjunction(&[alternatives(1_000)]).expect("1000 alternatives are within the limit");
 
-        let error =
-            dnf_conjunction(&[alternatives(101)]).expect_err("101 alternatives are over the limit");
+        let error = dnf_conjunction(&[alternatives(1_001)])
+            .expect_err("1001 alternatives are over the limit");
         assert_eq!(
             error.to_string(),
-            "combining its requirements could give up to 101 alternatives, more than the limit of 100"
+            "combining its requirements could give up to 1001 alternatives, more than the limit of 1000"
         );
     }
 
-    /// `[["a"], ["a", "b0"], ..., ["a", "b98"]]` is just `[["a"]]`, so its subsumed alternatives
+    /// `[["a"], ["a", "b0"], ..., ["a", "b998"]]` is just `[["a"]]`, so its subsumed alternatives
     /// must not count against the limit when it's combined with another value.
     #[test]
     fn dnf_conjunction_ignores_subsumed_alternatives_of_each_value() {
         let mut redundant = vec![vec!["a".to_string()]];
-        redundant.extend((0..99).map(|i| vec!["a".to_string(), format!("b{i}")]));
+        redundant.extend((0..999).map(|i| vec!["a".to_string(), format!("b{i}")]));
         let redundant: Vec<Vec<&str>> = redundant
             .iter()
             .map(|alt| alt.iter().map(String::as_str).collect())
