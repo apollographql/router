@@ -138,7 +138,7 @@ pub(crate) fn build_bulb_plan(
     // Normalization skips the sibling-typename strip for the incremental
     // planner (see `normalize_operation`), so __typename selections arrive
     // inline and route like any other field.
-    let search_space = FieldRoutingSearchSpace {
+    let mut search_space = FieldRoutingSearchSpace {
         cached_query_graph: field_routing::cached_query_graph::CachedQueryGraph::new(
             query_graph.clone(),
             parameters.override_conditions.clone(),
@@ -149,6 +149,7 @@ pub(crate) fn build_bulb_plan(
             .clone(),
         connector_index: parameters.connector_index.clone(),
         caches: field_routing::PlannerCaches::new(),
+        repeated_root_keys: Default::default(),
         has_conditional_selections: selection_set.any_element(&mut |element| {
             let directives = element.directives();
             directives.has("include") || directives.has("skip")
@@ -175,11 +176,15 @@ pub(crate) fn build_bulb_plan(
         // A FederatedRootType head fans out to per-subgraph roots via
         // SubgraphEnteringTransition edges; commit_choice creates the root
         // fetch group from the chosen subgraph, so the placeholder is unused.
-        QueryGraphNodeType::FederatedRootType(_) => PlanState::new(root_pending_selections(
-            selection_set,
-            root_qg_node,
-            NodeIndex::end(),
-        )),
+        QueryGraphNodeType::FederatedRootType(kind) => {
+            let pending = root_pending_selections(selection_set, root_qg_node, NodeIndex::end());
+            let initial = PlanState::new(pending);
+            if *kind == crate::schema::position::SchemaRootDefinitionKind::Query && !has_defers {
+                search_space.with_root_partitions(initial)?
+            } else {
+                initial
+            }
+        }
     };
     run_bulb_and_finalize(
         &search_space,

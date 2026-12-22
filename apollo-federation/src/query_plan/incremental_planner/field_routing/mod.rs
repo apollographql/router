@@ -129,6 +129,8 @@ type KeyHopCache = RefCell<HashMap<(NodeIndex, RoutingSiteKey), Arc<Vec<RoutingC
 type CanSatisfyCache = RefCell<HashMap<(ConditionsKey, Name, Arc<str>), bool>>;
 type ConditionsRoutableCache =
     RefCell<HashMap<(NodeIndex, ArcKey<crate::operation::SelectionMap>), bool>>;
+type CoverageCache =
+    RefCell<HashMap<(NodeIndex, ArcKey<crate::operation::SelectionMap>), fork::Coverage>>;
 type StrandedCache =
     RefCell<HashMap<(NodeIndex, ArcKey<crate::operation::SelectionMap>), Arc<Vec<Selection>>>>;
 
@@ -146,6 +148,7 @@ pub(super) struct PlannerCaches {
     /// subtrees, and every level of a deep subtree asks about the levels
     /// below it.
     pub(super) stranded: StrandedCache,
+    coverage: CoverageCache,
     pub(super) key_hops_in_flight: RefCell<HashSet<(NodeIndex, RoutingSiteKey)>>,
     pub(super) guard_hits: std::cell::Cell<u64>,
     /// Sorted possible runtime type names per composite type in the
@@ -166,6 +169,7 @@ impl PlannerCaches {
             can_satisfy: RefCell::new(HashMap::new()),
             conditions_routable: RefCell::new(HashMap::new()),
             stranded: RefCell::new(HashMap::new()),
+            coverage: RefCell::new(HashMap::new()),
             key_hops_in_flight: RefCell::new(HashSet::new()),
             guard_hits: std::cell::Cell::new(0),
             possible_type_names: RefCell::new(HashMap::new()),
@@ -195,6 +199,7 @@ pub(crate) struct FieldRoutingSearchSpace {
     pub(crate) inconsistent_abstract_types: Arc<apollo_compiler::collections::IndexSet<Name>>,
     pub(super) connector_index: Arc<crate::connectors::index::ConnectorIndex>,
     pub(super) caches: PlannerCaches,
+    pub(super) repeated_root_keys: HashSet<Name>,
     pub(super) has_conditional_selections: bool,
     /// Subgraphs the caller disabled: enumeration never routes into them.
     pub(crate) disabled_subgraphs: apollo_compiler::collections::IndexSet<Arc<str>>,

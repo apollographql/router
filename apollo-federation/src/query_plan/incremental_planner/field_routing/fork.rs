@@ -10,6 +10,7 @@ use petgraph::graph::NodeIndex;
 use super::ArcKey;
 use super::FieldRoutingSearchSpace;
 use super::RoutingSiteKey;
+use super::routing::EdgeInfo;
 use super::routing::RoutingChoice;
 use super::selection_label;
 use super::state::PendingSelection;
@@ -17,6 +18,7 @@ use super::state::PlanState;
 use crate::error::FederationError;
 use crate::operation::Field;
 use crate::operation::HasSelectionKey;
+use crate::operation::InlineFragmentSelection;
 use crate::operation::Selection;
 use crate::operation::SelectionSet;
 use crate::operation::TYPENAME_FIELD;
@@ -29,7 +31,151 @@ pub(crate) struct ForkRemainder {
     pub(crate) selection: Selection,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Coverage {
+    Missing,
+    Direct,
+    /// The target covers the fragment only after expanding its abstract
+    /// condition into concrete types. Routing must preserve that expansion.
+    Expanded,
+}
+
+type ChildIndices = hashbrown::HashSet<usize>;
+type ForkCandidate<'a> = (&'a RoutingChoice, ChildIndices);
+
+#[derive(Clone, Debug)]
+pub(crate) struct RootPartition {
+    pub(super) primary: EdgeInfo,
+    kept: Selection,
+    branches: Vec<PendingSelection>,
+    siblings: Vec<Arc<PendingSelection>>,
+}
+
 impl FieldRoutingSearchSpace {
+    pub(crate) fn with_root_partitions(
+        &mut self,
+        initial: PlanState,
+    ) -> Result<PlanState, FederationError> {
+        if !self.has_conditional_selections {
+            return Ok(initial);
+        }
+
+        let mut stack = initial.snapshot();
+        let mut roots = Vec::new();
+        while let Some(root) = stack.pop_pending() {
+            match &root.selection {
+                Selection::Field(_) => roots.push(root.as_ref().clone()),
+                Selection::InlineFragment(_) => {
+                    self.commit_choice(&mut stack, &root, &RoutingChoice::StripFragment)?
+                }
+            }
+        }
+        roots.reverse();
+        let state = PlanState::new(roots);
+        let mut groups = hashbrown::HashMap::new();
+        for root in state.pending.iter().rev() {
+            if let Selection::Field(field) = &root.selection {
+                groups
+                    .entry(field.field.response_name().clone())
+                    .or_insert_with(Vec::new)
+                    .push(root.clone());
+            }
+        }
+        let mut offered = false;
+        // Even a single occurrence can need a pinned route when its
+        // abstract fragment is only available through concrete types.
+        for (key, group) in groups {
+            if group.len() > 1 {
+                self.repeated_root_keys.insert(key);
+            }
+            if let Some(partition) = self.root_partition(&group)? {
+                let first = &group[0];
+                let mut choices = self.routing_options(first)?;
+                choices.insert(0, RoutingChoice::RootPartition(Arc::new(partition)));
+                offered |= first.routing_options_memo.set(Arc::new(choices)).is_ok();
+            }
+        }
+        Ok(if offered { state } else { initial })
+    }
+
+    fn root_partition(
+        &self,
+        roots: &[Arc<PendingSelection>],
+    ) -> Result<Option<RootPartition>, FederationError> {
+        let options = self.federated_root_options(&roots[0])?;
+        if options.len() < 2 || !options.iter().all(|o| matches!(o, RoutingChoice::Local(_))) {
+            return Ok(None);
+        }
+        let targets = self.option_targets(&options)?;
+        let mut expanded = false;
+        let mut branches = Vec::new();
+        for root in roots {
+            let Some(children) = root.selection.selection_set() else {
+                return Ok(None);
+            };
+            let mut direct = Vec::new();
+            for (option, target) in options.iter().zip(&targets) {
+                let Some(target) = target else {
+                    return Ok(None);
+                };
+                let Some((_, missing)) =
+                    self.children_requiring_key_hops(*target, children, &mut expanded)?
+                else {
+                    return Ok(None);
+                };
+                direct.push((option, missing));
+            }
+            let Some(groups) = Self::cover_groups(&root.selection, children, &direct)? else {
+                return Ok(None);
+            };
+            for (option, selection) in groups {
+                branches.push((root.fork(selection), option));
+            }
+        }
+        if !expanded {
+            return Ok(None);
+        }
+        let mut branches = branches.into_iter();
+        let Some((first, RoutingChoice::Local(primary))) = branches.next() else {
+            return Ok(None);
+        };
+        let branches = branches
+            .map(|(mut branch, option)| {
+                branch.routing_options_memo = Arc::new(vec![option.clone()]).into();
+                branch
+            })
+            .collect();
+        Ok(Some(RootPartition {
+            primary: primary.clone(),
+            kept: first.selection,
+            branches,
+            siblings: roots[1..].to_vec(),
+        }))
+    }
+
+    pub(super) fn commit_root_partition(
+        &self,
+        state: &mut PlanState,
+        pending: &PendingSelection,
+        partition: &RootPartition,
+    ) -> Result<(), FederationError> {
+        for sibling in &partition.siblings {
+            let Some(index) = state.pending.iter().rposition(|p| Arc::ptr_eq(p, sibling)) else {
+                return Err(FederationError::internal("missing root partition sibling"));
+            };
+            state.lift_pending(index);
+            state.pop_pending();
+        }
+        for branch in partition.branches.iter().rev() {
+            state.push_pending(branch.clone());
+        }
+        self.commit_choice(
+            state,
+            &pending.fork(partition.kept.clone()),
+            &RoutingChoice::Local(partition.primary.clone()),
+        )
+    }
+
     /// Replace every edge option whose target strands part of `pending`'s
     /// subtree with a fork, when another option's target can serve the
     /// stranded part. Options that strand nothing recoverable stay as they
@@ -53,13 +199,18 @@ impl FieldRoutingSearchSpace {
         if distinct.len() < 2 {
             return Ok(());
         }
-        let mut allow_key_hop_fork = pending.restrict_to.is_none() && sub_ss.selections.len() > 1;
+        let mut stranded_forks = Vec::new();
         for index in 0..options.len() {
             let Some(target) = targets[index] else {
                 continue;
             };
             let stranded = self.stranded_at(target, sub_ss)?;
-            if stranded.is_empty() {
+            // A pinned branch can satisfy an abstract condition by expanding
+            // it locally. Forking it again would send it back to a sibling.
+            if stranded.is_empty()
+                || (pending.restrict_to.is_some()
+                    && self.coverage(target, sub_ss)? == Coverage::Expanded)
+            {
                 continue;
             }
             let remainders =
@@ -77,22 +228,169 @@ impl FieldRoutingSearchSpace {
             let Some(kept) = kept else {
                 continue;
             };
-            allow_key_hop_fork = false;
-            options[index] = RoutingChoice::Fork {
-                primary: Box::new(options[index].clone()),
-                kept,
-                remainders,
-            };
+            stranded_forks.push((
+                index,
+                RoutingChoice::Fork {
+                    primary: Box::new(options[index].clone()),
+                    kept,
+                    remainders,
+                },
+            ));
         }
-        if allow_key_hop_fork
-            && let Some(fork) = self.key_hop_fork(&pending.selection, sub_ss, options, &targets)?
+        if pending.restrict_to.is_none()
+            && let Some(fork) = self.optional_fork(
+                &pending.selection,
+                sub_ss,
+                options,
+                &targets,
+                !stranded_forks.is_empty(),
+            )?
         {
             options.push(fork);
+        }
+        for (index, fork) in stranded_forks {
+            options[index] = fork;
         }
         Ok(())
     }
 
-    /// Find two targets whose direct edges together cover the immediate children.
+    fn optional_fork(
+        &self,
+        parent: &Selection,
+        children: &SelectionSet,
+        options: &[RoutingChoice],
+        targets: &[Option<NodeIndex>],
+        has_stranded: bool,
+    ) -> Result<Option<RoutingChoice>, FederationError> {
+        if !has_stranded
+            && children
+                .selections
+                .values()
+                .any(|child| child.selection_set().is_some())
+        {
+            let mut seen = hashbrown::HashSet::new();
+            let sites: Vec<_> = targets
+                .iter()
+                .enumerate()
+                .filter_map(|(i, target)| {
+                    let node = (*target)?;
+                    seen.insert(node).then_some((i, node))
+                })
+                .collect();
+            if let Some(mut parts) = self.direct_parts(parent, children, &sites, true)? {
+                let (index, kept) = parts.remove(0);
+                let remainders = parts
+                    .into_iter()
+                    .map(|(i, selection)| ForkRemainder {
+                        target_subgraph: options[i].target_subgraph().clone(),
+                        selection,
+                    })
+                    .collect();
+                return Ok(Some(RoutingChoice::Fork {
+                    primary: Box::new(options[index].clone()),
+                    kept,
+                    remainders,
+                }));
+            }
+        }
+        if children.selections.len() < 2 {
+            return Ok(None);
+        }
+        self.key_hop_fork(parent, children, options, targets, has_stranded)
+    }
+
+    fn direct_parts(
+        &self,
+        parent: &Selection,
+        children: &SelectionSet,
+        sites: &[(usize, NodeIndex)],
+        top_level: bool,
+    ) -> Result<Option<Vec<(usize, Selection)>>, FederationError> {
+        let mut groups = std::collections::BTreeMap::<usize, Vec<Selection>>::new();
+        let mut split = false;
+        for child in children.selections.values() {
+            let Some(parts) = self.direct_child_parts(child, sites)? else {
+                return Ok(None);
+            };
+            split |= parts.len() > 1 || matches!(child, Selection::InlineFragment(_));
+            for (index, part) in parts {
+                groups.entry(index).or_default().push(part);
+            }
+        }
+        if (top_level && !split) || groups.len() < 2 {
+            return Ok(None);
+        }
+        groups
+            .into_iter()
+            .map(|(i, parts)| Ok((i, rewrap(parent, parts)?)))
+            .collect::<Result<_, _>>()
+            .map(Some)
+    }
+
+    fn direct_child_parts(
+        &self,
+        child: &Selection,
+        sites: &[(usize, NodeIndex)],
+    ) -> Result<Option<Vec<(usize, Selection)>>, FederationError> {
+        let mut next = Vec::new();
+        for &(index, node) in sites {
+            let Some(target) = self.direct_target(node, child)? else {
+                continue;
+            };
+            if let Some(children) = child.selection_set()
+                && self.coverage(target, children)? == Coverage::Missing
+            {
+                next.push((index, target));
+                continue;
+            }
+            return Ok(Some(vec![(index, child.clone())]));
+        }
+        if next.len() < 2 {
+            return Ok(None);
+        }
+        self.direct_parts(
+            child,
+            child.selection_set().expect("composite child"),
+            &next,
+            false,
+        )
+    }
+
+    fn direct_target(
+        &self,
+        node: NodeIndex,
+        child: &Selection,
+    ) -> Result<Option<NodeIndex>, FederationError> {
+        let edge = match child {
+            Selection::Field(field) if *field.field.name() == TYPENAME_FIELD => {
+                return Ok(Some(node));
+            }
+            Selection::Field(field) => self.cached_query_graph.edge_for_field(node, &field.field),
+            Selection::InlineFragment(fragment) => {
+                let fragment = &fragment.inline_fragment;
+                if super::super::defer::extract_defer_label(fragment).is_some() {
+                    return Ok(None);
+                }
+                let Some(condition) = &fragment.type_condition_position else {
+                    return Ok(Some(node));
+                };
+                let edge = self
+                    .cached_query_graph
+                    .edge_for_inline_fragment(node, fragment);
+                if edge.is_none() && self.is_vacuous_type_condition(node, condition)? {
+                    return Ok(Some(node));
+                }
+                edge
+            }
+        };
+        let Some(edge) = edge else { return Ok(None) };
+        let weight = self.qg().edge_weight(edge)?;
+        if weight.conditions.is_some() || !weight.required_contexts.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.qg().edge_endpoints(edge)?.1))
+    }
+
     /// A target that serves every child makes the split unnecessary. A target
     /// we cannot classify does not rule out a split between other targets.
     fn key_hop_fork(
@@ -101,22 +399,86 @@ impl FieldRoutingSearchSpace {
         children: &SelectionSet,
         options: &[RoutingChoice],
         targets: &[Option<NodeIndex>],
+        has_stranded: bool,
     ) -> Result<Option<RoutingChoice>, FederationError> {
-        let mut candidates = Vec::new();
+        let mut expanded = false;
+        let mut direct = Vec::new();
+        let mut shallow = Vec::new();
         let mut seen = hashbrown::HashSet::new();
         for (index, target) in targets.iter().enumerate() {
             let Some(target) = target.filter(|target| seen.insert(*target)) else {
                 continue;
             };
-            let Some(missing) = self.children_requiring_key_hops(target, children)? else {
+            let Some((immediate, subtree)) =
+                self.children_requiring_key_hops(target, children, &mut expanded)?
+            else {
                 continue;
             };
-            if missing.is_empty() {
+            if subtree.is_empty() {
                 return Ok(None);
             }
-            candidates.push((&options[index], missing));
+            let option = &options[index];
+            shallow.push((option, immediate));
+            direct.push((option, subtree));
         }
-        for (primary, missing) in &candidates {
+        if has_stranded && !expanded {
+            return Ok(None);
+        }
+        // A shallow split may still need an entity hop below a shared child.
+        let mut subgraphs = hashbrown::HashSet::new();
+        direct.retain(|(option, _)| subgraphs.insert(option.target_subgraph()));
+        if direct.len() > 1
+            && self.allow_direct_cover(parent, children, &direct, expanded)
+            && let Some(fork) = Self::fork_cover(parent, children, &direct)?
+        {
+            return Ok(Some(fork));
+        }
+        if !has_stranded && shallow.iter().all(|(_, missing)| !missing.is_empty()) {
+            return Self::fork_pair(parent, children, &shallow);
+        }
+        Ok(None)
+    }
+
+    fn allow_direct_cover(
+        &self,
+        parent: &Selection,
+        children: &SelectionSet,
+        candidates: &[ForkCandidate<'_>],
+        expanded: bool,
+    ) -> bool {
+        let Selection::Field(field) = parent else {
+            return true;
+        };
+        if !self
+            .repeated_root_keys
+            .contains(field.field.response_name())
+            || candidates.iter().any(|(option, _)| !option.is_direct())
+            || children
+                .selections
+                .values()
+                .all(|child| child.selection_set().is_none())
+        {
+            return true;
+        }
+
+        // Splitting each occurrence independently can duplicate entity fetches.
+        // Keep the joint partition unless a single root directive gates the
+        // entire expansion, in which case both branches run together.
+        let directives = &field.field.directives;
+        expanded
+            && (directives.has("include") || directives.has("skip"))
+            && !children.any_element(&mut |element| {
+                let directives = element.directives();
+                directives.has("include") || directives.has("skip")
+            })
+    }
+
+    fn fork_pair(
+        parent: &Selection,
+        children: &SelectionSet,
+        candidates: &[ForkCandidate<'_>],
+    ) -> Result<Option<RoutingChoice>, FederationError> {
+        for (primary, missing) in candidates {
             let Some((sibling, _)) = candidates.iter().find(|(other, other_missing)| {
                 primary.target_subgraph() != other.target_subgraph()
                     && missing.is_disjoint(other_missing)
@@ -140,12 +502,66 @@ impl FieldRoutingSearchSpace {
         Ok(None)
     }
 
+    fn fork_cover(
+        parent: &Selection,
+        children: &SelectionSet,
+        candidates: &[ForkCandidate<'_>],
+    ) -> Result<Option<RoutingChoice>, FederationError> {
+        let Some(groups) = Self::cover_groups(parent, children, candidates)? else {
+            return Ok(None);
+        };
+        let mut groups = groups.into_iter();
+        let Some((primary, kept)) = groups.next() else {
+            return Ok(None);
+        };
+        let remainders = groups
+            .map(|(option, selection)| ForkRemainder {
+                target_subgraph: option.target_subgraph().clone(),
+                selection,
+            })
+            .collect();
+        Ok(Some(RoutingChoice::Fork {
+            primary: Box::new(primary.clone()),
+            kept,
+            remainders,
+        }))
+    }
+
+    fn cover_groups<'a>(
+        parent: &Selection,
+        children: &SelectionSet,
+        candidates: &[ForkCandidate<'a>],
+    ) -> Result<Option<Vec<(&'a RoutingChoice, Selection)>>, FederationError> {
+        let mut uncovered: Vec<_> = children.selections.values().enumerate().collect();
+        let mut groups = Vec::new();
+        while !uncovered.is_empty() {
+            let count = |missing: &ChildIndices| {
+                uncovered
+                    .iter()
+                    .filter(|(i, _)| !missing.contains(i))
+                    .count()
+            };
+            let best = candidates.iter().rev().max_by_key(|(_, m)| count(m));
+            let Some((option, missing)) = best.filter(|(_, missing)| count(missing) > 0) else {
+                return Ok(None);
+            };
+            let served: Vec<_> = uncovered
+                .extract_if(.., |(index, _)| !missing.contains(index))
+                .map(|(_, child)| child)
+                .collect();
+            groups.push((*option, rewrap(parent, served.into_iter().cloned())?));
+        }
+        Ok(Some(groups))
+    }
+
     fn children_requiring_key_hops(
         &self,
         target: NodeIndex,
         children: &SelectionSet,
-    ) -> Result<Option<hashbrown::HashSet<usize>>, FederationError> {
+        expanded: &mut bool,
+    ) -> Result<Option<(ChildIndices, ChildIndices)>, FederationError> {
         let mut missing = hashbrown::HashSet::new();
+        let mut subtree_missing = ChildIndices::new();
         for (index, selection) in children.selections.values().enumerate() {
             let Selection::Field(child) = selection else {
                 return Ok(None);
@@ -154,9 +570,18 @@ impl FieldRoutingSearchSpace {
                 continue;
             }
             if let Some(edge) = self.cached_query_graph.edge_for_field(target, &child.field) {
-                let edge = self.qg().edge_weight(edge)?;
-                if edge.conditions.is_some() || !edge.required_contexts.is_empty() {
+                let weight = self.qg().edge_weight(edge)?;
+                if weight.conditions.is_some() || !weight.required_contexts.is_empty() {
                     return Ok(None);
+                }
+                if let Some(subselection) = &child.selection_set {
+                    match self.coverage(self.qg().edge_endpoints(edge)?.1, subselection)? {
+                        Coverage::Missing => {
+                            subtree_missing.insert(index);
+                        }
+                        Coverage::Expanded => *expanded = true,
+                        Coverage::Direct => {}
+                    }
                 }
                 continue;
             }
@@ -168,8 +593,118 @@ impl FieldRoutingSearchSpace {
                 return Ok(None);
             }
             missing.insert(index);
+            subtree_missing.insert(index);
         }
-        Ok(Some(missing))
+        Ok(Some((missing, subtree_missing)))
+    }
+
+    fn coverage(
+        &self,
+        node: NodeIndex,
+        children: &SelectionSet,
+    ) -> Result<Coverage, FederationError> {
+        // Each nested fork revisits the suffix already checked by its parent.
+        let key = (node, ArcKey::new(&children.selections));
+        if let Some(&cached) = self.caches.coverage.borrow().get(&key) {
+            return Ok(cached);
+        }
+        let result = self.compute_coverage(node, children)?;
+        self.caches.coverage.borrow_mut().insert(key, result);
+        Ok(result)
+    }
+
+    fn compute_coverage(
+        &self,
+        node: NodeIndex,
+        children: &SelectionSet,
+    ) -> Result<Coverage, FederationError> {
+        let mut coverage = Coverage::Direct;
+        for selection in children.selections.values() {
+            let edge = match selection {
+                Selection::Field(child) if *child.field.name() == TYPENAME_FIELD => continue,
+                Selection::Field(child) => {
+                    match self.cached_query_graph.edge_for_field(node, &child.field) {
+                        Some(edge) => Some(edge),
+                        None => return Ok(Coverage::Missing),
+                    }
+                }
+                Selection::InlineFragment(frag) => match self
+                    .cached_query_graph
+                    .edge_for_inline_fragment(node, &frag.inline_fragment)
+                {
+                    Some(edge) => Some(edge),
+                    None if frag.inline_fragment.type_condition_position.is_none() => None,
+                    None if let Some(condition) = &frag.inline_fragment.type_condition_position
+                        && self.is_vacuous_type_condition(node, condition)? =>
+                    {
+                        None
+                    }
+                    None if self.covers_concrete_fragments(node, frag)? => {
+                        coverage = Coverage::Expanded;
+                        continue;
+                    }
+                    None => return Ok(Coverage::Missing),
+                },
+            };
+            let target = if let Some(edge) = edge {
+                let weight = self.qg().edge_weight(edge)?;
+                if weight.conditions.is_some() || !weight.required_contexts.is_empty() {
+                    return Ok(Coverage::Missing);
+                }
+                self.qg().edge_endpoints(edge)?.1
+            } else {
+                node
+            };
+            if let Some(subselection) = selection.selection_set() {
+                match self.coverage(target, subselection)? {
+                    Coverage::Missing => return Ok(Coverage::Missing),
+                    Coverage::Expanded => coverage = Coverage::Expanded,
+                    Coverage::Direct => {}
+                }
+            }
+        }
+        Ok(coverage)
+    }
+
+    fn covers_concrete_fragments(
+        &self,
+        node: NodeIndex,
+        fragment: &InlineFragmentSelection,
+    ) -> Result<bool, FederationError> {
+        let mut cast = fragment.inline_fragment.clone();
+        let Some(condition) = &cast.type_condition_position else {
+            return Ok(false);
+        };
+        if !condition.is_abstract_type() {
+            return Ok(false);
+        }
+        let types = self.fragment_runtime_types(node, condition)?;
+        if types.is_empty() {
+            return Ok(false);
+        }
+        for concrete in types {
+            cast.type_condition_position = Some(concrete.into());
+            let Some(edge) = self
+                .cached_query_graph
+                .edge_for_inline_fragment(node, &cast)
+            else {
+                return Ok(false);
+            };
+            let weight = self.qg().edge_weight(edge)?;
+            if weight.conditions.is_some() || !weight.required_contexts.is_empty() {
+                return Ok(false);
+            }
+            let Ok(children) = fragment
+                .selection_set
+                .rebase_on_pruning_non_intersecting(&cast.casted_type(), &cast.schema)
+            else {
+                return Ok(false);
+            };
+            if self.coverage(self.qg().edge_endpoints(edge)?.1, &children)? == Coverage::Missing {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Query graph target node per option, `None` for options without a
