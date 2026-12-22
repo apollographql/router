@@ -6,6 +6,7 @@ use apollo_compiler::Name;
 use apollo_compiler::Node;
 use apollo_compiler::Schema;
 use apollo_compiler::ast::Directive;
+use apollo_compiler::ast::FieldDefinition;
 use apollo_compiler::collections::IndexSet;
 use apollo_compiler::executable::FieldSet;
 use apollo_compiler::executable::Selection;
@@ -182,6 +183,7 @@ fn check_seen_fields(
             link.directive_name_in_schema(&EXTERNAL_DIRECTIVE_NAME)
         });
 
+    let implementers = schema.implementers_map();
     let mut all_fields = IndexSet::default();
 
     // Collect fields from all types the author wrote
@@ -197,19 +199,19 @@ fn check_seen_fields(
 
         match extended_type {
             ExtendedType::Object(object) => {
-                // Add object fields (ignore fields marked @external)
-                for (field_name, field_def) in &object.fields {
-                    if field_def.location().is_none() {
-                        continue;
-                    }
-                    if !field_def
-                        .directives
-                        .iter()
-                        .any(|dir| dir.name == external_directive_name)
-                    {
-                        all_fields.insert((extended_type.name().clone(), field_name.clone()));
-                    }
-                }
+                all_fields.extend(fields_to_resolve(
+                    &object.name,
+                    &object.fields,
+                    &external_directive_name,
+                ));
+            }
+            ExtendedType::Interface(interface) if !implementers.contains_key(&interface.name) => {
+                // Without implementing types, nothing else would check that these are resolved
+                all_fields.extend(fields_to_resolve(
+                    &interface.name,
+                    &interface.fields,
+                    &external_directive_name,
+                ));
             }
             ExtendedType::Interface(interface) => {
                 // For interfaces, only add fields from implementing types
@@ -218,18 +220,11 @@ fn check_seen_fields(
                     if let ExtendedType::Object(obj) = implementing_type
                         && obj.implements_interfaces.contains(&interface.name)
                     {
-                        for (field_name, field_def) in &obj.fields {
-                            if field_def.location().is_none() {
-                                continue;
-                            }
-                            if !field_def
-                                .directives
-                                .iter()
-                                .any(|dir| dir.name == external_directive_name)
-                            {
-                                all_fields.insert((type_name.clone(), field_name.clone()));
-                            }
-                        }
+                        all_fields.extend(fields_to_resolve(
+                            type_name,
+                            &obj.fields,
+                            &external_directive_name,
+                        ));
                     }
                 }
             }
@@ -260,6 +255,19 @@ fn check_seen_fields(
             locations: field_def.line_column_range(&schema.sources).into_iter().collect(),
         }
     })
+}
+
+/// The fields the subgraph author wrote on a type, except those marked `@external`.
+fn fields_to_resolve<'a>(
+    type_name: &'a Name,
+    fields: impl IntoIterator<Item = (&'a Name, &'a Node<FieldDefinition>)>,
+    external_directive_name: &'a Name,
+) -> impl Iterator<Item = (Name, Name)> {
+    fields
+        .into_iter()
+        .filter(|(_, field_def)| field_def.location().is_some())
+        .filter(|(_, field_def)| !field_def.directives.has(external_directive_name))
+        .map(|(field_name, _)| (type_name.clone(), field_name.clone()))
 }
 
 fn fields_seen_by_resolvable_keys(schema: &SchemaInfo) -> IndexSet<(Name, Name)> {

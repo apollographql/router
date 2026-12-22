@@ -10,6 +10,7 @@ use test_log::test;
 use super::ServiceDefinition;
 use super::assert_composition_errors;
 use super::compose;
+use super::compose_as_fed2_connectors_subgraphs;
 use super::compose_as_fed2_subgraphs;
 use super::print_sdl;
 
@@ -1333,4 +1334,78 @@ fn interface_without_implementations_composes_in_a_single_subgraph() {
     };
 
     compose_as_fed2_subgraphs(&[subgraph]).expect("composition should succeed");
+}
+
+/// Expansion drops interfaces that no connector returns, so satisfiability can't report this one.
+#[test]
+fn interface_without_implementations_is_rejected_when_no_connector_resolves_its_fields() {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/connect/v0.4", import: ["@connect"])
+
+        type Query {
+          ping: String @connect(http: { GET: "http://a/ping" }, selection: "$")
+        }
+
+        interface Node @key(fields: "id") {
+          id: ID!
+          secret: String
+        }
+        "#,
+    };
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/connect/v0.4", import: ["@connect"])
+
+        type Query {
+          node(id: ID!): Node
+            @connect(http: { GET: "http://b/{$args.id}" }, selection: "id extra", entity: true)
+        }
+
+        type Node @interfaceObject @key(fields: "id") {
+          id: ID!
+          extra: String
+        }
+        "#,
+    };
+    let result = compose_as_fed2_connectors_subgraphs(&[subgraph_a, subgraph_b]);
+    assert_composition_errors(
+        &result,
+        &[
+            (
+                "CONNECTORS_UNRESOLVED_FIELD",
+                "No connector resolves field `Node.id`. It must have a `@connect` directive or appear in `@connect(selection:)`.",
+            ),
+            (
+                "CONNECTORS_UNRESOLVED_FIELD",
+                "No connector resolves field `Node.secret`. It must have a `@connect` directive or appear in `@connect(selection:)`.",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn interface_without_implementations_composes_when_a_connector_resolves_its_fields() {
+    let subgraph = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/connect/v0.4", import: ["@connect"])
+
+        type Query {
+          node: Node @connect(http: { GET: "http://a/node" }, selection: "id name")
+        }
+
+        interface Node {
+          id: ID!
+          name: String
+        }
+        "#,
+    };
+
+    compose_as_fed2_connectors_subgraphs(&[subgraph]).expect("composition should succeed");
 }

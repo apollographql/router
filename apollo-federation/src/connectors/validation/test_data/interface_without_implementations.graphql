@@ -1,0 +1,46 @@
+extend schema
+  @link(
+    url: "https://specs.apollo.dev/federation/v2.11"
+    import: ["@key", "@external"]
+  )
+  @link(
+    url: "https://specs.apollo.dev/connect/v0.4"
+    import: ["@connect", "@source"]
+  )
+  @source(name: "api", http: { baseURL: "https://api.example.com/" })
+
+type Query {
+  node: Node
+    @connect(source: "api", http: { GET: "/node" }, selection: "id name")
+  wrapper: Wrapper
+    @connect(source: "api", http: { GET: "/w" }, selection: "nested { value }")
+  child: Child
+    @connect(source: "api", http: { GET: "/child" }, selection: "id extra")
+}
+
+interface Node {
+  id: ID!
+  name: String
+}
+
+type Wrapper {
+  nested: Nested
+}
+
+interface Nested {
+  value: String
+}
+
+# Its fields are resolved through `Child`.
+interface Parent {
+  id: ID!
+}
+
+interface Child implements Parent {
+  id: ID!
+  extra: String
+}
+
+interface Elsewhere {
+  id: ID! @external
+}
