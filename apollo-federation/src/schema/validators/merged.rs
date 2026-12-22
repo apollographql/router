@@ -528,8 +528,7 @@ fn argument_problems(
         .with_arguments(field.arguments.iter().cloned());
     // The real subselection is not used, since it may not be valid in this schema. This fails for
     // leaf types, which must not have a subselection.
-    if let Ok(typename) = selected
-        .selection_set
+    if let Ok(typename) = SelectionSet::new(definition.ty.inner_named_type().clone())
         .new_field(schema, name!("__typename"))
     {
         selected = selected.with_selection(typename);
@@ -672,7 +671,9 @@ fn collect_fields<'a>(selection_set: &'a SelectionSet, out: &mut Vec<(&'a Name, 
         match selection {
             Selection::Field(field) => {
                 out.push((&selection_set.ty, field));
-                collect_fields(&field.selection_set, out);
+                if let Some(selection_set) = &field.selection_set {
+                    collect_fields(selection_set, out);
+                }
             }
             Selection::InlineFragment(fragment) => {
                 collect_fields(&fragment.selection_set, out);
