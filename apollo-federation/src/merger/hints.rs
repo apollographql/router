@@ -45,7 +45,7 @@ pub enum HintCode {
     InterfaceKeyMissingImplementationType,
     LookupReturnsNonNullableType,
     ImplicitlyCoercedAccessControlArgument,
-    UnmergedElementNameCollision,
+    IgnoredSubgraphElement,
 }
 
 impl HintCode {
@@ -118,7 +118,7 @@ impl HintCode {
             HintCode::ImplicitlyCoercedAccessControlArgument => {
                 &IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT
             }
-            HintCode::UnmergedElementNameCollision => &UNMERGED_ELEMENT_NAME_COLLISION,
+            HintCode::IgnoredSubgraphElement => &IGNORED_SUBGRAPH_ELEMENT,
         }
     }
 
@@ -455,15 +455,13 @@ pub(crate) static IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT: LazyLock<HintCodeD
         )
     });
 
-pub(crate) static UNMERGED_ELEMENT_NAME_COLLISION: LazyLock<HintCodeDefinition> = LazyLock::new(
-    || {
-        HintCodeDefinition::new(
-            "UNMERGED_ELEMENT_NAME_COLLISION",
-            HintLevel::Warn,
-            "A type or directive of a subgraph is not merged into the supergraph, but the supergraph has a different element with the same name",
-        )
-    },
-);
+pub(crate) static IGNORED_SUBGRAPH_ELEMENT: LazyLock<HintCodeDefinition> = LazyLock::new(|| {
+    HintCodeDefinition::new(
+        "IGNORED_SUBGRAPH_ELEMENT",
+        HintLevel::Warn,
+        "A directive or type in a subgraph is ignored by composition, although the supergraph has an element with the same name",
+    )
+});
 
 pub(crate) static DEPRECATED_REASON_NULL: LazyLock<HintCodeDefinition> = LazyLock::new(|| {
     HintCodeDefinition::new(

@@ -35,7 +35,7 @@ impl Merger {
                 && let Some(unmerged) = subgraph.schema().try_get_type(type_def)
             {
                 self.error_reporter.add_hint(CompositionHint {
-                    definition: HintCode::UnmergedElementNameCollision.definition(),
+                    definition: HintCode::IgnoredSubgraphElement.definition(),
                     message: format!(
                         "Type \"{type_def}\" in subgraph \"{}\" is not merged into the \"{type_def}\" type of the supergraph, because the subgraph imports it from a spec with \"@link\".",
                         subgraph.name

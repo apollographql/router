@@ -28,7 +28,7 @@ fn collision_hints(supergraph: &Supergraph<Satisfiable>) -> String {
     supergraph
         .hints()
         .iter()
-        .filter(|hint| hint.code() == "UNMERGED_ELEMENT_NAME_COLLISION")
+        .filter(|hint| hint.code() == "IGNORED_SUBGRAPH_ELEMENT")
         .map(|hint| hint.message())
         .collect::<Vec<_>>()
         .join("\n")

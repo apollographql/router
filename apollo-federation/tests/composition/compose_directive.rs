@@ -452,7 +452,7 @@ mod inconsistent_feature_versions {
         "https://specs.custom.dev/foo/v1.0",
         "directive @foo(name: String!) on FIELD_DEFINITION",
         // The newer subgraph applies `@foo` without composing it, so its applications are dropped.
-        &["UNMERGED_ELEMENT_NAME_COLLISION"]
+        &["IGNORED_SUBGRAPH_ELEMENT"]
     )]
     fn composes_mismatched_versions_with_latest_used_definition(
         #[case] compose_text_newer_link: &str,

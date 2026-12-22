@@ -27,7 +27,7 @@ or hidden.** This includes federation 1 subgraphs that define `@authenticated`,
 `@requiresScopes` or `@policy`. Their `@tag` and `@inaccessible` applications
 are still merged.
 
-Composition reports these cases with an `UNMERGED_ELEMENT_NAME_COLLISION`
+Composition reports these cases with an `IGNORED_SUBGRAPH_ELEMENT`
 warning. To migrate, import the directive from the federation spec:
 
 ```graphql

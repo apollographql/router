@@ -1106,7 +1106,7 @@ impl Merger {
                 }
                 if let Some(reason) = self.unmerged_directive_reason(subgraph, definition) {
                     self.error_reporter.add_hint(CompositionHint {
-                        definition: HintCode::UnmergedElementNameCollision.definition(),
+                        definition: HintCode::IgnoredSubgraphElement.definition(),
                         message: format!(
                             "Directive \"@{name}\" in subgraph \"{}\" is not merged into the \"@{name}\" directive of the supergraph, because {reason}.",
                             subgraph.name
