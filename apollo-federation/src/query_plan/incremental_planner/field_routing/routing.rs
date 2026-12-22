@@ -10,6 +10,7 @@ use tracing::trace;
 use super::FieldRoutingSearchSpace;
 use super::RoutingSiteKey;
 use super::fork::ForkRemainder;
+use super::fork::RootPartition;
 use super::state::PendingSelection;
 use crate::connectors::EntityResolver;
 use crate::connectors::index::IndexedConnector;
@@ -102,6 +103,8 @@ pub(crate) enum RoutingChoice {
     StripFragment,
     /// Per-concrete-type explosion at an abstract position.
     TypeExplosion,
+    /// Route repeated occurrences of a root field together while retaining each condition.
+    RootPartition(Arc<RootPartition>),
     /// The primary edge choice, fetching `kept`, plus the children its
     /// remainders fetch under the same field in other subgraphs.
     Fork {
@@ -124,6 +127,7 @@ impl RoutingChoice {
             | Self::KeyHopWithExternalKey { edge: e, .. }
             | Self::ChainedKeyHop { edge: e, .. }
             | Self::CircularKeyHop { edge: e, .. } => Some(e),
+            Self::RootPartition(partition) => Some(&partition.primary),
             Self::Fork { primary, .. } => primary.edge(),
             Self::ConnectorDirect { .. }
             | Self::ConnectorEntityResolver { .. }
@@ -251,7 +255,7 @@ impl RoutingChoice {
         let variant = match self {
             Self::Fork { primary, .. } => return primary.rank(),
             Self::Provides(_) => 0,
-            Self::Local(_) => 1,
+            Self::Local(_) | Self::RootPartition(_) => 1,
             // Same-subgraph entity re-entry for in-place-unresolvable @requires
             // ranks above regular key hops but below direct local.
             Self::KeyHopWithLocalKey { key, .. } if key.self_entity_reentry => 2,

@@ -79,6 +79,9 @@ impl FieldRoutingSearchSpace {
         pending: &PendingSelection,
         choice: &RoutingChoice,
     ) -> Result<(), FederationError> {
+        if let RoutingChoice::RootPartition(partition) = choice {
+            return self.commit_root_partition(state, pending, partition);
+        }
         if let RoutingChoice::Fork {
             primary,
             kept,
