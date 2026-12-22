@@ -13,7 +13,6 @@ use petgraph::visit::EdgeRef;
 
 use super::ArcKey;
 use super::ConditionsKey;
-use super::NodeSource;
 use super::RoutingSiteKey;
 use super::conditions::can_satisfy_conditions;
 use super::response_keys::RequiresLookup;
@@ -43,7 +42,7 @@ pub(super) struct Hop {
     pub(super) conditions: Option<Arc<SelectionSet>>,
 }
 
-/// Each untouched slot costs one pointer, even for large routing tables.
+/// Boxing keeps empty slots small regardless of the size of the routing table.
 #[derive(Default)]
 struct LazySlot<T>(OnceLock<Box<T>>);
 
@@ -74,14 +73,15 @@ pub(super) struct NodeResults {
 }
 
 #[derive(Default)]
-pub(super) struct TypeRouting {
-    pub(super) names: OnceLock<Arc<Vec<Name>>>,
-    pub(super) multiple: OnceLock<HashSet<Name>>,
+struct TypeRouting {
+    names: OnceLock<Arc<Vec<Name>>>,
+    multiple: OnceLock<HashSet<Name>>,
 }
 
 /// The graph and schema are immutable for a planner's lifetime. Dense slots
 /// avoid storing names twice and allocate routing data only for visited nodes.
 pub(crate) struct RoutingIndex {
+    supergraph: ValidFederationSchema,
     types: Box<[LazySlot<TypeRouting>]>,
     pub(crate) requires: RequiresLookup,
     pub(crate) query_graph: Arc<QueryGraph>,
@@ -96,6 +96,7 @@ impl RoutingIndex {
             .map(|_| LazySlot::default())
             .collect();
         Self {
+            supergraph: schema.clone(),
             query_graph,
             nodes,
             types: schema
@@ -108,13 +109,79 @@ impl RoutingIndex {
         }
     }
 
-    pub(super) fn type_routing(
-        &self,
-        schema: &ValidFederationSchema,
-        name: &Name,
-    ) -> Option<&TypeRouting> {
-        let index = schema.schema().types.get_index_of(name)?;
+    fn type_routing(&self, name: &Name) -> Option<&TypeRouting> {
+        let index = self.supergraph.schema().types.get_index_of(name)?;
         Some(self.types[index].get_or_init(Default::default))
+    }
+
+    /// Sorted possible runtime type names of a composite type in the
+    /// supergraph schema.
+    pub(super) fn possible_type_names(
+        &self,
+        ty: &CompositeTypeDefinitionPosition,
+    ) -> Result<Arc<Vec<Name>>, FederationError> {
+        let slot = self.type_routing(ty.type_name()).map(|ty| &ty.names);
+        if let Some(cached) = slot.and_then(|slot| slot.get()) {
+            return Ok(cached.clone());
+        }
+        let mut names: Vec<Name> = self
+            .supergraph
+            .possible_runtime_types(ty.clone())?
+            .into_iter()
+            .map(|pos| pos.type_name)
+            .collect();
+        names.sort();
+        let names = Arc::new(names);
+        if let Some(slot) = slot {
+            return Ok(slot.get_or_init(|| names).clone());
+        }
+        Ok(names)
+    }
+
+    pub(super) fn field_in_multiple_subgraphs(&self, parent: &Name, field: &Name) -> bool {
+        let Some(ty) = self.type_routing(parent) else {
+            return self.multiple_fields(parent).contains(field);
+        };
+        ty.multiple
+            .get_or_init(|| self.multiple_fields(parent))
+            .contains(field)
+    }
+
+    fn multiple_fields(&self, parent: &Name) -> HashSet<Name> {
+        let mut seen = HashSet::new();
+        let mut multiple = HashSet::new();
+        for schema in self.query_graph.subgraph_schemas().values() {
+            let Some(ty) = schema.try_get_type(parent) else {
+                continue;
+            };
+            let Ok(composite) = CompositeTypeDefinitionPosition::try_from(ty) else {
+                continue;
+            };
+            let fields = match schema.schema().types.get(parent) {
+                Some(apollo_compiler::schema::ExtendedType::Object(obj)) => Some(&obj.fields),
+                Some(apollo_compiler::schema::ExtendedType::Interface(itf)) => Some(&itf.fields),
+                _ => None,
+            };
+            for name in fields
+                .into_iter()
+                .flat_map(|fields| fields.keys())
+                .chain(std::iter::once(&crate::operation::TYPENAME_FIELD))
+            {
+                let Ok(pos) = composite.field(name.clone()) else {
+                    continue;
+                };
+                if schema
+                    .subgraph_metadata()
+                    .is_some_and(|meta| meta.is_field_external(&pos))
+                {
+                    continue;
+                }
+                if !seen.insert(name.clone()) {
+                    multiple.insert(name.clone());
+                }
+            }
+        }
+        multiple
     }
 
     /// Slots for [`Self::subgraph_index`]: one per subgraph schema, plus one
@@ -235,12 +302,7 @@ impl RoutingIndex {
     }
 
     /// Only keys and requirements owned by the planner can be retained here.
-    pub(super) fn can_satisfy(
-        &self,
-        node: NodeIndex,
-        conditions: &Arc<SelectionSet>,
-        source: &NodeSource,
-    ) -> bool {
+    pub(super) fn can_satisfy(&self, node: NodeIndex, conditions: &Arc<SelectionSet>) -> bool {
         let routing = self.node(node);
         if let Some(hop) = routing.hops.iter().find(|h| {
             h.conditions
@@ -254,7 +316,7 @@ impl RoutingIndex {
         if let Some(&cached) = results.read().satisfiable.get(&key) {
             return cached;
         }
-        let result = can_satisfy_conditions(conditions, &source.type_pos, &source.schema);
+        let result = self.local_conditions(node, conditions);
         results.write().satisfiable.insert(key, result);
         result
     }

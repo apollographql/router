@@ -289,11 +289,7 @@ impl FieldRoutingSearchSpace {
             Some(key_conditions) => {
                 let locally_resolvable =
                     matches!(choice, RoutingChoice::KeyHopWithProvidedKey { .. })
-                        || self.can_resolve_in_place(
-                            pending.query_graph_node,
-                            key_conditions,
-                            &source,
-                        )?;
+                        || self.can_resolve_in_place(pending.query_graph_node, key_conditions)?;
                 let split =
                     self.split_anchor_key(state, pending, key_conditions, locally_resolvable)?;
                 (locally_resolvable, split)
@@ -473,11 +469,11 @@ impl FieldRoutingSearchSpace {
         new_group: NodeIndex,
         key_input: Arc<InputContribution>,
     ) -> Result<(), FederationError> {
-        if !self.cached_query_graph.index.can_satisfy(
-            pending.query_graph_node,
-            key_conditions,
-            source,
-        ) {
+        if !self
+            .cached_query_graph
+            .index
+            .can_satisfy(pending.query_graph_node, key_conditions)
+        {
             return Err(FederationError::internal(format!(
                 "circular key conditions unsatisfiable at {}: {}",
                 source.type_pos.type_name(),
@@ -571,8 +567,7 @@ impl FieldRoutingSearchSpace {
                     .with_op_path(hop_path.clone())
                     .with_response_path(SharedPath::new())
                     .with_provides_anchor(None);
-                let resolvable_in_place =
-                    self.can_resolve_in_place(hop.target_node, key_conds, &hop_source)?;
+                let resolvable_in_place = self.can_resolve_in_place(hop.target_node, key_conds)?;
                 let (in_place, routed) =
                     self.split_in_place(state, &hop_anchor, key_conds, resolvable_in_place);
                 self.append_entity_inputs_at(
@@ -1156,34 +1151,6 @@ impl FieldRoutingSearchSpace {
         merge_at
     }
 
-    /// Sorted possible runtime type names of a composite type in the
-    /// supergraph schema.
-    fn possible_type_names(
-        &self,
-        ty: &CompositeTypeDefinitionPosition,
-    ) -> Result<Arc<Vec<Name>>, FederationError> {
-        let slot = self
-            .cached_query_graph
-            .index
-            .type_routing(&self.supergraph_schema, ty.type_name())
-            .map(|ty| &ty.names);
-        if let Some(cached) = slot.and_then(|slot| slot.get()) {
-            return Ok(cached.clone());
-        }
-        let mut names: Vec<Name> = self
-            .supergraph_schema
-            .possible_runtime_types(ty.clone())?
-            .into_iter()
-            .map(|pos| pos.type_name)
-            .collect();
-        names.sort();
-        let names = Arc::new(names);
-        if let Some(slot) = slot {
-            return Ok(slot.get_or_init(|| names).clone());
-        }
-        Ok(names)
-    }
-
     /// Possible-types tracking for a committed selection's children: a field
     /// resets both sets to its output type's runtime types; a typed inline
     /// fragment narrows the current set; a condition-only fragment inherits.
@@ -1206,7 +1173,7 @@ impl FieldRoutingSearchSpace {
                 let Ok(pos) = CompositeTypeDefinitionPosition::try_from(ty) else {
                     return Ok((None, None));
                 };
-                let names = self.possible_type_names(&pos)?;
+                let names = self.cached_query_graph.index.possible_type_names(&pos)?;
                 Ok((Some(names.clone()), Some(names)))
             }
             Selection::InlineFragment(frag_sel) => {
@@ -1216,7 +1183,7 @@ impl FieldRoutingSearchSpace {
                         pending.narrowing.possible_types_after_last_field.clone(),
                     ));
                 };
-                let cond_names = self.possible_type_names(cond)?;
+                let cond_names = self.cached_query_graph.index.possible_type_names(cond)?;
                 let narrowed = match &pending.narrowing.possible_types {
                     Some(parent) => Arc::new(
                         parent
@@ -1345,54 +1312,10 @@ impl FieldRoutingSearchSpace {
         };
         let parent_type_name = source_pos.type_name();
         let field_name = field_sel.field.field_position.field_name();
-        let Some(ty) = self
+        Ok(self
             .cached_query_graph
             .index
-            .type_routing(&self.supergraph_schema, parent_type_name)
-        else {
-            return Ok(self.multiple_fields(parent_type_name).contains(field_name));
-        };
-        Ok(ty
-            .multiple
-            .get_or_init(|| self.multiple_fields(parent_type_name))
-            .contains(field_name))
-    }
-
-    fn multiple_fields(&self, parent: &Name) -> HashSet<Name> {
-        let mut seen = HashSet::new();
-        let mut multiple = HashSet::new();
-        for schema in self.qg().subgraph_schemas().values() {
-            let Some(ty) = schema.try_get_type(parent) else {
-                continue;
-            };
-            let Ok(composite) = CompositeTypeDefinitionPosition::try_from(ty) else {
-                continue;
-            };
-            let fields = match schema.schema().types.get(parent) {
-                Some(apollo_compiler::schema::ExtendedType::Object(obj)) => Some(&obj.fields),
-                Some(apollo_compiler::schema::ExtendedType::Interface(itf)) => Some(&itf.fields),
-                _ => None,
-            };
-            for name in fields
-                .into_iter()
-                .flat_map(|fields| fields.keys())
-                .chain(std::iter::once(&crate::operation::TYPENAME_FIELD))
-            {
-                let Ok(pos) = composite.field(name.clone()) else {
-                    continue;
-                };
-                if schema
-                    .subgraph_metadata()
-                    .is_some_and(|meta| meta.is_field_external(&pos))
-                {
-                    continue;
-                }
-                if !seen.insert(name.clone()) {
-                    multiple.insert(name.clone());
-                }
-            }
-        }
-        multiple
+            .field_in_multiple_subgraphs(parent_type_name, field_name))
     }
 
     /// Shareable-fork propagation for children: whether some field on this

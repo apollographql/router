@@ -284,12 +284,8 @@ impl FieldRoutingSearchSpace {
         &self,
         node: NodeIndex,
         conditions: &Arc<SelectionSet>,
-        source: &NodeSource,
     ) -> Result<bool, FederationError> {
-        let satisfiable = self
-            .cached_query_graph
-            .index
-            .can_satisfy(node, conditions, source)
+        let satisfiable = self.cached_query_graph.index.can_satisfy(node, conditions)
             || self.conditions_resolvable_at_node(node, conditions)?;
         Ok(satisfiable && !self.conditions_have_requires(node, conditions)?)
     }

@@ -351,8 +351,7 @@ impl FieldRoutingSearchSpace {
         let Some(conditions) = &edge.conditions else {
             return Ok(true);
         };
-        let source = self.node_source(node)?;
-        self.can_resolve_in_place(node, conditions, &source)
+        self.can_resolve_in_place(node, conditions)
     }
 
     /// Build a direct routing choice for a field edge, classifying it as
