@@ -4802,4 +4802,45 @@ cannot be satisfied by the subgraphs because:
         ])
         .expect("composes");
     }
+
+    #[test]
+    fn interface_object_without_lookup_is_not_reachable() {
+        // No field of "b" returns `Media`, so its query graph has no node for the stand-in.
+        let a = r#"
+            type Query { mediaById(id: ID!): Media @lookup topBooks: [Book] }
+            interface Media @key(fields: "id") { id: ID! }
+            type Book implements Media @key(fields: "id") { id: ID! title: String }
+        "#;
+        let b = |lookup: &str| {
+            format!(
+                r#"
+                extend schema @link(
+                  url: "https://specs.apollo.dev/federation/v3.0"
+                  import: ["@key", "@interfaceObject", "@lookup"]
+                )
+                type Query {{ thing(id: ID!): Thing @lookup {lookup} }}
+                type Thing @key(fields: "id") {{ id: ID! }}
+                type Media @interfaceObject @key(fields: "id") {{ id: ID! price: Int }}
+                "#
+            )
+        };
+        assert_errors(
+            &[("a", a), ("b", &b(""))],
+            &[(
+                "SATISFIABILITY_ERROR",
+                r#"The following supergraph API query:
+{
+  topBooks {
+    price
+  }
+}
+cannot be satisfied by the subgraphs because:
+- from subgraph "a": cannot find field "Book.price"."#,
+            )],
+        );
+
+        // Control: once "b" can recall `Media`, the same graph composes.
+        compose_sources(&[("a", a), ("b", &b("mediaByIdInB(id: ID!): Media @lookup"))])
+            .expect("composes");
+    }
 }
