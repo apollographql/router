@@ -8,4 +8,4 @@ Dropping a Redis client pool, during a rebuild or a configuration reload, now al
 
 This fix isn't backported to 2.10.x. That line doesn't have the client recreation this fix builds on.
 
-By [@te-agql](https://github.com/te-agql) in https://github.com/apollographql/router/pull/PULL_NUMBER
+By [@te-agql](https://github.com/te-agql) in https://github.com/apollographql/router/pull/11138
