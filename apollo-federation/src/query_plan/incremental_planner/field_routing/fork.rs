@@ -230,9 +230,8 @@ impl FieldRoutingSearchSpace {
             ));
         }
         if pending.restrict_to.is_none()
-            && sub_ss.selections.len() > 1
             && (stranded_forks.is_empty() || !self.has_conditional_selections || self.single_root)
-            && let Some(fork) = self.key_hop_fork(
+            && let Some(fork) = self.optional_fork(
                 &pending.selection,
                 sub_ss,
                 options,
@@ -246,6 +245,143 @@ impl FieldRoutingSearchSpace {
             options[index] = fork;
         }
         Ok(())
+    }
+
+    fn optional_fork(
+        &self,
+        parent: &Selection,
+        children: &SelectionSet,
+        options: &[RoutingChoice],
+        targets: &[Option<NodeIndex>],
+        has_stranded: bool,
+    ) -> Result<Option<RoutingChoice>, FederationError> {
+        if !has_stranded
+            && children
+                .selections
+                .values()
+                .any(|child| child.selection_set().is_some())
+        {
+            let mut seen = hashbrown::HashSet::new();
+            let sites: Vec<_> = targets
+                .iter()
+                .enumerate()
+                .filter_map(|(i, target)| {
+                    let node = (*target)?;
+                    seen.insert(node).then_some((i, node))
+                })
+                .collect();
+            if let Some(mut parts) = self.direct_parts(parent, children, &sites, true)? {
+                let (index, kept) = parts.remove(0);
+                let remainders = parts
+                    .into_iter()
+                    .map(|(i, selection)| ForkRemainder {
+                        target_subgraph: options[i].target_subgraph().clone(),
+                        selection,
+                    })
+                    .collect();
+                return Ok(Some(RoutingChoice::Fork {
+                    primary: Box::new(options[index].clone()),
+                    kept,
+                    remainders,
+                }));
+            }
+        }
+        if children.selections.len() < 2 {
+            return Ok(None);
+        }
+        self.key_hop_fork(parent, children, options, targets, has_stranded)
+    }
+
+    fn direct_parts(
+        &self,
+        parent: &Selection,
+        children: &SelectionSet,
+        sites: &[(usize, NodeIndex)],
+        top_level: bool,
+    ) -> Result<Option<Vec<(usize, Selection)>>, FederationError> {
+        let mut groups = std::collections::BTreeMap::<usize, Vec<Selection>>::new();
+        let mut split = false;
+        for child in children.selections.values() {
+            let Some(parts) = self.direct_child_parts(child, sites)? else {
+                return Ok(None);
+            };
+            split |= parts.len() > 1 || matches!(child, Selection::InlineFragment(_));
+            for (index, part) in parts {
+                groups.entry(index).or_default().push(part);
+            }
+        }
+        if (top_level && !split) || groups.len() < 2 {
+            return Ok(None);
+        }
+        groups
+            .into_iter()
+            .map(|(i, parts)| Ok((i, rewrap(parent, parts)?)))
+            .collect::<Result<_, _>>()
+            .map(Some)
+    }
+
+    fn direct_child_parts(
+        &self,
+        child: &Selection,
+        sites: &[(usize, NodeIndex)],
+    ) -> Result<Option<Vec<(usize, Selection)>>, FederationError> {
+        let mut next = Vec::new();
+        for &(index, node) in sites {
+            let Some(target) = self.direct_target(node, child)? else {
+                continue;
+            };
+            if let Some(children) = child.selection_set()
+                && self.coverage(target, children)? == Coverage::Missing
+            {
+                next.push((index, target));
+                continue;
+            }
+            return Ok(Some(vec![(index, child.clone())]));
+        }
+        if next.len() < 2 {
+            return Ok(None);
+        }
+        self.direct_parts(
+            child,
+            child.selection_set().expect("composite child"),
+            &next,
+            false,
+        )
+    }
+
+    fn direct_target(
+        &self,
+        node: NodeIndex,
+        child: &Selection,
+    ) -> Result<Option<NodeIndex>, FederationError> {
+        let edge = match child {
+            Selection::Field(field) if *field.field.name() == TYPENAME_FIELD => {
+                return Ok(Some(node));
+            }
+            Selection::Field(field) => self.cached_query_graph.edge_for_field(node, &field.field),
+            Selection::InlineFragment(fragment) => {
+                let fragment = &fragment.inline_fragment;
+                if super::super::defer::extract_defer_label(fragment).is_some() {
+                    return Ok(None);
+                }
+                let Some(condition) = &fragment.type_condition_position else {
+                    return Ok(Some(node));
+                };
+                let edge = self
+                    .cached_query_graph
+                    .edge_for_inline_fragment(node, fragment);
+                if edge.is_none() && self.is_vacuous_type_condition(node, condition)? {
+                    return Ok(Some(node));
+                }
+                edge
+            }
+        };
+        let Some(edge) = edge else { return Ok(None) };
+        let weight = self.qg().edge_weight(edge)?;
+        if weight.conditions.is_some() || !weight.required_contexts.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.qg().edge_endpoints(edge)?.1))
     }
 
     /// A target that serves every child makes the split unnecessary. A target

@@ -9877,8 +9877,14 @@ fn shareable_list_from_composite_key_forks_into_parallel_fetches() {
 fn plan_depth_and_requests(nodes: &[PlanNode], parallel: bool) -> (usize, usize) {
     nodes.iter().fold((0, 0), |(depth, requests), node| {
         let (child_depth, child_requests) = match node {
-            PlanNode::Fetch(_) => (1, 1),
-            PlanNode::Flatten(flatten) => (1, flatten.members.len()),
+            PlanNode::Fetch(_) | PlanNode::Flatten(_) => (1, 1),
+            PlanNode::Condition(condition) => condition
+                .if_clause
+                .iter()
+                .chain(condition.else_clause.iter())
+                .map(|node| plan_depth_and_requests(std::slice::from_ref(node.as_ref()), false))
+                .max()
+                .unwrap_or_default(),
             PlanNode::Sequence(sequence) => plan_depth_and_requests(&sequence.nodes, false),
             PlanNode::Parallel(parallel) => plan_depth_and_requests(&parallel.nodes, true),
             _ => panic!("unexpected plan node: {node:?}"),
@@ -10083,5 +10089,133 @@ fn shareable_field_forks_with_vacuous_and_partial_conditions() {
         FRAGMENT_SUBGRAPHS,
         "query($show: Boolean!) { root { item { ... on Named { name } } book { ... on Named @include(if: $show) { name } } a b } }",
         (1, 3),
+    );
+}
+
+const NESTED_FORK_SUBGRAPHS: &[(&str, &str)] = &[
+    (
+        "r",
+        r#"type Query { h: H } type H @key(fields: "id") { id: ID! }"#,
+    ),
+    (
+        "s0",
+        r#"
+        type H @key(fields: "id") { id: ID! w: W @shareable c: C @shareable i: I @shareable }
+        type W { c: C @shareable }
+        interface I { id: ID! }
+        type C implements I @key(fields: "id") { id: ID! a: String n: N @shareable }
+        type N @key(fields: "id") { id: ID! na: String }
+    "#,
+    ),
+    (
+        "s1",
+        r#"
+        type H @key(fields: "id") { id: ID! w: W @shareable c: C @shareable i: I @shareable }
+        type W { c: C @shareable }
+        interface I { id: ID! }
+        type C implements I @key(fields: "id") { id: ID! b: String n: N @shareable }
+        type N @key(fields: "id") { id: ID! nb: String }
+    "#,
+    ),
+];
+
+#[test]
+fn shareable_field_forks_below_keyless_wrapper() {
+    assert_plans_like_classic(NESTED_FORK_SUBGRAPHS, "{ h { w { c { a b } } } }", (2, 3));
+}
+
+#[test]
+fn shareable_field_forks_inside_composite_child() {
+    assert_plans_like_classic(NESTED_FORK_SUBGRAPHS, "{ h { c { n { na nb } } } }", (2, 3));
+}
+
+#[test]
+fn shareable_field_forks_at_parent_and_child() {
+    assert_plans_like_classic(
+        NESTED_FORK_SUBGRAPHS,
+        "{ h { c { a b n { na nb } } } }",
+        (2, 3),
+    );
+}
+
+#[test]
+fn shareable_field_forks_inside_interface_fragment() {
+    assert_plans_like_classic(
+        NESTED_FORK_SUBGRAPHS,
+        "{ h { i { ... on C { a b } } } }",
+        (2, 3),
+    );
+}
+
+#[test]
+fn shareable_field_forks_with_conditional_child() {
+    assert_plans_like_classic(
+        NESTED_FORK_SUBGRAPHS,
+        "query($v: Boolean!) { h { c { a ... @include(if: $v) { b } } } }",
+        (2, 3),
+    );
+}
+
+#[test]
+fn shareable_field_forks_across_three_entity_fetches() {
+    let mut subgraphs = NESTED_FORK_SUBGRAPHS.to_vec();
+    subgraphs.push((
+        "s2",
+        r#"type H @key(fields: "id") { id: ID! c: C @shareable }
+        type C @key(fields: "id") { id: ID! d: String }"#,
+    ));
+    assert_plans_like_classic(&subgraphs, "{ h { c { a b d } } }", (2, 4));
+}
+
+#[test]
+fn shareable_field_forks_keep_conditional_fetches_parallel() {
+    let subgraphs = &[
+        (
+            "r",
+            r#"type Query { h: T0 } type T0 @key(fields: "id") { id: ID! }"#,
+        ),
+        (
+            "s0",
+            r#"
+            type T0 @key(fields: "id") { id: ID! s0_2: String @shareable c0_0: T4 @shareable c0_1: T3 @shareable }
+            type T3 @key(fields: "id") { id: ID! s3_1: String @shareable s3_2: String @shareable c3_1: T4 @shareable }
+            type T4 @key(fields: "id") { id: ID! s4_1: String @shareable }
+        "#,
+        ),
+        (
+            "s1",
+            r#"
+            type T0 @key(fields: "id") { id: ID! c0_0: T4 @shareable c0_1: T3 @shareable }
+            type T3 @key(fields: "id") { id: ID! s3_2: String @shareable c3_0: T4 @shareable c3_1: T4 @shareable }
+            type T4 @key(fields: "id") { id: ID! s4_0: String @shareable s4_2: String @shareable s4_3: String @shareable }
+        "#,
+        ),
+        (
+            "s2",
+            r#"
+            type T0 @key(fields: "id") {
+                id: ID! s0_0: String @shareable s0_1: String @shareable s0_2: String @shareable
+                s0_3: String @shareable s0_4: String @shareable c0_1: T3 @shareable
+            }
+            type T3 @key(fields: "id") { id: ID! s3_0: String @shareable s3_2: String @shareable c3_1: T4 @shareable }
+            type T4 @key(fields: "id") { id: ID! s4_2: String @shareable }
+        "#,
+        ),
+    ];
+    assert_plans_like_classic(
+        subgraphs,
+        "query($v: Boolean!) {
+        zz: __typename @include(if: $v)
+        h {
+            __typename s0_2 s0_3 s0_4
+            x0_c0_0: c0_0 { __typename s4_0 @include(if: $v) al_s4_1: s4_1 s4_1 }
+            x0_c0_1: c0_1 {
+                __typename
+                x0_c3_0: c3_0 { __typename s4_0 s4_3 }
+                x0_c3_1: c3_1 { __typename s4_0 s4_1 s4_2 al_s4_3: s4_3 s4_3 }
+            }
+        }
+    }",
+        (2, 4),
     );
 }
