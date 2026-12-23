@@ -2,9 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use apollo_compiler::Name;
-use apollo_compiler::Schema;
 use apollo_compiler::collections::HashMap;
-use apollo_compiler::validation::Valid;
 use carryover::carryover_directives;
 use indexmap::IndexMap;
 use itertools::Itertools;
@@ -16,8 +14,11 @@ use crate::ValidFederationSubgraph;
 use crate::connectors::ConnectSpec;
 use crate::connectors::Connector;
 use crate::error::FederationError;
+use crate::error::SingleFederationError;
+use crate::error::UnsupportedFeatureKind;
 use crate::merge::merge_subgraphs;
 use crate::schema::FederationSchema;
+use crate::schema::ValidFederationSchema;
 use crate::subgraph::Subgraph;
 use crate::subgraph::ValidSubgraph;
 
@@ -38,7 +39,7 @@ pub enum ExpansionResult {
     /// The supergraph had some subgraphs that were expanded
     Expanded {
         raw_sdl: String,
-        api_schema: Box<Valid<Schema>>,
+        api_schema: ValidFederationSchema,
         connectors: Connectors,
     },
 
@@ -136,6 +137,24 @@ pub fn expand_connectors_with_options(
     let api_schema = supergraph.to_api_schema(api_schema_options.clone())?;
 
     let all_subgraphs: Vec<_> = supergraph.extract_subgraphs()?.into_iter().collect();
+    // Expansion re-merges the extracted subgraphs with the legacy merger, which knows neither
+    // lookups nor `@internal` elements: the result would lose them and give the source schema an
+    // `_entities` field it does not have.
+    if let Some((name, _)) = all_subgraphs.iter().find(|(_, subgraph)| {
+        subgraph
+            .schema
+            .subgraph_metadata()
+            .is_some_and(|metadata| metadata.is_composite_schema())
+    }) {
+        return Err(SingleFederationError::UnsupportedFeature {
+            message: format!(
+                "Subgraph `{name}` is a GraphQL Federation source schema: connectors cannot be \
+                 expanded in a supergraph with source schemas yet"
+            ),
+            kind: UnsupportedFeatureKind::GraphQLFederation,
+        }
+        .into());
+    }
     let subgraph_connect_directive_names: HashMap<String, [Name; 2]> = all_subgraphs
         .iter()
         .flat_map(|(_, sub)| {
@@ -208,7 +227,7 @@ pub fn expand_connectors_with_options(
 
     Ok(ExpansionResult::Expanded {
         raw_sdl: new_supergraph.schema().serialize().to_string(),
-        api_schema: Box::new(api_schema.schema().clone()),
+        api_schema,
         connectors: Connectors {
             by_service_name: Arc::new(connectors_by_service_name),
             labels_by_service_name: Arc::new(labels_by_service_name),
@@ -260,7 +279,7 @@ fn split_subgraph(
                 #[cfg(debug_assertions)]
                 let schema = subgraph.schema.validate()?;
                 #[cfg(not(debug_assertions))]
-                let schema = Valid::assume_valid(subgraph.schema);
+                let schema = apollo_compiler::validation::Valid::assume_valid(subgraph.schema);
 
                 Ok((
                     connector,
@@ -292,7 +311,7 @@ fn split_subgraph(
                 #[cfg(debug_assertions)]
                 let schema = subgraph.schema.validate()?;
                 #[cfg(not(debug_assertions))]
-                let schema = Valid::assume_valid(subgraph.schema);
+                let schema = apollo_compiler::validation::Valid::assume_valid(subgraph.schema);
 
                 Ok((
                     connector,

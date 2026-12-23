@@ -1,0 +1,14 @@
+---
+source: apollo-federation/tests/composition/compose_validation.rs
+expression: "messages.join(\"\\n\\n\")"
+---
+The following supergraph API query:
+{
+  t {
+    child {
+      field
+    }
+  }
+}
+cannot be satisfied by the subgraphs because:
+- from subgraph "A": could not find a match for required context for field "U.field".

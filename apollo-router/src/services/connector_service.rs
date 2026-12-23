@@ -6,9 +6,15 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::task::Poll;
 
+use apollo_compiler::ExecutableDocument;
+use apollo_compiler::ast::Type;
+use apollo_compiler::request::coerce_variable_values;
+use apollo_compiler::schema::ExtendedType;
+use apollo_compiler::validation::Valid;
 use apollo_federation::connectors::Connector;
 use apollo_federation::connectors::SourceName;
 use apollo_federation::connectors::runtime::debug::ConnectorContext;
+use apollo_service_pool::Pooled;
 use futures::future::BoxFuture;
 use indexmap::IndexMap;
 use opentelemetry::Key;
@@ -22,7 +28,7 @@ use tower::ServiceExt;
 use tracing_futures::Instrument;
 
 use super::connect::BoxCloneService;
-use crate::layers::unconstrained_buffer::UnconstrainedBuffer;
+use crate::json_ext::Object;
 use crate::plugins::connectors::handle_responses::aggregate_responses;
 use crate::plugins::connectors::make_requests::make_requests;
 use crate::plugins::connectors::tracing::CONNECTOR_TYPE_HTTP;
@@ -33,7 +39,6 @@ use crate::plugins::telemetry::consts::CONNECT_SPAN_NAME;
 use crate::query_planner::SubgraphSchemas;
 use crate::services::ConnectRequest;
 use crate::services::ConnectResponse;
-use crate::services::connect::ServiceResult;
 use crate::services::connector::request_service::BoxCloneService as ConnectorRequestBoxService;
 use crate::spec::Schema;
 
@@ -59,7 +64,7 @@ pub(crate) const APOLLO_CONNECTOR_SOURCE_DETAIL: Key =
 #[derive(Clone)]
 pub(crate) struct ConnectorService {
     pub(crate) _schema: Arc<Schema>,
-    pub(crate) _subgraph_schemas: Arc<SubgraphSchemas>,
+    pub(crate) subgraph_schemas: Arc<SubgraphSchemas>,
     pub(crate) _subscription_config: Option<SubscriptionConfig>,
     pub(crate) connector: Connector,
     pub(crate) connector_request_service: ConnectorRequestBoxService,
@@ -130,17 +135,17 @@ impl tower::Service<ConnectRequest> for ConnectorService {
     type Error = BoxError;
     type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
 
-    fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.connector_request_service.poll_ready(cx)
+    /// Always ready: each HTTP request a fetch makes waits for the source to be ready on its own.
+    fn poll_ready(&mut self, _cx: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // Readying the source here would borrow an instance from its pool that no request calls,
+        // and the pool discards an instance whose handle is dropped readied but uncalled.
+        Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, request: ConnectRequest) -> Self::Future {
         let connector = self.connector.clone();
-        let fresh_connector_request_service = self.connector_request_service.clone();
-        let connector_request_service = std::mem::replace(
-            &mut self.connector_request_service,
-            fresh_connector_request_service,
-        );
+        let subgraph_schemas = self.subgraph_schemas.clone();
+        let connector_request_service = self.connector_request_service.clone();
 
         Box::pin(async move {
             let fetch_time_offset = request.context.created_at.elapsed().as_nanos() as i64;
@@ -181,25 +186,92 @@ impl tower::Service<ConnectRequest> for ConnectorService {
                 span.record("apollo.connector.source.name", source_name.as_str());
             }
 
-            execute(connector_request_service, request, connector)
-                .instrument(span)
-                .await
+            execute(
+                connector_request_service,
+                request,
+                connector,
+                subgraph_schemas,
+            )
+            .instrument(span)
+            .await
         })
+    }
+}
+
+/// The router validates variables without coercing them, so a single value given for a list is not
+/// yet wrapped in one and variable defaults are not applied. A subgraph would coerce them before
+/// resolving the operation, and connectors resolve it in the router.
+fn coerce_variables(
+    document: &ExecutableDocument,
+    mut variables: Object,
+    schema: &Valid<apollo_compiler::Schema>,
+) -> Result<Object, BoxError> {
+    let operation = document
+        .operations
+        .get(None)
+        .map_err(|_| "connector operation not found")?;
+    for definition in &operation.variables {
+        if let Some(value) = variables.get_mut(definition.name.as_str()) {
+            remove_unknown_input_fields(schema, &definition.ty, value);
+        }
+    }
+    let variables = coerce_variable_values(schema, operation, &variables)
+        .map_err(|err| format!("invalid variables: {}", err.message()))?;
+    Ok(variables.into_inner())
+}
+
+/// With `strict_variable_validation: measure`, the router only logs unknown input fields, but
+/// coercion rejects them.
+fn remove_unknown_input_fields(
+    schema: &apollo_compiler::Schema,
+    ty: &Type,
+    value: &mut serde_json_bytes::Value,
+) {
+    match (ty, value) {
+        (Type::List(inner) | Type::NonNullList(inner), serde_json_bytes::Value::Array(items)) => {
+            for item in items {
+                remove_unknown_input_fields(schema, inner, item);
+            }
+        }
+        // Coercion wraps a single value in a list, so it holds fields of the item type.
+        (Type::List(inner) | Type::NonNullList(inner), value) => {
+            remove_unknown_input_fields(schema, inner, value);
+        }
+        (Type::Named(name) | Type::NonNullNamed(name), serde_json_bytes::Value::Object(object)) => {
+            let Some(ExtendedType::InputObject(input_object)) = schema.types.get(name) else {
+                return;
+            };
+            object.retain(|key, field_value| {
+                let Some(field) = input_object.fields.get(key.as_str()) else {
+                    return false;
+                };
+                remove_unknown_input_fields(schema, &field.ty, field_value);
+                true
+            });
+        }
+        _ => {}
     }
 }
 
 async fn execute(
     connector_request_service: ConnectorRequestBoxService,
-    request: ConnectRequest,
+    mut request: ConnectRequest,
     connector: Connector,
+    subgraph_schemas: Arc<SubgraphSchemas>,
 ) -> Result<ConnectResponse, BoxError> {
     let context = request.context.clone();
+    let schema = subgraph_schemas
+        .get(request.service_name.as_ref())
+        .ok_or("no schema found for connector service")?;
+    let variables = std::mem::take(&mut request.variables.variables);
+    request.variables.variables = coerce_variables(&request.operation, variables, schema.schema())?;
     let connector = Arc::new(connector);
     let debug = &context
         .extensions()
         .with_lock(|lock| lock.get::<Arc<Mutex<ConnectorContext>>>().cloned());
 
     let tasks = make_requests(
+        schema.schema(),
         &request.operation,
         &request.variables,
         request.keys.as_ref(),
@@ -239,9 +311,7 @@ pub(crate) struct ConnectorServices {
     pub(crate) connectors_by_service_name: Arc<IndexMap<Arc<str>, Connector>>,
     pub(crate) _connect_spec_version_instrument: Option<ObservableGauge<u64>>,
     /// Pre-built services for each connector.
-    pub(crate) services: Arc<
-        HashMap<String, UnconstrainedBuffer<ConnectRequest, BoxFuture<'static, ServiceResult>>>,
-    >,
+    pub(crate) services: Arc<HashMap<String, Pooled<BoxCloneService>>>,
 }
 
 impl ConnectorServices {

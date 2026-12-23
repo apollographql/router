@@ -21,20 +21,22 @@ expression: query_plan
         "node": {
           "kind": "Fetch",
           "serviceName": "Subgraph2",
+          "fetchKind": {
+            "kind": "Root"
+          },
           "variableUsages": [],
           "operation": "{ percent0 { foo } }",
           "operationName": null,
           "operationKind": "query",
           "id": null,
-          "inputRewrites": null,
           "outputRewrites": null,
-          "contextRewrites": null,
-          "schemaAwareHash": "99803e419812c964e6cb6bd89137965561d0efdff13ae1b808c139771ecb36f4",
+          "schemaAwareHash": "514f26985700605a3e35bb7ce88b687e8f9c77e5f184cf1de39da379991a17e4",
           "authorization": {
             "is_authenticated": false,
             "scopes": [],
             "policies": []
-          }
+          },
+          "nodeId": 0
         }
       },
       "text": "QueryPlan {\n  Fetch(service: \"Subgraph2\") {\n    {\n      percent0 {\n        foo\n      }\n    }\n  },\n}"

@@ -89,6 +89,49 @@ fn defer_test_normalizes_if_false() {
 }
 
 #[test]
+fn defer_test_drops_empty_fragment() {
+    let planner = planner!(
+        config = config_with_defer(),
+        Subgraph1: r#"
+        type Query {
+            t: T
+        }
+
+        type T @key(fields: "id") {
+            id: ID!
+        }
+        "#,
+        Subgraph2: r#"
+        type T @key(fields: "id") {
+            id: ID!
+            v1: Int
+            v2: Int
+        }
+        "#,
+    );
+    assert_plan!(planner,
+        r#"
+            {
+              t {
+                ... @defer {}
+              }
+            }
+        "#,
+        @r###"
+    QueryPlan {
+      Fetch(service: "Subgraph1") {
+        {
+          t {
+            __typename @include(if: false)
+          }
+        }
+      },
+    }
+    "###
+    );
+}
+
+#[test]
 fn defer_test_normalizes_if_true() {
     let planner = planner!(
         config = config_with_defer(),
@@ -2745,7 +2788,7 @@ fn defer_test_defer_with_mutliple_conditions_and_labels() {
               Defer {
                 Primary {
                   { t { x u { a } } }:
-                  Fetch(service: "Subgraph1", id: 2) {
+                  Fetch(service: "Subgraph1", id: 11) {
                     {
                       t {
                         __typename
@@ -2760,7 +2803,7 @@ fn defer_test_defer_with_mutliple_conditions_and_labels() {
                     }
                   },
                 }, [
-                  Deferred(depends: [2], path: "t", label: "foo") {
+                  Deferred(depends: [11], path: "t", label: "foo") {
                     { y }:
                     Flatten(path: "t") {
                       Fetch(service: "Subgraph2") {
@@ -2778,7 +2821,7 @@ fn defer_test_defer_with_mutliple_conditions_and_labels() {
                       },
                     },
                   },
-                  Deferred(depends: [2], path: "t/u") {
+                  Deferred(depends: [11], path: "t/u") {
                     { b }:
                     Flatten(path: "t.u") {
                       Fetch(service: "Subgraph3") {
@@ -2807,7 +2850,7 @@ fn defer_test_defer_with_mutliple_conditions_and_labels() {
                 Primary {
                   { t { x y } }:
                   Sequence {
-                    Fetch(service: "Subgraph1", id: 3) {
+                    Fetch(service: "Subgraph1", id: 19) {
                       {
                         t {
                           __typename
@@ -2833,7 +2876,7 @@ fn defer_test_defer_with_mutliple_conditions_and_labels() {
                     },
                   },
                 }, [
-                  Deferred(depends: [3], path: "t", label: "bar") {
+                  Deferred(depends: [19], path: "t", label: "bar") {
                     { u { a b } }:
                     Sequence {
                       Flatten(path: "t") {
@@ -4247,4 +4290,76 @@ fn defer_test_user_label_shaped_like_generated_label() {
     // The user's label survives; the unlabeled defer stays unlabeled.
     assert!(plan.contains(r#"label: "qp__0""#));
     assert_eq!(plan.matches("label:").count(), 1);
+}
+
+#[test]
+fn defer_with_skip_on_fragment_spread_and_fetches_merged_across_defer_boundary() {
+    // Two candidate plans for `t { e { a c } }`: either fetch `t.e` keys from Subgraph1's root,
+    // or start from Subgraph2's root and hop through Subgraph1 for `T.e`. When both are combined,
+    // the two deferred Subgraph2 fetches for `E` get merged into one node with a non-deferred
+    // parent and a deferred parent; processing that node used to panic.
+    let planner = planner!(
+        config = config_with_defer(),
+        Subgraph1: r#"
+        type Query { t: T @shareable }
+        type T @key(fields: "k") { k: ID! e: E }
+        type E @key(fields: "id") { id: ID! }
+        "#,
+        Subgraph2: r#"
+        type Query { t: T @shareable }
+        type T @key(fields: "k") { k: ID! }
+        type E @key(fields: "id") { id: ID! a: Int c: Int }
+        "#,
+    );
+    assert_plan!(planner,
+        r#"
+        query($s: Boolean!) { ...D @defer }
+        fragment D on Query { ...Q @skip(if: $s) }
+        fragment Q on Query { t { e { a c } } }
+        "#,
+        @r#"
+    QueryPlan {
+      Defer {
+        Primary {
+          Skip(if: $s) {
+            Fetch(service: "Subgraph1", id: 0) {
+              {
+                ... {
+                  t {
+                    e {
+                      __typename
+                      id
+                    }
+                  }
+                }
+              }
+            },
+          },
+        }, [
+          Deferred(depends: [0], path: "") {
+            { ... { ... @skip(if: $s) { t { e { a c } } } } }:
+            Skip(if: $s) {
+              Flatten(path: "t.e") {
+                Fetch(service: "Subgraph2") {
+                  {
+                    ... on E {
+                      __typename
+                      id
+                    }
+                  } =>
+                  {
+                    ... on E {
+                      a
+                      c
+                    }
+                  }
+                },
+              },
+            },
+          },
+        ]
+      },
+    }
+    "#
+    );
 }

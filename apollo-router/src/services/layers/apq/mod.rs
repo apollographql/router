@@ -83,17 +83,74 @@ impl APQExpander {
     ///
     /// This must happen before GraphQL query parsing.
     ///
-    /// This functions similarly to a checkpoint service, short-circuiting the pipeline on error
-    /// (using an `Err()` return value).
-    /// The user of this function is responsible for propagating short-circuiting.
-    #[expect(clippy::result_large_err, reason = "err is smaller than ok")]
-    pub(crate) async fn supergraph_request(
-        &self,
-        request: SupergraphRequest,
-    ) -> Result<SupergraphRequest, SupergraphResponse> {
+    /// Decides every request here except one that carries a hash without its query: that one
+    /// returns [`ApqStep::Lookup`], because reading the cache may wait on Redis.
+    pub(crate) fn supergraph_request(&self, request: SupergraphRequest) -> ApqStep {
         match self.cache.as_ref() {
-            Some(cache) => apq_request(cache, request).await,
-            None => disabled_apq_request(request).await,
+            Some(cache) => apq_request(cache, request),
+            None => ApqStep::Ready(disabled_apq_request(request)),
+        }
+    }
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "consumed at once in call; boxing would allocate per request"
+)]
+pub(crate) enum ApqStep {
+    /// The request continues (`Ok`) or is answered (`Err`) without reading the cache.
+    Ready(Result<SupergraphRequest, SupergraphResponse>),
+    /// The request has only a hash, so its query must be read from the cache.
+    Lookup(ApqLookup),
+}
+
+pub(crate) struct ApqLookup {
+    cache: DeduplicatingCache<String, String>,
+    apq_hash: String,
+    request: SupergraphRequest,
+}
+
+impl ApqLookup {
+    /// Fills in the request's query from the cache, or answers with `PERSISTED_QUERY_NOT_FOUND`.
+    #[expect(clippy::result_large_err, reason = "err is smaller than ok")]
+    pub(crate) async fn resolve(self) -> Result<SupergraphRequest, SupergraphResponse> {
+        let Self {
+            cache,
+            apq_hash,
+            mut request,
+        } = self;
+        if let Ok(cached_query) = cache
+            .get(&redis_key(&apq_hash), |_| Ok(()))
+            .await
+            .get()
+            .await
+        {
+            let _ = request.context.insert(PERSISTED_QUERY_CACHE_HIT, true);
+            tracing::trace!("apq: cache hit");
+            request.supergraph_request.body_mut().query = Some(cached_query);
+            Ok(request)
+        } else {
+            let _ = request.context.insert(PERSISTED_QUERY_CACHE_HIT, false);
+            tracing::trace!("apq: cache miss");
+            let errors = vec![
+                crate::error::Error::builder()
+                    .message("PersistedQueryNotFound".to_string())
+                    .locations(Default::default())
+                    .extension_code("PERSISTED_QUERY_NOT_FOUND")
+                    .build(),
+            ];
+            let res = SupergraphResponse::builder()
+                .data(Value::default())
+                .errors(errors)
+                // Persisted query errors (especially "not found") need to be uncached, because
+                // hopefully we're about to fill in the APQ cache and the same request will
+                // succeed next time.
+                .header(CACHE_CONTROL, DONT_CACHE_HEADER_VALUE.clone())
+                .context(request.context)
+                .build()
+                .expect("response is valid");
+
+            Err(res)
         }
     }
 }
@@ -107,11 +164,7 @@ impl APQExpander {
 /// If the request contains only a hash, attempts to read the query from the APQ cache, and
 /// populates the query string in the request body.
 /// The request is rejected if the hash is not present in the cache.
-#[expect(clippy::result_large_err, reason = "err is smaller than ok")]
-async fn apq_request(
-    cache: &DeduplicatingCache<String, String>,
-    mut request: SupergraphRequest,
-) -> Result<SupergraphRequest, SupergraphResponse> {
+fn apq_request(cache: &DeduplicatingCache<String, String>, request: SupergraphRequest) -> ApqStep {
     let maybe_query_hash =
         PersistedQuery::maybe_from_request(&request).and_then(PersistedQuery::decode_hash);
 
@@ -127,7 +180,7 @@ async fn apq_request(
                 tokio::spawn(async move {
                     cache.insert(redis_key(&query_hash), query).await;
                 });
-                Ok(request)
+                ApqStep::Ready(Ok(request))
             } else {
                 tracing::debug!("apq: graphql request doesn't match provided sha256Hash");
                 let errors = vec![
@@ -144,45 +197,15 @@ async fn apq_request(
                     .context(request.context)
                     .build()
                     .expect("response is valid");
-                Err(res)
+                ApqStep::Ready(Err(res))
             }
         }
-        (Some((apq_hash, _)), _) => {
-            if let Ok(cached_query) = cache
-                .get(&redis_key(&apq_hash), |_| Ok(()))
-                .await
-                .get()
-                .await
-            {
-                let _ = request.context.insert(PERSISTED_QUERY_CACHE_HIT, true);
-                tracing::trace!("apq: cache hit");
-                request.supergraph_request.body_mut().query = Some(cached_query);
-                Ok(request)
-            } else {
-                let _ = request.context.insert(PERSISTED_QUERY_CACHE_HIT, false);
-                tracing::trace!("apq: cache miss");
-                let errors = vec![
-                    crate::error::Error::builder()
-                        .message("PersistedQueryNotFound".to_string())
-                        .locations(Default::default())
-                        .extension_code("PERSISTED_QUERY_NOT_FOUND")
-                        .build(),
-                ];
-                let res = SupergraphResponse::builder()
-                    .data(Value::default())
-                    .errors(errors)
-                    // Persisted query errors (especially "not found") need to be uncached, because
-                    // hopefully we're about to fill in the APQ cache and the same request will
-                    // succeed next time.
-                    .header(CACHE_CONTROL, DONT_CACHE_HEADER_VALUE.clone())
-                    .context(request.context)
-                    .build()
-                    .expect("response is valid");
-
-                Err(res)
-            }
-        }
-        _ => Ok(request),
+        (Some((apq_hash, _)), _) => ApqStep::Lookup(ApqLookup {
+            cache: cache.clone(),
+            apq_hash,
+            request,
+        }),
+        _ => ApqStep::Ready(Ok(request)),
     }
 }
 
@@ -204,7 +227,7 @@ pub(crate) fn calculate_hash_for_query(query: &str) -> String {
 
 /// Used when APQ is disabled. Rejects requests that try to use a persisted query hash anyways.
 #[expect(clippy::result_large_err, reason = "err is smaller than ok")]
-async fn disabled_apq_request(
+fn disabled_apq_request(
     request: SupergraphRequest,
 ) -> Result<SupergraphRequest, SupergraphResponse> {
     if request

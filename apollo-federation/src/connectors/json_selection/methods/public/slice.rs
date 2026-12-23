@@ -33,7 +33,8 @@ fn slice_method(
     let length = if let JSON::Array(array) = data {
         array.len() as i64
     } else if let JSON::String(s) = data {
-        s.as_str().len() as i64
+        // Strings are sliced by char, not byte, as ->first, ->last and ->get index them.
+        s.as_str().chars().count() as i64
     } else {
         return (
             None,
@@ -76,29 +77,22 @@ fn slice_method(
             .max(0)
             .min(length) as usize;
 
+        // An end before the start selects nothing.
+        let count = end.saturating_sub(start);
+
         let array = match data {
             JSON::Array(array) => {
-                if end - start > 0 {
-                    JSON::Array(
-                        array
-                            .iter()
-                            .skip(start)
-                            .take(end - start)
-                            .cloned()
-                            .collect(),
-                    )
-                } else {
-                    JSON::Array(Vec::new())
-                }
+                JSON::Array(array.iter().skip(start).take(count).cloned().collect())
             }
 
-            JSON::String(s) => {
-                if end - start > 0 {
-                    JSON::String(s.as_str()[start..end].to_string().into())
-                } else {
-                    JSON::String("".to_string().into())
-                }
-            }
+            JSON::String(s) => JSON::String(
+                s.as_str()
+                    .chars()
+                    .skip(start)
+                    .take(count)
+                    .collect::<String>()
+                    .into(),
+            ),
 
             _ => unreachable!(),
         };
@@ -155,7 +149,9 @@ fn slice_shape(
 #[cfg(test)]
 mod tests {
     use serde_json_bytes::json;
+    use strum::IntoEnumIterator;
 
+    use crate::connectors::ConnectSpec;
     use crate::selection;
 
     #[test]
@@ -220,5 +216,45 @@ mod tests {
             selection!("$->slice(1, 3)").apply_to(&json!("h")),
             (Some(json!("")), vec![]),
         );
+    }
+
+    #[test]
+    fn slice_string_indices_count_chars_not_bytes() {
+        for spec in ConnectSpec::iter().filter(|spec| *spec >= ConnectSpec::V0_2) {
+            for (source, expected) in [
+                // Byte index 1 is inside the two-byte "é".
+                ("$('é🙂')->slice(1)", json!("🙂")),
+                ("$('é🙂')->slice(0, 1)", json!("é")),
+                ("$('aé🙂b')->slice(1, 3)", json!("é🙂")),
+                // Byte offsets would land on a boundary here but select "🙂b".
+                ("$('aé🙂b')->slice(3)", json!("b")),
+                ("$('é🙂')->slice(-5, 99)", json!("é🙂")),
+                ("$('é🙂')->slice(2)", json!("")),
+            ] {
+                assert_eq!(
+                    selection!(source, spec).apply_to(&json!(null)),
+                    (Some(expected), vec![]),
+                    "{spec:?}: {source}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn slice_with_reversed_indices_returns_empty() {
+        for spec in ConnectSpec::iter().filter(|spec| *spec >= ConnectSpec::V0_2) {
+            for (source, expected) in [
+                ("$([0, 1, 2])->slice(2, 1)", json!([])),
+                ("$([0, 1, 2])->slice(3, 0)", json!([])),
+                ("$('abc')->slice(2, 1)", json!("")),
+                ("$('abc')->slice(5, -1)", json!("")),
+            ] {
+                assert_eq!(
+                    selection!(source, spec).apply_to(&json!(null)),
+                    (Some(expected), vec![]),
+                    "{spec:?}: {source}",
+                );
+            }
+        }
     }
 }

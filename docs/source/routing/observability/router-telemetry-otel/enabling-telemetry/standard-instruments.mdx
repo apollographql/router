@@ -88,16 +88,38 @@ You can attach custom attributes using [router selectors](/router/configuration/
 - `apollo.router.graphql_error` - counts GraphQL errors in responses. Also counts errors which occur during the response validation and connectors' response mapping phases, which are represented in client responses as `extensions.valueCompletion` and `extensions.connectorErrors` respectively instead of actual GraphQL errors. Attributes:
   - `code`: error code, including `RESPONSE_VALIDATION_FAILED` in the case of a value completion error.
 
-## Cache
+<a id="cache"></a>
+## In-memory Cache
 
-- `apollo.router.cache.size` — Number of entries in the cache
+The router has several in-memory caches that emit different metrics.
+
+### `apollo.platform.*`
+
+These metrics are emitted by the in-memory cache for GraphQL query parsing.
+
+`apollo.platform.cache.memory.size` - Number of entries in the cache.
+- `cache.type` - always `memory`
+- `cache.name` - the name of the cache: `query_parsing`
+
+`apollo.platform.cache.lookup.duration` - Histogram recording the time taken by cache lookups, in seconds.
+- `cache.type` - always `memory`
+- `cache.name` - the name of the cache: `query_parsing`
+- `cache.status` - `hit` or `miss`
+
+### `apollo.router.*`
+
+These metrics are emitted by the in-memory caches for APQ, query planning, and introspection.
+
+In the future, all in-memory caches will migrate to the `apollo.platform.*` metrics.
+
+- `apollo.router.cache.size` - Number of entries in the cache
 - `apollo.router.cache.hit.time` - Time to hit the cache in seconds
 - `apollo.router.cache.hit.time.count` - Number of cache hits
 - `apollo.router.cache.miss.time` - Time to miss the cache in seconds
 - `apollo.router.cache.miss.time.count` - Number of cache misses
 - `apollo.router.cache.storage.estimated_size` - The estimated storage size of the cache in bytes (query planner in memory only).
 
-All cache metrics listed above have the following attributes:
+These cache metrics have the following attributes:
 
 - `kind`: the cache being queried (`apq`, `query planner`, `introspection`)
 - `storage`: The backend storage of the cache (`memory`, `redis`)
@@ -324,7 +346,23 @@ telemetry:
 
   A request that is cancelled before it finishes (for example, because the client disconnected) is counted under the outcome it had when it was cancelled. If a `leader` is cancelled, its request keeps running for any `follower` waiting on it, and each keeps its own outcome. A subgraph `timeout` doesn't cancel requests: every request sharing the timed-out fetch receives its error and keeps its own outcome.
 
+## Service pools
+
+Each subgraph's, connector source's and connector's request handling is kept in a pool of instances, so that concurrent requests don't wait for one another to start. A request takes an idle instance, or makes a new one if none is idle, and returns it once the request is sent. Every pool reports these metrics, with the attribute `apollo.service_pool.name` naming the pool: `subgraph:<subgraph name>`, `connector_source:<subgraph name>.<source name>`, or `connector:<subgraph name>.<source name>`. All the connectors that use one `@source` report together under its `connector:` name. A connector without a `@source` has a pool of its own, named after its subgraph and where its `@connect` sits, such as `connector:users.Query_users_0`.
+
+- `apollo.service_pool.instance.count` - An up-down counter of the instances in the pool. Attributes:
+  - `apollo.service_pool.instance.state`: `idle` for an instance waiting in the pool, or `in_use` for one held by a request that hasn't been sent yet.
+- `apollo.service_pool.acquire.duration` - A histogram, in seconds, of the time taken to get an instance ready for a request. Attributes:
+  - `apollo.service_pool.acquire.phase`: `create` for making a new instance because none was idle, or `ready` for the wait until the instance could take the request. A long `ready` time means a plugin's subgraph or connector service is slow to accept requests.
+- `apollo.service_pool.instance.dropped` - A counter of instances discarded instead of returned to the pool. Attributes:
+  - `apollo.service_pool.instance.drop_reason`: `full` when the pool already held as many idle instances as it keeps (eight for each CPU available to the router), `abandoned` when the request was cancelled before it was sent, or `failed` when the instance couldn't become ready.
+
 ## Limits
+
+- `apollo.platform.qos.limits.requests` counts requests that reach a configured [traffic-shaping rate limit](/graphos/routing/performance/traffic-shaping#rate-limiting). Each quota check increments the counter once.
+  - `limit.kind` is `rate`.
+  - `limit.name` identifies the bucket as `router`, `subgraph:<name>`, or `connector:<subgraph>.<source>`.
+  - `limit.status` is `accepted` or `rejected`. Router concurrency refusals occur before the quota check.
 
 - `apollo.router.limits.subgraph_response_size.exceeded`: A counter of subgraph responses aborted because their body exceeded the configured `http_max_response_size` limit under `limits.subgraph`.
   - `subgraph.name`: The name of the subgraph whose response was aborted.
@@ -363,6 +401,12 @@ telemetry:
   - `server.address` - The address that the router is listening on.
   - `server.port` - The port that the router is listening on if not a unix socket.
   - `http.connection.state` - Either `active` or `terminating`.
+- `apollo.router.server.connection.errors` - Number of client connections the router closed with a protocol error code. Only HTTP/2 connections are counted. It increments once per connection when the router closes it with a GOAWAY frame carrying an error code, including during a graceful shutdown. Requests still in progress on that connection may get no response, or only part of one. Not counted: connections the client closes, connections where the client sent its own error code before the router closed them, network errors, and connections closed cleanly by a graceful shutdown.
+  - `network.protocol.name` - Always `http`.
+  - `network.protocol.version` - The HTTP version of the connection. Always `2`.
+  - `server.address` - The address that the router is listening on.
+  - `server.port` - The port that the router is listening on if not a unix socket.
+  - `error.type` - The HTTP/2 error code the router sent when it closed the connection, named as in [RFC 9113 section 7](https://www.rfc-editor.org/rfc/rfc9113#section-7), or `_OTHER` for a code outside that list.
 
 ## Query parsing
 

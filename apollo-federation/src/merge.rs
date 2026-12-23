@@ -1293,6 +1293,7 @@ fn link_directive_definition() -> DirectiveDefinition {
         ],
         locations: IndexSet::from_iter([DirectiveLocation::Schema]),
         repeatable: true,
+        directives: Default::default(),
     }
 }
 
@@ -1518,6 +1519,7 @@ fn join_enum_value_directive_definition() -> DirectiveDefinition {
         })],
         locations: IndexSet::from_iter([DirectiveLocation::EnumValue]),
         repeatable: true,
+        directives: Default::default(),
     }
 }
 
@@ -1556,6 +1558,7 @@ fn join_directive_directive_definition() -> DirectiveDefinition {
             DirectiveLocation::FieldDefinition,
         ]),
         repeatable: true,
+        directives: Default::default(),
     }
 }
 
@@ -1642,6 +1645,7 @@ fn join_field_directive_definition() -> DirectiveDefinition {
             DirectiveLocation::InputFieldDefinition,
         ]),
         repeatable: true,
+        directives: Default::default(),
     }
 }
 
@@ -1725,6 +1729,7 @@ fn join_graph_directive_definition() -> DirectiveDefinition {
         ],
         locations: IndexSet::from_iter([DirectiveLocation::EnumValue]),
         repeatable: false,
+        directives: Default::default(),
     }
 }
 
@@ -1754,6 +1759,7 @@ fn join_implements_directive_definition() -> DirectiveDefinition {
         ],
         locations: IndexSet::from_iter([DirectiveLocation::Interface, DirectiveLocation::Object]),
         repeatable: true,
+        directives: Default::default(),
     }
 }
 
@@ -1814,6 +1820,7 @@ fn join_type_directive_definition() -> DirectiveDefinition {
             DirectiveLocation::Union,
         ]),
         repeatable: true,
+        directives: Default::default(),
     }
 }
 
@@ -1840,6 +1847,7 @@ fn join_union_member_directive_definition() -> DirectiveDefinition {
         ],
         locations: IndexSet::from_iter([DirectiveLocation::Union]),
         repeatable: true,
+        directives: Default::default(),
     }
 }
 
@@ -1924,6 +1932,7 @@ fn add_core_feature_inaccessible(supergraph: &mut Schema) {
                 DirectiveLocation::InputFieldDefinition,
             ]),
             repeatable: false,
+            directives: Default::default(),
         }),
     );
 }

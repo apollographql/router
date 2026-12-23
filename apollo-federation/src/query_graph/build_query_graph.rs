@@ -94,7 +94,10 @@ pub fn build_federated_query_graph(
                 )?
                 .build()
             })?;
-    FederatedQueryGraphBuilder::new(query_graph, supergraph_schema)?.build()
+    // GraphQL Federation: `@provides` "is an execution-time optimization and never a
+    // requirement for resolvability", so satisfiability ignores it for source schemas; query
+    // planning still uses it.
+    FederatedQueryGraphBuilder::new(query_graph, supergraph_schema, !for_query_planning)?.build()
 }
 
 // PORT_NOTE: Corresponds to `buildSupergraphAPIQueryGraph` from JS.
@@ -1148,12 +1151,15 @@ struct FederatedQueryGraphBuilder {
     base: BaseQueryGraphBuilder,
     supergraph_schema: ValidFederationSchema,
     subgraphs: FederatedQueryGraphBuilderSubgraphs,
+    /// Skip `@provides` of GraphQL Federation source schemas (satisfiability).
+    ignore_source_schema_provides: bool,
 }
 
 impl FederatedQueryGraphBuilder {
     fn new(
         mut query_graph: QueryGraph,
         supergraph_schema: ValidFederationSchema,
+        ignore_source_schema_provides: bool,
     ) -> Result<Self, FederationError> {
         query_graph.supergraph_schema = Some(supergraph_schema.clone());
         let base = BaseQueryGraphBuilder::new(
@@ -1169,6 +1175,7 @@ impl FederatedQueryGraphBuilder {
             base,
             supergraph_schema,
             subgraphs,
+            ignore_source_schema_provides,
         })
     }
 
@@ -1886,6 +1893,9 @@ impl FederatedQueryGraphBuilder {
             let source = source.clone();
             let schema = self.base.query_graph.schema_by_source(&source)?;
             let subgraph_data = self.subgraphs.get(&source)?;
+            if self.ignore_source_schema_provides && subgraph_data.is_source_schema {
+                continue;
+            }
             let field = field_definition_position.get(schema.schema())?;
             let field_type_pos = schema.get_type(field.ty.inner_named_type())?;
             let mut all_conditions = Vec::new();
@@ -2271,8 +2281,14 @@ impl FederatedQueryGraphBuilder {
                     .base
                     .query_graph
                     .types_to_nodes_by_source(source)?
-                    .get(&type_pos.type_name)
-                    .ok_or_else(|| SingleFederationError::Internal {
+                    .get(&type_pos.type_name);
+                // A source schema has no `_Entity` union to make every entity reachable, so a type
+                // that none of its fields return has no node and needs no self-edges.
+                if possible_nodes.is_none() && subgraph_data.is_source_schema {
+                    continue;
+                }
+                let possible_nodes =
+                    possible_nodes.ok_or_else(|| SingleFederationError::Internal {
                         message: format!(
                             "Types-to-nodes map missing type \"{type_pos}\" in subgraph \"{source}\"",
                         ),
@@ -2393,6 +2409,9 @@ impl FederatedQueryGraphBuilderSubgraphs {
                 .from_context_directive_definition(schema)?
                 .name
                 .clone();
+            let is_source_schema = schema
+                .subgraph_metadata()
+                .is_some_and(|metadata| metadata.is_composite_schema());
             subgraphs.map.insert(
                 source.clone(),
                 FederatedQueryGraphBuilderSubgraphData {
@@ -2404,6 +2423,7 @@ impl FederatedQueryGraphBuilderSubgraphs {
                     overrides_directive_definition_name,
                     context_directive_definition_name,
                     from_context_directive_definition_name,
+                    is_source_schema,
                 },
             );
         }
@@ -2432,6 +2452,8 @@ struct FederatedQueryGraphBuilderSubgraphData {
     overrides_directive_definition_name: Name,
     context_directive_definition_name: Name,
     from_context_directive_definition_name: Name,
+    /// Whether the subgraph is a GraphQL Federation source schema.
+    is_source_schema: bool,
 }
 
 #[derive(Debug)]

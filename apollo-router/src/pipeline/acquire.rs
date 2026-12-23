@@ -16,6 +16,8 @@ use crate::cache::storage::connect_redis;
 use crate::configuration::Configuration;
 use crate::plugin::DynPlugin;
 use crate::plugin::PluginInit;
+use crate::plugin::PluginState;
+use crate::plugin::PluginStates;
 use crate::plugins::telemetry::reload::otel::apollo_opentelemetry_initialized;
 use crate::plugins::traffic_shaping::APOLLO_TRAFFIC_SHAPING;
 use crate::plugins::traffic_shaping::TrafficShaping;
@@ -28,13 +30,13 @@ use crate::services::http::service::HttpClientInputs;
 use crate::services::layers::persisted_queries::PersistedQueryExpander;
 use crate::services::subgraph::http::create_certificate_store;
 use crate::spec::Schema;
-use crate::uplink::license_enforcement::LicenseState;
 
 /// Everything the acquire phase produces; the assemble phase consumes it infallibly.
 pub(super) struct Acquired {
     pub(super) query_planner: Arc<QueryPlanner>,
     pub(super) subgraph_schemas: Arc<SubgraphSchemas>,
     pub(super) plugins: Arc<Plugins>,
+    pub(super) plugin_states: Arc<PluginStates>,
     pub(super) http_client_inputs: HttpClientInputsMaps,
     pub(super) query_plan_redis: Option<RedisCacheStorage>,
     pub(super) apq_redis: Option<RedisCacheStorage>,
@@ -45,27 +47,24 @@ pub(super) async fn acquire(
     configuration: &Arc<Configuration>,
     schema: &Arc<Schema>,
     previous_config: Option<Arc<Configuration>>,
+    previous_states: Option<&PluginStates>,
     extra_plugins: Option<Vec<(String, Box<dyn DynPlugin>)>>,
-    license: Arc<LicenseState>,
-    bootstrap_telemetry_plugin: Option<Box<dyn DynPlugin>>,
+    bootstrap_telemetry_plugin: Option<(Box<dyn DynPlugin>, PluginState)>,
 ) -> Result<Acquired, BoxError> {
     let (query_planner, subgraph_schemas) = create_query_planner(schema, configuration)?;
 
-    let plugins: Arc<Plugins> = Arc::new(
-        create_plugins(
-            configuration,
-            schema,
-            subgraph_schemas.clone(),
-            bootstrap_telemetry_plugin,
-            extra_plugins,
-            license,
-            previous_config,
-        )
-        .instrument(tracing::info_span!("plugins"))
-        .await?
-        .into_iter()
-        .collect(),
-    );
+    let (plugins, plugin_states) = create_plugins(
+        configuration,
+        schema,
+        subgraph_schemas.clone(),
+        bootstrap_telemetry_plugin,
+        extra_plugins,
+        previous_config,
+        previous_states,
+    )
+    .instrument(tracing::info_span!("plugins"))
+    .await?;
+    let plugins = Arc::new(plugins);
 
     let http_client_inputs = tracing::info_span!("http_client_inputs")
         .in_scope(|| parse_http_client_inputs(&plugins, schema, configuration))?;
@@ -87,6 +86,7 @@ pub(super) async fn acquire(
         query_planner,
         subgraph_schemas,
         plugins,
+        plugin_states: Arc::new(plugin_states),
         http_client_inputs,
         query_plan_redis,
         apq_redis,
@@ -108,9 +108,8 @@ pub(super) async fn acquire(
 pub(super) async fn maybe_bootstrap_telemetry(
     configuration: &Configuration,
     schema: &Schema,
-    license: &Arc<LicenseState>,
     previous_config: Option<&Configuration>,
-) -> Result<Option<Box<dyn DynPlugin>>, BoxError> {
+) -> Result<Option<(Box<dyn DynPlugin>, PluginState)>, BoxError> {
     let plugin_registry = &*crate::plugin::PLUGINS;
     let mut initial_telemetry_plugin = None;
 
@@ -123,27 +122,24 @@ pub(super) async fn maybe_bootstrap_telemetry(
     {
         // No previous config: this branch only runs on first boot (`previous_config`
         // is `None` per the guard above).
-        let telemetry_init = PluginInit::builder()
+        let telemetry_init = PluginInit::router_builder()
             .config(())
-            .supergraph_sdl(schema.raw_sdl.clone())
-            .supergraph_schema_id(schema.schema_id.clone().into_inner())
-            .supergraph_schema(Arc::new(schema.supergraph_schema().clone()))
+            .schema(schema)
             .notify(configuration.notify.clone())
-            .license(license.clone())
             .full_config(configuration.validated_yaml.clone())
             .and_original_config_yaml(configuration.raw_yaml.clone())
             .build()
             .with_config(plugin_config.clone(), None);
 
-        match factory.create_from_config(telemetry_init).await {
-            Ok(plugin) => {
+        match factory.create_from_config(telemetry_init, None).await {
+            Ok((plugin, state)) => {
                 if let Some(telemetry) = plugin
                     .as_any()
                     .downcast_ref::<crate::plugins::telemetry::Telemetry>()
                 {
                     telemetry.activate();
                 }
-                initial_telemetry_plugin = Some(plugin);
+                initial_telemetry_plugin = Some((plugin, state));
             }
             Err(e) => return Err(e),
         }

@@ -20,13 +20,16 @@ impl HeaderValue {
     pub fn parse_with_spec(s: &str, spec: ConnectSpec) -> Result<Self, string_template::Error> {
         let template = StringTemplate::parse_with_spec(s, spec)?;
         // Validate that any constant parts are valid header values.
+        // `from_bytes` rather than `from_str`, which rejects non-ASCII values.
         for part in &template.parts {
             let Part::Constant(constant) = part else {
                 continue;
             };
-            http::HeaderValue::from_str(&constant.value).map_err(|_| string_template::Error {
-                message: format!("invalid value `{}`", constant.value),
-                location: constant.location.clone(),
+            http::HeaderValue::from_bytes(constant.value.as_bytes()).map_err(|_| {
+                string_template::Error {
+                    message: format!("invalid value `{}`", constant.value),
+                    location: constant.location.clone(),
+                }
             })?;
         }
         Ok(Self(template))
@@ -43,7 +46,8 @@ impl HeaderValue {
     ) -> Result<(http::HeaderValue, Vec<ApplyToError>), String> {
         let (interpolated, apply_to_errors) =
             self.0.interpolate(vars).map_err(|e| e.to_string())?;
-        let result = http::HeaderValue::from_str(&interpolated).map_err(|e| e.to_string())?;
+        let result =
+            http::HeaderValue::from_bytes(interpolated.as_bytes()).map_err(|e| e.to_string())?;
         Ok((result, apply_to_errors))
     }
 }
@@ -458,6 +462,17 @@ mod test_interpolate {
         assert_eq!(
             value.interpolate(&vars).unwrap().0,
             http::HeaderValue::from_static("before foo after")
+        );
+    }
+
+    #[test]
+    fn test_interpolate_non_ascii() {
+        let value = HeaderValue::from_str("{$config.one}").unwrap();
+        let mut vars = IndexMap::default();
+        vars.insert("$config".to_string(), json!({"one": "Одеса 😊"}));
+        assert_eq!(
+            value.interpolate(&vars).unwrap().0.as_bytes(),
+            "Одеса 😊".as_bytes()
         );
     }
 

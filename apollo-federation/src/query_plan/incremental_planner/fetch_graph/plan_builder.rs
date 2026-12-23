@@ -22,6 +22,8 @@ use super::super::defer::DeferInfo;
 use super::FETCH_COST;
 use super::FetchGraph;
 use super::FetchGroupKind;
+use super::InputContribution;
+use super::MEMBER_COST;
 use super::pipelining_factor;
 use crate::error::FederationError;
 use crate::operation::DirectiveList;
@@ -36,14 +38,17 @@ use crate::query_graph::graph_path::operation::OpGraphPathContext;
 use crate::query_plan::DeferNode;
 use crate::query_plan::DeferredDeferBlock;
 use crate::query_plan::DeferredDependency;
+use crate::query_plan::FetchDataKeyRenamer;
 use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::FetchDataRewrite;
+use crate::query_plan::NodeId;
 use crate::query_plan::PlanNode;
 use crate::query_plan::PrimaryDeferBlock;
 use crate::query_plan::QueryPlanCost;
 use crate::query_plan::conditions::ConditionKind;
 use crate::query_plan::conditions::Conditions;
 use crate::query_plan::conditions::remove_conditions_from_selection_set;
+use crate::query_plan::fetch_dependency_graph::FetchIdGenerator;
 use crate::query_plan::fetch_dependency_graph::compute_input_rewrites_on_key_fetch;
 use crate::query_plan::fetch_dependency_graph::operation_for_entities_fetch;
 use crate::query_plan::fetch_dependency_graph::operation_for_query_fetch;
@@ -70,9 +75,16 @@ pub(crate) struct PlanBuildContext<'a> {
     /// Numbers fetch nodes referenced by deferred blocks' `depends`; spans
     /// the whole plan so per-field mutation planning cannot collide ids.
     pub(crate) fetch_id_counter: u64,
+    /// Draws the id of each node in the plan, from ids shared by the whole plan.
+    pub(crate) fetch_id_generator: Arc<FetchIdGenerator>,
     /// When true, generated subgraph operations skip document validation
     /// and selection-set validation (valid by construction).
     pub(crate) skip_validation: bool,
+}
+
+struct ContextInputs {
+    variables: Vec<(Name, Node<apollo_compiler::ast::Type>)>,
+    rewrites: Vec<Arc<FetchDataRewrite>>,
 }
 
 /// Per-node metadata for materializing one plan's slice of the graph (the
@@ -82,28 +94,72 @@ struct PlanScope<'a> {
     depth: &'a [u32],
     /// Fetch IDs for defer dependency tracking.
     fetch_ids: Option<&'a HashMap<NodeIndex, u64>>,
+    units: &'a Units,
+    selections: &'a NodeSelections,
 }
 
-/// Stamp a fetch ID on the innermost FetchNode: bare, Flatten-wrapped, or
-/// gated behind variable @skip/@include Condition wrappers.
-fn stamp_fetch_id(plan_node: &mut PlanNode, id: u64) {
-    match plan_node {
-        PlanNode::Fetch(fetch) => {
-            fetch.id = Some(id);
-        }
-        PlanNode::Flatten(flatten) => {
-            stamp_fetch_id(&mut flatten.node, id);
-        }
-        PlanNode::Condition(condition) => {
-            if let Some(node) = condition.if_clause.as_deref_mut() {
-                stamp_fetch_id(node, id);
-            }
-            if let Some(node) = condition.else_clause.as_deref_mut() {
-                stamp_fetch_id(node, id);
-            }
-        }
-        _ => {}
+type NodeSelections = HashMap<NodeIndex, (SelectionSet, Conditions)>;
+
+#[derive(Default)]
+struct Units {
+    members: HashMap<NodeIndex, Vec<NodeIndex>>,
+    parents: HashMap<NodeIndex, Vec<NodeIndex>>,
+    children: HashMap<NodeIndex, Vec<NodeIndex>>,
+}
+
+impl Units {
+    fn members(&self, unit: NodeIndex) -> &[NodeIndex] {
+        &self.members[&unit]
     }
+
+    fn parents(&self, unit: NodeIndex) -> &[NodeIndex] {
+        self.parents.get(&unit).map_or(&[], Vec::as_slice)
+    }
+
+    fn children(&self, unit: NodeIndex) -> &[NodeIndex] {
+        self.children.get(&unit).map_or(&[], Vec::as_slice)
+    }
+}
+
+pub(crate) struct BuiltFetch {
+    pub(crate) fetch: crate::query_plan::FetchNode,
+    pub(crate) merge_at: Option<Vec<FetchDataPathElement>>,
+    pub(crate) conditions: Vec<(Name, ConditionKind)>,
+}
+
+impl BuiltFetch {
+    fn into_plan_node(self, ids: &FetchIdGenerator) -> PlanNode {
+        // Wrap entity/root-hop fetches in FlattenNode.
+        let plan_node = match self.merge_at {
+            Some(merge_at) => PlanNode::Flatten(crate::query_plan::FlattenNode::at_path(
+                merge_at,
+                self.fetch,
+                NodeId(ids.next_id()),
+            )),
+            None => PlanNode::Fetch(Box::new(self.fetch)),
+        };
+        // Gate the fetch on its hoisted group conditions.
+        gated(plan_node, self.conditions, ids)
+    }
+}
+
+pub(super) fn gated(
+    node: PlanNode,
+    conditions: impl IntoIterator<Item = (Name, ConditionKind)>,
+    ids: &FetchIdGenerator,
+) -> PlanNode {
+    conditions.into_iter().fold(node, |node, (name, kind)| {
+        let (if_clause, else_clause) = match kind {
+            ConditionKind::Skip => (None, Some(Box::new(node))),
+            ConditionKind::Include => (Some(Box::new(node)), None),
+        };
+        PlanNode::Condition(Box::new(crate::query_plan::ConditionNode {
+            condition_variable: name,
+            if_clause,
+            else_clause,
+            node_id: NodeId(ids.next_id()),
+        }))
+    })
 }
 
 /// Whether a node with `defer_ref` is planned in the block for `label` or in
@@ -153,23 +209,25 @@ fn push_into_parallel(nodes: &mut Vec<PlanNode>, plan_node: PlanNode) {
 }
 
 /// None for no nodes, the node itself for one, a SequenceNode otherwise.
-fn reduce_sequence(mut nodes: Vec<PlanNode>) -> Option<PlanNode> {
+fn reduce_sequence(mut nodes: Vec<PlanNode>, ids: &FetchIdGenerator) -> Option<PlanNode> {
     match nodes.len() {
         0 => None,
         1 => nodes.pop(),
         _ => Some(PlanNode::Sequence(crate::query_plan::SequenceNode {
             nodes,
+            node_id: NodeId(ids.next_id()),
         })),
     }
 }
 
 /// None for no nodes, the node itself for one, a ParallelNode otherwise.
-fn reduce_parallel(mut nodes: Vec<PlanNode>) -> Option<PlanNode> {
+fn reduce_parallel(mut nodes: Vec<PlanNode>, ids: &FetchIdGenerator) -> Option<PlanNode> {
     match nodes.len() {
         0 => None,
         1 => nodes.pop(),
         _ => Some(PlanNode::Parallel(crate::query_plan::ParallelNode {
             nodes,
+            node_id: NodeId(ids.next_id()),
         })),
     }
 }
@@ -317,6 +375,7 @@ impl FetchGraph {
                 node: primary_plan.map(Box::new),
             },
             deferred: deferred_blocks,
+            node_id: NodeId(ctx.fetch_id_generator.next_id()),
         });
 
         Ok((Some(defer_node), total_cost))
@@ -352,31 +411,146 @@ impl FetchGraph {
             }
         }
 
-        let members: HashSet<NodeIndex> = nodes.iter().copied().collect();
-        let scope = PlanScope { depth, fetch_ids };
+        let selections = self.batch_member_selections(ctx, nodes)?;
+        let units = self.units(nodes, &selections);
+        let unit_order = self.unit_order(nodes, &units);
+        let scope = PlanScope {
+            depth,
+            fetch_ids,
+            units: &units,
+            selections: &selections,
+        };
 
         // Levels count only parents inside this subset; parents outside it
-        // run in an enclosing or earlier defer block. `nodes` is in
-        // dependency order, so every member parent already has a level.
-        let mut levels: HashMap<NodeIndex, u32> = HashMap::with_capacity(nodes.len());
-        for &node in nodes {
+        // run in an enclosing or earlier defer block. `unit_order` is in
+        // dependency order, so every parent already has a level.
+        let mut levels: HashMap<NodeIndex, u32> = HashMap::with_capacity(unit_order.len());
+        for &unit in &unit_order {
             let mut level = 0;
-            for edge in self.graph.edges_directed(node, Direction::Incoming) {
-                let parent = edge.source();
-                if !members.contains(&parent) {
-                    continue;
-                }
-                let parent_level = levels.get(&parent).ok_or_else(|| {
+            for parent in units.parents(unit) {
+                let parent_level = levels.get(parent).ok_or_else(|| {
                     FederationError::internal("fetch groups are not in dependency order")
                 })?;
                 level = level.max(parent_level + 1);
             }
-            levels.insert(node, level);
+            levels.insert(unit, level);
         }
 
         let mut cost: QueryPlanCost = 0.0;
-        let plan = self.plan_by_level(ctx, nodes, &levels, &scope, &mut cost)?;
+        let plan = self.plan_by_level(ctx, &unit_order, &levels, &scope, &mut cost)?;
         Ok((plan, cost))
+    }
+
+    fn units(&self, nodes: &[NodeIndex], selections: &NodeSelections) -> Units {
+        let gates = |node: &NodeIndex| selections.get(node).map(|(_, conditions)| conditions);
+        let in_slice: HashSet<NodeIndex> = nodes.iter().copied().collect();
+        let mut unit_of: HashMap<NodeIndex, NodeIndex> = HashMap::with_capacity(nodes.len());
+        let mut units = Units::default();
+        for &node in nodes {
+            let unit =
+                self.batch_members(node)
+                    .and_then(|members| {
+                        members.iter().copied().find(|member| {
+                            in_slice.contains(member) && gates(member) == gates(&node)
+                        })
+                    })
+                    .unwrap_or(node);
+            unit_of.insert(node, unit);
+            units.members.entry(unit).or_default().push(node);
+        }
+        for &node in nodes {
+            let unit = unit_of[&node];
+            for edge in self.graph.edges_directed(node, Direction::Incoming) {
+                let Some(&parent) = unit_of.get(&edge.source()) else {
+                    continue;
+                };
+                let parents = units.parents.entry(unit).or_default();
+                if !parents.contains(&parent) {
+                    parents.push(parent);
+                    units.children.entry(parent).or_default().push(unit);
+                }
+            }
+        }
+        units
+    }
+
+    fn batch_member_selections(
+        &self,
+        ctx: &PlanBuildContext<'_>,
+        nodes: &[NodeIndex],
+    ) -> Result<NodeSelections, FederationError> {
+        let mut selections = NodeSelections::new();
+        for &node in nodes {
+            if self.batch_members(node).is_some() {
+                let (subgraph_schema, parent_type) = self.selection_parent(ctx, node)?;
+                let selection = self.node_selection(node, subgraph_schema, &parent_type)?;
+                selections.insert(node, selection);
+            }
+        }
+        Ok(selections)
+    }
+
+    fn selection_parent<'a>(
+        &self,
+        ctx: &PlanBuildContext<'a>,
+        node_idx: NodeIndex,
+    ) -> Result<(&'a ValidFederationSchema, CompositeTypeDefinitionPosition), FederationError> {
+        let node = &self.graph[node_idx];
+        let subgraph_schema = ctx.query_graph.schema_by_source(&node.subgraph)?;
+
+        // Parent type for the selection set; selections are materialized
+        // against the subgraph schema (add_at_path rebases supergraph
+        // OpPathElements onto it).
+        let parent_type: CompositeTypeDefinitionPosition = match &node.kind {
+            FetchGroupKind::Root { root_type } | FetchGroupKind::RootHop { root_type, .. } => {
+                root_type.clone()
+            }
+            FetchGroupKind::Entity { .. } => subgraph_schema
+                .entity_type()?
+                .ok_or_else(|| {
+                    FederationError::internal(format!(
+                        "Subgraph `{}` has no entities defined",
+                        node.subgraph
+                    ))
+                })?
+                .into(),
+        };
+        Ok((subgraph_schema, parent_type))
+    }
+
+    fn node_selection(
+        &self,
+        node_idx: NodeIndex,
+        subgraph_schema: &ValidFederationSchema,
+        parent_type: &CompositeTypeDefinitionPosition,
+    ) -> Result<(SelectionSet, Conditions), FederationError> {
+        let node = &self.graph[node_idx];
+        let mut selection_set = SelectionSet::empty(subgraph_schema.clone(), parent_type.clone());
+        for entry in node.selection_builder.entries() {
+            let path_vec = entry.path().to_vec();
+            selection_set.add_at_path_for_incremental_planner(&path_vec, entry.selections())?;
+        }
+        // Group-level @skip/@include: when every selection is gated by the
+        // shared variable conditions, hoist them out of the operation and
+        // gate the fetch itself (ConditionNodes below). Execution can then
+        // skip the fetch entirely. Unlike the reference planner, no
+        // handled-conditions set is threaded through: descendants are
+        // sequenced after their parent rather than nested inside its
+        // ConditionNode, so every node self-gates.
+        let group_conditions = common_selection_conditions(&selection_set)?;
+        Ok((selection_set, group_conditions))
+    }
+
+    fn unit_order(&self, nodes: &[NodeIndex], units: &Units) -> Vec<NodeIndex> {
+        let mut by_depth: Vec<NodeIndex> = nodes
+            .iter()
+            .copied()
+            .filter(|node| units.members.contains_key(node))
+            .collect();
+        if by_depth.len() < nodes.len() {
+            by_depth.sort_by_key(|unit| self.graph[*unit].pipeline_depth);
+        }
+        by_depth
     }
 
     /// Recursively build `DeferredDeferBlock`s for a set of labels; a label
@@ -467,6 +641,7 @@ impl FetchGraph {
                         node: inner_plan.map(Box::new),
                     },
                     deferred: inner_deferred,
+                    node_id: NodeId(ctx.fetch_id_generator.next_id()),
                 });
                 Some(Box::new(nested_defer))
             } else if nodes.is_empty() {
@@ -514,12 +689,12 @@ impl FetchGraph {
         cost: &mut QueryPlanCost,
     ) -> Result<Option<PlanNode>, FederationError> {
         let mut parallel = Vec::new();
-        for component in self.connected_components(nodes) {
+        for component in self.connected_components(nodes, scope.units) {
             if let Some(plan_node) = self.plan_component(ctx, &component, levels, scope, cost)? {
                 push_into_parallel(&mut parallel, plan_node);
             }
         }
-        Ok(reduce_parallel(parallel))
+        Ok(reduce_parallel(parallel, &ctx.fetch_id_generator))
     }
 
     /// Run a connected part's wavefront (its lowest-level fetches), each
@@ -541,7 +716,7 @@ impl FetchGraph {
         let (wavefront, rest): (Vec<NodeIndex>, Vec<NodeIndex>) = component
             .iter()
             .partition(|node| levels[*node] == wavefront_level);
-        let (branches, after) = self.assign_branches(&wavefront, &rest, levels);
+        let (branches, after) = self.assign_branches(&wavefront, &rest, levels, scope.units);
 
         let mut parallel = Vec::new();
         for (&wavefront_node, branch) in wavefront.iter().zip(&branches) {
@@ -552,19 +727,19 @@ impl FetchGraph {
             if let Some(plan_node) = self.plan_by_level(ctx, branch, levels, scope, cost)? {
                 push_into_sequence(&mut sequence, plan_node);
             }
-            if let Some(plan_node) = reduce_sequence(sequence) {
+            if let Some(plan_node) = reduce_sequence(sequence, &ctx.fetch_id_generator) {
                 push_into_parallel(&mut parallel, plan_node);
             }
         }
 
         let mut sequence = Vec::new();
-        if let Some(plan_node) = reduce_parallel(parallel) {
+        if let Some(plan_node) = reduce_parallel(parallel, &ctx.fetch_id_generator) {
             push_into_sequence(&mut sequence, plan_node);
         }
         if let Some(plan_node) = self.plan_by_level(ctx, &after, levels, scope, cost)? {
             push_into_sequence(&mut sequence, plan_node);
         }
-        Ok(reduce_sequence(sequence))
+        Ok(reduce_sequence(sequence, &ctx.fetch_id_generator))
     }
 
     /// Assign each fetch after the wavefront to the branch of the one
@@ -582,6 +757,7 @@ impl FetchGraph {
         wavefront: &[NodeIndex],
         rest: &[NodeIndex],
         levels: &HashMap<NodeIndex, u32>,
+        units: &Units,
     ) -> (Vec<Vec<NodeIndex>>, Vec<NodeIndex>) {
         // `rest` is in dependency order, so a fetch's parents in the part
         // are assigned before it is. Parents outside the part are already
@@ -593,8 +769,8 @@ impl FetchGraph {
             .collect();
         for &node in rest {
             let mut assignment = None;
-            for edge in self.graph.edges_directed(node, Direction::Incoming) {
-                let Some(&parent) = assignments.get(&edge.source()) else {
+            for unit_parent in units.parents(node) {
+                let Some(&parent) = assignments.get(unit_parent) else {
                     continue;
                 };
                 assignment = match assignment {
@@ -628,7 +804,7 @@ impl FetchGraph {
 
     /// Weakly connected parts of `nodes` over the edges between them. Parts,
     /// and the nodes within each part, keep `nodes` order.
-    fn connected_components(&self, nodes: &[NodeIndex]) -> Vec<Vec<NodeIndex>> {
+    fn connected_components(&self, nodes: &[NodeIndex], units: &Units) -> Vec<Vec<NodeIndex>> {
         let position: HashMap<NodeIndex, usize> = nodes
             .iter()
             .enumerate()
@@ -636,8 +812,8 @@ impl FetchGraph {
             .collect();
         let mut parts = UnionFind::new(nodes.len());
         for (i, node) in nodes.iter().enumerate() {
-            for edge in self.graph.edges_directed(*node, Direction::Outgoing) {
-                if let Some(&j) = position.get(&edge.target()) {
+            for child in units.children(*node) {
+                if let Some(&j) = position.get(child) {
                     parts.union(i, j);
                 }
             }
@@ -652,33 +828,82 @@ impl FetchGraph {
         components.into_values().collect()
     }
 
-    /// Materialize one node, adding its pipelined cost and its defer fetch
-    /// ID.
+    /// Materialize one unit, adding its pipelined cost and its defer fetch
+    /// IDs.
     fn materialize(
+        &self,
+        ctx: &mut PlanBuildContext<'_>,
+        unit: NodeIndex,
+        scope: &PlanScope<'_>,
+        cost: &mut QueryPlanCost,
+    ) -> Result<Option<PlanNode>, FederationError> {
+        let members = scope.units.members(unit);
+        if members.len() == 1 {
+            let depth = scope.depth[unit.index()];
+            return self.materialize_node(ctx, unit, scope, depth, cost);
+        }
+        let depth = members
+            .iter()
+            .map(|member| scope.depth[member.index()])
+            .max()
+            .unwrap_or_default();
+        let ids = ctx.fetch_id_generator.clone();
+        let mut batched = Vec::with_capacity(members.len());
+        for &member in members {
+            if let Some(built) = self.build_fetch(ctx, member, scope, depth, cost)? {
+                debug_assert!(built.fetch.id.is_none());
+                batched.push(built);
+            }
+        }
+        Ok(match batched.len() {
+            0 => None,
+            1 => batched.pop().map(|built| built.into_plan_node(&ids)),
+            count => {
+                *cost -= (count - 1) as QueryPlanCost
+                    * (FETCH_COST - MEMBER_COST)
+                    * pipelining_factor(depth);
+                Some(super::batch_plan::build_batch(batched, &ids))
+            }
+        })
+    }
+
+    fn materialize_node(
         &self,
         ctx: &mut PlanBuildContext<'_>,
         node_idx: NodeIndex,
         scope: &PlanScope<'_>,
+        depth: u32,
         cost: &mut QueryPlanCost,
     ) -> Result<Option<PlanNode>, FederationError> {
-        Ok(self
-            .node_to_plan_node(ctx, node_idx)?
-            .map(|(mut plan_node, node_cost)| {
-                *cost += node_cost * pipelining_factor(scope.depth[node_idx.index()]);
-                // Fetch IDs are used for defer dependency tracking.
-                if let Some(&fetch_id) = scope.fetch_ids.and_then(|ids| ids.get(&node_idx)) {
-                    stamp_fetch_id(&mut plan_node, fetch_id);
-                }
-                plan_node
-            }))
+        let built = self.build_fetch(ctx, node_idx, scope, depth, cost)?;
+        Ok(built.map(|built| built.into_plan_node(&ctx.fetch_id_generator)))
     }
 
-    /// Convert a single FetchGraph node into a PlanNode.
-    fn node_to_plan_node(
+    fn build_fetch(
         &self,
         ctx: &mut PlanBuildContext<'_>,
         node_idx: NodeIndex,
-    ) -> Result<Option<(PlanNode, QueryPlanCost)>, FederationError> {
+        scope: &PlanScope<'_>,
+        depth: u32,
+        cost: &mut QueryPlanCost,
+    ) -> Result<Option<BuiltFetch>, FederationError> {
+        Ok(self
+            .node_to_fetch(ctx, node_idx, scope.selections.get(&node_idx))?
+            .map(|(mut built, node_cost)| {
+                *cost += node_cost * pipelining_factor(depth);
+                // Fetch IDs are used for defer dependency tracking.
+                built.fetch.id = scope.fetch_ids.and_then(|ids| ids.get(&node_idx)).copied();
+                built
+            }))
+    }
+
+    /// Convert a single FetchGraph node into a fetch.
+    fn node_to_fetch(
+        &self,
+        ctx: &mut PlanBuildContext<'_>,
+        node_idx: NodeIndex,
+        prebuilt: Option<&(SelectionSet, Conditions)>,
+    ) -> Result<Option<(BuiltFetch, QueryPlanCost)>, FederationError> {
         let node = &self.graph[node_idx];
         let is_entity = matches!(node.kind, FetchGroupKind::Entity { .. });
         // Entity fetches resolve through _entities on the subgraph's Query
@@ -689,32 +914,18 @@ impl FetchGraph {
             FetchGroupKind::Root { .. } => ctx.root_kind,
             FetchGroupKind::RootHop { root_kind, .. } => *root_kind,
         };
-        let subgraph_schema = ctx.query_graph.schema_by_source(&node.subgraph)?;
+        let (subgraph_schema, parent_type) = self.selection_parent(ctx, node_idx)?;
 
-        // Parent type for the selection set; selections are materialized
-        // against the subgraph schema (add_at_path rebases supergraph
-        // OpPathElements onto it).
-        let parent_type: CompositeTypeDefinitionPosition = match &node.kind {
-            FetchGroupKind::Root { root_type } | FetchGroupKind::RootHop { root_type, .. } => {
-                root_type.clone()
+        // 1. Materialize selection from the builder, unless grouping batch
+        //    members already did.
+        let materialized;
+        let (selection_set, group_conditions) = match prebuilt {
+            Some((selection_set, conditions)) => (selection_set, conditions),
+            None => {
+                materialized = self.node_selection(node_idx, subgraph_schema, &parent_type)?;
+                (&materialized.0, &materialized.1)
             }
-            FetchGroupKind::Entity { .. } => subgraph_schema
-                .entity_type()?
-                .ok_or_else(|| {
-                    FederationError::internal(format!(
-                        "Subgraph `{}` has no entities defined",
-                        node.subgraph
-                    ))
-                })?
-                .into(),
         };
-
-        // 1. Materialize selection from the builder.
-        let mut selection_set = SelectionSet::empty(subgraph_schema.clone(), parent_type.clone());
-        for entry in node.selection_builder.entries() {
-            let path_vec = entry.path().to_vec();
-            selection_set.add_at_path_for_incremental_planner(&path_vec, entry.selections())?;
-        }
 
         if selection_set.selections.is_empty() {
             return Ok(None);
@@ -723,14 +934,6 @@ impl FetchGraph {
         let selection_cost = selection_set.cost(1.0);
         let node_cost = FETCH_COST + selection_cost;
 
-        // Group-level @skip/@include: when every selection is gated by the
-        // same variable conditions, hoist them out of the operation and
-        // gate the fetch itself (ConditionNodes below). Execution can then
-        // skip the fetch entirely. Unlike the reference planner, no
-        // handled-conditions set is threaded through: descendants are
-        // sequenced after their parent rather than nested inside its
-        // ConditionNode, so every node self-gates.
-        let group_conditions = selection_set.conditions()?;
         if let Conditions::Boolean(false) = group_conditions {
             return Ok(None);
         }
@@ -738,8 +941,8 @@ impl FetchGraph {
         // 2. Finalize selection: strip conditions, flatten, add __typename
         //    and aliases.
         let (finalized_selection, output_rewrites) = Self::finalize_selection(
-            &selection_set,
-            &group_conditions,
+            selection_set,
+            group_conditions,
             is_entity,
             &parent_type,
             subgraph_schema,
@@ -750,7 +953,7 @@ impl FetchGraph {
         // 3. Materialize entity inputs from incoming edges.
         let (requires_selection, input_rewrites) = if is_entity {
             let (sel, rewrites) =
-                self.materialize_entity_inputs(ctx, node_idx, &parent_type, &group_conditions)?;
+                self.materialize_entity_inputs(ctx, node_idx, &parent_type, group_conditions)?;
             // Without representations the router can fetch nothing; an
             // entity group reachable only through input-less edges is an
             // upstream bug, not a plannable fetch.
@@ -765,9 +968,11 @@ impl FetchGraph {
             (None, Vec::new())
         };
 
+        let context = self.context_inputs(node_idx, ctx.supergraph_schema)?;
+
         // 4. Collect variable definitions narrowed to those actually used.
         let (variable_definitions, variable_usages) = Self::collect_used_variable_definitions(
-            &node.context_variables,
+            &context.variables,
             ctx.variable_definitions,
             ctx.operation_directives,
             &finalized_selection,
@@ -815,11 +1020,26 @@ impl FetchGraph {
             .map(|ss| trim_requires(&ss))
             .unwrap_or_default();
 
+        let kind = if is_entity {
+            crate::query_plan::FetchKind::Entities(crate::query_plan::EntitySelection {
+                requires,
+                input_rewrites: Arc::new(input_rewrites),
+                context_rewrites: context.rewrites,
+            })
+        } else if context.rewrites.is_empty() {
+            crate::query_plan::FetchKind::Root
+        } else {
+            return Err(FederationError::internal(format!(
+                "root fetch to {} reads context values, which only entity fetches can",
+                node.subgraph,
+            )));
+        };
+
         // 7. Construct FetchNode. Connector fetches carry the connector's
         // synthetic service name, the same name expansion would have given
         // its virtual subgraph, because the router dispatches fetches to
         // connectors by service name.
-        let fetch_node = PlanNode::Fetch(Box::new(crate::query_plan::FetchNode {
+        let fetch = crate::query_plan::FetchNode {
             subgraph_name: match &node.connector {
                 Some(c) => Arc::from(c.id.synthetic_name()),
                 None => node.subgraph.clone(),
@@ -832,46 +1052,33 @@ impl FetchGraph {
             },
             id: None,
             variable_usages,
-            requires,
+            kind,
             operation_document: SerializableDocument::from_parsed(operation_document),
             operation_name: op_name,
             operation_kind: node_root_kind.into(),
-            input_rewrites: Arc::new(input_rewrites),
             output_rewrites,
-            context_rewrites: node
-                .context_rewrites
-                .iter()
-                .cloned()
-                .map(|r| Arc::new(r.into()))
-                .collect(),
-        }));
-
-        // 8. Wrap entity/root-hop fetches in FlattenNode.
-        let mut plan_node = match &node.kind {
-            FetchGroupKind::Entity { merge_at } | FetchGroupKind::RootHop { merge_at, .. } => {
-                PlanNode::Flatten(crate::query_plan::FlattenNode {
-                    path: merge_at.clone(),
-                    node: Box::new(fetch_node),
-                })
-            }
-            FetchGroupKind::Root { .. } => fetch_node,
+            node_id: NodeId(ctx.fetch_id_generator.next_id()),
         };
 
-        // 9. Gate the fetch on its hoisted group conditions.
-        if let Conditions::Variables(variables) = &group_conditions {
-            for (name, kind) in variables.iter() {
-                let (if_clause, else_clause) = match kind {
-                    ConditionKind::Skip => (None, Some(Box::new(plan_node))),
-                    ConditionKind::Include => (Some(Box::new(plan_node)), None),
-                };
-                plan_node = PlanNode::Condition(Box::new(crate::query_plan::ConditionNode {
-                    condition_variable: name.clone(),
-                    if_clause,
-                    else_clause,
-                }));
+        let merge_at = match &node.kind {
+            FetchGroupKind::Entity { merge_at } | FetchGroupKind::RootHop { merge_at, .. } => {
+                Some(merge_at.clone())
             }
-        }
-        Ok(Some((plan_node, node_cost)))
+            FetchGroupKind::Root { .. } => None,
+        };
+        let conditions = match &group_conditions {
+            Conditions::Variables(variables) => variables
+                .iter()
+                .map(|(name, kind)| (name.clone(), kind))
+                .collect(),
+            Conditions::Boolean(_) => Vec::new(),
+        };
+        let built = BuiltFetch {
+            fetch,
+            merge_at,
+            conditions,
+        };
+        Ok(Some((built, node_cost)))
     }
 
     /// Strip @skip/@include conditions, flatten unnecessary fragments, add
@@ -899,7 +1106,13 @@ impl FetchGraph {
         let stripped = if is_entity {
             drop_covered_condition_fragments_in_casts(&stripped)?
         } else {
-            drop_covered_condition_fragments(&stripped)?
+            let mutation_root = subgraph_schema
+                .schema()
+                .schema_definition
+                .mutation
+                .as_ref()
+                .is_some_and(|root| **root == *parent_type.type_name());
+            drop_covered_condition_fragments(&stripped, mutation_root)?
         };
         let selection_without_conditions = if is_entity {
             let mut selections = SelectionMap::new();
@@ -954,8 +1167,18 @@ impl FetchGraph {
             IndexMap::default();
         let mut rewrites: Vec<Arc<FetchDataRewrite>> = Vec::new();
 
-        for edge in self.graph.edges_directed(node_idx, Direction::Incoming) {
-            for input in &edge.weight().inputs {
+        let mut edges: Vec<_> = self
+            .graph
+            .edges_directed(node_idx, Direction::Incoming)
+            .collect();
+        edges.reverse();
+        for edge in edges {
+            for input in edge
+                .weight()
+                .inputs
+                .iter()
+                .filter(|input| input.is_representation())
+            {
                 let input_type: CompositeTypeDefinitionPosition = ctx
                     .supergraph_schema
                     .get_type(input.source_type_name())?
@@ -998,7 +1221,7 @@ impl FetchGraph {
                 }
                 for (alias, original_name) in input.condition_alias_rewrites() {
                     rewrites.push(Arc::new(FetchDataRewrite::KeyRenamer(
-                        crate::query_plan::FetchDataKeyRenamer {
+                        FetchDataKeyRenamer {
                             path: vec![FetchDataPathElement::Key(
                                 alias.clone(),
                                 Default::default(),
@@ -1023,7 +1246,55 @@ impl FetchGraph {
             type_position: parent_type.clone(),
             selections: Arc::new(merged_selections),
         };
-        Ok((result, rewrites))
+        // An input split between parents carries its rewrites on each part.
+        let mut unique_rewrites: Vec<Arc<FetchDataRewrite>> = Vec::with_capacity(rewrites.len());
+        for rewrite in rewrites {
+            if !unique_rewrites.contains(&rewrite) {
+                unique_rewrites.push(rewrite);
+            }
+        }
+        Ok((result, unique_rewrites))
+    }
+
+    fn context_inputs(
+        &self,
+        node_idx: NodeIndex,
+        schema: &ValidFederationSchema,
+    ) -> Result<ContextInputs, FederationError> {
+        let mut variables = IndexMap::new();
+        let mut rewrites = Vec::new();
+        let mut seen = HashSet::new();
+        let mut inputs: Vec<_> = self
+            .graph
+            .edges_directed(node_idx, Direction::Incoming)
+            .collect();
+        inputs.reverse();
+        for input in inputs.into_iter().flat_map(|edge| &edge.weight().inputs) {
+            let InputContribution::Context { argument, .. } = input else {
+                continue;
+            };
+            // Routed parts share an argument, so compute its rewrite paths once.
+            if !seen.insert(Arc::as_ptr(argument)) {
+                continue;
+            }
+            variables
+                .entry(argument.variable.clone())
+                .or_insert_with(|| argument.variable_type.clone());
+            for path in context_rewrite_paths(schema, &argument.selection, argument.parent_levels)?
+            {
+                let rewrite = Arc::new(FetchDataRewrite::KeyRenamer(FetchDataKeyRenamer {
+                    path,
+                    rename_key_to: argument.variable.clone(),
+                }));
+                if !rewrites.contains(&rewrite) {
+                    rewrites.push(rewrite);
+                }
+            }
+        }
+        Ok(ContextInputs {
+            variables: variables.into_iter().collect(),
+            rewrites,
+        })
     }
 
     /// Filter the operation's variable definitions to those actually
@@ -1071,14 +1342,36 @@ impl FetchGraph {
     }
 }
 
+fn common_selection_conditions(
+    selection_set: &SelectionSet,
+) -> Result<Conditions, FederationError> {
+    let mut common = Conditions::never();
+    for selection in selection_set.selections.values() {
+        let conditions = match selection {
+            Selection::Field(field) => Conditions::from_directives(&field.field.directives)?,
+            Selection::InlineFragment(fragment) => {
+                Conditions::from_directives(&fragment.inline_fragment.directives)?
+                    .merge(common_selection_conditions(&fragment.selection_set)?)
+            }
+        };
+        common = common.common_factors_with(conditions);
+        if common == Conditions::always() {
+            break;
+        }
+    }
+    Ok(common)
+}
+
 /// `selection_set` without the condition-only fragments (no type condition,
 /// or the parent's own, and only @skip/@include) whose selections it already
 /// makes unconditionally, e.g. the `... @include(if: $a) { __typename id }`
 /// a gated key input leaves next to an unconditional `__typename id`. Such
 /// fragments left with no directives once the fetch's own conditions are
-/// removed are inlined.
+/// removed are inlined. Mutation root fields run in order, so there only an
+/// earlier selection covers a fragment.
 fn drop_covered_condition_fragments(
     selection_set: &SelectionSet,
+    mutation_root: bool,
 ) -> Result<SelectionSet, FederationError> {
     let is_condition_only = |selection: &Selection| match selection {
         Selection::InlineFragment(frag_sel) => {
@@ -1102,22 +1395,27 @@ fn drop_covered_condition_fragments(
     };
     let mut selections = Vec::with_capacity(selection_set.selections.len());
     let mut unconditional = empty();
+    let mut covered_before = Vec::with_capacity(selection_set.selections.len());
     for selection in selection_set.selections.values() {
         let selection = match selection {
             Selection::Field(field_sel) => match &field_sel.selection_set {
                 Some(sub) => Selection::Field(Arc::new(FieldSelection {
                     field: field_sel.field.clone(),
-                    selection_set: Some(drop_covered_condition_fragments(sub)?),
+                    selection_set: Some(drop_covered_condition_fragments(sub, false)?),
                 })),
                 None => selection.clone(),
             },
             Selection::InlineFragment(frag_sel) => {
                 Selection::InlineFragment(Arc::new(InlineFragmentSelection::new(
                     frag_sel.inline_fragment.clone(),
-                    drop_covered_condition_fragments(&frag_sel.selection_set)?,
+                    drop_covered_condition_fragments(&frag_sel.selection_set, false)?,
                 )))
             }
         };
+        covered_before.push(match &selection {
+            Selection::InlineFragment(frag_sel) => unconditional.contains(&frag_sel.selection_set),
+            Selection::Field(_) => false,
+        });
         match &selection {
             Selection::InlineFragment(frag_sel) if is_condition_only(&selection) => {
                 if frag_sel.inline_fragment.directives.is_empty() {
@@ -1129,12 +1427,17 @@ fn drop_covered_condition_fragments(
         selections.push(selection);
     }
     let mut result = empty();
-    for selection in &selections {
+    for (selection, covered_before) in selections.iter().zip(covered_before) {
         match selection {
             Selection::InlineFragment(frag_sel) if is_condition_only(selection) => {
+                let covered = if mutation_root {
+                    covered_before
+                } else {
+                    unconditional.contains(&frag_sel.selection_set)
+                };
                 if frag_sel.inline_fragment.directives.is_empty() {
                     result.add_local_selection_set(&frag_sel.selection_set)?;
-                } else if !unconditional.contains(&frag_sel.selection_set) {
+                } else if !covered {
                     result.add_local_selection(selection)?;
                 }
             }
@@ -1157,7 +1460,7 @@ fn drop_covered_condition_fragments_in_casts(
             Selection::InlineFragment(frag_sel) => {
                 Selection::InlineFragment(Arc::new(InlineFragmentSelection::new(
                     frag_sel.inline_fragment.clone(),
-                    drop_covered_condition_fragments(&frag_sel.selection_set)?,
+                    drop_covered_condition_fragments(&frag_sel.selection_set, false)?,
                 )))
             }
             Selection::Field(_) => selection.clone(),
@@ -1213,7 +1516,11 @@ fn trim_requires(selection_set: &executable::SelectionSet) -> Vec<requires_selec
                 requires_selection::Field {
                     alias: field.alias.clone(),
                     name: field.name.clone(),
-                    selections: trim_requires(&field.selection_set),
+                    selections: field
+                        .selection_set
+                        .as_ref()
+                        .map(trim_requires)
+                        .unwrap_or_default(),
                 },
             )),
             executable::Selection::InlineFragment(inline) => Some(
@@ -1234,6 +1541,92 @@ fn trim_requires(selection_set: &executable::SelectionSet) -> Vec<requires_selec
             executable::Selection::FragmentSpread(_) => None,
         })
         .collect()
+}
+
+/// The inner selections of a context selection set relevant to one runtime
+/// type: fragments matching `type_name` are unwrapped (the typename fanout
+/// already adds the `TypenameEquals` guard); field selections apply to all
+/// types and are kept as-is.
+fn selections_for_runtime_type(selection_set: &SelectionSet, type_name: &Name) -> SelectionSet {
+    let mut merged = SelectionMap::new();
+    for selection in selection_set.selections.values() {
+        match selection {
+            Selection::Field(_) => {
+                merged.insert(selection.clone());
+            }
+            Selection::InlineFragment(frag_sel) => {
+                let matches = match &frag_sel.inline_fragment.type_condition_position {
+                    Some(tc) => tc.type_name() == type_name,
+                    None => true,
+                };
+                if matches {
+                    for inner_sel in frag_sel.selection_set.selections.values() {
+                        merged.insert(inner_sel.clone());
+                    }
+                }
+            }
+        }
+    }
+    SelectionSet {
+        schema: selection_set.schema.clone(),
+        type_position: selection_set.type_position.clone(),
+        selections: Arc::new(merged),
+    }
+}
+
+/// Build context rewrite path elements from a parsed selection set: each
+/// field becomes a `Key`, each fragment type condition a `TypenameEquals`.
+fn build_rewrite_path_from_selections(
+    selection_set: &SelectionSet,
+    path: &mut Vec<FetchDataPathElement>,
+) {
+    for selection in selection_set.selections.values() {
+        match selection {
+            Selection::Field(field_sel) => {
+                let field_name = field_sel.field.field_position.field_name().clone();
+                path.push(FetchDataPathElement::Key(field_name, Default::default()));
+                if let Some(sub) = field_sel.selection_set.as_ref() {
+                    build_rewrite_path_from_selections(sub, path);
+                }
+            }
+            Selection::InlineFragment(frag_sel) => {
+                if let Some(tc) = &frag_sel.inline_fragment.type_condition_position {
+                    path.push(FetchDataPathElement::TypenameEquals(tc.type_name().clone()));
+                }
+                build_rewrite_path_from_selections(&frag_sel.selection_set, path);
+            }
+        }
+    }
+}
+
+fn context_rewrite_paths(
+    schema: &ValidFederationSchema,
+    selection: &SelectionSet,
+    parent_levels: usize,
+) -> Result<Vec<Vec<FetchDataPathElement>>, FederationError> {
+    let mut base = vec![FetchDataPathElement::Parent; parent_levels];
+    let ancestor_type = &selection.type_position;
+    let is_query_root = schema
+        .schema()
+        .root_operation(executable::OperationType::Query)
+        .is_some_and(|root| root == ancestor_type.type_name());
+    if parent_levels == 0 || is_query_root {
+        build_rewrite_path_from_selections(selection, &mut base);
+        return Ok(vec![base]);
+    }
+    Ok(schema
+        .possible_runtime_types(ancestor_type.clone())?
+        .iter()
+        .map(|runtime_type| {
+            let mut path = base.clone();
+            path.push(FetchDataPathElement::TypenameEquals(
+                runtime_type.type_name.clone(),
+            ));
+            let inner = selections_for_runtime_type(selection, &runtime_type.type_name);
+            build_rewrite_path_from_selections(&inner, &mut path);
+            path
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -1324,6 +1717,7 @@ mod tests {
             operation_compression: &mut compression,
             operation_counter: 0,
             fetch_id_counter: 0,
+            fetch_id_generator: Arc::new(FetchIdGenerator::new()),
             skip_validation: false,
         };
 
@@ -1367,9 +1761,7 @@ mod tests {
             "... on T { a }",
         );
         // Ordering-only edge: no key inputs ever attached.
-        graph
-            .add_ordering_dependency(root, entity)
-            .expect("acyclic");
+        graph.add_dependency(root, entity, vec![]);
 
         let mut compression = SubgraphOperationCompression::Disabled;
         let directives = DirectiveList::default();
@@ -1383,6 +1775,7 @@ mod tests {
             operation_compression: &mut compression,
             operation_counter: 0,
             fetch_id_counter: 0,
+            fetch_id_generator: Arc::new(FetchIdGenerator::new()),
             skip_validation: false,
         };
         assert!(
@@ -1453,6 +1846,7 @@ mod tests {
             operation_compression: &mut compression,
             operation_counter: 0,
             fetch_id_counter: 0,
+            fetch_id_generator: Arc::new(FetchIdGenerator::new()),
             skip_validation: false,
         };
 
@@ -1475,16 +1869,14 @@ mod tests {
         let PlanNode::Flatten(flatten) = &seq.nodes[1] else {
             panic!("expected Flatten(entity fetch) second");
         };
-        let PlanNode::Fetch(entity_fetch) = flatten.node.as_ref() else {
-            panic!("expected entity Fetch inside Flatten");
-        };
+        let (_, entity_fetch) = flatten.single().expect("one entity fetch at one path");
         assert_eq!(
             entity_fetch.operation_kind,
             executable::OperationType::Query,
             "entity fetches target the subgraph Query root even under a mutation",
         );
         assert!(
-            !entity_fetch.requires.is_empty(),
+            matches!(entity_fetch.kind, crate::query_plan::FetchKind::Entities(_)),
             "entity fetch carries the key representation requires",
         );
     }
@@ -1511,8 +1903,45 @@ mod tests {
             operation_compression: compression,
             operation_counter: 0,
             fetch_id_counter: 0,
+            fetch_id_generator: Arc::new(FetchIdGenerator::new()),
             skip_validation: false,
         }
+    }
+
+    #[test]
+    fn a_delayed_batch_costs_at_least_its_structural_requests() {
+        let (supergraph_schema, qg) = setup();
+        let mut graph = FetchGraph::new();
+        let s1: Arc<str> = Arc::from("S1");
+        let s2: Arc<str> = Arc::from("S2");
+        let s1_schema = qg.schema_by_source(&s1).unwrap().clone();
+        let s2_schema = qg.schema_by_source(&s2).unwrap().clone();
+        let root = graph.get_or_create_root_group(&s1, query_pos());
+        append_parsed_selection(&mut graph, root, &s1_schema, query_pos(), "t { k }");
+        let path = vec![FetchDataPathElement::Key(name!("t"), Default::default())];
+        let shallow = graph.add_entity_group(&s2, path.clone());
+        let middle = graph.add_entity_group(&s1, path.clone());
+        let deep = graph.add_entity_group(&s2, path);
+        let s1_parent = s1_schema.entity_type().unwrap().unwrap().into();
+        let s2_parent = s2_schema.entity_type().unwrap().unwrap().into();
+        append_parsed_selection(&mut graph, shallow, &s2_schema, s2_parent, "... on T { k }");
+        append_parsed_selection(&mut graph, middle, &s1_schema, s1_parent, "... on T { k }");
+        let s2_parent = s2_schema.entity_type().unwrap().unwrap().into();
+        append_parsed_selection(&mut graph, deep, &s2_schema, s2_parent, "... on T { a }");
+        add_keyed_entity_dependency(&mut graph, root, shallow, &supergraph_schema);
+        add_keyed_entity_dependency(&mut graph, root, middle, &supergraph_schema);
+        add_keyed_entity_dependency(&mut graph, middle, deep, &supergraph_schema);
+        graph.delay_into_batches();
+        assert!(graph.batch_members(deep).unwrap().contains(&shallow));
+        let mut compression = SubgraphOperationCompression::Disabled;
+        let directives = DirectiveList::default();
+        let mut ctx = query_ctx(&supergraph_schema, &qg, &mut compression, &directives);
+        let (_, cost) = graph.to_query_plan_with_defer(&mut ctx, None).unwrap();
+        assert!(
+            cost >= graph.cost(),
+            "reported cost {cost} is below structural cost {}",
+            graph.cost()
+        );
     }
 
     fn add_keyed_entity_dependency(
@@ -1637,7 +2066,7 @@ mod tests {
             "... on T { a }",
         );
         add_keyed_entity_dependency(&mut graph, r1, entity, &supergraph_schema);
-        graph.add_ordering_dependency(r2, entity).expect("acyclic");
+        graph.add_dependency(r2, entity, vec![]);
 
         let mut compression = SubgraphOperationCompression::Disabled;
         let directives = DirectiveList::default();

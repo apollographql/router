@@ -2,7 +2,6 @@
 //! the request context.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use http::StatusCode;
@@ -11,57 +10,42 @@ use tower::Service;
 
 use crate::graphql::Error;
 use crate::plugins::authorization::AUTHENTICATION_REQUIRED_KEY;
-use crate::plugins::authorization::AuthorizationPlugin;
 use crate::plugins::authorization::CacheKeyMetadata;
 use crate::plugins::authorization::REQUIRED_POLICIES_KEY;
 use crate::plugins::authorization::REQUIRED_SCOPES_KEY;
 use crate::services::query_parsing::ParsedDocument;
 use crate::services::supergraph;
-use crate::spec::Schema;
 
 /// Extract the use of `@authenticated`, `@requiredScopes` and `@policy` fields in a GraphQL query.
 ///
 /// # Context
 /// Requires context key:
-/// - [`ParsedDocument`] - If absent, short-circuits with an error response
+/// - [`ParsedDocument`], carrying the requirements the query parsing service stored on it. If
+///   either is absent, short-circuits with an internal server error.
 ///
 /// Populates context keys:
 /// - "apollo::authorization::authentication_required"
 /// - "apollo::authorization::required_scopes"
 /// - "apollo::authorization::required_policies"
-pub(crate) struct ExtractAuthorizationChecksLayer {
-    schema: Arc<Schema>,
-}
-
-impl ExtractAuthorizationChecksLayer {
-    pub(crate) fn new(schema: Arc<Schema>) -> Self {
-        Self { schema }
-    }
-}
+#[derive(Clone, Default)]
+pub(crate) struct ExtractAuthorizationChecksLayer;
 
 impl<S> tower::Layer<S> for ExtractAuthorizationChecksLayer {
     type Service = ExtractAuthorizationChecksService<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        ExtractAuthorizationChecksService {
-            inner,
-            schema: self.schema.clone(),
-        }
+        ExtractAuthorizationChecksService { inner }
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct ExtractAuthorizationChecksService<S> {
     inner: S,
-    schema: Arc<Schema>,
 }
 
 impl<S> Service<supergraph::Request> for ExtractAuthorizationChecksService<S>
 where
-    S: Service<supergraph::Request, Response = supergraph::Response, Error = BoxError>
-        + Clone
-        + Send
-        + 'static,
+    S: Service<supergraph::Request, Response = supergraph::Response, Error = BoxError>,
     S::Future: Send + 'static,
 {
     type Response = supergraph::Response;
@@ -76,68 +60,64 @@ where
     }
 
     fn call(&mut self, req: supergraph::Request) -> Self::Future {
-        let inner = self.inner.clone();
-        let mut inner = std::mem::replace(&mut self.inner, inner);
-        let schema = self.schema.clone();
+        let doc = req
+            .context
+            .extensions()
+            .with_lock(|lock| lock.get::<ParsedDocument>().cloned());
 
-        Box::pin(async move {
-            let doc = req
-                .context
-                .extensions()
-                .with_lock(|lock| lock.get::<ParsedDocument>().cloned());
+        // Only a misbuilt pipeline leaves either missing. Fail the request: a missing value must
+        // never be read as "requires nothing".
+        let Some(doc) = doc else {
+            return Box::pin(std::future::ready(Ok(internal_error(
+                req,
+                "Cannot find executable document",
+                "MISSING_EXECUTABLE_DOCUMENT",
+            ))));
+        };
+        let Some(requirements) = doc.authorization.get() else {
+            return Box::pin(std::future::ready(Ok(internal_error(
+                req,
+                "Cannot find the operation's authorization requirements",
+                "MISSING_AUTHORIZATION_REQUIREMENTS",
+            ))));
+        };
+        let CacheKeyMetadata {
+            is_authenticated,
+            scopes,
+            policies,
+        } = requirements.clone();
+        if is_authenticated {
+            req.context
+                .insert(AUTHENTICATION_REQUIRED_KEY, true)
+                .unwrap();
+        }
 
-            let doc = match doc {
-                Some(doc) => doc,
-                None => {
-                    // We shouldn't ever reach here unless the pipeline was set up improperly
-                    // (i.e. programmer error: this layer must run after `ParseQueryLayer`), but
-                    // do something better than panicking just in case.
-                    let errors = vec![
-                        Error::builder()
-                            .message("Cannot find executable document".to_string())
-                            .extension_code("MISSING_EXECUTABLE_DOCUMENT")
-                            .build(),
-                    ];
-                    return Ok(supergraph::Response::builder()
-                        .errors(errors)
-                        .status_code(StatusCode::INTERNAL_SERVER_ERROR)
-                        .context(req.context)
-                        .build()
-                        .expect("response is valid"));
-                }
-            };
+        if !scopes.is_empty() {
+            req.context.insert(REQUIRED_SCOPES_KEY, scopes).unwrap();
+        }
 
-            let operation_name = req.supergraph_request.body().operation_name.as_deref();
+        if !policies.is_empty() {
+            let policies: HashMap<String, Option<bool>> =
+                policies.into_iter().map(|policy| (policy, None)).collect();
+            req.context.insert(REQUIRED_POLICIES_KEY, policies).unwrap();
+        }
 
-            let CacheKeyMetadata {
-                is_authenticated,
-                scopes,
-                policies,
-            } = AuthorizationPlugin::generate_cache_metadata(
-                &doc.executable,
-                operation_name,
-                schema.supergraph_schema(),
-                false,
-            );
-            if is_authenticated {
-                req.context
-                    .insert(AUTHENTICATION_REQUIRED_KEY, true)
-                    .unwrap();
-            }
-
-            if !scopes.is_empty() {
-                req.context.insert(REQUIRED_SCOPES_KEY, scopes).unwrap();
-            }
-
-            if !policies.is_empty() {
-                let policies: HashMap<String, Option<bool>> =
-                    policies.into_iter().map(|policy| (policy, None)).collect();
-                req.context.insert(REQUIRED_POLICIES_KEY, policies).unwrap();
-            }
-
-            inner.call(req).await
-        })
+        Box::pin(self.inner.call(req))
     }
+}
+
+fn internal_error(req: supergraph::Request, message: &str, code: &str) -> supergraph::Response {
+    supergraph::Response::builder()
+        .errors(vec![
+            Error::builder()
+                .message(message.to_string())
+                .extension_code(code)
+                .build(),
+        ])
+        .status_code(StatusCode::INTERNAL_SERVER_ERROR)
+        .context(req.context)
+        .build()
+        .expect("response is valid")
 }
 
 #[cfg(test)]
@@ -152,7 +132,25 @@ mod tests {
     use crate::Configuration;
     use crate::Context;
     use crate::plugins::authorization::REQUIRED_SCOPES_KEY;
+    use crate::plugins::authorization::authorization_requirements::operation_requirements;
     use crate::spec::Query;
+    use crate::spec::Schema;
+
+    /// Parses `query` and stores its requirements on the document, as the query parsing
+    /// service does.
+    fn parse(query: &str, schema: &Schema, config: &Configuration) -> ParsedDocument {
+        let doc = Query::parse_document(query, None, schema, config).unwrap();
+        doc.authorization
+            .set(operation_requirements(
+                &doc,
+                schema.supergraph_schema(),
+                &schema
+                    .federation_supergraph()
+                    .access_control_directive_names(),
+            ))
+            .unwrap();
+        doc
+    }
 
     const REQUIRES_SCOPES_SCHEMA: &str =
         include_str!("../../../tests/fixtures/supergraph-auth.graphql");
@@ -166,7 +164,7 @@ mod tests {
         let query = "query { me { id name } }";
         let config = Configuration::default();
         let schema = Arc::new(Schema::parse(REQUIRES_SCOPES_SCHEMA, &config).unwrap());
-        let doc = Query::parse_document(query, None, &schema, &config).unwrap();
+        let doc = parse(query, &schema, &config);
 
         let (mock, mut handle) =
             tower_test::mock::pair::<supergraph::Request, supergraph::Response>();
@@ -181,7 +179,7 @@ mod tests {
         });
 
         let mut service = ServiceBuilder::new()
-            .layer(ExtractAuthorizationChecksLayer::new(schema))
+            .layer(ExtractAuthorizationChecksLayer)
             .service(mock);
 
         let context = Context::new();
@@ -217,7 +215,7 @@ mod tests {
         let query = "query { products(limit: 1) { price } }";
         let config = Configuration::default();
         let schema = Arc::new(Schema::parse(AUTHENTICATED_SCHEMA, &config).unwrap());
-        let doc = Query::parse_document(query, None, &schema, &config).unwrap();
+        let doc = parse(query, &schema, &config);
 
         let (mock, mut handle) =
             tower_test::mock::pair::<supergraph::Request, supergraph::Response>();
@@ -232,7 +230,7 @@ mod tests {
         });
 
         let mut service = ServiceBuilder::new()
-            .layer(ExtractAuthorizationChecksLayer::new(schema))
+            .layer(ExtractAuthorizationChecksLayer)
             .service(mock);
 
         let context = Context::new();
@@ -264,7 +262,7 @@ mod tests {
         let query = "query { private { id } }";
         let config = Configuration::default();
         let schema = Arc::new(Schema::parse(POLICY_SCHEMA, &config).unwrap());
-        let doc = Query::parse_document(query, None, &schema, &config).unwrap();
+        let doc = parse(query, &schema, &config);
 
         let (mock, mut handle) =
             tower_test::mock::pair::<supergraph::Request, supergraph::Response>();
@@ -279,7 +277,7 @@ mod tests {
         });
 
         let mut service = ServiceBuilder::new()
-            .layer(ExtractAuthorizationChecksLayer::new(schema))
+            .layer(ExtractAuthorizationChecksLayer)
             .service(mock);
 
         let context = Context::new();
@@ -304,38 +302,133 @@ mod tests {
         crate::plugin::test::await_mock_driver(driver).await;
     }
 
-    #[tokio::test]
-    async fn errors_without_document() {
-        let config = Configuration::default();
-        let schema = Arc::new(Schema::parse(REQUIRES_SCOPES_SCHEMA, &config).unwrap());
-
-        // Inner service is never reached — the layer errors out before calling it.
-        let (mock, handle) = tower_test::mock::pair::<supergraph::Request, supergraph::Response>();
-
-        let mut service = ServiceBuilder::new()
-            .layer(ExtractAuthorizationChecksLayer::new(schema))
-            .service(mock);
-
-        let mut response = service
-            .ready()
-            .await
-            .unwrap()
-            .call(
-                supergraph::Request::fake_builder()
-                    .query("query { me { id name } }")
+    /// Runs the layer for one request carrying `doc`, and returns the request's context.
+    async fn extract(doc: ParsedDocument) -> Context {
+        let (mock, mut handle) =
+            tower_test::mock::pair::<supergraph::Request, supergraph::Response>();
+        let driver = tokio::spawn(async move {
+            let (req, responder) = handle.next_request().await.unwrap();
+            responder.send_response(
+                supergraph::Response::fake_builder()
+                    .context(req.context)
                     .build()
                     .unwrap(),
-            )
-            .await
+            );
+        });
+        let service = ServiceBuilder::new()
+            .layer(ExtractAuthorizationChecksLayer)
+            .service(mock);
+
+        let context = Context::new();
+        context
+            .extensions()
+            .with_lock(|lock| lock.insert::<ParsedDocument>(doc));
+        let req = supergraph::Request::fake_builder()
+            .query("query { private { id } }")
+            .context(context)
+            .build()
             .unwrap();
+
+        let context = service.oneshot(req).await.unwrap().context;
+        crate::plugin::test::await_mock_driver(driver).await;
+        context
+    }
+
+    #[tokio::test]
+    async fn uses_requirements_stored_on_the_document() {
+        let config = Configuration::default();
+        let schema = Arc::new(Schema::parse(POLICY_SCHEMA, &config).unwrap());
+        let doc =
+            Query::parse_document("query { private { id } }", None, &schema, &config).unwrap();
+        doc.authorization
+            .set(CacheKeyMetadata {
+                policies: vec!["stored".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let context = extract(doc).await;
+
+        assert_eq!(
+            context.get_json_value(REQUIRED_POLICIES_KEY).unwrap(),
+            serde_json_bytes::json!({ "stored": null }),
+        );
+    }
+
+    #[tokio::test]
+    async fn requests_sharing_a_document_get_their_own_policy_results() {
+        let config = Configuration::default();
+        let schema = Arc::new(Schema::parse(POLICY_SCHEMA, &config).unwrap());
+        let doc =
+            Query::parse_document("query { private { id } }", None, &schema, &config).unwrap();
+        doc.authorization
+            .set(CacheKeyMetadata {
+                policies: vec!["admin".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let first = extract(doc.clone()).await;
+        // What a coprocessor or Rhai script does once it has evaluated the policy.
+        first
+            .insert(
+                REQUIRED_POLICIES_KEY,
+                HashMap::from([("admin".to_string(), Some(true))]),
+            )
+            .unwrap();
+        let second = extract(doc).await;
+
+        assert_eq!(
+            second.get_json_value(REQUIRED_POLICIES_KEY).unwrap(),
+            serde_json_bytes::json!({ "admin": null }),
+        );
+    }
+
+    /// Sends `req` through the layer, checks that it answered with an internal server error
+    /// carrying `code`, and that the inner service was never reached.
+    async fn assert_internal_error(req: supergraph::Request, code: &str) {
+        let (mock, handle) = tower_test::mock::pair::<supergraph::Request, supergraph::Response>();
+        let service = ServiceBuilder::new()
+            .layer(ExtractAuthorizationChecksLayer)
+            .service(mock);
+
+        let mut response = service.oneshot(req).await.unwrap();
 
         assert_eq!(
             StatusCode::INTERNAL_SERVER_ERROR,
             response.response.status()
         );
         let graphql_response = response.next_response().await.unwrap();
-        assert!(graphql_response.contains_error_code("MISSING_EXECUTABLE_DOCUMENT"));
-
+        assert!(graphql_response.contains_error_code(code));
         crate::plugin::test::assert_no_mock_calls(handle).await;
+    }
+
+    #[tokio::test]
+    async fn errors_without_document() {
+        let req = supergraph::Request::fake_builder()
+            .query("query { me { id name } }")
+            .build()
+            .unwrap();
+
+        assert_internal_error(req, "MISSING_EXECUTABLE_DOCUMENT").await;
+    }
+
+    #[tokio::test]
+    async fn errors_without_stored_requirements() {
+        let query = "query { private { id } }";
+        let config = Configuration::default();
+        let schema = Schema::parse(POLICY_SCHEMA, &config).unwrap();
+        let doc = Query::parse_document(query, None, &schema, &config).unwrap();
+        let context = Context::new();
+        context
+            .extensions()
+            .with_lock(|lock| lock.insert::<ParsedDocument>(doc));
+        let req = supergraph::Request::fake_builder()
+            .query(query)
+            .context(context)
+            .build()
+            .unwrap();
+
+        assert_internal_error(req, "MISSING_AUTHORIZATION_REQUIREMENTS").await;
     }
 }

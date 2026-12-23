@@ -2,6 +2,8 @@
 //! entity inputs riding those edges, built incrementally during BULB
 //! search with checkpoint / undo-log rollback.
 
+pub(crate) mod batch;
+mod batch_plan;
 pub(crate) mod plan_builder;
 pub(crate) mod selection_builder;
 
@@ -12,6 +14,8 @@ use std::sync::Arc;
 
 use apollo_compiler::Name;
 use apollo_compiler::Node;
+use batch::Batch;
+use batch::BatchState;
 use indexmap::IndexMap;
 use petgraph::Direction;
 use petgraph::stable_graph::EdgeIndex;
@@ -34,13 +38,13 @@ use crate::operation::SelectionSet;
 use crate::operation::TYPENAME_FIELD;
 use crate::query_graph::graph_path::operation::OpGraphPathContext;
 use crate::query_graph::graph_path::operation::OpPathElement;
-use crate::query_plan::FetchDataKeyRenamer;
 use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::QueryPlanCost;
 use crate::schema::position::CompositeTypeDefinitionPosition;
 use crate::schema::position::SchemaRootDefinitionKind;
 
 pub(crate) const FETCH_COST: QueryPlanCost = 1000.0;
+pub(crate) const MEMBER_COST: QueryPlanCost = 1.0;
 pub(crate) const PIPELINING_COST: QueryPlanCost = 100.0;
 
 /// Cost multiplier for a fetch at the given pipeline depth: fetches that
@@ -81,6 +85,11 @@ pub(crate) enum FetchGroupKind {
 
 #[derive(Clone, Debug)]
 pub(crate) enum InputContribution {
+    Context {
+        /// The portion of the context selection this producer fetches.
+        conditions: Arc<SelectionSet>,
+        argument: Arc<ContextArgument>,
+    },
     /// @key fields the parent sends to enter the child; drives input
     /// rewrites on the key fetch.
     Key {
@@ -115,7 +124,20 @@ pub(crate) enum InputContribution {
     },
 }
 
+#[derive(Debug)]
+pub(crate) struct ContextArgument {
+    /// Rewrites read the complete selection from the merged response.
+    pub(crate) selection: Arc<SelectionSet>,
+    pub(crate) parent_levels: usize,
+    pub(crate) variable: Name,
+    pub(crate) variable_type: Node<apollo_compiler::ast::Type>,
+}
+
 impl InputContribution {
+    pub(crate) fn is_representation(&self) -> bool {
+        !matches!(self, Self::Context { .. })
+    }
+
     pub(crate) fn source_type_name(&self) -> &Name {
         match self {
             Self::Key {
@@ -124,12 +146,15 @@ impl InputContribution {
             | Self::Requires {
                 source_type_name, ..
             } => source_type_name,
+            Self::Context { conditions, .. } => conditions.type_position.type_name(),
         }
     }
 
     pub(crate) fn conditions(&self) -> &Arc<SelectionSet> {
         match self {
-            Self::Key { conditions, .. } | Self::Requires { conditions, .. } => conditions,
+            Self::Key { conditions, .. }
+            | Self::Requires { conditions, .. }
+            | Self::Context { conditions, .. } => conditions,
         }
     }
 
@@ -138,19 +163,34 @@ impl InputContribution {
             Self::Key { needed_under, .. } | Self::Requires { needed_under, .. } => {
                 Some(needed_under)
             }
+            Self::Context { .. } => None,
         }
+    }
+
+    /// This input with only `conditions`, for the part of it one parent
+    /// fetch selects. The rewrites stay, so every part can stand alone.
+    pub(crate) fn with_conditions(&self, conditions: Arc<SelectionSet>) -> Self {
+        let mut part = self.clone();
+        match &mut part {
+            Self::Key { conditions: c, .. }
+            | Self::Requires { conditions: c, .. }
+            | Self::Context { conditions: c, .. } => {
+                *c = conditions;
+            }
+        }
+        part
     }
 
     pub(crate) fn rewrite_info(&self) -> Option<&InputRewriteInfo> {
         match self {
             Self::Key { rewrite_info, .. } => Some(rewrite_info),
-            Self::Requires { .. } => None,
+            Self::Requires { .. } | Self::Context { .. } => None,
         }
     }
 
     pub(crate) fn condition_alias_rewrites(&self) -> &[(Name, Name)] {
         match self {
-            Self::Key { .. } => &[],
+            Self::Key { .. } | Self::Context { .. } => &[],
             Self::Requires {
                 condition_alias_rewrites,
                 ..
@@ -183,17 +223,14 @@ pub(crate) struct FetchNode {
     /// (non-deferred) response. Fetch nodes with a defer_ref are partitioned
     /// into deferred blocks during plan generation.
     pub(crate) defer_ref: Option<String>,
-    /// @fromContext rewrite paths that rename entity data keys to
-    /// `$contextualArgument_N_M` variable names.
-    pub(crate) context_rewrites: Vec<FetchDataKeyRenamer>,
-    /// @fromContext variable definitions added to the subgraph operation.
-    pub(crate) context_variables: Vec<(Name, Node<apollo_compiler::ast::Type>)>,
     /// When set, this fetch is backed by a connector rather than a GraphQL
     /// subgraph endpoint. Plan builder maps this to `FetchProtocol::Connector`.
     pub(crate) connector: Option<Arc<crate::connectors::Connector>>,
-    /// Pipeline depth: longest incoming dependency chain. Maintained
-    /// incrementally by FetchGraph to avoid per-call toposorts.
+    /// Pipeline depth: at least the longest incoming dependency chain, deeper
+    /// when delayed into a batch. Maintained incrementally by FetchGraph to
+    /// avoid per-call toposorts.
     pub(crate) pipeline_depth: u32,
+    pub(crate) batch: BatchState,
 }
 
 impl FetchNode {
@@ -203,10 +240,9 @@ impl FetchNode {
             kind,
             selection_builder: SelectionBuilder::default(),
             defer_ref: None,
-            context_rewrites: Vec::new(),
-            context_variables: Vec::new(),
             connector: None,
             pipeline_depth: 0,
+            batch: BatchState::Solo,
         }
     }
 
@@ -235,9 +271,7 @@ impl FetchNode {
 /// must send to the child.
 #[derive(Clone, Debug)]
 pub(crate) struct FetchEdgeWeight {
-    /// The key and requires contributions the parent's response provides as
-    /// entity representations for the child fetch. Empty for ordering-only
-    /// edges.
+    /// Entity representation fields and context data from the parent's response.
     pub(crate) inputs: Vec<InputContribution>,
 }
 
@@ -267,12 +301,21 @@ enum FetchGraphOp {
         node_index: NodeIndex,
         prev_head: SelectionCheckpoint,
     },
-    /// @fromContext rewrites/variables were appended to a node. Undo:
-    /// truncate both vecs to their prior lengths.
-    AddContext {
+    /// A batch was created. Undo: pop it.
+    CreateBatch,
+    /// A node joined a batch. Undo: pop it from the batch, restore its
+    /// previous state, and charge its request again.
+    JoinBatch {
         node_index: NodeIndex,
-        prev_rewrites: usize,
-        prev_variables: usize,
+        batch: usize,
+        prev: BatchState,
+    },
+    /// A node left a batch. Undo: reinsert it at its position and drop the
+    /// charge its leaving moved to another member.
+    LeaveBatch {
+        node_index: NodeIndex,
+        batch: usize,
+        position: usize,
     },
 }
 
@@ -370,9 +413,11 @@ pub(crate) struct FetchGraph {
     /// LIFO undo releases it with that node.
     groups: HashMap<GroupKey, NodeIndex>,
     undo_log: Vec<FetchGraphOp>,
-    /// Sum of FETCH_COST * pipelining_factor(depth) over all nodes,
-    /// maintained incrementally as nodes and edges are added or rolled back.
+    /// Sum of FETCH_COST * pipelining_factor(depth) over all requests, plus
+    /// MEMBER_COST at its depth for each extra batch member, maintained
+    /// incrementally as nodes and edges are added or rolled back.
     running_cost: QueryPlanCost,
+    batches: Vec<Batch>,
 }
 
 impl FetchGraph {
@@ -382,6 +427,7 @@ impl FetchGraph {
             groups: HashMap::new(),
             undo_log: Vec::new(),
             running_cost: 0.0,
+            batches: Vec::new(),
         }
     }
 
@@ -404,6 +450,19 @@ impl FetchGraph {
                     self.running_cost -= FETCH_COST * pipelining_factor(depth);
                     self.graph.remove_node(node_index);
                 }
+                FetchGraphOp::CreateBatch => {
+                    self.batches.pop();
+                }
+                FetchGraphOp::JoinBatch {
+                    node_index,
+                    batch,
+                    prev,
+                } => self.undo_join_batch(node_index, batch, prev),
+                FetchGraphOp::LeaveBatch {
+                    node_index,
+                    batch,
+                    position,
+                } => self.undo_leave_batch(node_index, batch, position),
                 FetchGraphOp::RegisterGroup { key } => {
                     self.groups.remove(&key);
                 }
@@ -421,27 +480,19 @@ impl FetchGraph {
                         .selection_builder
                         .restore_head(prev_head);
                 }
-                FetchGraphOp::AddContext {
-                    node_index,
-                    prev_rewrites,
-                    prev_variables,
-                } => {
-                    let fetch_node = &mut self.graph[node_index];
-                    fetch_node.context_rewrites.truncate(prev_rewrites);
-                    fetch_node.context_variables.truncate(prev_variables);
-                }
                 FetchGraphOp::DepthChange {
                     node_index,
                     old_depth,
                 } => {
-                    let node = &mut self.graph[node_index];
-                    let cur_depth = node.pipeline_depth;
-                    node.pipeline_depth = old_depth;
-                    self.running_cost -= FETCH_COST * pipelining_factor(cur_depth);
-                    self.running_cost += FETCH_COST * pipelining_factor(old_depth);
+                    let cur_depth = self.graph[node_index].pipeline_depth;
+                    self.graph[node_index].pipeline_depth = old_depth;
+                    self.running_cost -= self.node_cost(node_index, cur_depth);
+                    self.running_cost += self.node_cost(node_index, old_depth);
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        self.check_batches();
     }
 
     /// Add a `FetchNode`, logging for rollback. The node claims its reuse
@@ -449,6 +500,7 @@ impl FetchGraph {
     /// so the owner's registration survives the duplicate's rollback.
     fn insert_node(&mut self, mut node: FetchNode) -> NodeIndex {
         node.pipeline_depth = 0;
+        node.batch = self.initial_batch_state(&node.kind, node.connector.is_some());
         self.running_cost += FETCH_COST * pipelining_factor(0);
         let key = group_key(&node);
         let id = self.graph.add_node(node);
@@ -649,12 +701,15 @@ impl FetchGraph {
             parent,
             child,
         );
+        self.batch_before_edge(parent, child);
         let id = self
             .graph
             .add_edge(parent, child, FetchEdgeWeight { inputs });
         self.undo_log.push(FetchGraphOp::AddEdge(id));
         let parent_depth = self.graph[parent].pipeline_depth;
         self.raise_depth(child, parent_depth + 1);
+        #[cfg(debug_assertions)]
+        self.check_batches();
         id
     }
 
@@ -666,16 +721,21 @@ impl FetchGraph {
             return;
         }
         let mut queue = std::collections::VecDeque::new();
+        let mut moved = Vec::new();
         queue.push_back((node, min_depth));
         while let Some((n, new_depth)) = queue.pop_front() {
-            let cur = &mut self.graph[n];
-            if cur.pipeline_depth >= new_depth {
+            if self.graph[n].pipeline_depth >= new_depth {
                 continue;
             }
+            if let BatchState::Member(batch) = self.graph[n].batch {
+                self.leave_batch(n);
+                moved.push((n, batch));
+            }
+            let cur = &mut self.graph[n];
             let old_depth = cur.pipeline_depth;
             cur.pipeline_depth = new_depth;
-            self.running_cost -= FETCH_COST * pipelining_factor(old_depth);
-            self.running_cost += FETCH_COST * pipelining_factor(new_depth);
+            self.running_cost -= self.node_cost(n, old_depth);
+            self.running_cost += self.node_cost(n, new_depth);
             self.undo_log.push(FetchGraphOp::DepthChange {
                 node_index: n,
                 old_depth,
@@ -684,26 +744,38 @@ impl FetchGraph {
                 queue.push_back((edge.target(), new_depth + 1));
             }
         }
+        self.rejoin_batches(moved);
     }
 
-    /// Add an ordering-only dependency edge (no inputs) unless one exists.
-    /// Errors if it would create a cycle; the caller must fail the branch.
-    pub(crate) fn add_ordering_dependency(
-        &mut self,
-        parent: NodeIndex,
-        child: NodeIndex,
-    ) -> Result<(), FederationError> {
-        if parent == child || self.has_edge(parent, child) {
-            return Ok(());
+    fn merge_depth(&self, node: NodeIndex) -> Option<u32> {
+        let fetch = &self.graph[node];
+        let unbatchable_leaf = !batch::can_batch(&fetch.kind, fetch.connector.is_some())
+            && self
+                .graph
+                .edges_directed(node, Direction::Outgoing)
+                .next()
+                .is_none();
+        (!unbatchable_leaf).then_some(fetch.pipeline_depth)
+    }
+
+    fn restore_depths_from(&mut self, node: NodeIndex) {
+        let deepest_parent = self
+            .graph
+            .edges_directed(node, Direction::Incoming)
+            .map(|edge| self.graph[edge.source()].pipeline_depth + 1)
+            .max();
+        if let Some(depth) = deepest_parent {
+            self.raise_depth(node, depth);
         }
-        if self.is_reachable(child, parent) {
-            return Err(FederationError::internal(format!(
-                "ordering dependency {:?} -> {:?} would create a cycle in the fetch graph",
-                parent, child,
-            )));
+        let depth = self.graph[node].pipeline_depth;
+        let children: Vec<NodeIndex> = self
+            .graph
+            .edges_directed(node, Direction::Outgoing)
+            .map(|edge| edge.target())
+            .collect();
+        for child in children {
+            self.raise_depth(child, depth + 1);
         }
-        self.add_dependency(parent, child, vec![]);
-        Ok(())
     }
 
     /// Whether the edge already carries a key input for `input`'s source
@@ -728,7 +800,6 @@ impl FetchGraph {
 
     /// Iterator over all inputs arriving at `node` from parent fetch
     /// groups.
-    #[cfg(test)]
     pub(crate) fn incoming_inputs(
         &self,
         node: NodeIndex,
@@ -743,16 +814,20 @@ impl FetchGraph {
         &self.graph[edge]
     }
 
-    /// Whether adding `new_rewrites` to `edge` would rename two different
-    /// aliases to the same original field name.
+    /// The parent fetch of `edge`.
+    pub(crate) fn edge_source(&self, edge: EdgeIndex) -> Option<NodeIndex> {
+        self.graph.edge_endpoints(edge).map(|(source, _)| source)
+    }
+
+    /// Whether adding `new_rewrites` to `node`'s inputs would rename two
+    /// different aliases to the same original field name.
     pub(crate) fn has_conflicting_condition_rewrites(
         &self,
-        edge: EdgeIndex,
+        node: NodeIndex,
         new_rewrites: &[(Name, Name)],
     ) -> bool {
-        let existing = &self.graph[edge].inputs;
         for (alias, original) in new_rewrites {
-            for input in existing {
+            for input in self.incoming_inputs(node) {
                 if input
                     .condition_alias_rewrites()
                     .iter()
@@ -783,6 +858,28 @@ impl FetchGraph {
         self.graph[edge].inputs.push(input);
     }
 
+    /// Add `input`, which `parent` selects for `child`, to
+    /// the edge between them, adding the edge if there is none. Errors if the
+    /// edge would create a cycle.
+    pub(crate) fn add_input(
+        &mut self,
+        parent: NodeIndex,
+        child: NodeIndex,
+        input: InputContribution,
+    ) -> Result<(), FederationError> {
+        if let Some(edge) = self.find_edge(parent, child) {
+            self.add_input_to_edge(edge, input);
+        } else {
+            if self.is_reachable(child, parent) {
+                return Err(FederationError::internal(format!(
+                    "input dependency {parent:?} -> {child:?} would create a cycle in the fetch graph",
+                )));
+            }
+            self.add_dependency(parent, child, vec![input]);
+        }
+        Ok(())
+    }
+
     /// Append a selection to a node's SelectionBuilder.
     pub(crate) fn append_selection(
         &mut self,
@@ -796,41 +893,6 @@ impl FetchGraph {
             prev_head,
         });
         self.graph[node].selection_builder.insert(path, selections);
-    }
-
-    /// Append a @fromContext rewrite and variable definition to a node,
-    /// deduplicating by renamer identity / variable name.
-    pub(crate) fn add_context(
-        &mut self,
-        node: NodeIndex,
-        renamer: FetchDataKeyRenamer,
-        context_id: Name,
-        context_type: Node<apollo_compiler::ast::Type>,
-    ) {
-        let fetch_node = &mut self.graph[node];
-        let prev_rewrites = fetch_node.context_rewrites.len();
-        let prev_variables = fetch_node.context_variables.len();
-        if !fetch_node.context_rewrites.contains(&renamer) {
-            fetch_node.context_rewrites.push(renamer);
-        }
-        if !fetch_node
-            .context_variables
-            .iter()
-            .any(|(n, _)| *n == context_id)
-        {
-            fetch_node
-                .context_variables
-                .push((context_id, context_type));
-        }
-        if fetch_node.context_rewrites.len() != prev_rewrites
-            || fetch_node.context_variables.len() != prev_variables
-        {
-            self.undo_log.push(FetchGraphOp::AddContext {
-                node_index: node,
-                prev_rewrites,
-                prev_variables,
-            });
-        }
     }
 
     /// Get a reference to the node weight.
@@ -865,7 +927,10 @@ impl FetchGraph {
         self.graph.edge_count()
     }
 
-    /// Structural cost: FETCH_COST per group, scaled by pipeline depth.
+    /// Structural cost: FETCH_COST per request and MEMBER_COST per extra batch
+    /// member, scaled by pipeline depth. Never decreases as the graph grows,
+    /// provided a new fetch gets its first edge in the same step: the first
+    /// edge can move a fetch charged a full request into a batch.
     /// Maintained incrementally by insert_node, add_dependency, and rollback.
     pub(crate) fn cost(&self) -> QueryPlanCost {
         self.running_cost
@@ -1029,7 +1094,9 @@ impl FetchGraph {
     /// different stages).
     #[allow(clippy::type_complexity)]
     pub(crate) fn merge_sibling_entities(&mut self) {
-        // Group by (subgraph, defer scope, condition-stripped merge_at).
+        // Group by (subgraph, defer scope, condition-stripped merge_at,
+        // connector, and pipeline depth). Leaves that cannot
+        // batch merge across depths, since moving one deeper delays nothing.
         // Nodes from different defer scopes never merge: the survivor keeps
         // one defer_ref, which would move the other scope's data into the
         // wrong block. IndexMap for deterministic processing order: when
@@ -1043,6 +1110,7 @@ impl FetchGraph {
                 Option<String>,
                 Vec<FetchDataPathElement>,
                 Option<String>,
+                Option<u32>,
             ),
             Vec<NodeIndex>,
         > = IndexMap::new();
@@ -1058,6 +1126,7 @@ impl FetchGraph {
                     node.connector
                         .as_ref()
                         .map(|connector| connector.id.synthetic_name()),
+                    self.merge_depth(node_idx),
                 );
                 groups.entry(key).or_default().push(node_idx);
             }
@@ -1109,6 +1178,8 @@ impl FetchGraph {
                 }
             }
         }
+        self.leave_batches_unless_batchable();
+        self.running_cost = self.recount_cost();
     }
 
     /// Bucket a merge set into merge-compatible subsets. Nodes are
@@ -1122,7 +1193,7 @@ impl FetchGraph {
         struct Bucket {
             signatures: HashMap<Vec<String>, String>,
             merge_at: Option<Vec<FetchDataPathElement>>,
-            input_conditions: HashMap<Name, BTreeSet<String>>,
+            input_conditions: HashMap<Name, SelectionSet>,
             by_source_type: HashMap<Name, SourceTypeMerge>,
             nodes: Vec<NodeIndex>,
         }
@@ -1132,11 +1203,13 @@ impl FetchGraph {
             // A conflicted builder (None) must stay alone; treating it as an
             // empty signature map would make it vacuously compatible with
             // every bucket.
-            let Some(signatures) = self.graph[n].selection_builder.field_signatures() else {
+            let (Some(signatures), Some(input_conditions)) = (
+                self.graph[n].selection_builder.field_signatures(),
+                self.input_condition_fingerprints(n),
+            ) else {
                 unmergeable.push(vec![n]);
                 continue;
             };
-            let input_conditions = self.input_condition_fingerprints(n);
             let FetchGroupKind::Entity { merge_at } = &self.graph[n].kind else {
                 continue;
             };
@@ -1171,11 +1244,7 @@ impl FetchGraph {
                         bucket.merge_at = None;
                     }
                     for (ty, conditions) in input_conditions {
-                        bucket
-                            .input_conditions
-                            .entry(ty)
-                            .or_default()
-                            .extend(conditions);
+                        bucket.input_conditions.entry(ty).or_insert(conditions);
                     }
                     bucket.nodes.push(n);
                 }
@@ -1199,20 +1268,26 @@ impl FetchGraph {
     }
 
     /// Condition selections this node's entity representation receives per
-    /// source type, rendered to strings for cheap set comparison. Two nodes
-    /// disagreeing here would union into a per-type representation neither
-    /// branch's runtime objects satisfy.
-    fn input_condition_fingerprints(&self, node: NodeIndex) -> HashMap<Name, BTreeSet<String>> {
-        let mut fingerprints: HashMap<Name, BTreeSet<String>> = HashMap::new();
-        for edge in self.graph.edges_directed(node, Direction::Incoming) {
-            for input in &edge.weight().inputs {
-                fingerprints
-                    .entry(input.source_type_name().clone())
-                    .or_default()
-                    .insert(input.conditions().to_string());
+    /// source type, unioned across incoming edges since one input can be split
+    /// between parents. Two nodes disagreeing here would union into a per-type
+    /// representation neither branch's runtime objects satisfy. None if the
+    /// selections can't be unioned.
+    fn input_condition_fingerprints(&self, node: NodeIndex) -> Option<HashMap<Name, SelectionSet>> {
+        let mut fingerprints: HashMap<Name, SelectionSet> = HashMap::new();
+        for input in self
+            .incoming_inputs(node)
+            .filter(|input| input.is_representation())
+        {
+            match fingerprints.entry(input.source_type_name().clone()) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().add_selection_set(input.conditions()).ok()?;
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(input.conditions().as_ref().clone());
+                }
             }
         }
-        fingerprints
+        Some(fingerprints)
     }
 
     /// Merge each exact union group of mutually unreachable `nodes`. Returns
@@ -1410,8 +1485,14 @@ impl FetchGraph {
                 }
             }
 
+            if let BatchState::Member(batch) = self.graph[merged].batch {
+                self.batches[batch]
+                    .members
+                    .retain(|member| *member != merged);
+            }
             self.graph.remove_node(merged);
         }
+        self.restore_depths_from(survivor);
     }
 }
 
@@ -1999,10 +2080,10 @@ mod tests {
         assert_eq!(merge_at, &user_path(None));
     }
 
-    // --- Ordering dependencies ---
+    // --- Input dependencies ---
 
     #[test]
-    fn add_ordering_dependency_rejects_cycle() {
+    fn add_input_rejects_cycle() {
         let mut g = FetchGraph::new();
         let sg: Arc<str> = Arc::from("sg");
         let root = g.get_or_create_root_group(&sg, dummy_root_type());
@@ -2012,28 +2093,28 @@ mod tests {
         g.add_dependency(mid, leaf, vec![]);
 
         // leaf transitively feeds from root, so root must not depend on leaf.
-        let result = g.add_ordering_dependency(leaf, root);
+        let result = g.add_input(leaf, root, test_input_contribution());
         assert!(result.is_err());
         assert_eq!(g.edge_count(), 2);
     }
 
     #[test]
-    fn add_ordering_dependency_noop_cases() {
+    fn add_input_creates_or_reuses_edge() {
         let mut g = FetchGraph::new();
         let sg: Arc<str> = Arc::from("sg");
         let root = g.get_or_create_root_group(&sg, dummy_root_type());
         let child = g.add_entity_group(&sg, vec![]);
         g.add_dependency(root, child, vec![]);
 
-        // Self-edge: no-op.
-        assert!(g.add_ordering_dependency(root, root).is_ok());
-        // Existing edge: no-op.
-        assert!(g.add_ordering_dependency(root, child).is_ok());
+        assert!(g.add_input(root, root, test_input_contribution()).is_err());
+        g.add_input(root, child, test_input_contribution())
+            .expect("existing edge");
         assert_eq!(g.edge_count(), 1);
+        assert_eq!(g.incoming_inputs(child).count(), 1);
 
-        // New acyclic ordering edge is created.
         let other = g.add_entity_group(&sg, user_path(None));
-        assert!(g.add_ordering_dependency(child, other).is_ok());
+        g.add_input(child, other, test_input_contribution())
+            .expect("new edge");
         assert_eq!(g.edge_count(), 2);
         assert!(g.has_edge(child, other));
     }
@@ -2074,6 +2155,47 @@ mod tests {
 
         assert_eq!(g.node_count(), 1);
         assert_eq!(g.merge_at(e1), user_path(None).as_slice());
+    }
+
+    fn user_input(selections: &str) -> InputContribution {
+        let schema = apollo_compiler::schema::Schema::parse_and_validate(
+            "type Query { user: User } type User { id: ID upc: ID }",
+            "schema.graphql",
+        )
+        .expect("valid schema");
+        let schema =
+            crate::schema::ValidFederationSchema::new(schema).expect("valid federation schema");
+        let user = CompositeTypeDefinitionPosition::Object(
+            crate::schema::position::ObjectTypeDefinitionPosition {
+                type_name: apollo_compiler::name!("User"),
+            },
+        );
+        let conditions = SelectionSet::parse(schema, user, selections).expect("selections parse");
+        InputContribution::Requires {
+            source_type_name: apollo_compiler::name!("User"),
+            conditions: Arc::new(conditions),
+            condition_alias_rewrites: Vec::new(),
+            needed_under: Default::default(),
+        }
+    }
+
+    #[test]
+    fn merge_sibling_entities_merges_same_input_split_across_edges() {
+        let mut g = FetchGraph::new();
+        let root = g.get_or_create_root_group(&Arc::from("A"), dummy_root_type());
+        let other = g.add_entity_group(&Arc::from("C"), user_path(None));
+        let sg: Arc<str> = Arc::from("B");
+        let e1 = g.add_entity_group(&sg, user_path(None));
+        let e2 = g.add_entity_group(&sg, user_path(None));
+        g.add_dependency(root, other, vec![]);
+        g.add_dependency(root, e1, vec![user_input("id upc")]);
+        g.add_dependency(root, e2, vec![user_input("id")]);
+        g.add_dependency(other, e2, vec![user_input("upc")]);
+
+        g.delay_into_batches();
+        g.merge_sibling_entities();
+
+        assert_eq!(g.node_count(), 3);
     }
 
     #[test]

@@ -546,13 +546,9 @@ impl LinksMetadata {
             }
         }
         // The spec name-in-schema can't be already mapped to another @link/`Link`.
-        if self
+        !self
             .by_spec_name_in_schema
             .contains_key(spec_name_in_schema)
-        {
-            return false;
-        }
-        true
     }
 
     /// This is a method that helps us handle the case where:
@@ -1887,6 +1883,8 @@ mod tests {
         #[test]
         fn allows_exception_in_double_underscore_validation_for_federation_namespaced_tag_and_inaccessible()
          {
+            // Subgraphs cannot link these specs, but the aliases themselves raise no
+            // double underscore error.
             insta::assert_debug_snapshot!(errors(r#"
               schema
                 @link(url: "https://specs.apollo.dev/link/v1.0")
@@ -1961,7 +1959,13 @@ mod tests {
               type Query @join__type(graph: S) {
                 q: Int
               }
-            "#), @"[]");
+            "#), @r#"
+            [
+                "The \"https://specs.apollo.dev/inaccessible/v0.2\" spec cannot be linked in a subgraph. Subgraphs should only link the federation, link and connect specs, and import supported directives through the federation spec.",
+                "The \"https://specs.apollo.dev/join/v0.3\" spec cannot be linked in a subgraph. Subgraphs should only link the federation, link and connect specs, and import supported directives through the federation spec.",
+                "The \"https://specs.apollo.dev/tag/v0.3\" spec cannot be linked in a subgraph. Subgraphs should only link the federation, link and connect specs, and import supported directives through the federation spec.",
+            ]
+            "#);
         }
 
         #[test]

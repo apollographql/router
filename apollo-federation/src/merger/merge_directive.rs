@@ -14,7 +14,9 @@ use tracing::instrument;
 use tracing::trace;
 
 use crate::bail;
+use crate::error::CompositionError;
 use crate::error::FederationError;
+use crate::error::SingleFederationError;
 use crate::link::authenticated_spec_definition::AUTHENTICATED_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::policy_spec_definition::POLICY_DIRECTIVE_NAME_IN_SPEC;
 use crate::link::requires_scopes_spec_definition::REQUIRES_SCOPES_DIRECTIVE_NAME_IN_SPEC;
@@ -272,7 +274,7 @@ impl Merger {
                 "Directive @{name} is non-repeatable but only applied once, merging application at {dest}"
             );
             let only_application = directive_counts.into_keys().next().unwrap();
-            dest.insert_directive(&mut self.merged, only_application)?;
+            self.insert_single_application(name, dest, &definition, only_application)?;
         } else if let Some(merger) =
             &directive_in_supergraph.and_then(|d| d.arguments_merger.as_ref())
         {
@@ -291,7 +293,11 @@ impl Merger {
                             .map(|v| v.as_ref().clone())
                     })
                     .collect_vec();
-                if let Some(merged_value) = (merger.merge)(&arg_def.name, &values)? {
+                let merged_value = match (merger.merge)(&arg_def.name, &values) {
+                    Ok(merged_value) => merged_value,
+                    Err(e) => return self.report_directive_composition_error(name, dest, e),
+                };
+                if let Some(merged_value) = merged_value {
                     let merged_arg = Argument {
                         name: arg_def.name.clone(),
                         value: Node::new(merged_value),
@@ -360,6 +366,54 @@ impl Merger {
         }
 
         Ok(())
+    }
+
+    /// Merging one application gives it back unchanged, but it must still be within the limits
+    /// merging enforces, such as the size of `@policy` and `@requiresScopes` values.
+    fn insert_single_application(
+        &mut self,
+        name: &Name,
+        dest: &DirectiveTargetPosition,
+        definition: &DirectiveDefinition,
+        application: Directive,
+    ) -> Result<(), FederationError> {
+        let error = self
+            .merged_federation_directive_in_supergraph_by_directive_name
+            .get(name)
+            .and_then(|d| d.arguments_merger.as_ref())
+            .and_then(|merger| {
+                self.directive_arguments_with_defaults(&application, definition)
+                    .into_iter()
+                    .filter_map(|(arg_name, value)| Some((arg_name, value?)))
+                    .find_map(|(arg_name, value)| {
+                        (merger.merge)(&arg_name, &[value.as_ref().clone()]).err()
+                    })
+            });
+        if let Some(error) = error {
+            return self.report_directive_composition_error(name, dest, error);
+        }
+        dest.insert_directive(&mut self.merged, application)
+    }
+
+    /// Values too large to merge fail composition with a regular error instead of an internal one.
+    fn report_directive_composition_error(
+        &mut self,
+        name: &Name,
+        dest: &DirectiveTargetPosition,
+        error: FederationError,
+    ) -> Result<(), FederationError> {
+        match error {
+            FederationError::SingleFederationError(
+                SingleFederationError::DirectiveCompositionError { message },
+            ) => {
+                self.error_reporter
+                    .add_error(CompositionError::DirectiveCompositionError {
+                        message: format!("Cannot compose @{name} on \"{dest}\": {message}"),
+                    });
+                Ok(())
+            }
+            error => Err(error),
+        }
     }
 
     fn directive_arguments_with_defaults<'dir>(
@@ -486,6 +540,15 @@ impl Merger {
             subgraph_def.locations.iter().copied().collect(),
         )?;
         dest.set_description(&mut self.merged, subgraph_def.description.clone())?;
+        dest.set_deprecated(
+            &mut self.merged,
+            subgraph_def.directives.get("deprecated").cloned(),
+        )?;
+        for hint in
+            Self::unsupported_directive_definition_directive_hints(subgraph, name, subgraph_def)
+        {
+            self.error_reporter.add_hint(hint);
+        }
 
         let sources: Sources<DirectiveDefinitionPosition> =
             std::iter::once((source_idx, Some(source.clone()))).collect();
@@ -499,6 +562,28 @@ impl Merger {
             self.merge_argument(&sources_arg, &dest_arg)?;
         }
         Ok(())
+    }
+
+    /// Only `@deprecated` is carried onto a merged directive definition, so other directives
+    /// applied to it are reported instead of dropped silently.
+    fn unsupported_directive_definition_directive_hints(
+        subgraph: &Subgraph<Validated>,
+        name: &Name,
+        definition: &Node<DirectiveDefinition>,
+    ) -> Vec<CompositionHint> {
+        definition
+            .directives
+            .iter()
+            .filter(|directive| directive.name != "deprecated")
+            .map(|directive| CompositionHint {
+                definition: HintCode::DirectiveCompositionWarn.definition(),
+                message: format!(
+                    "Directive \"@{}\" applied to the definition of \"@{name}\" in subgraph \"{}\" is not supported and will not be part of the supergraph.",
+                    directive.name, subgraph.name,
+                ),
+                locations: subgraph.node_locations(directive),
+            })
+            .collect()
     }
 
     fn merge_executable_directive_definition(
@@ -589,6 +674,29 @@ impl Merger {
         )?;
 
         self.merge_description(sources, dest)?;
+        // The directive is in every subgraph by now, so the first deprecation found applies.
+        let deprecated = sources.iter().find_map(|(idx, source)| {
+            source
+                .as_ref()?
+                .try_get(self.subgraphs[*idx].schema().schema())?
+                .directives
+                .get("deprecated")
+                .cloned()
+        });
+        dest.set_deprecated(&mut self.merged, deprecated)?;
+        for (idx, source) in sources {
+            let subgraph = &self.subgraphs[*idx];
+            if let Some(def) = source
+                .as_ref()
+                .and_then(|s| s.try_get(subgraph.schema().schema()))
+            {
+                for hint in
+                    Self::unsupported_directive_definition_directive_hints(subgraph, name, def)
+                {
+                    self.error_reporter.add_hint(hint);
+                }
+            }
+        }
         let supergraph_dest = dest.get(self.merged.schema())?;
 
         if inconsistent_repeatable {

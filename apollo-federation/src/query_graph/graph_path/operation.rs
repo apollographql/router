@@ -390,7 +390,13 @@ impl OpGraphPathContext {
             return Ok(self.clone());
         }
 
-        let mut new_conditionals = operation_element.extract_operation_conditionals()?;
+        // A conditional already in the context changes nothing, and adding it again would let a
+        // cycle through conditional field sets grow the context forever.
+        let mut new_conditionals: Vec<_> = operation_element
+            .extract_operation_conditionals()?
+            .into_iter()
+            .filter(|conditional| !self.conditionals.contains(conditional))
+            .collect();
         if new_conditionals.is_empty() {
             return Ok(self.clone());
         }

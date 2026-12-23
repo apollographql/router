@@ -36,6 +36,7 @@ use super::FetchDataKeyRenamer;
 use super::query_planner::SubgraphOperationCompression;
 use crate::bail;
 use crate::display_helpers::DisplayOption;
+use crate::ensure;
 use crate::error::FederationError;
 use crate::error::SingleFederationError;
 use crate::link::graphql_definition::DeferDirectiveArguments;
@@ -67,6 +68,7 @@ use crate::query_graph::path_tree::PathTreeChild;
 use crate::query_plan::FetchDataPathElement;
 use crate::query_plan::FetchDataRewrite;
 use crate::query_plan::FetchDataValueSetter;
+use crate::query_plan::NodeId;
 use crate::query_plan::QueryPlanCost;
 use crate::query_plan::conditions::Conditions;
 use crate::query_plan::conditions::remove_conditions_from_selection_set;
@@ -2025,15 +2027,21 @@ impl FetchDependencyGraph {
         let mut next = vec![];
         let mut unhandled = vec![];
         for c in children {
-            let num_parents = self.parents_of(c).count();
-            if num_parents == 1 {
-                // The parent we have processed is the only one parent of that child; we can handle the children
+            // Only parents in the same defer block as the child can still be pending: parents in
+            // an outer block were processed before this block started (the deferred block records
+            // its dependency on them through `defer_tracking`), so the current processing pass
+            // would otherwise wait on them forever.
+            let parents: Vec<_> = self
+                .parents_relations_of(c)
+                .filter(|parent| {
+                    parent.parent_node_id != processed_index
+                        && self.has_same_defer_ref(parent.parent_node_id, c)
+                })
+                .collect();
+            if parents.is_empty() {
+                // The parent we have processed is the only pending parent of that child; we can handle the children
                 next.push(c)
             } else {
-                let parents = self
-                    .parents_relations_of(c)
-                    .filter(|parent| parent.parent_node_id != processed_index)
-                    .collect();
                 unhandled.push(UnhandledNode {
                     node: c,
                     unhandled_parents: parents,
@@ -2041,6 +2049,13 @@ impl FetchDependencyGraph {
             }
         }
         ProcessingState { next, unhandled }
+    }
+
+    fn has_same_defer_ref(&self, a: NodeIndex, b: NodeIndex) -> bool {
+        match (self.graph.node_weight(a), self.graph.node_weight(b)) {
+            (Some(a), Some(b)) => a.defer_ref == b.defer_ref,
+            _ => false,
+        }
     }
 
     fn process_node<TProcessed, TDeferred>(
@@ -2187,12 +2202,12 @@ impl FetchDependencyGraph {
             &Default::default(),
             handled_conditions.clone(),
         )?;
-        assert!(
+        ensure!(
             new_state.next.is_empty(),
             "Should not have left some ready nodes, but got {:?}",
             new_state.next
         );
-        assert!(
+        ensure!(
             new_state.unhandled.is_empty(),
             "Root nodes should have no remaining nodes unhandled, but got: [{}]",
             new_state
@@ -2238,11 +2253,23 @@ impl FetchDependencyGraph {
         // See also PORT_NOTE in `.defers_in_parent()`.
         let defers_in_current = defers_in_current.into_iter().cloned().collect::<Vec<_>>();
         for defer in defers_in_current {
-            let nodes = all_deferred_nodes
-                .get_all(&defer.label)
-                .map_or_else(Default::default, |indices| {
-                    indices.iter().copied().collect()
-                });
+            // A node can be the child of a fetch outside this defer block while also depending on
+            // a fetch inside it (e.g. after two fetches got merged). Such a node is reached through
+            // its parent in this block, so it must not also be started as a root of the block.
+            let nodes =
+                all_deferred_nodes
+                    .get_all(&defer.label)
+                    .map_or_else(Default::default, |indices| {
+                        indices
+                            .iter()
+                            .copied()
+                            .filter(|node| {
+                                !self
+                                    .parents_of(*node)
+                                    .any(|parent| self.has_same_defer_ref(parent, *node))
+                            })
+                            .collect()
+                    });
             let (main_sequence_of_defer, deferred_of_defer) = self.process_root_nodes(
                 processor,
                 nodes,
@@ -2891,6 +2918,7 @@ impl FetchDependencyGraphNode {
         self.cached_cost.unwrap()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn to_plan_node(
         &self,
         query_graph: &QueryGraph,
@@ -2899,6 +2927,7 @@ impl FetchDependencyGraphNode {
         operation_directives: &DirectiveList,
         operation_compression: &mut SubgraphOperationCompression,
         operation_name: Option<Name>,
+        fetch_id_generator: &FetchIdGenerator,
     ) -> Result<Option<super::PlanNode>, FederationError> {
         if self.selection_set.selection_set.selections.is_empty() {
             return Ok(None);
@@ -2990,13 +3019,17 @@ impl FetchDependencyGraphNode {
                 .iter()
                 .filter_map(|s| match s {
                     executable::Selection::Field(field) => Some(
-                        trim_requires_selection_set(&field.selection_set).map(|selections| {
-                            requires_selection::Selection::Field(requires_selection::Field {
-                                alias: None,
-                                name: field.name.clone(),
-                                selections,
-                            })
-                        }),
+                        field
+                            .selection_set
+                            .as_ref()
+                            .map_or(Ok(Vec::new()), trim_requires_selection_set)
+                            .map(|selections| {
+                                requires_selection::Selection::Field(requires_selection::Field {
+                                    alias: None,
+                                    name: field.name.clone(),
+                                    selections,
+                                })
+                            }),
                     ),
                     executable::Selection::InlineFragment(inline_fragment) => {
                         let conditions = inline_fragment
@@ -3026,38 +3059,52 @@ impl FetchDependencyGraphNode {
                 })
                 .collect()
         }
-        let node = super::PlanNode::Fetch(Box::new(super::FetchNode {
+        let kind = if self.is_entity_fetch {
+            super::FetchKind::Entities(super::EntitySelection {
+                requires: input_nodes
+                    .as_ref()
+                    .map(executable::SelectionSet::try_from)
+                    .transpose()?
+                    .map(|selection_set| trim_requires_selection_set(&selection_set))
+                    .transpose()?
+                    .unwrap_or_default(),
+                input_rewrites: self.input_rewrites.clone(),
+                context_rewrites: self
+                    .context_inputs
+                    .iter()
+                    .cloned()
+                    .map(|r| Arc::new(r.into()))
+                    .collect(),
+            })
+        } else if self.context_inputs.is_empty() {
+            super::FetchKind::Root
+        } else {
+            bail!(
+                "root fetch to {} reads context values, which only entity fetches can",
+                self.subgraph_name
+            );
+        };
+        let fetch = super::FetchNode {
             subgraph_name: self.subgraph_name.clone(),
             protocol: Default::default(),
             id: self.id.get().copied(),
             variable_usages,
-            requires: input_nodes
-                .as_ref()
-                .map(executable::SelectionSet::try_from)
-                .transpose()?
-                .map(|selection_set| trim_requires_selection_set(&selection_set))
-                .transpose()?
-                .unwrap_or_default(),
+            kind,
             operation_document: SerializableDocument::from_parsed(operation_document),
             operation_name,
             operation_kind: self.root_kind.into(),
-            input_rewrites: self.input_rewrites.clone(),
             output_rewrites,
-            context_rewrites: self
-                .context_inputs
-                .iter()
-                .cloned()
-                .map(|r| Arc::new(r.into()))
-                .collect(),
-        }));
+            node_id: NodeId(fetch_id_generator.next_id()),
+        };
 
         Ok(Some(if let Some(path) = self.merge_at.clone() {
-            super::PlanNode::Flatten(super::FlattenNode {
+            super::PlanNode::Flatten(super::FlattenNode::at_path(
                 path,
-                node: Box::new(node),
-            })
+                fetch,
+                NodeId(fetch_id_generator.next_id()),
+            ))
         } else {
-            node
+            super::PlanNode::Fetch(Box::new(fetch))
         }))
     }
 

@@ -8,11 +8,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=benches/fixtures/supergraph.graphql");
     let schema = include_str!("benches/fixtures/supergraph.graphql");
-    let schema: apollo_smith::Document = apollo_parser::Parser::new(schema)
-        .parse()
-        .document()
-        .try_into()
-        .unwrap();
+    let schema = apollo_compiler::ast::Document::parse(schema, "supergraph.graphql").unwrap();
     let mut state: u32 = 0;
     let mut prng = || {
         state = state.wrapping_mul(134775813).wrapping_add(1);
@@ -28,7 +24,7 @@ fn main() {
             .operation_definition()
             .unwrap()
             .unwrap()
-            .into()
+            .to_string()
     });
     let rust = format!("static QUERIES: &[&str] = &{queries:#?};\n");
     std::fs::write(queries_path, rust).unwrap()

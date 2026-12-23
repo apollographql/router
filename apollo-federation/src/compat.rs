@@ -135,8 +135,8 @@ pub(crate) fn remove_non_semantic_directives(schema: &mut Schema) {
 type CoerceResult = Result<(), ()>;
 
 #[derive(Default)]
-struct CoerceOptions {
-    coerce_non_list_values_for_list_types: bool,
+pub(crate) struct CoerceOptions {
+    pub(crate) coerce_non_list_values_for_list_types: bool,
 }
 
 /// This function, when passed a GraphQL value from a schema or operation, will:
@@ -160,7 +160,7 @@ struct CoerceOptions {
 /// which coerced before validating in separate passes. Also, we don't return error messages because
 /// the JS logic similarly didn't (in the future, we'll get better messages from apollo-rs when it
 /// starts validating default values).
-fn coerce_value(
+pub(crate) fn coerce_value(
     types: &IndexMap<Name, ExtendedType>,
     target: &mut Node<Value>,
     ty: &Type,
@@ -674,7 +674,9 @@ fn coerce_selection_set_values(
                     );
                 }
                 coerce_directive_application_values(schema, &mut field.directives);
-                coerce_selection_set_values(schema, &mut field.selection_set);
+                if let Some(selection_set) = &mut field.selection_set {
+                    coerce_selection_set_values(schema, selection_set);
+                }
             }
             executable::Selection::FragmentSpread(frag) => {
                 let frag = frag.make_mut();

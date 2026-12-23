@@ -19,15 +19,13 @@ use super::super::shared_path::SharedPath;
 use super::FieldRoutingSearchSpace;
 use super::commit::field_response_elements;
 use super::requires::condition_directives;
-use super::requires::gated_input_path;
-use super::requires::trailing_condition_fragments;
-use super::requires::trailing_conditions_context;
-use super::requires::unconditioned_input_path;
-use super::requires::with_own_conditions;
+use super::requires::input_gate;
+use super::requires::path_condition_fragments;
 use super::routing::IntermediateKeyHop;
 use super::routing::RoutingChoice;
 use super::state::PendingSelection;
 use super::state::PlanState;
+use crate::connectors::Connector;
 use crate::connectors::ConnectorPosition;
 use crate::connectors::EntityResolver;
 use crate::connectors::index::IndexedConnector;
@@ -128,11 +126,11 @@ enum ConnectorOutputAt {
 /// The op path of a connector entity fetch for `pending`: the entity root plus
 /// the `@skip`/`@include` conditions the pending sits under, so that the
 /// fetch is gated on them.
-fn with_trailing_conditions(
+fn with_path_conditions(
     entity_root: SharedPath<Arc<OpPathElement>>,
     pending: &PendingSelection,
 ) -> SharedPath<Arc<OpPathElement>> {
-    trailing_condition_fragments(&pending.op_path)
+    path_condition_fragments(&pending.op_path)
         .into_iter()
         .fold(entity_root, |path, element| path.pushed(element))
 }
@@ -177,13 +175,7 @@ impl FieldRoutingSearchSpace {
                     self.can_resolve_in_place(pending.query_graph_node, key_conditions, &source)?;
                 let (local_key, routed_key) =
                     self.split_anchor_key(state, pending, key_conditions, key_locally_resolvable)?;
-                // The connector fetch is gated on the trailing conditions
-                // (`with_trailing_conditions` below) and the field's own, so
-                // its inputs keep them, including the key parts routed to
-                // other fetches, and so does its representation, in case the
-                // fetch merges with a differently gated one.
-                let gate_path = with_own_conditions(&pending.op_path, &pending.selection);
-                let input_path = gated_input_path(&gate_path);
+                let (input_path, needed_under) = input_gate(pending)?;
                 self.append_entity_inputs_at(
                     state,
                     pending.fetch_node,
@@ -191,7 +183,6 @@ impl FieldRoutingSearchSpace {
                     local_key.as_ref(),
                     &source,
                 );
-                let needed_under = trailing_conditions_context(&gate_path)?;
 
                 let merge_at = self.pending_merge_at(state, pending);
 
@@ -205,18 +196,22 @@ impl FieldRoutingSearchSpace {
                 // differs from the source type when the source is an
                 // implementation of an @interfaceObject.
                 let entity_type = key_conditions.type_position.clone();
-                let inputs = vec![InputContribution::Key {
+                let key_input = InputContribution::Key {
                     source_type_name: source.type_pos.type_name().clone(),
                     conditions: key_conditions.clone(),
                     rewrite_info: InputRewriteInfo {
                         dest_type: entity_type.clone(),
                         dest_subgraph: source_subgraph.clone(),
                     },
-                    needed_under: needed_under.clone(),
-                }];
+                    needed_under,
+                };
+                let anchor_inputs = local_key
+                    .iter()
+                    .map(|local_key| key_input.with_conditions(local_key.clone()))
+                    .collect();
                 state
                     .graph
-                    .add_dependency(pending.fetch_node, new_group, inputs);
+                    .add_dependency(pending.fetch_node, new_group, anchor_inputs);
 
                 if let Some(routed_key) = &routed_key {
                     self.push_condition_pendings_at(
@@ -225,13 +220,14 @@ impl FieldRoutingSearchSpace {
                         routed_key,
                         new_group,
                         &input_path,
+                        Arc::new(key_input),
                     )?;
                 }
 
                 let entity_base_path = self.entity_root_path(entity_type.type_name())?;
                 (
                     new_group,
-                    with_trailing_conditions(entity_base_path, pending).pushed(field_op_element),
+                    with_path_conditions(entity_base_path, pending).pushed(field_op_element),
                     SharedPath::new(),
                 )
             } else if matches!(
@@ -283,7 +279,7 @@ impl FieldRoutingSearchSpace {
                 let entity_base_path = self.entity_root_path(source.type_pos.type_name())?;
                 (
                     new_group,
-                    with_trailing_conditions(entity_base_path, pending).pushed(field_op_element),
+                    with_path_conditions(entity_base_path, pending).pushed(field_op_element),
                     SharedPath::new(),
                 )
             };
@@ -315,13 +311,14 @@ impl FieldRoutingSearchSpace {
                 .and_then(|shape| Some((shape, object_fields(shape)?)));
             let kept = match &output {
                 Some((shape, fields)) => {
-                    // Entity-resolver connectors describe the entity-level
-                    // output (e.g. User), but we are partitioning the
-                    // sub-selections of the committed field (e.g.
-                    // newsletterSubscriptions). Drill into the field's
-                    // sub-shape so the partition checks the right level.
-                    let effective_shape = fields
-                        .get(field_sel.field.name().as_str())
+                    // We are partitioning the sub-selections of the
+                    // committed field (e.g. newsletterSubscriptions). A
+                    // shape that describes the entity (e.g. User) holds
+                    // them one level down, under the field's sub-shape.
+                    let entered_through_key = choice.connector_key_conditions().is_some();
+                    let effective_shape = (!describes_own_field(connector, entered_through_key))
+                        .then(|| fields.get(field_sel.field.name().as_str()))
+                        .flatten()
                         .filter(|child_shape| object_fields(child_shape).is_some())
                         .unwrap_or(shape);
                     self.partition_connector_selections(
@@ -340,6 +337,13 @@ impl FieldRoutingSearchSpace {
                 _ => Some(restored),
             };
             if let Some(kept) = kept {
+                self.add_condition_input(
+                    state,
+                    pending,
+                    fetch_node,
+                    &child_response_path,
+                    Some(&kept),
+                )?;
                 state
                     .graph
                     .append_selection(fetch_node, &child_op_path, Some(&Arc::new(kept)));
@@ -373,10 +377,7 @@ impl FieldRoutingSearchSpace {
             state
                 .graph
                 .append_selection(fetch_node, &child_op_path, None);
-        }
-
-        if let Some(dependent) = pending.ordering_dependent() {
-            state.graph.add_ordering_dependency(fetch_node, dependent)?;
+            self.add_condition_input(state, pending, fetch_node, &child_response_path, None)?;
         }
 
         Ok(())
@@ -723,15 +724,12 @@ impl FieldRoutingSearchSpace {
             OpPathElement::Field(field) => Some(field),
             OpPathElement::InlineFragment(_) => None,
         });
-        // A root connector, or a field-level entity resolver, describes the
-        // value of its own field, which is the first field on the path.
-        // Type-level and `entity: true` resolvers describe the entity.
-        let describes_own_field =
-            matches!(
-                node.kind,
-                FetchGroupKind::Root { .. } | FetchGroupKind::RootHop { .. }
-            ) || matches!(connector.entity_resolver, Some(EntityResolver::Implicit));
-        if describes_own_field && path_fields.next().is_none() {
+        // The own field is the first field on the path.
+        let entered_through_key = !matches!(
+            node.kind,
+            FetchGroupKind::Root { .. } | FetchGroupKind::RootHop { .. }
+        );
+        if describes_own_field(connector, entered_through_key) && path_fields.next().is_none() {
             // The path stops at the own field's parent.
             let ConnectorPosition::Field(pos) = &connector.id.directive else {
                 return None;
@@ -759,8 +757,7 @@ impl FieldRoutingSearchSpace {
         op_path: &SharedPath<Arc<OpPathElement>>,
         conditions: &SelectionSet,
     ) -> Option<(Option<Arc<SelectionSet>>, Arc<SelectionSet>)> {
-        let output =
-            self.connector_output_at(state, fetch_node, &unconditioned_input_path(op_path))?;
+        let output = self.connector_output_at(state, fetch_node, op_path)?;
         let (provided, missing) = match output {
             ConnectorOutputAt::Shape(shape) => {
                 split_selections(conditions, |selection| shape_provides(&shape, selection))
@@ -982,4 +979,12 @@ impl FieldRoutingSearchSpace {
             })
             .or_else(|| source_nodes.first().copied())
     }
+}
+
+/// Whether the connector's `selection` describes the value of its own field.
+/// That holds for a connector entered directly, and for a field-level entity
+/// resolver. Type-level and `entity: true` resolvers entered through a key
+/// describe the entity.
+fn describes_own_field(connector: &Connector, entered_through_key: bool) -> bool {
+    !entered_through_key || matches!(connector.entity_resolver, Some(EntityResolver::Implicit))
 }

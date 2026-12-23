@@ -1,0 +1,93 @@
+---
+source: apollo-federation/tests/composition/composite_schemas.rs
+assertion_line: 2290
+expression: composition_summary(&supergraph)
+---
+# Supergraph
+
+schema @link(url: "https://specs.apollo.dev/link/v1.0") @link(url: "https://specs.apollo.dev/join/v0.6", for: EXECUTION) {
+  query: Query
+}
+
+interface Account @join__type(graph: ACCOUNTS, key: "id") {
+  id: ID!
+  displayName: String @join__field(graph: ACCOUNTS, requireArguments: [{name: "locale", type: "String", selection: "<User>.preferredLocale"}])
+}
+
+type Query @join__type(graph: ACCOUNTS) @join__type(graph: USERS) {
+  accountById(id: ID!): Account @join__field(graph: ACCOUNTS, lookup: true, lookupArguments: [{name: "id", type: "ID!"}])
+  userById(id: ID!): User @join__field(graph: ACCOUNTS, lookup: true, lookupArguments: [{name: "id", type: "ID!"}])
+  userByIdInUsers(id: ID!): User @join__field(graph: USERS, lookup: true, lookupArguments: [{name: "id", type: "ID!"}])
+}
+
+type User implements Account @join__implements(graph: ACCOUNTS, interface: "Account") @join__type(graph: ACCOUNTS, key: "id") @join__type(graph: USERS, key: "id") {
+  id: ID!
+  displayName: String @join__field(graph: ACCOUNTS, requireArguments: [{name: "locale", type: "String", selection: "preferredLocale"}])
+  preferredLocale: String @join__field(graph: USERS)
+}
+
+enum join__Graph {
+  ACCOUNTS @join__graph(name: "accounts", url: "http://accounts", sourceSchema: true)
+  USERS @join__graph(name: "users", url: "http://users", sourceSchema: true)
+}
+
+# API schema
+
+interface Account {
+  id: ID!
+  displayName: String
+}
+
+type Query {
+  accountById(id: ID!): Account
+  userById(id: ID!): User
+  userByIdInUsers(id: ID!): User
+}
+
+type User implements Account {
+  id: ID!
+  displayName: String
+  preferredLocale: String
+}
+
+# Extracted subgraph "accounts"
+
+schema @link(url: "https://specs.apollo.dev/link/v1.0") @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@key", "@requires", "@provides", "@external", "@tag", "@extends", "@shareable", "@inaccessible", "@override", "@composeDirective", "@interfaceObject"]) {
+  query: Query
+}
+
+interface Account @key(fields: "id") {
+  id: ID!
+  displayName(
+    locale: String @federation__require(field: "<User>.preferredLocale"),
+  ): String
+}
+
+type Query {
+  accountById(id: ID!): Account @federation__lookup
+  userById(id: ID!): User @federation__lookup
+  _service: _Service!
+}
+
+type User implements Account @key(fields: "id") {
+  id: ID! @shareable
+  displayName(
+    locale: String @federation__require(field: "preferredLocale"),
+  ): String
+}
+
+# Extracted subgraph "users"
+
+schema @link(url: "https://specs.apollo.dev/link/v1.0") @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@key", "@requires", "@provides", "@external", "@tag", "@extends", "@shareable", "@inaccessible", "@override", "@composeDirective", "@interfaceObject"]) {
+  query: Query
+}
+
+type Query {
+  userByIdInUsers(id: ID!): User @federation__lookup
+  _service: _Service!
+}
+
+type User @key(fields: "id") {
+  id: ID! @shareable
+  preferredLocale: String
+}

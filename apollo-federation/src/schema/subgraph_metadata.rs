@@ -40,6 +40,12 @@ pub(crate) struct SubgraphMetadata {
     provided_fields: IndexSet<FieldDefinitionPosition>,
     required_fields: IndexSet<FieldDefinitionPosition>,
     shareable_fields: IndexSet<FieldDefinitionPosition>,
+    /// Whether this is a GraphQL Federation source schema (see
+    /// [`crate::composite_schemas::is_composite_schema`]).
+    is_composite_schema: bool,
+    /// Whether this subgraph applies any GraphQL Federation directive (see
+    /// [`crate::composite_schemas::uses_composite_directives`]).
+    uses_composite_directives: bool,
 }
 
 impl SubgraphMetadata {
@@ -62,6 +68,10 @@ impl SubgraphMetadata {
         } else {
             Self::collect_shareable_fields(schema, federation_spec_definition)?
         };
+        let is_composite_schema =
+            crate::composite_schemas::is_composite_schema(schema, federation_spec_definition);
+        let uses_composite_directives =
+            crate::composite_schemas::uses_composite_directives(schema, federation_spec_definition);
 
         Ok(Self {
             federation_spec_definition,
@@ -73,7 +83,20 @@ impl SubgraphMetadata {
             provided_fields,
             required_fields,
             shareable_fields,
+            is_composite_schema,
+            uses_composite_directives,
         })
+    }
+
+    /// Whether this is a GraphQL Federation source schema (it applies `@lookup`).
+    pub(crate) fn is_composite_schema(&self) -> bool {
+        self.is_composite_schema
+    }
+
+    /// Whether this subgraph applies any GraphQL Federation directive (`@lookup`, `@internal`,
+    /// `@is`, `@require`).
+    pub(crate) fn uses_composite_directives(&self) -> bool {
+        self.uses_composite_directives
     }
 
     pub(crate) fn federation_spec_definition(&self) -> &'static FederationSpecDefinition {
@@ -114,6 +137,12 @@ impl SubgraphMetadata {
             // Fed2 schemas reject provides on non-external field, but fed1 doesn't (at least not always).
             // We call this on fed1 schema upgrader. So let's make sure we ignore non-external fields.
             || (self.provided_fields.contains(field) && self.is_field_external(field))
+    }
+
+    /// Also treat the fields `other` provides as provided.
+    pub(crate) fn add_provided_fields(&mut self, other: &SubgraphMetadata) {
+        self.provided_fields
+            .extend(other.provided_fields.iter().cloned());
     }
 
     pub(crate) fn is_field_used(&self, field: &FieldDefinitionPosition) -> bool {
@@ -317,11 +346,10 @@ impl SubgraphMetadata {
         schema: &FederationSchema,
     ) -> Result<IndexSet<FieldDefinitionPosition>, FederationError> {
         let mut interface_constraint_fields = IndexSet::default();
+        let implementers_map = schema.schema().implementers_map();
         for ty in schema.schema().types.values() {
             if let ExtendedType::Interface(itf) = ty {
-                let possible_runtime_types: Vec<_> = schema
-                    .schema()
-                    .implementers_map()
+                let possible_runtime_types: Vec<_> = implementers_map
                     .get(&itf.name)
                     .map_or(&Default::default(), |impls| &impls.objects)
                     .iter()

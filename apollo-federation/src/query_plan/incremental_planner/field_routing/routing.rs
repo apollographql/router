@@ -103,9 +103,7 @@ pub(crate) enum RoutingChoice {
     /// Per-concrete-type explosion at an abstract position.
     TypeExplosion,
     /// The primary edge choice, fetching `kept`, plus the children its
-    /// target cannot reach re-fetched under the same field from other
-    /// subgraphs. Replaces the primary in the option pool rather than
-    /// joining it, so forking never adds a decision.
+    /// remainders fetch under the same field in other subgraphs.
     Fork {
         primary: Box<RoutingChoice>,
         kept: Selection,
@@ -736,16 +734,11 @@ impl FieldRoutingSearchSpace {
         Ok(options)
     }
 
-    /// Enumerate `RoutingChoice`s for a pending selection at its query
-    /// graph node.
-    /// Cached wrapper around `routing_options`. A per-pending memo answers
-    /// repeat queries for the same pending object without hashing (a pending
-    /// is only queried once frozen behind an `Arc`, and its options are a
-    /// pure function of the pending and the immutable query graph); the
-    /// shared cache answers for equivalent pendings recreated across
-    /// replays, keyed by (node, selection pointer, intersection filter).
-    /// The provides_anchor path bypasses the shared cache because the anchor
-    /// is not part of the key.
+    /// Memoize each pending's routes and share enumeration across replays by
+    /// node, selection pointer, intersection filter, context anchor and pin status.
+    /// Pinned selections omit optional forks, but can share options across
+    /// targets because filtering happens after lookup. A provides anchor can
+    /// change which keys are reachable, so it bypasses the shared cache.
     pub(super) fn cached_routing_options(
         &self,
         pending: &PendingSelection,
@@ -768,9 +761,6 @@ impl FieldRoutingSearchSpace {
         &self,
         pending: &PendingSelection,
     ) -> Result<Arc<Vec<RoutingChoice>>, FederationError> {
-        if pending.provides_anchor.is_some() {
-            return Ok(Arc::new(self.routing_options(pending)?));
-        }
         let key = (
             pending.query_graph_node,
             super::SelectionArcKey::new(&pending.selection),
@@ -783,8 +773,11 @@ impl FieldRoutingSearchSpace {
                 super::context::boundary_type_name(pending),
                 pending.context_anchor.fetch.is_some(),
             ),
+            pending.restrict_to.is_some(),
         );
-        let unfiltered = if let Some(cached) = self.caches.routing_options.borrow().get(&key) {
+        let unfiltered = if pending.provides_anchor.is_some() {
+            Arc::new(self.routing_options(pending)?)
+        } else if let Some(cached) = self.caches.routing_options.borrow().get(&key) {
             cached.clone()
         } else {
             let result = Arc::new(self.routing_options(pending)?);
@@ -1049,7 +1042,14 @@ impl FieldRoutingSearchSpace {
             return Ok(options);
         };
 
-        if self.is_vacuous_type_condition(pending.query_graph_node, type_cond)? {
+        // Exploding a field on an interface with one local implementation
+        // yields a vacuous fragment on that implementation. Stripping its
+        // condition would only lead back to the same field at the same node.
+        // The downcast covers the same objects, so it is the only option needed.
+        let has_concrete_downcast = !options.is_empty() && !type_cond.is_abstract_type();
+        if !has_concrete_downcast
+            && self.is_vacuous_type_condition(pending.query_graph_node, type_cond)?
+        {
             options.push(RoutingChoice::StripFragment);
         }
 

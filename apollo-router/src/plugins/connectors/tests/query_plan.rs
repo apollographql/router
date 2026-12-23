@@ -52,7 +52,6 @@ async fn basic_batch() {
                 .headers_mut()
                 .append("Apollo-Expose-Query-Plan", "true".parse().unwrap());
         },
-        None,
     )
     .await;
 
@@ -61,17 +60,17 @@ async fn basic_batch() {
       "data": {
         "users": [
           {
-            "id": 3,
+            "id": "3",
             "name": "Clementine Bauch",
             "username": "Samantha"
           },
           {
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret"
           },
           {
-            "id": 2,
+            "id": "2",
             "name": "Ervin Howell",
             "username": "Antonette"
           }
@@ -87,63 +86,76 @@ async fn basic_batch() {
                 {
                   "kind": "Fetch",
                   "serviceName": "connectors.json http: GET /users",
+                  "fetchKind": {
+                    "kind": "Root"
+                  },
                   "variableUsages": [],
                   "operation": "{ users { __typename id } }",
                   "operationName": null,
                   "operationKind": "query",
                   "id": null,
-                  "inputRewrites": null,
                   "outputRewrites": null,
-                  "contextRewrites": null,
-                  "schemaAwareHash": "04e75a043e515a3c38b02c3e26a2e73ae009191d6e2bd1d0a0f207df011e9280",
+                  "schemaAwareHash": "0f13dc7446aa4ed18a00dd70d607ab75f7a80e20a6f39ade88598b09007ab173",
                   "authorization": {
                     "is_authenticated": false,
                     "scopes": [],
                     "policies": []
-                  }
+                  },
+                  "nodeId": 0
                 },
                 {
                   "kind": "Flatten",
-                  "path": [
-                    "users",
-                    "@"
-                  ],
-                  "node": {
-                    "kind": "Fetch",
-                    "serviceName": "[BATCH] connectors.json http: POST /users-batch",
-                    "requires": [
-                      {
-                        "kind": "InlineFragment",
-                        "typeCondition": "User",
-                        "selections": [
-                          {
-                            "kind": "Field",
-                            "name": "__typename"
-                          },
-                          {
-                            "kind": "Field",
-                            "name": "id"
-                          }
+                  "members": [
+                    {
+                      "paths": [
+                        [
+                          "users",
+                          "@"
                         ]
+                      ],
+                      "fetch": {
+                        "serviceName": "[BATCH] connectors.json http: POST /users-batch",
+                        "fetchKind": {
+                          "kind": "Entities",
+                          "requires": [
+                            {
+                              "kind": "InlineFragment",
+                              "typeCondition": "User",
+                              "selections": [
+                                {
+                                  "kind": "Field",
+                                  "name": "__typename"
+                                },
+                                {
+                                  "kind": "Field",
+                                  "name": "id"
+                                }
+                              ]
+                            }
+                          ],
+                          "inputRewrites": null,
+                          "contextRewrites": null
+                        },
+                        "variableUsages": [],
+                        "operation": "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on User { name username } } }",
+                        "operationName": null,
+                        "operationKind": "query",
+                        "id": null,
+                        "outputRewrites": null,
+                        "schemaAwareHash": "9da5d8da4ce5b337a3b260afd567b5d3835b99d298bdfea942d498c68ae37b56",
+                        "authorization": {
+                          "is_authenticated": false,
+                          "scopes": [],
+                          "policies": []
+                        },
+                        "nodeId": 1
                       }
-                    ],
-                    "variableUsages": [],
-                    "operation": "query($representations: [_Any!]!) { _entities(representations: $representations) { ... on User { name username } } }",
-                    "operationName": null,
-                    "operationKind": "query",
-                    "id": null,
-                    "inputRewrites": null,
-                    "outputRewrites": null,
-                    "contextRewrites": null,
-                    "schemaAwareHash": "3db3129f45bca54cbf34a3a818a9d19d45110ec9d489530c244994f5e949a411",
-                    "authorization": {
-                      "is_authenticated": false,
-                      "scopes": [],
-                      "policies": []
                     }
-                  }
+                  ],
+                  "nodeId": 2
                 }
-              ]
+              ],
+              "nodeId": 3
             }
           },
           "text": "QueryPlan {\n  Sequence {\n    Fetch(service: \"connectors.json http: GET /users\") {\n      {\n        users {\n          __typename\n          id\n        }\n      }\n    },\n    Flatten(path: \"users.@\") {\n      Fetch(service: \"[BATCH] connectors.json http: POST /users-batch\") {\n        {\n          ... on User {\n            __typename\n            id\n          }\n        } =>\n        {\n          ... on User {\n            name\n            username\n          }\n        }\n      },\n    },\n  },\n}"
@@ -213,7 +225,6 @@ async fn connect_on_type() {
         Default::default(),
         None,
         |_| {},
-        None,
     )
     .await;
 
@@ -222,17 +233,17 @@ async fn connect_on_type() {
       "data": {
         "users": [
           {
-            "id": 3,
+            "id": "3",
             "name": "Clementine Bauch",
             "username": "Samantha"
           },
           {
-            "id": 1,
+            "id": "1",
             "name": "Leanne Graham",
             "username": "Bret"
           },
           {
-            "id": 2,
+            "id": "2",
             "name": "Ervin Howell",
             "username": "Antonette"
           }

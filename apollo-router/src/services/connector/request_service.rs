@@ -16,6 +16,7 @@ use apollo_federation::connectors::runtime::key::ResponseKey;
 use apollo_federation::connectors::runtime::mapping::Problem;
 use apollo_federation::connectors::runtime::responses::MappedResponse;
 use apollo_federation::connectors::runtime::responses::handle_mapping_only_response;
+use apollo_service_pool::Pooled;
 use futures::future::BoxFuture;
 use opentelemetry::KeyValue;
 use opentelemetry_semantic_conventions::trace::HTTP_REQUEST_METHOD;
@@ -27,10 +28,9 @@ use tower::BoxError;
 use tower::ServiceExt;
 
 use crate::Context;
-use crate::batching::BatchQuery;
 use crate::error::FetchError;
 use crate::graphql;
-use crate::layers::unconstrained_buffer::UnconstrainedBuffer;
+use crate::plugins::batching::BatchQuery;
 use crate::plugins::connectors::handle_responses::process_response;
 use crate::plugins::connectors::tracing::CONNECTOR_TYPE_HTTP;
 use crate::plugins::telemetry::config_new::attributes::HTTP_REQUEST_BODY;
@@ -418,8 +418,7 @@ impl Response {
 /// `source_config_key()`. Stacks are built once; [`Self::get`] hands out cheap clones.
 #[derive(Clone)]
 pub(crate) struct ConnectorRequestServices {
-    pub(crate) services:
-        Arc<HashMap<String, UnconstrainedBuffer<Request, BoxFuture<'static, ServiceResult>>>>,
+    pub(crate) services: Arc<HashMap<String, Pooled<BoxCloneService>>>,
 }
 
 impl ConnectorRequestServices {
@@ -429,7 +428,6 @@ impl ConnectorRequestServices {
     /// # Panics
     /// Panics if no service exists for `source_name`.
     pub(crate) fn get(&self, source_name: String) -> BoxCloneService {
-        // Note: We have to box our cloned service to erase the type of the Buffer.
         self.services
             .get(&source_name)
             .map(|svc| svc.clone().boxed_clone())

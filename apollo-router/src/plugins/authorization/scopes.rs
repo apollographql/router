@@ -13,15 +13,15 @@ use apollo_compiler::Name;
 use apollo_compiler::Node;
 use apollo_compiler::ast;
 use apollo_compiler::executable;
-use apollo_compiler::name;
 use apollo_compiler::schema;
 use apollo_compiler::schema::Implementers;
-use apollo_federation::link::spec::Identity;
+use apollo_federation::utils::field_selections;
 use tower::BoxError;
 
 use crate::json_ext::Path;
 use crate::json_ext::PathElement;
-use crate::spec::Schema;
+use crate::plugins::authorization::is_requirement_met;
+use crate::plugins::authorization::requirement_names;
 use crate::spec::TYPENAME;
 use crate::spec::query::transform;
 use crate::spec::query::transform::TransformState;
@@ -31,12 +31,9 @@ pub(crate) struct ScopeExtractionVisitor<'a> {
     schema: &'a schema::Schema,
     fragments: HashMap<&'a Name, &'a Node<executable::Fragment>>,
     pub(crate) extracted_scopes: HashSet<String>,
-    requires_scopes_directive_name: String,
+    requires_scopes_directive_name: &'a str,
     entity_query: bool,
 }
-
-pub(crate) const REQUIRES_SCOPES_DIRECTIVE_NAME: Name = name!("requiresScopes");
-pub(crate) const REQUIRES_SCOPES_SPEC_VERSION_RANGE: &str = ">=0.1.0, <=0.1.0";
 
 impl<'a> ScopeExtractionVisitor<'a> {
     #[allow(dead_code)]
@@ -44,24 +41,20 @@ impl<'a> ScopeExtractionVisitor<'a> {
         schema: &'a schema::Schema,
         executable: &'a executable::ExecutableDocument,
         entity_query: bool,
-    ) -> Option<Self> {
-        Some(Self {
+        requires_scopes_directive_name: &'a str,
+    ) -> Self {
+        Self {
             schema,
             entity_query,
             fragments: executable.fragments.iter().collect(),
             extracted_scopes: HashSet::new(),
-            requires_scopes_directive_name: Schema::directive_name(
-                schema,
-                &Identity::requires_scopes_identity(),
-                REQUIRES_SCOPES_SPEC_VERSION_RANGE,
-                &REQUIRES_SCOPES_DIRECTIVE_NAME,
-            )?,
-        })
+            requires_scopes_directive_name,
+        }
     }
 
     fn scopes_from_field(&mut self, field: &schema::FieldDefinition) {
         self.extracted_scopes.extend(scopes_argument(
-            field.directives.get(&self.requires_scopes_directive_name),
+            field.directives.get(self.requires_scopes_directive_name),
         ));
 
         if let Some(ty) = self.schema.types.get(field.ty.inner_named_type()) {
@@ -71,7 +64,7 @@ impl<'a> ScopeExtractionVisitor<'a> {
 
     fn scopes_from_type(&mut self, ty: &schema::ExtendedType) {
         self.extracted_scopes.extend(scopes_argument(
-            ty.directives().get(&self.requires_scopes_directive_name),
+            ty.directives().get(self.requires_scopes_directive_name),
         ));
     }
 
@@ -88,7 +81,7 @@ impl<'a> ScopeExtractionVisitor<'a> {
                     return Err("expected _entities field".into());
                 }
 
-                for selection in &field.selection_set.selections {
+                for selection in field_selections(field) {
                     match selection {
                         executable::Selection::InlineFragment(f) => {
                             match f.type_condition.as_ref() {
@@ -112,22 +105,15 @@ fn scopes_argument(
     opt_directive: Option<&impl AsRef<ast::Directive>>,
 ) -> impl Iterator<Item = String> + '_ {
     opt_directive
-        .and_then(|directive| directive.as_ref().specified_argument_by_name("scopes"))
-        // outer array
-        .and_then(|value| value.as_list())
         .into_iter()
-        .flatten()
-        // inner array
-        .filter_map(|value| value.as_list())
-        .flatten()
-        .filter_map(|value| value.as_str().map(str::to_owned))
+        .flat_map(|directive| requirement_names(directive.as_ref(), "scopes"))
 }
 
 impl traverse::Visitor for ScopeExtractionVisitor<'_> {
     fn operation(&mut self, root_type: &str, node: &executable::Operation) -> Result<(), BoxError> {
         if let Some(ty) = self.schema.types.get(root_type) {
             self.extracted_scopes.extend(scopes_argument(
-                ty.directives().get(&self.requires_scopes_directive_name),
+                ty.directives().get(self.requires_scopes_directive_name),
             ));
         }
 
@@ -187,23 +173,6 @@ impl traverse::Visitor for ScopeExtractionVisitor<'_> {
     }
 }
 
-fn scopes_sets_argument(directive: &ast::Directive) -> impl Iterator<Item = HashSet<String>> + '_ {
-    directive
-        .specified_argument_by_name("scopes")
-        // outer array
-        .and_then(|value| value.as_list())
-        .into_iter()
-        .flatten()
-        // inner array
-        .filter_map(|value| {
-            value.as_list().map(|list| {
-                list.iter()
-                    .filter_map(|value| value.as_str().map(str::to_owned))
-                    .collect()
-            })
-        })
-}
-
 pub(crate) struct ScopeFilteringVisitor<'a> {
     schema: &'a schema::Schema,
     state: TransformState,
@@ -215,7 +184,7 @@ pub(crate) struct ScopeFilteringVisitor<'a> {
     // the point of application
     fragments_unauthorized_paths: HashMap<String, Vec<Path>>,
     current_path: Path,
-    requires_scopes_directive_name: String,
+    requires_scopes_directive_name: &'a str,
     dry_run: bool,
 }
 
@@ -225,8 +194,9 @@ impl<'a> ScopeFilteringVisitor<'a> {
         implementers_map: &'a apollo_compiler::collections::HashMap<Name, Implementers>,
         scopes: HashSet<String>,
         dry_run: bool,
-    ) -> Option<Self> {
-        Some(Self {
+        requires_scopes_directive_name: &'a str,
+    ) -> Self {
+        Self {
             schema,
             state: TransformState::new(),
             implementers_map,
@@ -236,30 +206,15 @@ impl<'a> ScopeFilteringVisitor<'a> {
             unauthorized_paths: vec![],
             fragments_unauthorized_paths: HashMap::new(),
             current_path: Path::default(),
-            requires_scopes_directive_name: Schema::directive_name(
-                schema,
-                &Identity::requires_scopes_identity(),
-                REQUIRES_SCOPES_SPEC_VERSION_RANGE,
-                &REQUIRES_SCOPES_DIRECTIVE_NAME,
-            )?,
-        })
+            requires_scopes_directive_name,
+        }
     }
 
     fn is_field_authorized(&self, field: &schema::FieldDefinition) -> bool {
-        if let Some(directive) = field.directives.get(&self.requires_scopes_directive_name) {
-            let mut field_scopes_sets = scopes_sets_argument(directive);
-
-            // The outer array acts like a logical OR: if any of the inner arrays of scopes matches, the field
-            // is authorized.
-            // On an empty set, all returns true, so we must check that case separately
-            let mut empty = true;
-            if field_scopes_sets.all(|scopes_set| {
-                empty = false;
-                !self.request_scopes.is_superset(&scopes_set)
-            }) && !empty
-            {
-                return false;
-            }
+        if let Some(directive) = field.directives.get(self.requires_scopes_directive_name)
+            && !is_requirement_met(directive, "scopes", &self.request_scopes)
+        {
+            return false;
         }
 
         if let Some(ty) = self.schema.types.get(field.ty.inner_named_type()) {
@@ -270,23 +225,9 @@ impl<'a> ScopeFilteringVisitor<'a> {
     }
 
     fn is_type_authorized(&self, ty: &schema::ExtendedType) -> bool {
-        match ty.directives().get(&self.requires_scopes_directive_name) {
-            None => true,
-            Some(directive) => {
-                let mut type_scopes_sets = scopes_sets_argument(directive);
-
-                // The outer array acts like a logical OR: if any of the inner arrays of scopes matches, the field
-                // is authorized.
-                // On an empty set, any returns false, so we must check that case separately
-                let mut empty = true;
-                let res = type_scopes_sets.any(|scopes_set| {
-                    empty = false;
-                    self.request_scopes.is_superset(&scopes_set)
-                });
-
-                empty || res
-            }
-        }
+        ty.directives()
+            .get(self.requires_scopes_directive_name)
+            .is_none_or(|directive| is_requirement_met(directive, "scopes", &self.request_scopes))
     }
 
     fn implementors<'s>(&'s self, type_name: &str) -> impl Iterator<Item = &'s Name> + use<'s> {
@@ -310,10 +251,16 @@ impl<'a> ScopeFilteringVisitor<'a> {
 
         // if all selections under the interface field are __typename or fragments with type conditions
         // then we don't need to check that they have the same authorization requirements
-        if node.selection_set.iter().all(|sel| match sel {
-            ast::Selection::Field(f) => f.name == TYPENAME,
-            ast::Selection::FragmentSpread(_) | ast::Selection::InlineFragment(_) => true,
-        }) {
+        if node
+            .selection_set
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .all(|sel| match sel {
+                ast::Selection::Field(f) => f.name == TYPENAME,
+                ast::Selection::FragmentSpread(_) | ast::Selection::InlineFragment(_) => true,
+            })
+        {
             return false;
         }
 
@@ -372,27 +319,11 @@ impl transform::Visitor for ScopeFilteringVisitor<'_> {
         root_type: &str,
         node: &ast::OperationDefinition,
     ) -> Result<Option<ast::OperationDefinition>, BoxError> {
-        let is_authorized = if let Some(ty) = self.schema.types.get(root_type) {
-            match ty.directives().get(&self.requires_scopes_directive_name) {
-                None => true,
-                Some(directive) => {
-                    let mut type_scopes_sets = scopes_sets_argument(directive);
-
-                    // The outer array acts like a logical OR: if any of the inner arrays of scopes matches, the field
-                    // is authorized.
-                    // On an empty set, any returns false, so we must check that case separately
-                    let mut empty = true;
-                    let res = type_scopes_sets.any(|scopes_set| {
-                        empty = false;
-                        self.request_scopes.is_superset(&scopes_set)
-                    });
-
-                    empty || res
-                }
-            }
-        } else {
-            false
-        };
+        let is_authorized = self
+            .schema
+            .types
+            .get(root_type)
+            .is_some_and(|ty| self.is_type_authorized(ty));
 
         if is_authorized {
             transform::operation(self, root_type, node)
@@ -507,7 +438,18 @@ impl transform::Visitor for ScopeFilteringVisitor<'_> {
             .map(|fragment| fragment.fragment.type_condition.clone())
         {
             Some(condition) => condition,
-            None => return Ok(None),
+            None => {
+                // fragment_definition dropped this fragment as unauthorized. The spread is
+                // removed with it, and the query has to be marked so the filtered document is
+                // used instead of the original.
+                if self
+                    .fragments_unauthorized_paths
+                    .contains_key(node.fragment_name.as_str())
+                {
+                    self.query_requires_scopes = true;
+                }
+                return Ok(None);
+            }
         };
 
         let fragment_is_authorized = self
@@ -623,8 +565,8 @@ mod tests {
     """
     EXECUTION
   }
-    scalar federation__Scope
-    directive @requiresScopes(scopes: [[federation__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+    scalar requiresScopes__Scope
+    directive @requiresScopes(scopes: [[requiresScopes__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
 
     type Query {
       topProducts: Product
@@ -664,10 +606,14 @@ mod tests {
     "#;
 
     fn extract(schema: &str, query: &str) -> BTreeSet<String> {
+        extract_with_directive(schema, query, "requiresScopes")
+    }
+
+    fn extract_with_directive(schema: &str, query: &str, directive_name: &str) -> BTreeSet<String> {
         let schema = Schema::parse_and_validate(schema, "schema.graphql").unwrap();
         let doc = Document::parse(query, "query.graphql").unwrap();
         let exec = doc.to_executable_validate(&schema).unwrap();
-        let mut visitor = ScopeExtractionVisitor::new(&schema, &exec, false).unwrap();
+        let mut visitor = ScopeExtractionVisitor::new(&schema, &exec, false, directive_name);
         traverse::document(&mut visitor, &exec, None).unwrap();
 
         visitor.extracted_scopes.into_iter().collect()
@@ -695,12 +641,22 @@ mod tests {
 
     #[track_caller]
     fn filter(schema: &str, query: &str, scopes: HashSet<String>) -> (Document, Vec<Path>) {
+        filter_with_directive(schema, query, scopes, "requiresScopes")
+    }
+
+    #[track_caller]
+    fn filter_with_directive(
+        schema: &str,
+        query: &str,
+        scopes: HashSet<String>,
+        directive_name: &str,
+    ) -> (Document, Vec<Path>) {
         let schema = Schema::parse_and_validate(schema, "schema.graphql").unwrap();
         let doc = Document::parse(query, "query.graphql").unwrap();
         doc.to_executable_validate(&schema).unwrap();
 
         let map = schema.implementers_map();
-        let mut visitor = ScopeFilteringVisitor::new(&schema, &map, scopes, false).unwrap();
+        let mut visitor = ScopeFilteringVisitor::new(&schema, &map, scopes, false, directive_name);
         (
             transform::document(&mut visitor, &doc).unwrap(),
             visitor.unauthorized_paths,
@@ -1177,7 +1133,8 @@ mod tests {
       query: Query
     }
     directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-    directive @requiresScopes(scopes: [[String!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+    directive @requiresScopes(scopes: [[requiresScopes__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+    scalar requiresScopes__Scope
     scalar link__Import
       enum link__Purpose {
     """
@@ -1279,7 +1236,8 @@ mod tests {
       query: Query
     }
     directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-    directive @requiresScopes(scopes: [[String!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+    directive @requiresScopes(scopes: [[requiresScopes__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+    scalar requiresScopes__Scope
     directive @defer on INLINE_FRAGMENT | FRAGMENT_SPREAD
     scalar link__Import
       enum link__Purpose {
@@ -1377,7 +1335,8 @@ mod tests {
           query: Query
         }
         directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-        directive @requiresScopes(scopes: [[String!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+        directive @requiresScopes(scopes: [[requiresScopes__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+        scalar requiresScopes__Scope
         scalar link__Import
           enum link__Purpose {
     """
@@ -1462,8 +1421,8 @@ mod tests {
       """
       EXECUTION
     }
-    scalar federation__Scope
-    directive @scopes(scopes: [[federation__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+    scalar requiresScopes__Scope
+    directive @scopes(scopes: [[requiresScopes__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
 
     type Query {
       topProducts: Product
@@ -1516,9 +1475,9 @@ mod tests {
         }
         "#;
 
-        let extracted_scopes = extract(RENAMED_SCHEMA, QUERY);
+        let extracted_scopes = extract_with_directive(RENAMED_SCHEMA, QUERY, "scopes");
 
-        let (doc, paths) = filter(RENAMED_SCHEMA, QUERY, HashSet::new());
+        let (doc, paths) = filter_with_directive(RENAMED_SCHEMA, QUERY, HashSet::new(), "scopes");
 
         insta::assert_snapshot!(TestResult {
             query: QUERY,
@@ -1540,7 +1499,8 @@ mod tests {
       query: Query
     }
     directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-    directive @requiresScopes(scopes: [[String!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+    directive @requiresScopes(scopes: [[requiresScopes__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+    scalar requiresScopes__Scope
     directive @defer on INLINE_FRAGMENT | FRAGMENT_SPREAD
     scalar link__Import
       enum link__Purpose {
@@ -1645,7 +1605,8 @@ mod tests {
         query: Query
       }
       directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-      directive @requiresScopes(scopes: [[String!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+      directive @requiresScopes(scopes: [[requiresScopes__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+      scalar requiresScopes__Scope
       directive @defer on INLINE_FRAGMENT | FRAGMENT_SPREAD
       scalar link__Import
       enum link__Purpose {
@@ -1712,7 +1673,8 @@ mod tests {
             query: Query
           }
           directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-          directive @requiresScopes(scopes: [[String!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+          directive @requiresScopes(scopes: [[requiresScopes__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+          scalar requiresScopes__Scope
           directive @defer on INLINE_FRAGMENT | FRAGMENT_SPREAD
           scalar link__Import
           enum link__Purpose {
@@ -1786,7 +1748,8 @@ mod tests {
             query: Query
           }
           directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
-          directive @requiresScopes(scopes: [[String!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+          directive @requiresScopes(scopes: [[requiresScopes__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+          scalar requiresScopes__Scope
           directive @defer on INLINE_FRAGMENT | FRAGMENT_SPREAD
           scalar link__Import
           enum link__Purpose {
@@ -1846,6 +1809,240 @@ mod tests {
             scopes: vec!["read".to_string()],
             result: doc,
             paths
+        });
+    }
+
+    /// A schema where a field and a type have the given value as their requirement. The argument's
+    /// item type is a custom scalar, as it is in supergraph schemas, so that GraphQL validation
+    /// accepts any value for it.
+    fn schema_with_requirement(scopes: &str) -> String {
+        format!(
+            r#"
+            schema
+              @link(url: "https://specs.apollo.dev/link/v1.0")
+              @link(url: "https://specs.apollo.dev/requiresScopes/v0.1", for: SECURITY)
+            {{
+              query: Query
+            }}
+            directive @link(url: String, as: String, for: link__Purpose, import: [link__Import]) repeatable on SCHEMA
+            directive @requiresScopes(scopes: [[requiresScopes__Scope!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+            scalar requiresScopes__Scope
+            scalar link__Import
+            enum link__Purpose {{
+              SECURITY
+              EXECUTION
+            }}
+            type Query {{
+              open: String
+              onField: String @requiresScopes(scopes: {scopes})
+              onType: T
+            }}
+            type T @requiresScopes(scopes: {scopes}) {{
+              id: ID
+            }}
+            "#
+        )
+    }
+
+    static REQUIREMENT_QUERY: &str = "{ open onField onType { id } }";
+
+    struct RequirementCase {
+        /// The argument value as written in the schema.
+        written: &'static str,
+        /// What is extracted from that value as being of interest for a request.
+        extracted: &'static [&'static str],
+        /// What a request has, and whether that meets the requirement.
+        requests: &'static [(&'static [&'static str], bool)],
+    }
+
+    /// Checks extraction and filtering against a schema with the case's value, returning the
+    /// filtered query and unauthorized paths for each of the case's requests.
+    #[track_caller]
+    fn check_requirement(case: &RequirementCase) -> Vec<(String, Vec<String>)> {
+        let schema = schema_with_requirement(case.written);
+
+        let expected_extracted: BTreeSet<String> =
+            case.extracted.iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            extract(&schema, REQUIREMENT_QUERY),
+            expected_extracted,
+            "extracting from {}",
+            case.written
+        );
+
+        let mut results = Vec::new();
+        for (request, authorized) in case.requests {
+            let request: HashSet<String> = request.iter().map(|s| s.to_string()).collect();
+            let (doc, paths) = filter(&schema, REQUIREMENT_QUERY, request.clone());
+            let doc = doc.serialize().no_indent().to_string();
+            let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+
+            let (expected_doc, expected_paths): (&str, &[&str]) = if *authorized {
+                ("{ open onField onType { id } }", &[])
+            } else {
+                ("{ open }", &["/onField", "/onType"])
+            };
+            assert_eq!(
+                doc, expected_doc,
+                "filtered query for {} with {request:?}",
+                case.written
+            );
+            assert_eq!(
+                paths, expected_paths,
+                "unauthorized paths for {} with {request:?}",
+                case.written
+            );
+            results.push((doc, paths));
+        }
+        results
+    }
+
+    /// GraphQL list input coercion lets a non-list value be written for a list type. Such a value
+    /// must be enforced as the list of lists it stands for, rather than being ignored.
+    #[test]
+    fn non_list_values_are_coerced() {
+        // Each value as written, and what list input coercion turns it into.
+        let cases = [
+            (
+                r#"[["a"]]"#,
+                RequirementCase {
+                    written: r#""a""#,
+                    extracted: &["a"],
+                    requests: &[(&[], false), (&["b"], false), (&["a"], true)],
+                },
+            ),
+            (
+                r#"[["a"]]"#,
+                RequirementCase {
+                    written: r#"["a"]"#,
+                    extracted: &["a"],
+                    requests: &[(&[], false), (&["b"], false), (&["a"], true)],
+                },
+            ),
+            // A list of non-lists is an OR of single requirements.
+            (
+                r#"[["a"], ["b"]]"#,
+                RequirementCase {
+                    written: r#"["a", "b"]"#,
+                    extracted: &["a", "b"],
+                    requests: &[
+                        (&[], false),
+                        (&["c"], false),
+                        (&["a"], true),
+                        (&["b"], true),
+                    ],
+                },
+            ),
+            (
+                r#"[["a", "b"], ["c"]]"#,
+                RequirementCase {
+                    written: r#"[["a", "b"], "c"]"#,
+                    extracted: &["a", "b", "c"],
+                    requests: &[
+                        (&[], false),
+                        (&["a"], false),
+                        (&["a", "b"], true),
+                        (&["c"], true),
+                    ],
+                },
+            ),
+        ];
+
+        for (coerced, case) in cases {
+            // The coerced spelling of the same value behaves identically.
+            let coerced_case = RequirementCase {
+                written: coerced,
+                extracted: case.extracted,
+                requests: case.requests,
+            };
+            assert_eq!(check_requirement(&case), check_requirement(&coerced_case));
+        }
+    }
+
+    /// Only a string can be matched against what a request has. An alternative with anything else
+    /// in it can't be met by any request, and must not be read as a weaker requirement (like one
+    /// with the other item left out, or one that every request meets).
+    #[test]
+    fn alternatives_with_non_strings_are_never_met() {
+        // Nothing meets these, including having what the strings in them name.
+        for written in [
+            "1",
+            "admin",
+            "[1]",
+            "[admin]",
+            "[[1]]",
+            "[[admin]]",
+            "[[1.5]]",
+            "[[true]]",
+            r#"[[{k: "v"}]]"#,
+            // A further level of lists isn't a string either.
+            r#"[[["admin"]]]"#,
+            r#"[[[["admin"]]]]"#,
+        ] {
+            check_requirement(&RequirementCase {
+                written,
+                extracted: &[],
+                requests: &[(&[], false), (&["admin"], false), (&["1"], false)],
+            });
+        }
+
+        // The strings beside a non-string don't become the requirement.
+        for written in [
+            r#"[["a", 1]]"#,
+            r#"[["a", admin]]"#,
+            r#"[["a", ["b"]]]"#,
+            r#"[["a", [["b"]]]]"#,
+        ] {
+            check_requirement(&RequirementCase {
+                written,
+                extracted: &[],
+                requests: &[
+                    (&[], false),
+                    (&["a"], false),
+                    (&["a", "b"], false),
+                    (&["a", "admin"], false),
+                ],
+            });
+        }
+
+        // Other alternatives still apply, and are the only way to meet the requirement.
+        for written in [
+            r#"[["admin"], 1]"#,
+            r#"[["admin"], admin]"#,
+            r#"[["admin"], {k: "v"}]"#,
+            r#"[["admin"], [1]]"#,
+            r#"[["admin"], [["other"]]]"#,
+            r#"[1, ["admin"]]"#,
+            r#"["admin", 1]"#,
+        ] {
+            check_requirement(&RequirementCase {
+                written,
+                extracted: &["admin"],
+                requests: &[
+                    (&[], false),
+                    (&["other"], false),
+                    (&["1"], false),
+                    (&["admin"], true),
+                ],
+            });
+        }
+    }
+
+    /// A requirement with no alternatives, or with an alternative that asks for nothing, is met by
+    /// every request.
+    #[test]
+    fn empty_requirements_are_met_by_every_request() {
+        for written in ["[]", "[[]]"] {
+            check_requirement(&RequirementCase {
+                written,
+                extracted: &[],
+                requests: &[(&[], true), (&["admin"], true)],
+            });
+        }
+        check_requirement(&RequirementCase {
+            written: r#"[["admin"], []]"#,
+            extracted: &["admin"],
+            requests: &[(&[], true), (&["admin"], true)],
         });
     }
 }

@@ -15,13 +15,9 @@ use apollo_federation::compat::coerce_and_validate_schema_values;
 use apollo_federation::connectors::expand::Connectors;
 use apollo_federation::connectors::expand::ExpansionResult;
 use apollo_federation::connectors::expand::build_connectors_without_expansion;
-use apollo_federation::link::metadata::LinksMetadata;
-use apollo_federation::link::spec::Identity;
 use apollo_federation::router_supported_supergraph_specs;
 use apollo_federation::schema::ValidFederationSchema;
 use http::Uri;
-use semver::Version;
-use semver::VersionReq;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
@@ -99,7 +95,7 @@ impl Schema {
                             sdl: raw_sdl,
                             launch_id: preserved_launch_id,
                         }),
-                        Some(ValidFederationSchema::new(*api).map_err(SchemaError::Connector)?),
+                        Some(api),
                         Some(apply_config(config, connectors)),
                     ),
                     ExpansionResult::Unchanged => (raw_sdl, None, None),
@@ -348,41 +344,6 @@ impl Schema {
             }
         }
         None
-    }
-
-    /// This function assumes `@link` usage is valid in the schema, and will return `false` if not.
-    pub(crate) fn has_spec(&self, spec_identity: &Identity, expected_version_range: &str) -> bool {
-        let Ok(Some(metadata)) = LinksMetadata::from_schema(self.supergraph_schema()) else {
-            return false;
-        };
-        let Some(link) = metadata.for_identity(spec_identity) else {
-            return false;
-        };
-        let Some(semver_version) = Version::parse(format!("{}.0", link.url.version).as_str()).ok()
-        else {
-            return false;
-        };
-        let Some(version_range) = VersionReq::parse(expected_version_range).ok() else {
-            return false;
-        };
-        version_range.matches(&semver_version)
-    }
-
-    /// This function assumes `@link` usage is valid in the schema, and will return `None` if not.
-    pub(crate) fn directive_name(
-        schema: &apollo_compiler::schema::Schema,
-        spec_identity: &Identity,
-        expected_version_range: &str,
-        default: &Name,
-    ) -> Option<String> {
-        let metadata = LinksMetadata::from_schema(schema).ok()??;
-        let link = metadata.for_identity(spec_identity)?;
-        let semver_version = Version::parse(format!("{}.0", link.url.version).as_str()).ok()?;
-        let version_range = VersionReq::parse(expected_version_range).ok()?;
-        if !version_range.matches(&semver_version) {
-            return None;
-        }
-        Some(link.directive_name_in_schema(default).to_string())
     }
 }
 

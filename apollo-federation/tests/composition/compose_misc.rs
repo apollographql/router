@@ -619,13 +619,17 @@ fn misc_conflicting_subgraph_names_sanitization() {
 
 mod supergraph_spec_imports {
     use apollo_federation::subgraph::typestate::Subgraph;
-    use insta::assert_snapshot;
 
     use crate::composition::assert_composition_errors;
     use crate::composition::compose;
 
+    const POLICY_LINK_ERROR: (&str, &str) = (
+        "SUPERGRAPH_SPEC_LINKED_IN_SUBGRAPH",
+        r#"[accounts] The "https://specs.apollo.dev/policy/v0.1" spec cannot be linked in a subgraph. Subgraphs should only link the federation, link and connect specs, and import supported directives through the federation spec."#,
+    );
+
     #[test]
-    fn fed2_with_explicit_supergraph_spec_import_propagates_policy() {
+    fn fed2_with_explicit_supergraph_spec_import_errors() {
         let sdl = r#"
             extend schema
                 @link(url: "https://specs.apollo.dev/federation/v2.5", import: ["@key"])
@@ -642,9 +646,8 @@ mod supergraph_spec_imports {
         "#;
         let subgraph =
             Subgraph::parse("accounts", "http://accounts/graphql", sdl).expect("valid subgraph");
-
-        let supergraph = compose(vec![subgraph]).expect("composition should succeed");
-        assert_snapshot!(supergraph.schema().schema());
+        let result = compose(vec![subgraph]);
+        assert_composition_errors(&result, &[POLICY_LINK_ERROR]);
     }
 
     #[test]
@@ -707,7 +710,7 @@ mod supergraph_spec_imports {
     }
 
     #[test]
-    fn fed1_with_link_bootstrap_and_supergraph_spec_import_propagates_policy() {
+    fn fed1_with_link_bootstrap_and_supergraph_spec_import_errors() {
         let sdl = r#"
             schema
                 @link(url: "https://specs.apollo.dev/link/v1.0")
@@ -737,9 +740,8 @@ mod supergraph_spec_imports {
         "#;
         let subgraph =
             Subgraph::parse("accounts", "http://accounts/graphql", sdl).expect("valid subgraph");
-
-        let supergraph = compose(vec![subgraph]).expect("composition should succeed");
-        assert_snapshot!(supergraph.schema().schema());
+        let result = compose(vec![subgraph]);
+        assert_composition_errors(&result, &[POLICY_LINK_ERROR]);
     }
 
     #[test]
@@ -841,4 +843,181 @@ fn misc_requires_rejected_when_sibling_field_returns_query_root() {
     };
 
     compose_as_fed2_subgraphs(&[owner, requirer]).expect("composition should succeed");
+}
+
+/// GraphQL Federation source schemas define `@key`, `@provides` and `@requires` with
+/// `fields: FieldSelectionSet!`. On federation v3.0 these compose when `FieldSelectionSet` is
+/// imported, and it doesn't end up in the supergraph or the API schema.
+#[test]
+fn misc_field_selection_set_definitions_with_fed3() {
+    let subgraph_a = Subgraph::parse(
+        "subgraphA",
+        "http://subgraphA",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@key", "@provides", "@requires", "@external", "FieldSelectionSet"])
+
+        type Query {
+          t: T @provides(fields: "name")
+        }
+
+        type T @key(fields: "id") {
+          id: ID!
+          name: String @external
+          weight: Int @external
+          shipping: Int @requires(fields: "weight")
+        }
+
+        directive @key(fields: FieldSelectionSet!, resolvable: Boolean = true) repeatable on OBJECT | INTERFACE
+        directive @provides(fields: FieldSelectionSet!) on FIELD_DEFINITION
+        directive @requires(fields: FieldSelectionSet!) on FIELD_DEFINITION
+        scalar FieldSelectionSet
+        "#,
+    )
+    .expect("valid subgraph");
+
+    let subgraph_b = Subgraph::parse(
+        "subgraphB",
+        "http://subgraphB",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@key", "@shareable"])
+
+        type T @key(fields: "id") {
+          id: ID!
+          name: String @shareable
+          weight: Int @shareable
+        }
+        "#,
+    )
+    .expect("valid subgraph");
+
+    let result = compose(vec![subgraph_a, subgraph_b])
+        .unwrap_or_else(|e| panic!("composition should succeed: {e:?}"));
+
+    let supergraph = result.schema().schema();
+    assert!(!supergraph.types.contains_key("FieldSelectionSet"));
+    let api_schema = result
+        .to_api_schema(Default::default())
+        .expect("valid API schema");
+    assert!(!api_schema.schema().types.contains_key("FieldSelectionSet"));
+}
+
+/// Composes subgraph A, which imports `import_a`, with subgraph B, which imports a different spec
+/// directive under the same name, and returns the composition error messages.
+fn import_alias_collision_errors(
+    import_a: &str,
+    applied_a: &str,
+    alias_b: &str,
+    applied_b: &str,
+) -> String {
+    let a = Subgraph::parse(
+        "A",
+        "http://a",
+        &format!(
+            r#"
+            extend schema
+              @link(url: "https://specs.apollo.dev/link/v1.0")
+              @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@key", "{import_a}"])
+            type Query {{ t: T }}
+            type T @key(fields: "id") {applied_a} {{ id: ID! }}
+            "#
+        ),
+    )
+    .expect("parse subgraph A");
+    let b = Subgraph::parse(
+        "B",
+        "http://b",
+        &format!(
+            r#"
+            extend schema
+              @link(url: "https://specs.apollo.dev/link/v1.0")
+              @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@key", {alias_b}])
+            type T @key(fields: "id") {applied_b} {{ id: ID! }}
+            "#
+        ),
+    )
+    .expect("parse subgraph B");
+    compose(vec![a, b])
+        .expect_err("two spec directives cannot share a supergraph name")
+        .errors
+        .iter()
+        .map(|error| format!("[{}] {error}", error.code().definition().code()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn import_alias_of_another_spec_directive_is_a_composition_error() {
+    assert_snapshot!(
+        import_alias_collision_errors(
+            "@tag",
+            r#"@tag(name: "a")"#,
+            r#"{name: "@requiresScopes", as: "@tag"}"#,
+            r#"@tag(scopes: [["s"]])"#,
+        ),
+        @r#"[INVALID_LINK_DIRECTIVE_USAGE] Cannot import "@requiresScopes" as "@tag" from feature "https://specs.apollo.dev/requiresScopes" since it was previously imported from feature "https://specs.apollo.dev/tag". Please rename the import to avoid conflicts via "as"."#
+    );
+}
+
+#[test]
+fn import_alias_of_another_access_control_directive_is_a_composition_error() {
+    assert_snapshot!(
+        import_alias_collision_errors(
+            "@authenticated",
+            "@authenticated",
+            r#"{name: "@policy", as: "@authenticated"}"#,
+            r#"@authenticated(policies: [["p"]])"#,
+        ),
+        @r#"[INVALID_LINK_DIRECTIVE_USAGE] Cannot import "@policy" as "@authenticated" from feature "https://specs.apollo.dev/policy" since it was previously imported from feature "https://specs.apollo.dev/authenticated". Please rename the import to avoid conflicts via "as"."#
+    );
+}
+
+#[test]
+fn import_alias_collision_is_reported_once() {
+    let a = Subgraph::parse(
+        "A",
+        "http://a",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@key", "@tag"])
+        type Query { t: T }
+        type T @key(fields: "id") @tag(name: "a") { id: ID! }
+        "#,
+    )
+    .expect("parse subgraph A");
+    let b = Subgraph::parse(
+        "B",
+        "http://b",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@key", {name: "@requiresScopes", as: "@tag"}])
+        type T @key(fields: "id") @tag(scopes: [["s"]]) { id: ID! }
+        "#,
+    )
+    .expect("parse subgraph B");
+    let c = Subgraph::parse(
+        "C",
+        "http://c",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@key", "@policy"])
+        type T @key(fields: "id") @policy(policies: [["p"]]) { id: ID! }
+        "#,
+    )
+    .expect("parse subgraph C");
+    let errors = compose(vec![a, b, c])
+        .expect_err("two spec directives cannot share a supergraph name")
+        .errors
+        .iter()
+        .map(|error| format!("[{}] {error}", error.code().definition().code()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_snapshot!(
+        errors,
+        @r#"[INVALID_LINK_DIRECTIVE_USAGE] Cannot import "@requiresScopes" as "@tag" from feature "https://specs.apollo.dev/requiresScopes" since it was previously imported from feature "https://specs.apollo.dev/tag". Please rename the import to avoid conflicts via "as"."#
+    );
 }

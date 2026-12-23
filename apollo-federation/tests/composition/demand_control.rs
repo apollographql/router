@@ -173,111 +173,6 @@ fn check_cost_and_listsize_directives(
     );
 }
 
-fn subgraph_with_cost() -> Subgraph<Initial> {
-    Subgraph::parse(
-        "subgraphWithCost",
-        "",
-        r#"
-    extend schema
-        @link(url: "https://specs.apollo.dev/link/v1.0")
-        @link(url: "https://specs.apollo.dev/federation/v2.9")
-        @link(url: "https://specs.apollo.dev/cost/v0.1", import: ["@cost"])
-
-    enum AorB @cost(weight: 15) {
-      A
-      B
-    }
-
-    input InputTypeWithCost {
-      somethingWithCost: Int @cost(weight: 20)
-    }
-
-    scalar ExpensiveInt @cost(weight: 30)
-
-    type ExpensiveObject @cost(weight: 40) {
-      id: ID
-    }
-
-    type Query {
-      fieldWithCost: Int @cost(weight: 5)
-      argWithCost(arg: Int @cost(weight: 10)): Int
-      enumWithCost: AorB
-      inputWithCost(someInput: InputTypeWithCost): Int
-      scalarWithCost: ExpensiveInt
-      objectWithCost: ExpensiveObject
-    }
-"#,
-    )
-    .unwrap()
-}
-
-fn subgraph_with_listsize() -> Subgraph<Initial> {
-    Subgraph::parse("subgraphWithListSize", "", r#"
-    extend schema
-        @link(url: "https://specs.apollo.dev/link/v1.0")
-        @link(url: "https://specs.apollo.dev/federation/v2.9")
-        @link(url: "https://specs.apollo.dev/cost/v0.1", import: ["@listSize"])
-
-    type HasInts {
-      ints: [Int!]
-    }
-
-    type Query {
-      fieldWithListSize: [String!] @listSize(assumedSize: 2000, requireOneSlicingArgument: false)
-      fieldWithDynamicListSize(first: Int!): HasInts @listSize(slicingArguments: ["first"], sizedFields: ["ints"], requireOneSlicingArgument: true)
-    }
-    "#).unwrap()
-}
-
-fn subgraph_with_renamed_cost() -> Subgraph<Initial> {
-    Subgraph::parse("subgraphWithCost", "", r#"
-    extend schema
-        @link(url: "https://specs.apollo.dev/link/v1.0")
-        @link(url: "https://specs.apollo.dev/cost/v0.1", import: [{ name: "@cost", as: "@renamedCost" }])
-
-    enum AorB @renamedCost(weight: 15) {
-      A
-      B
-    }
-
-    input InputTypeWithCost {
-      somethingWithCost: Int @renamedCost(weight: 20)
-    }
-
-    scalar ExpensiveInt @renamedCost(weight: 30)
-
-    type ExpensiveObject @renamedCost(weight: 40) {
-      id: ID
-    }
-
-    type Query {
-      fieldWithCost: Int @renamedCost(weight: 5)
-      argWithCost(arg: Int @renamedCost(weight: 10)): Int
-      enumWithCost: AorB
-      inputWithCost(someInput: InputTypeWithCost): Int
-      scalarWithCost: ExpensiveInt
-      objectWithCost: ExpensiveObject
-    }
-    "#).unwrap().into_fed2_test_subgraph(false).unwrap()
-}
-
-fn subgraph_with_renamed_listsize() -> Subgraph<Initial> {
-    Subgraph::parse("subgraphWithListSize", "", r#"
-    extend schema
-        @link(url: "https://specs.apollo.dev/link/v1.0")
-        @link(url: "https://specs.apollo.dev/cost/v0.1", import: [{ name: "@listSize", as: "@renamedListSize" }])
-
-    type HasInts {
-      ints: [Int!] @shareable
-    }
-
-    type Query {
-      fieldWithListSize: [String!] @renamedListSize(assumedSize: 2000, requireOneSlicingArgument: false)
-      fieldWithDynamicListSize(first: Int!): HasInts @renamedListSize(slicingArguments: ["first"], sizedFields: ["ints"], requireOneSlicingArgument: true)
-    }
-    "#).unwrap().into_fed2_test_subgraph(false).unwrap()
-}
-
 fn subgraph_with_cost_from_federation_spec() -> Subgraph<Initial> {
     Subgraph::parse(
         "subgraphWithCost",
@@ -379,7 +274,6 @@ fn subgraph_with_unimported_cost() -> Subgraph<Initial> {
         extend schema
             @link(url: "https://specs.apollo.dev/link/v1.0")
             @link(url: "https://specs.apollo.dev/federation/v2.9")
-            @link(url: "https://specs.apollo.dev/cost/v0.1")
 
         enum AorB @federation__cost(weight: 15) {
             A
@@ -414,7 +308,6 @@ fn subgraph_with_unimported_listsize() -> Subgraph<Initial> {
         extend schema
             @link(url: "https://specs.apollo.dev/link/v1.0")
             @link(url: "https://specs.apollo.dev/federation/v2.9")
-            @link(url: "https://specs.apollo.dev/cost/v0.1")
 
         type HasInts {
             ints: [Int!]
@@ -428,13 +321,6 @@ fn subgraph_with_unimported_listsize() -> Subgraph<Initial> {
 }
 
 #[test]
-fn composes_directives_imported_from_cost_spec() {
-    let result = compose(vec![subgraph_with_cost(), subgraph_with_listsize()]).unwrap();
-    assert!(result.hints().is_empty());
-    check_cost_and_listsize_directives(&result, "cost", "listSize");
-}
-
-#[test]
 fn composes_directives_imported_from_federation_spec() {
     let result = compose(vec![
         subgraph_with_cost_from_federation_spec(),
@@ -443,22 +329,6 @@ fn composes_directives_imported_from_federation_spec() {
     .unwrap();
     assert!(result.hints().is_empty());
     check_cost_and_listsize_directives(&result, "cost", "listSize");
-}
-
-#[test]
-fn composes_renamed_directives_imported_from_cost_spec() {
-    let result = compose(vec![
-        subgraph_with_renamed_cost(),
-        subgraph_with_renamed_listsize(),
-    ])
-    .unwrap();
-
-    // Allow hints about implicit federation version upgrades
-    for hint in result.hints() {
-        assert_eq!(hint.code(), "IMPLICITLY_UPGRADED_FEDERATION_VERSION");
-    }
-
-    check_cost_and_listsize_directives(&result, "renamedCost", "renamedListSize");
 }
 
 #[test]
@@ -491,8 +361,7 @@ fn errors_when_subgraphs_use_different_names() {
         r#"
         extend schema 
             @link(url: "https://specs.apollo.dev/link/v1.0")
-            @link(url: "https://specs.apollo.dev/federation/v2.9")
-            @link(url: "https://specs.apollo.dev/cost/v0.1", import: ["@cost"])
+            @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@cost"])
 
         type Query {
             field1: Int @cost(weight: 5)
@@ -503,8 +372,7 @@ fn errors_when_subgraphs_use_different_names() {
     let subgraph_with_different_name = Subgraph::parse("subgraphWithDifferentName", "", r#"
         extend schema
             @link(url: "https://specs.apollo.dev/link/v1.0")
-            @link(url: "https://specs.apollo.dev/federation/v2.9")
-            @link(url: "https://specs.apollo.dev/cost/v0.1", import: [{ name: "@cost", as: "@renamedCost" }])
+            @link(url: "https://specs.apollo.dev/federation/v2.9", import: [{ name: "@cost", as: "@renamedCost" }])
 
         type Query {
             field2: Int @renamedCost(weight: 10)
@@ -522,7 +390,7 @@ fn errors_when_subgraphs_use_different_names() {
     assert_eq!(error.code(), ErrorCode::LinkImportNameMismatch);
     assert_eq!(
         error.to_string(),
-        r#"The "@renamedCost" directive (from https://specs.apollo.dev/cost/v0.1) is imported with mismatched name between subgraphs: it is imported as "@renamedCost" in subgraph "subgraphWithDifferentName" but "@cost" in subgraph "subgraphWithDefaultName""#
+        r#"The "@renamedCost" directive (from https://specs.apollo.dev/federation/v2.9) is imported with mismatched name between subgraphs: it is imported as "@renamedCost" in subgraph "subgraphWithDifferentName" but "@cost" in subgraph "subgraphWithDefaultName""#
     );
 }
 
@@ -585,8 +453,7 @@ fn hints_when_merging_listsize_arguments() {
         r#"
         extend schema
             @link(url: "https://specs.apollo.dev/link/v1.0")
-            @link(url: "https://specs.apollo.dev/cost/v0.1", import: ["@listSize"])
-            @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@shareable"])
+            @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@listSize", "@shareable"])
     
         type Query {
             sharedWithListSize: [Int] @shareable @listSize(assumedSize: 10)
@@ -600,8 +467,7 @@ fn hints_when_merging_listsize_arguments() {
         r#"
         extend schema
             @link(url: "https://specs.apollo.dev/link/v1.0")
-            @link(url: "https://specs.apollo.dev/cost/v0.1", import: ["@listSize"])
-            @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@shareable"])
+            @link(url: "https://specs.apollo.dev/federation/v2.9", import: ["@listSize", "@shareable"])
 
         type Query {
             sharedWithListSize: [Int] @shareable @listSize(assumedSize: 20)

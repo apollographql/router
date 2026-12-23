@@ -17,7 +17,8 @@ directive @join__enumValue(graph: join__Graph!) repeatable on ENUM_VALUE
 directive @tag(name: String!) repeatable on FIELD_DEFINITION | INTERFACE | OBJECT | UNION
 directive @inaccessible on OBJECT | FIELD_DEFINITION | INTERFACE | UNION
 
-directive @policy(policies: [[String]]) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+directive @policy(policies: [[policy__Policy!]!]!) on OBJECT | FIELD_DEFINITION | INTERFACE | SCALAR | ENUM
+scalar policy__Policy
 
 enum join__Graph {
   SUBGRAPH_A @join__graph(name: "subgraph_a", url: "http://localhost:4001/")

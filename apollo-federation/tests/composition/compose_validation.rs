@@ -628,6 +628,67 @@ fn satisfiability_validation_handles_indirectly_reachable_keys() {
 }
 
 #[test]
+fn satisfiability_validation_rejects_circular_requires() {
+    let subgraph_a = ServiceDefinition {
+        name: "A",
+        type_defs: r#"
+        type Query { entity: E }
+        type E @key(fields: "id") { id: ID! }
+        "#,
+    };
+    let subgraph_b = ServiceDefinition {
+        name: "B",
+        type_defs: r#"
+        type E @key(fields: "id") {
+          id: ID!
+          g: Int @external
+          f: Int @requires(fields: "g")
+        }
+        "#,
+    };
+    let subgraph_c = ServiceDefinition {
+        name: "C",
+        type_defs: r#"
+        type E @key(fields: "id") {
+          id: ID!
+          f: Int @external
+          g: Int @requires(fields: "f")
+        }
+        "#,
+    };
+
+    let errors = compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b, subgraph_c])
+        .expect_err("circular @requires cannot be satisfied")
+        .errors;
+    let messages: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+    insta::assert_snapshot!(messages.join("\n\n"));
+}
+
+#[test]
+fn satisfiability_validation_rejects_circular_from_context() {
+    let subgraph_a = ServiceDefinition {
+        name: "A",
+        type_defs: r#"
+        type Query { t: T! }
+        type T @key(fields: "id") @context(name: "ctx") {
+          id: ID!
+          child: U!
+        }
+        type U @key(fields: "id") {
+          id: ID!
+          field(a: Int @fromContext(field: "$ctx { child { field } }")): Int
+        }
+        "#,
+    };
+
+    let errors = compose_as_fed2_subgraphs(&[subgraph_a])
+        .expect_err("a context that selects its own field cannot be satisfied")
+        .errors;
+    let messages: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+    insta::assert_snapshot!(messages.join("\n\n"));
+}
+
+#[test]
 fn link_spec_purpose_import_uses_imported_name() {
     use apollo_federation::subgraph::typestate::Subgraph;
     use insta::assert_snapshot;
@@ -878,4 +939,69 @@ fn no_empty_policy_on_interface_object_field_propagation() {
         .get("Book")
         .expect("Book should exist in supergraph");
     assert_snapshot!(book.to_string());
+}
+
+#[test]
+fn executable_directive_keeps_deprecated() {
+    let subgraph_a = ServiceDefinition {
+        name: "a",
+        type_defs: r#"
+            directive @trace @deprecated(reason: "old") on FIELD
+            type Query { a: String }
+        "#,
+    };
+    let subgraph_b = ServiceDefinition {
+        name: "b",
+        type_defs: r#"
+            directive @trace on FIELD
+            type Query { b: String }
+        "#,
+    };
+
+    let result =
+        compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]).expect("composition succeeds");
+    let definition = result
+        .schema()
+        .schema()
+        .directive_definitions
+        .get("trace")
+        .expect("supergraph defines @trace");
+    assert_eq!(
+        definition.to_string(),
+        r#"directive @trace @deprecated(reason: "old") on FIELD"#
+    );
+}
+
+#[test]
+fn executable_directive_hints_on_dropped_directives() {
+    let subgraph_a = ServiceDefinition {
+        name: "a",
+        type_defs: r#"
+            directive @meta on DIRECTIVE_DEFINITION
+            directive @trace @meta on FIELD
+            type Query { a: String }
+        "#,
+    };
+    let subgraph_b = ServiceDefinition {
+        name: "b",
+        type_defs: r#"
+            directive @trace on FIELD
+            type Query { b: String }
+        "#,
+    };
+
+    let result =
+        compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b]).expect("composition succeeds");
+    let hints: Vec<_> = result
+        .hints()
+        .iter()
+        .map(|hint| (hint.definition.code(), hint.message.as_str()))
+        .collect();
+    assert_eq!(
+        hints,
+        vec![(
+            "DIRECTIVE_COMPOSITION_WARN",
+            r#"Directive "@meta" applied to the definition of "@trace" in subgraph "a" is not supported and will not be part of the supergraph."#,
+        )]
+    );
 }

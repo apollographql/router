@@ -31,11 +31,11 @@ use crate::plugins::telemetry::apollo_exporter::ApolloExporter;
 use crate::plugins::telemetry::apollo_exporter::get_uname;
 use crate::plugins::telemetry::config::ApolloMetricsReferenceMode;
 use crate::plugins::telemetry::config::Conf;
-use crate::plugins::telemetry::metrics::BlockingSafeTokioRuntime;
 use crate::plugins::telemetry::metrics::NamedMetricExporter;
 use crate::plugins::telemetry::metrics::OverflowCounting;
 use crate::plugins::telemetry::metrics::OverflowMetricExporter;
 use crate::plugins::telemetry::metrics::RetryMetricExporter;
+use crate::plugins::telemetry::metrics::TelemetryRuntime;
 use crate::plugins::telemetry::otlp::Protocol;
 use crate::plugins::telemetry::otlp::TelemetryDataKind;
 use crate::plugins::telemetry::otlp::no_retries;
@@ -214,16 +214,14 @@ impl Config {
         );
 
         let default_reader =
-            PeriodicReader::builder(named_exporter, BlockingSafeTokioRuntime::new_for_metrics())
+            PeriodicReader::builder(named_exporter, TelemetryRuntime::new_for_metrics())
                 .with_interval(Duration::from_secs(60))
                 .build();
 
-        let realtime_reader = PeriodicReader::builder(
-            named_realtime_exporter,
-            BlockingSafeTokioRuntime::new_for_metrics(),
-        )
-        .with_interval(*batch_config.scheduled_delay)
-        .build();
+        let realtime_reader =
+            PeriodicReader::builder(named_realtime_exporter, TelemetryRuntime::new_for_metrics())
+                .with_interval(*batch_config.scheduled_delay)
+                .build();
 
         let resource = Resource::builder_empty()
             .with_attributes([
@@ -344,7 +342,6 @@ mod test {
     use crate::configuration::ExternalValues;
     use crate::configuration::expansion::Expansion;
     use crate::context::OPERATION_KIND;
-    use crate::plugin::Plugin;
     use crate::plugin::PluginInit;
     use crate::plugin::PluginPrivate;
     use crate::plugins::subscription;
@@ -734,7 +731,7 @@ mod test {
         }
         TestHarness::builder()
             .extra_private_plugin(plugin)
-            .extra_plugin(create_subscription_plugin().await?)
+            .extra_private_plugin(create_subscription_plugin().await?)
             .build_router()
             .await?
             .oneshot(request_builder.build()?.try_into().unwrap())
@@ -780,7 +777,7 @@ mod test {
 
     async fn create_telemetry_plugin(full_config: &str) -> Result<Telemetry, BoxError> {
         create_telemetry_plugin_from_value(
-            serde_yaml::from_str(full_config).expect("yaml must be valid"),
+            yaml_serde::from_str(full_config).expect("yaml must be valid"),
         )
         .await
     }
@@ -798,14 +795,17 @@ mod test {
             .with_deserialized_config()
             .expect("unable to deserialize telemetry config");
 
-        Telemetry::new(init).await
+        Telemetry::new(init, Default::default()).await
     }
 
     async fn create_subscription_plugin() -> Result<subscription::Subscription, BoxError> {
-        <subscription::Subscription as Plugin>::new(PluginInit::fake_new(
-            subscription::SubscriptionConfig::default(),
+        <subscription::Subscription as PluginPrivate>::new(
+            PluginInit::fake_new(
+                subscription::SubscriptionConfig::default(),
+                Default::default(),
+            ),
             Default::default(),
-        ))
+        )
         .await
     }
 }

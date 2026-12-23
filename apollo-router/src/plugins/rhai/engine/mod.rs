@@ -354,7 +354,7 @@ mod router_header_map {
     ) -> Result<(), Box<EvalAltResult>> {
         x.insert(
             HeaderName::from_str(key).map_err(router_function_error)?,
-            HeaderValue::from_str(value).map_err(router_function_error)?,
+            http_ext::header_value_from_str(value).map_err(router_function_error)?,
         );
         Ok(())
     }
@@ -374,7 +374,7 @@ mod router_header_map {
             })?;
             x.append(
                 h_key.clone(),
-                HeaderValue::from_str(&v).map_err(router_function_error)?,
+                http_ext::header_value_from_str(&v).map_err(router_function_error)?,
             );
         }
         Ok(())
