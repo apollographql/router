@@ -988,6 +988,7 @@ mod tests {
 
     fn registry_error(code: OciErrorCode) -> OciDistributionError {
         OciDistributionError::RegistryError {
+            code: 404,
             envelope: OciEnvelope {
                 errors: vec![OciApiError {
                     code,
@@ -1055,9 +1056,10 @@ mod tests {
         false
     )]
     #[case::authentication_failure(
-        OciError::Distribution(OciDistributionError::AuthenticationFailure(
-            "bad credentials".to_string()
-        )),
+        OciError::Distribution(OciDistributionError::AuthenticationFailure {
+            status: 401,
+            reason: "bad credentials".to_string()
+        }),
         false
     )]
     fn is_transient_not_found_cases(#[case] error: OciError, #[case] expected: bool) {
