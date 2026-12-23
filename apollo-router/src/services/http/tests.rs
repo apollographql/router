@@ -24,7 +24,6 @@ use mime::APPLICATION_JSON;
 use rstest::rstest;
 use rustls::RootCertStore;
 use rustls::ServerConfig;
-use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::PrivateKeyDer;
 use rustls::server::WebPkiClientVerifier;
@@ -292,7 +291,7 @@ async fn tls_server_with_client_auth(
 
     let client_auth = WebPkiClientVerifier::builder_with_provider(
         Arc::new(client_auth_roots),
-        CryptoProvider::get_default().unwrap().clone(),
+        crate::tls::default_provider(),
     )
     .build()
     .unwrap();
@@ -490,8 +489,6 @@ mod tls {
     // If tests fail after that date, regenerate in the testdata directory:
     //   openssl x509 -req -in server_self_signed.csr -signkey server.key \
     //     -out server_self_signed.crt -extfile server.ext -days 3650
-    use rustls::crypto::CryptoProvider;
-
     use super::*;
 
     #[rstest]
@@ -724,7 +721,7 @@ mod tls {
         client_auth_roots.add(ca_certificate).unwrap();
         let client_auth = WebPkiClientVerifier::builder_with_provider(
             Arc::new(client_auth_roots),
-            CryptoProvider::get_default().unwrap().clone(),
+            crate::tls::default_provider(),
         )
         .build()
         .unwrap();
@@ -772,17 +769,16 @@ mod tls {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket_addr = listener.local_addr().unwrap();
 
-        let mut server_config = rustls::ServerConfig::builder_with_provider(
-            CryptoProvider::get_default().unwrap().clone(),
-        )
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            load_certs(certificate_pem).unwrap(),
-            load_key(key_pem).unwrap(),
-        )
-        .unwrap();
+        let mut server_config =
+            rustls::ServerConfig::builder_with_provider(crate::tls::default_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    load_certs(certificate_pem).unwrap(),
+                    load_key(key_pem).unwrap(),
+                )
+                .unwrap();
         server_config.alpn_protocols = vec![alpn::H2.to_vec(), alpn::HTTP_1_1.to_vec()];
 
         tokio::task::spawn(tls_server_with_config(
@@ -818,17 +814,16 @@ mod tls {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket_addr = listener.local_addr().unwrap();
 
-        let mut server_config = rustls::ServerConfig::builder_with_provider(
-            CryptoProvider::get_default().unwrap().clone(),
-        )
-        .with_protocol_versions(&[&rustls::version::TLS12])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            load_certs(certificate_pem).unwrap(),
-            load_key(key_pem).unwrap(),
-        )
-        .unwrap();
+        let mut server_config =
+            rustls::ServerConfig::builder_with_provider(crate::tls::default_provider())
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    load_certs(certificate_pem).unwrap(),
+                    load_key(key_pem).unwrap(),
+                )
+                .unwrap();
         server_config.alpn_protocols = vec![alpn::H2.to_vec(), alpn::HTTP_1_1.to_vec()];
 
         tokio::task::spawn(tls_server_with_config(
