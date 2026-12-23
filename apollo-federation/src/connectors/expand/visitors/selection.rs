@@ -19,6 +19,7 @@ use super::FieldVisitor;
 use super::GroupVisitor;
 use super::SchemaVisitor;
 use super::filter_directives;
+use super::interface::known_interfaces;
 use super::try_insert;
 use super::try_pre_insert;
 use crate::connectors::ConnectSpec;
@@ -313,7 +314,7 @@ impl<'a> TypeShapeWalker<'a> {
         let mut new_object_type = ObjectType {
             description: def.description.clone(),
             name: def.name.clone(),
-            implements_interfaces: def.implements_interfaces.clone(),
+            implements_interfaces: known_interfaces(self.to_schema, &def.implements_interfaces),
             directives: filter_directives(self.directive_deny_list, &def.directives),
             fields: existing_fields, // Start with existing fields instead of empty
         };
@@ -450,7 +451,7 @@ impl<'a> TypeShapeWalker<'a> {
         let sub_type = InterfaceType {
             description: def.description.clone(),
             name: def.name.clone(),
-            implements_interfaces: def.implements_interfaces.clone(),
+            implements_interfaces: known_interfaces(self.to_schema, &def.implements_interfaces),
             directives: filter_directives(self.directive_deny_list, &def.directives),
             // The interface type gets its fields from the original interface,
             // since the shape is likely to be either just an object or a union
@@ -620,7 +621,10 @@ impl<'a> TypeShapeWalker<'a> {
             let stub_type = ObjectType {
                 description: original_obj.description.clone(),
                 name: original_obj.name.clone(),
-                implements_interfaces: original_obj.implements_interfaces.clone(),
+                implements_interfaces: known_interfaces(
+                    self.to_schema,
+                    &original_obj.implements_interfaces,
+                ),
                 directives: filter_directives(self.directive_deny_list, &original_obj.directives),
                 fields: stub_fields,
             };
