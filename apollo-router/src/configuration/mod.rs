@@ -24,7 +24,6 @@ pub(crate) use persisted_queries::PersistedQueriesPrewarmQueryPlanCache;
 #[cfg(test)]
 pub(crate) use persisted_queries::PersistedQueriesSafelist;
 use regex::Regex;
-use rustls::ServerConfig;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::PrivateKeyDer;
 use schemars::JsonSchema;
@@ -1372,7 +1371,7 @@ impl TlsSupergraph {
         let mut certificates = vec![self.certificate.clone()];
         certificates.extend(self.certificate_chain.iter().cloned());
 
-        let mut config = ServerConfig::builder()
+        let mut config = crate::tls::server_config_builder()
             .with_no_client_auth()
             .with_single_cert(certificates, self.key.unredact().clone_key())
             .map_err(ApolloRouterError::Rustls)?;
