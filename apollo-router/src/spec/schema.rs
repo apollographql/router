@@ -136,22 +136,7 @@ impl Schema {
                 let url = join_directive.specified_argument_by_name("url")?.as_str()?;
                 Some((name, url))
             }) {
-                // Expanded supergraphs list connector subgraphs under their
-                // synthetic service names; unexpanded (native) supergraphs
-                // keep the real subgraph name, so match on either. Both are
-                // fully connector-backed and need no reachable URL.
-                let is_connector = connectors
-                    .as_ref()
-                    .map(|connectors| {
-                        connectors.by_service_name.contains_key(name)
-                            || connectors
-                                .by_service_name
-                                .values()
-                                .any(|c| c.id.subgraph_name.as_str() == name)
-                    })
-                    .unwrap_or_default();
-
-                let url = if is_connector {
+                let url = if is_connector_subgraph(connectors.as_ref(), name) {
                     Uri::from_static("http://unused")
                 } else {
                     if url.is_empty() {
@@ -293,6 +278,12 @@ impl Schema {
         self.subgraphs.iter()
     }
 
+    /// Whether the subgraph called `name` is served by connectors rather than a GraphQL
+    /// endpoint. See [`is_connector_subgraph`].
+    pub(crate) fn is_connector_subgraph(&self, name: &str) -> bool {
+        is_connector_subgraph(self.connectors.as_ref(), name)
+    }
+
     /// Return the subgraph URI given the service name
     pub(crate) fn subgraph_url(&self, service_name: &str) -> Option<&Uri> {
         self.subgraphs.get(service_name)
@@ -373,6 +364,21 @@ impl std::ops::Deref for ApiSchema {
     fn deref(&self) -> &Self::Target {
         self.0.schema()
     }
+}
+
+/// Whether the subgraph called `name` in the supergraph is served by connectors rather than a
+/// GraphQL endpoint.
+///
+/// An expanded supergraph lists each connector as its own subgraph under a synthetic service
+/// name; a supergraph planned without expansion keeps the subgraph's own name. Both match.
+fn is_connector_subgraph(connectors: Option<&Connectors>, name: &str) -> bool {
+    connectors.is_some_and(|connectors| {
+        connectors.by_service_name.contains_key(name)
+            || connectors
+                .by_service_name
+                .values()
+                .any(|c| c.id.subgraph_name.as_str() == name)
+    })
 }
 
 /// A schema ID is the sha256 hash of the schema text.
@@ -796,5 +802,24 @@ mod tests {
         let schema = "schema {";
         let result = Schema::parse(schema, &Default::default());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn is_connector_subgraph_matches_synthetic_and_subgraph_names() {
+        let schema = Schema::parse(
+            include_str!("../plugins/connectors/testdata/steelthread.graphql"),
+            &Default::default(),
+        )
+        .unwrap();
+        let synthetic_name = schema
+            .connectors
+            .as_ref()
+            .and_then(|connectors| connectors.by_service_name.keys().next().cloned())
+            .unwrap();
+
+        assert!(schema.is_connector_subgraph(&synthetic_name));
+        assert!(schema.is_connector_subgraph("connectors"));
+        assert!(!schema.is_connector_subgraph("graphql"));
+        assert!(!schema.is_connector_subgraph("missing"));
     }
 }

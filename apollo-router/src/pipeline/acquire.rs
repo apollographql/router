@@ -1,7 +1,6 @@
 //! The acquire phase of [`build_pipeline`](super::build_pipeline): every resource whose
 //! creation can fail.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use apollo_federation::query_plan::query_planner::QueryPlanner;
@@ -202,20 +201,9 @@ pub(crate) fn parse_http_client_inputs(
         .and_then(|plugin| (*plugin.1).as_any().downcast_ref::<TrafficShaping>())
         .expect("traffic shaping should always be part of the plugin list");
 
-    let connector_subgraphs: HashSet<String> = schema
-        .connectors
-        .as_ref()
-        .map(|c| {
-            c.by_service_name
-                .iter()
-                .map(|(_, connector)| connector.id.subgraph_name.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-
     let mut subgraph_inputs = IndexMap::new();
     for (name, _) in schema.subgraphs() {
-        if connector_subgraphs.contains(name) {
+        if schema.is_connector_subgraph(name) {
             continue; // Connector-backed subgraphs get per-source clients below instead
         }
         let inputs = HttpClientInputs::for_subgraph(
