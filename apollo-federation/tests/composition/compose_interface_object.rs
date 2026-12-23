@@ -10,6 +10,7 @@ use test_log::test;
 use super::ServiceDefinition;
 use super::assert_composition_errors;
 use super::compose;
+use super::compose_as_fed2_connectors_subgraphs;
 use super::compose_as_fed2_subgraphs;
 use super::print_sdl;
 
@@ -1227,4 +1228,184 @@ fn interface_object_errors_on_field_provided_by_multiple_interface_objects_in_sa
             ),
         ],
     );
+}
+
+/// Composes `Node`, which nothing implements, with an `@interfaceObject` that can't provide
+/// `Node.secret` itself.
+fn compose_interface_without_implementations(
+    query_fields: &str,
+    key_arguments: &str,
+) -> Result<Supergraph<Satisfiable>, CompositionFailure> {
+    let type_defs_a = format!(
+        r#"
+        type Query {{
+          {query_fields}
+        }}
+
+        interface Node @key({key_arguments}) {{
+          id: ID!
+          secret: String
+        }}
+        "#
+    );
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: &type_defs_a,
+    };
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        type Query {
+          node: Node
+        }
+
+        type Node @interfaceObject @key(fields: "id") {
+          id: ID!
+          extra: String
+        }
+        "#,
+    };
+    compose_as_fed2_subgraphs(&[subgraph_a, subgraph_b])
+}
+
+#[test]
+fn interface_without_implementations_is_unsatisfiable_without_a_resolvable_key() {
+    let result = compose_interface_without_implementations(
+        "ping: String",
+        r#"fields: "id", resolvable: false"#,
+    );
+    assert_composition_errors(
+        &result,
+        &[(
+            "SATISFIABILITY_ERROR",
+            r#"
+            The following supergraph API query:
+            {
+              node {
+                secret
+              }
+            }
+            cannot be satisfied by the subgraphs because:
+            - from subgraph "subgraphB":
+              - cannot find field "Node.secret".
+              - cannot move to subgraph "subgraphA", which has field "Node.secret", because none of the @key defined on type "Node" in subgraph "subgraphA" are resolvable (they are all declared with their "resolvable" argument set to false).
+            "#,
+        )],
+    );
+}
+
+#[test]
+fn interface_without_implementations_is_unsatisfiable_with_a_resolvable_key() {
+    let result = compose_interface_without_implementations("ping: String", r#"fields: "id""#);
+    assert_composition_errors(
+        &result,
+        &[(
+            "SATISFIABILITY_ERROR",
+            r#"
+            The following supergraph API query:
+            {
+              node {
+                secret
+              }
+            }
+            cannot be satisfied by the subgraphs because:
+            - from subgraph "subgraphB":
+              - cannot find field "Node.secret".
+              - cannot move to subgraph "subgraphA", which has field "Node.secret", because no type implements interface "Node" in subgraph "subgraphA", so none of its @key can be resolved.
+            "#,
+        )],
+    );
+}
+
+#[test]
+fn interface_without_implementations_composes_in_a_single_subgraph() {
+    let subgraph = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        type Query {
+          node: Node
+        }
+
+        interface Node {
+          id: ID!
+          parent: Node
+        }
+        "#,
+    };
+
+    compose_as_fed2_subgraphs(&[subgraph]).expect("composition should succeed");
+}
+
+/// Expansion drops interfaces that no connector returns, so satisfiability can't report this one.
+#[test]
+fn interface_without_implementations_is_rejected_when_no_connector_resolves_its_fields() {
+    let subgraph_a = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/connect/v0.4", import: ["@connect"])
+
+        type Query {
+          ping: String @connect(http: { GET: "http://a/ping" }, selection: "$")
+        }
+
+        interface Node @key(fields: "id") {
+          id: ID!
+          secret: String
+        }
+        "#,
+    };
+    let subgraph_b = ServiceDefinition {
+        name: "subgraphB",
+        type_defs: r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/connect/v0.4", import: ["@connect"])
+
+        type Query {
+          node(id: ID!): Node
+            @connect(http: { GET: "http://b/{$args.id}" }, selection: "id extra", entity: true)
+        }
+
+        type Node @interfaceObject @key(fields: "id") {
+          id: ID!
+          extra: String
+        }
+        "#,
+    };
+    let result = compose_as_fed2_connectors_subgraphs(&[subgraph_a, subgraph_b]);
+    assert_composition_errors(
+        &result,
+        &[
+            (
+                "CONNECTORS_UNRESOLVED_FIELD",
+                "No connector resolves field `Node.id`. It must have a `@connect` directive or appear in `@connect(selection:)`.",
+            ),
+            (
+                "CONNECTORS_UNRESOLVED_FIELD",
+                "No connector resolves field `Node.secret`. It must have a `@connect` directive or appear in `@connect(selection:)`.",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn interface_without_implementations_composes_when_a_connector_resolves_its_fields() {
+    let subgraph = ServiceDefinition {
+        name: "subgraphA",
+        type_defs: r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/connect/v0.4", import: ["@connect"])
+
+        type Query {
+          node: Node @connect(http: { GET: "http://a/node" }, selection: "id name")
+        }
+
+        interface Node {
+          id: ID!
+          name: String
+        }
+        "#,
+    };
+
+    compose_as_fed2_connectors_subgraphs(&[subgraph]).expect("composition should succeed");
 }

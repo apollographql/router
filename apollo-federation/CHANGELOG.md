@@ -51,6 +51,30 @@ Code that builds `CompositionOptions` with a struct literal must set
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/10962>
 
+### Report unreachable fields of interfaces without implementations ([PR #11162](https://github.com/apollographql/router/pull/11162))
+
+Composition didn't check the fields of an interface that no type implements, so
+a supergraph could compose although the router failed to plan any operation that
+selected them. These fields are now checked like any others:
+
+- Composition reports a `SATISFIABILITY_ERROR` when such a field can't be
+  resolved from everywhere the interface is returned. This happens when an
+  `@interfaceObject` returns the interface, and only another subgraph defines the
+  field.
+- In subgraphs that use connect `v0.4`, composition reports a
+  `CONNECTORS_UNRESOLVED_FIELD` error for each such field that no connector
+  resolves, and a `SELECTED_FIELD_NOT_FOUND` error when a connector returns the
+  interface and selects a field it doesn't have. Object types already had both
+  checks.
+
+Interfaces without implementations are still valid, and compose when their
+fields can be resolved.
+
+To migrate, remove the unreachable fields, or make them resolvable where the
+interface is returned.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11162>
+
 ## 🚀 Features
 
 ### Support the GraphQL September 2026 specification ([PR #10981](https://github.com/apollographql/router/pull/10981))
