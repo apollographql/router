@@ -125,8 +125,7 @@ type RoutingOptionsCache = RefCell<
     >,
 >;
 
-type KeyHopCache = RefCell<HashMap<(NodeIndex, RoutingSiteKey), Arc<Vec<RoutingChoice>>>>;
-type CanSatisfyCache = RefCell<HashMap<(ConditionsKey, Name, Arc<str>), bool>>;
+type KeyHopCache = RefCell<HashMap<(NodeIndex, RoutingSiteKey), Arc<[RoutingChoice]>>>;
 type ConditionsRoutableCache =
     RefCell<HashMap<(NodeIndex, ArcKey<crate::operation::SelectionMap>), bool>>;
 type StrandedCache =
@@ -139,7 +138,6 @@ type StrandedCache =
 pub(super) struct PlannerCaches {
     pub(super) routing_options: RoutingOptionsCache,
     key_hops: KeyHopCache,
-    pub(super) can_satisfy: CanSatisfyCache,
     pub(super) conditions_routable: ConditionsRoutableCache,
     /// Stranded parts of a selection set at a query graph node, for
     /// `fork_stranded_children`. The walk recurses through keyless
@@ -148,14 +146,6 @@ pub(super) struct PlannerCaches {
     pub(super) stranded: StrandedCache,
     pub(super) key_hops_in_flight: RefCell<HashSet<(NodeIndex, RoutingSiteKey)>>,
     pub(super) guard_hits: std::cell::Cell<u64>,
-    /// Sorted possible runtime type names per composite type in the
-    /// supergraph schema, for narrowing. Computed on demand, immutable per
-    /// session; `child_possible_types` runs on every dispatch, so building
-    /// the sorted Vec fresh each time dominated allocation on small graphs.
-    pub(super) possible_type_names: RefCell<HashMap<Name, Arc<Vec<Name>>>>,
-    /// Whether a field resolves in more than one subgraph, by (parent
-    /// type, field). Asked on every dispatch along a shareable path.
-    pub(super) fields_in_multiple_subgraphs: RefCell<HashMap<(Name, Name), bool>>,
 }
 
 impl PlannerCaches {
@@ -163,13 +153,10 @@ impl PlannerCaches {
         Self {
             routing_options: RefCell::new(HashMap::new()),
             key_hops: RefCell::new(HashMap::new()),
-            can_satisfy: RefCell::new(HashMap::new()),
             conditions_routable: RefCell::new(HashMap::new()),
             stranded: RefCell::new(HashMap::new()),
             key_hops_in_flight: RefCell::new(HashSet::new()),
             guard_hits: std::cell::Cell::new(0),
-            possible_type_names: RefCell::new(HashMap::new()),
-            fields_in_multiple_subgraphs: RefCell::new(HashMap::new()),
         }
     }
 }
@@ -180,7 +167,6 @@ impl PlannerCaches {
 
 /// Type position and schema at a query graph node.
 pub(super) struct NodeSource {
-    pub(super) subgraph: Arc<str>,
     pub(super) type_pos: CompositeTypeDefinitionPosition,
     pub(super) schema: ValidFederationSchema,
 }
@@ -225,13 +211,12 @@ impl RoutingSiteKey {
 
 impl FieldRoutingSearchSpace {
     pub(super) fn qg(&self) -> &crate::query_graph::QueryGraph {
-        &self.cached_query_graph.query_graph
+        &self.cached_query_graph.index.query_graph
     }
 
     pub(super) fn node_source(&self, node: NodeIndex) -> Result<NodeSource, FederationError> {
         let data = self.qg().node_weight(node)?;
         Ok(NodeSource {
-            subgraph: data.source.clone(),
             type_pos: data.type_.clone().try_into()?,
             schema: self.qg().schema_by_source(&data.source)?.clone(),
         })
@@ -299,14 +284,9 @@ impl FieldRoutingSearchSpace {
         &self,
         node: NodeIndex,
         conditions: &Arc<SelectionSet>,
-        source: &NodeSource,
     ) -> Result<bool, FederationError> {
-        let satisfiable = self.cached_can_satisfy(
-            conditions,
-            &source.type_pos,
-            &source.subgraph,
-            &source.schema,
-        ) || self.conditions_resolvable_at_node(node, conditions)?;
+        let satisfiable = self.cached_query_graph.index.can_satisfy(node, conditions)
+            || self.conditions_resolvable_at_node(node, conditions)?;
         Ok(satisfiable && !self.conditions_have_requires(node, conditions)?)
     }
 
