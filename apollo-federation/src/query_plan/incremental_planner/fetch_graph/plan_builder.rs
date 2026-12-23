@@ -82,6 +82,13 @@ pub(crate) struct PlanBuildContext<'a> {
     pub(crate) skip_validation: bool,
 }
 
+/// Deferred work breaks ties without changing the reported primary cost.
+#[derive(Debug, Default, PartialEq, PartialOrd)]
+pub(crate) struct CompletedPlanScore {
+    pub(crate) primary: (u32, usize, QueryPlanCost),
+    deferred: (u32, usize, QueryPlanCost),
+}
+
 struct ContextInputs {
     variables: Vec<(Name, Node<apollo_compiler::ast::Type>)>,
     rewrites: Vec<Arc<FetchDataRewrite>>,
@@ -411,7 +418,7 @@ impl FetchGraph {
             }
         }
 
-        let selections = self.batch_member_selections(ctx, nodes)?;
+        let selections = self.batch_member_selections(ctx.query_graph, nodes)?;
         let units = self.units(nodes, &selections);
         let unit_order = self.unit_order(nodes, &units);
         let scope = PlanScope {
@@ -439,6 +446,63 @@ impl FetchGraph {
         let mut cost: QueryPlanCost = 0.0;
         let plan = self.plan_by_level(ctx, &unit_order, &levels, &scope, &mut cost)?;
         Ok((plan, cost))
+    }
+
+    pub(crate) fn may_rebatch(&self, conditional: bool) -> bool {
+        let mut sites = HashSet::new();
+        self.batches.iter().any(|batch| {
+            let Some(first) = batch.members.first() else {
+                return false;
+            };
+            let node = &self.graph[*first];
+            (conditional && batch.members.len() > 1)
+                || !sites.insert((&node.subgraph, &node.defer_ref))
+        })
+    }
+
+    pub(crate) fn prepare_for_plan(&mut self, index: &super::ConnectorIndex) {
+        self.absorb_covered_connector_fetches(index);
+        self.merge_and_batch();
+    }
+
+    pub(crate) fn completed_plan_score(
+        &self,
+        query_graph: &QueryGraph,
+        index: &super::ConnectorIndex,
+    ) -> Result<CompletedPlanScore, FederationError> {
+        let mut graph = self.snapshot();
+        graph.prepare_for_plan(index);
+        let mut selections = NodeSelections::new();
+        for node in graph.graph.node_indices() {
+            let (schema, parent) = graph.selection_parent(query_graph, node)?;
+            let (fields, conditions) = graph.node_selection(node, schema, &parent)?;
+            if !fields.selections.is_empty() && conditions != Conditions::Boolean(false) {
+                selections.insert(node, (fields, conditions));
+            }
+        }
+        let nodes: Vec<_> = selections.keys().copied().collect();
+        let units = graph.units(&nodes, &selections);
+        let depths = graph.pipeline_depths()?;
+        let mut score = CompletedPlanScore::default();
+        // Batch members share a defer scope, so each request belongs to one block.
+        for (unit, members) in &units.members {
+            let block = if graph.graph[*unit].defer_ref.is_some() {
+                &mut score.deferred
+            } else {
+                &mut score.primary
+            };
+            let depth = members
+                .iter()
+                .map(|n| depths[n.index()])
+                .max()
+                .unwrap_or_default();
+            let fields: f64 = members.iter().map(|n| selections[n].0.cost(1.0)).sum();
+            block.0 = block.0.max(depth);
+            block.1 += 1;
+            block.2 += (FETCH_COST + fields + (members.len() - 1) as f64 * MEMBER_COST)
+                * pipelining_factor(depth);
+        }
+        Ok(score)
     }
 
     fn units(&self, nodes: &[NodeIndex], selections: &NodeSelections) -> Units {
@@ -476,13 +540,13 @@ impl FetchGraph {
 
     fn batch_member_selections(
         &self,
-        ctx: &PlanBuildContext<'_>,
+        query_graph: &QueryGraph,
         nodes: &[NodeIndex],
     ) -> Result<NodeSelections, FederationError> {
         let mut selections = NodeSelections::new();
         for &node in nodes {
             if self.batch_members(node).is_some() {
-                let (subgraph_schema, parent_type) = self.selection_parent(ctx, node)?;
+                let (subgraph_schema, parent_type) = self.selection_parent(query_graph, node)?;
                 let selection = self.node_selection(node, subgraph_schema, &parent_type)?;
                 selections.insert(node, selection);
             }
@@ -492,11 +556,11 @@ impl FetchGraph {
 
     fn selection_parent<'a>(
         &self,
-        ctx: &PlanBuildContext<'a>,
+        query_graph: &'a QueryGraph,
         node_idx: NodeIndex,
     ) -> Result<(&'a ValidFederationSchema, CompositeTypeDefinitionPosition), FederationError> {
         let node = &self.graph[node_idx];
-        let subgraph_schema = ctx.query_graph.schema_by_source(&node.subgraph)?;
+        let subgraph_schema = query_graph.schema_by_source(&node.subgraph)?;
 
         // Parent type for the selection set; selections are materialized
         // against the subgraph schema (add_at_path rebases supergraph
@@ -914,7 +978,7 @@ impl FetchGraph {
             FetchGroupKind::Root { .. } => ctx.root_kind,
             FetchGroupKind::RootHop { root_kind, .. } => *root_kind,
         };
-        let (subgraph_schema, parent_type) = self.selection_parent(ctx, node_idx)?;
+        let (subgraph_schema, parent_type) = self.selection_parent(ctx.query_graph, node_idx)?;
 
         // 1. Materialize selection from the builder, unless grouping batch
         //    members already did.
@@ -1909,7 +1973,49 @@ mod tests {
     }
 
     #[test]
-    fn a_delayed_batch_costs_at_least_its_structural_requests() {
+    fn completed_score_separates_batch_members_with_different_conditions() {
+        let (supergraph_schema, qg) = setup();
+        let mut graph = FetchGraph::new();
+        let s1 = Arc::from("S1");
+        let s2 = Arc::from("S2");
+        let schema = qg.schema_by_source(&s2).unwrap();
+        let root = graph.get_or_create_root_group(&s1, query_pos());
+        append_parsed_selection(
+            &mut graph,
+            root,
+            qg.schema_by_source(&s1).unwrap(),
+            query_pos(),
+            "t { k } other: t { k }",
+        );
+        let parent = schema.entity_type().unwrap().unwrap().into();
+        let selections = SelectionSet::parse(schema.clone(), parent, "... on T { a }").unwrap();
+        let fragment = selections.selections.values().next().unwrap();
+        let Selection::InlineFragment(fragment) = fragment else {
+            unreachable!()
+        };
+        let gated = fragment.with_updated_directives(DirectiveList::parse("@include(if: $show)"));
+        let gated = SelectionSet::from_selection(selections.type_position.clone(), gated.into());
+        for (key, fields) in [(name!("t"), selections), (name!("other"), gated)] {
+            let path = vec![FetchDataPathElement::Key(key, Default::default())];
+            let node = graph.add_entity_group(&s2, path);
+            graph.append_selection(
+                node,
+                &super::super::SharedPath::new(),
+                Some(&Arc::new(fields)),
+            );
+            add_keyed_entity_dependency(&mut graph, root, node, &supergraph_schema);
+        }
+        assert!(graph.may_rebatch(true));
+        let (_, requests, cost) = graph
+            .completed_plan_score(&qg, &Default::default())
+            .unwrap()
+            .primary;
+        assert_eq!(requests, 3);
+        assert!(cost > graph.cost());
+    }
+
+    #[test]
+    fn delayed_batch_score_matches_materialized_cost() {
         let (supergraph_schema, qg) = setup();
         let mut graph = FetchGraph::new();
         let s1: Arc<str> = Arc::from("S1");
@@ -1919,7 +2025,7 @@ mod tests {
         let root = graph.get_or_create_root_group(&s1, query_pos());
         append_parsed_selection(&mut graph, root, &s1_schema, query_pos(), "t { k }");
         let path = vec![FetchDataPathElement::Key(name!("t"), Default::default())];
-        let shallow = graph.add_entity_group(&s2, path.clone());
+        let shallow = graph.add_entity_group(&s2, vec![]);
         let middle = graph.add_entity_group(&s1, path.clone());
         let deep = graph.add_entity_group(&s2, path);
         let s1_parent = s1_schema.entity_type().unwrap().unwrap().into();
@@ -1931,12 +2037,18 @@ mod tests {
         add_keyed_entity_dependency(&mut graph, root, shallow, &supergraph_schema);
         add_keyed_entity_dependency(&mut graph, root, middle, &supergraph_schema);
         add_keyed_entity_dependency(&mut graph, middle, deep, &supergraph_schema);
-        graph.delay_into_batches();
+        let (depth, requests, scored) = graph
+            .completed_plan_score(&qg, &Default::default())
+            .unwrap()
+            .primary;
+        assert_eq!((depth, requests), (2, 3));
+        graph.merge_and_batch();
         assert!(graph.batch_members(deep).unwrap().contains(&shallow));
         let mut compression = SubgraphOperationCompression::Disabled;
         let directives = DirectiveList::default();
         let mut ctx = query_ctx(&supergraph_schema, &qg, &mut compression, &directives);
         let (_, cost) = graph.to_query_plan_with_defer(&mut ctx, None).unwrap();
+        assert_eq!(scored, cost);
         assert!(
             cost >= graph.cost(),
             "reported cost {cost} is below structural cost {}",

@@ -128,6 +128,10 @@ pub trait BulbSearchSpace {
     /// monotonically non-decreasing as choices are applied.
     fn cost(&self, candidate: &Self::Candidate) -> f64;
 
+    fn prefer_complete(&self, candidate: &Self::Candidate, incumbent: &Self::Candidate) -> bool {
+        self.cost(candidate) < self.cost(incumbent)
+    }
+
     /// Whether a terminal candidate satisfies the full request.
     fn is_complete(&self, candidate: &Self::Candidate) -> bool;
 
@@ -612,7 +616,13 @@ fn record_completion<S: BulbSearchSpace>(
     let cost = space.cost(candidate);
     progress.completions += 1;
     let complete = space.is_complete(candidate);
-    let improved = cost < progress.best_cost;
+    let improved = complete
+        && progress
+            .best
+            .as_ref()
+            .map_or(cost < progress.best_cost, |incumbent| {
+                space.prefer_complete(candidate, incumbent)
+            });
     debug!(
         completion = progress.completions,
         cost,
@@ -627,8 +637,8 @@ fn record_completion<S: BulbSearchSpace>(
             progress.first_complete_effort = Some(effort);
             progress.effort_budget = Some(effort.saturating_add(progress.fuel));
         }
+        progress.best_cost = progress.best_cost.min(cost);
         if improved {
-            progress.best_cost = cost;
             progress.best = Some(space.snapshot(candidate));
         }
     }

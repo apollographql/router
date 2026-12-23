@@ -66,6 +66,7 @@ pub(super) fn connector_search_space(sdl: &str) -> FieldRoutingSearchSpace {
         inconsistent_abstract_types: Default::default(),
         connector_index: Arc::new(connector_index),
         caches: super::PlannerCaches::new(),
+        has_conditional_selections: false,
         disabled_subgraphs: Default::default(),
         response_keys: Default::default(),
     }
@@ -80,6 +81,7 @@ fn space_for(schema: ValidFederationSchema, api: ValidFederationSchema) -> Field
         inconsistent_abstract_types: Default::default(),
         connector_index: Default::default(),
         caches: super::PlannerCaches::new(),
+        has_conditional_selections: false,
         disabled_subgraphs: Default::default(),
         response_keys: Default::default(),
     }

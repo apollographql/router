@@ -195,6 +195,7 @@ pub(crate) struct FieldRoutingSearchSpace {
     pub(crate) inconsistent_abstract_types: Arc<apollo_compiler::collections::IndexSet<Name>>,
     pub(super) connector_index: Arc<crate::connectors::index::ConnectorIndex>,
     pub(super) caches: PlannerCaches,
+    pub(super) has_conditional_selections: bool,
     /// Subgraphs the caller disabled: enumeration never routes into them.
     pub(crate) disabled_subgraphs: apollo_compiler::collections::IndexSet<Arc<str>>,
     /// Response keys the client operation claims, for @requires aliasing.
@@ -723,6 +724,29 @@ impl BulbSearchSpace for FieldRoutingSearchSpace {
 
     fn effort(&self, candidate: &PlanState) -> u64 {
         candidate.effort
+    }
+
+    fn prefer_complete(&self, candidate: &PlanState, incumbent: &PlanState) -> bool {
+        let cheaper = self.cost(candidate) < self.cost(incumbent);
+        if candidate.type_explosions != incumbent.type_explosions
+            || !(candidate.graph.may_rebatch(self.has_conditional_selections)
+                || incumbent.graph.may_rebatch(self.has_conditional_selections))
+        {
+            return cheaper;
+        }
+        match (
+            candidate
+                .graph
+                .completed_plan_score(self.qg(), &self.connector_index),
+            incumbent
+                .graph
+                .completed_plan_score(self.qg(), &self.connector_index),
+        ) {
+            // An extra sequential round trip can dominate savings from fewer
+            // parallel requests. Break depth ties by requests, then field cost.
+            (Ok(a), Ok(b)) => a < b,
+            _ => cheaper,
+        }
     }
 
     /// Heuristic cost, lower is better. Drop penalties are large but finite
