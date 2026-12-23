@@ -58,18 +58,26 @@ impl ConfigurationSource {
     /// parsed as a file would be, so command-line and environment overrides and `--dev` apply.
     pub(crate) fn empty_document_stream(
         uplink_config: Option<UplinkConfig>,
+        apollo_key: Option<String>,
     ) -> impl Stream<Item = Event> {
-        Self::parse_empty_document(ConfigurationParser::new(), uplink_config)
+        Self::parse_empty_document(ConfigurationParser::new(), uplink_config, apollo_key)
     }
 
     fn parse_empty_document(
         parser: Result<ConfigurationParser, crate::configuration::ConfigurationError>,
         uplink_config: Option<UplinkConfig>,
+        apollo_key: Option<String>,
     ) -> impl Stream<Item = Event> {
         match parser.and_then(|mut parser| parser.parse("")) {
             Ok(mut configuration) => {
                 configuration.uplink = uplink_config;
-                stream::iter(vec![UpdateConfiguration(Arc::new(configuration))])
+                match configuration.resolve_registry(apollo_key.as_deref()) {
+                    Ok(()) => stream::iter(vec![UpdateConfiguration(Arc::new(configuration))]),
+                    Err(err) => {
+                        tracing::error!("{}", err);
+                        stream::iter(vec![NoMoreConfiguration])
+                    }
+                }
             }
             Err(err) => {
                 tracing::error!("{}", err);
@@ -82,16 +90,29 @@ impl ConfigurationSource {
     pub(crate) fn into_stream(
         self,
         uplink_config: Option<UplinkConfig>,
+        apollo_key: Option<String>,
     ) -> impl Stream<Item = Event> {
         match self {
             ConfigurationSource::Static(mut instance) => {
                 instance.uplink = uplink_config;
-                stream::iter(vec![UpdateConfiguration(instance.into())]).boxed()
+                match instance.resolve_registry(apollo_key.as_deref()) {
+                    Ok(()) => stream::iter(vec![UpdateConfiguration(instance.into())]).boxed(),
+                    Err(err) => {
+                        tracing::error!("{}", err);
+                        stream::iter(vec![NoMoreConfiguration]).boxed()
+                    }
+                }
             }
             ConfigurationSource::Stream(stream) => stream
-                .map(move |mut c| {
+                .filter_map(move |mut c| {
                     c.uplink = uplink_config.clone();
-                    UpdateConfiguration(Arc::new(c))
+                    future::ready(match c.resolve_registry(apollo_key.as_deref()) {
+                        Ok(()) => Some(UpdateConfiguration(Arc::new(c))),
+                        Err(err) => {
+                            tracing::error!("{}", err);
+                            None
+                        }
+                    })
                 })
                 .boxed(),
             ConfigurationSource::File { path, watch } => {
@@ -114,10 +135,11 @@ impl ConfigurationSource {
                         Ok(mut configuration) => {
                             if watch {
                                 let config_watcher = stream::unfold(
-                                    (crate::files::watch(&path).boxed(), parser),
-                                    move |(mut watcher, mut parser)| {
+                                    (crate::files::watch(&path).boxed(), parser, true),
+                                    move |(mut watcher, mut parser, mut first)| {
                                         let path = path.clone();
                                         let uplink_config = uplink_config.clone();
+                                        let apollo_key = apollo_key.clone();
                                         async move {
                                             loop {
                                                 watcher.next().await?;
@@ -130,12 +152,33 @@ impl ConfigurationSource {
                                                     Ok(mut configuration) => {
                                                         configuration.uplink =
                                                             uplink_config.clone();
-                                                        return Some((
-                                                            UpdateConfiguration(Arc::new(
-                                                                configuration,
-                                                            )),
-                                                            (watcher, parser),
-                                                        ));
+                                                        match configuration
+                                                            .resolve_registry(apollo_key.as_deref())
+                                                        {
+                                                            Ok(()) => {
+                                                                first = false;
+                                                                return Some((
+                                                                    UpdateConfiguration(Arc::new(
+                                                                        configuration,
+                                                                    )),
+                                                                    (watcher, parser, first),
+                                                                ));
+                                                            }
+                                                            // The first document is what the
+                                                            // router starts with, so an unusable
+                                                            // registry section is fatal; later
+                                                            // edits keep the running configuration
+                                                            // and get another chance on the next.
+                                                            Err(err) if first => {
+                                                                tracing::error!("{}", err);
+                                                                first = false;
+                                                                return Some((
+                                                                    NoMoreConfiguration,
+                                                                    (watcher, parser, first),
+                                                                ));
+                                                            }
+                                                            Err(err) => tracing::error!("{}", err),
+                                                        }
                                                     }
                                                     Err(err) => tracing::error!("{}", err),
                                                 }
@@ -170,10 +213,16 @@ impl ConfigurationSource {
                                 }
                             } else {
                                 configuration.uplink = uplink_config.clone();
-                                stream::once(future::ready(UpdateConfiguration(Arc::new(
-                                    configuration,
-                                ))))
-                                .boxed()
+                                match configuration.resolve_registry(apollo_key.as_deref()) {
+                                    Ok(()) => stream::once(future::ready(UpdateConfiguration(
+                                        Arc::new(configuration),
+                                    )))
+                                    .boxed(),
+                                    Err(err) => {
+                                        tracing::error!("{}", err);
+                                        stream::iter(vec![NoMoreConfiguration]).boxed()
+                                    }
+                                }
                             }
                         }
                         Err(err) => {
@@ -248,6 +297,7 @@ mod tests {
         let events: Vec<Event> = ConfigurationSource::parse_empty_document(
             ConfigurationParser::with_inputs(expansion),
             None,
+            Default::default(),
         )
         .collect()
         .await;
@@ -272,6 +322,7 @@ mod tests {
         let events: Vec<Event> = ConfigurationSource::parse_empty_document(
             ConfigurationParser::with_inputs(expansion),
             None,
+            Default::default(),
         )
         .collect()
         .await;
@@ -285,7 +336,7 @@ mod tests {
         let contents = include_str!("../../testdata/supergraph_config.router.yaml");
         write_and_flush(&mut file, contents).await;
         let mut stream = ConfigurationSource::File { path, watch: true }
-            .into_stream(Some(UplinkConfig::default()))
+            .into_stream(Some(UplinkConfig::default()), Default::default())
             .boxed();
 
         // First update is guaranteed
@@ -315,7 +366,7 @@ mod tests {
             path: temp_dir().join("does_not_exit"),
             watch: true,
         }
-        .into_stream(Some(UplinkConfig::default()));
+        .into_stream(Some(UplinkConfig::default()), Default::default());
 
         // First update fails because the file is invalid.
         assert!(matches!(stream.next().await.unwrap(), NoMoreConfiguration));
@@ -326,7 +377,7 @@ mod tests {
         let (path, mut file) = create_temp_file();
         write_and_flush(&mut file, "Garbage").await;
         let mut stream = ConfigurationSource::File { path, watch: true }
-            .into_stream(Some(UplinkConfig::default()));
+            .into_stream(Some(UplinkConfig::default()), Default::default());
 
         // First update fails because the file is invalid.
         assert!(matches!(stream.next().await.unwrap(), NoMoreConfiguration));
@@ -339,7 +390,7 @@ mod tests {
         write_and_flush(&mut file, contents).await;
 
         let mut stream = ConfigurationSource::File { path, watch: false }
-            .into_stream(Some(UplinkConfig::default()));
+            .into_stream(Some(UplinkConfig::default()), Default::default());
         assert!(matches!(
             stream.next().await.unwrap(),
             UpdateConfiguration(_)
