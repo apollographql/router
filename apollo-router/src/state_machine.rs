@@ -1134,6 +1134,15 @@ mod tests {
         }));
         Arc::new(config)
     }
+    fn test_config_with_require_authentication() -> Arc<Configuration> {
+        let mut config = Configuration::builder().build().unwrap();
+        config.validated_yaml = Some(json!({
+            "authorization": {
+                "require_authentication": true
+            }
+        }));
+        Arc::new(config)
+    }
 
     #[test(tokio::test)]
     async fn restricted_licensed() {
@@ -1166,6 +1175,7 @@ mod tests {
     #[case::demand_control(test_config_with_demand_control(), vec![AllowedFeature::Subscriptions, AllowedFeature::DemandControl])]
     #[case::request_limits(test_config_with_request_limits(), vec![AllowedFeature::Subscriptions, AllowedFeature::RequestLimits, AllowedFeature::DemandControl])]
     #[case::request_limits(test_config_with_auth(), vec![AllowedFeature::Authentication, AllowedFeature::RequestLimits, AllowedFeature::Authorization])]
+    #[case::require_authentication(test_config_with_require_authentication(), vec![AllowedFeature::Authorization])]
     async fn restricted_licensed_with_allowed_features_feature_contained_in_allowed_features_claim(
         #[case] config: Arc<Configuration>,
         #[case] allowed_features: Vec<AllowedFeature>,
@@ -1202,6 +1212,7 @@ mod tests {
     #[case::demand_control_not_in_allowed_features(test_config_with_demand_control(), vec![AllowedFeature::Subscriptions, AllowedFeature::ApqCaching])]
     #[case::request_limits_not_in_allowed_features(test_config_with_request_limits(), vec![AllowedFeature::Subscriptions, AllowedFeature::Subscriptions, AllowedFeature::DemandControl])]
     #[case::auth_not_in_allowed_features(test_config_with_auth(), vec![AllowedFeature::ApqCaching])]
+    #[case::require_authentication_not_in_allowed_features(test_config_with_require_authentication(), vec![AllowedFeature::Authentication])]
     async fn restricted_licensed_with_allowed_features_feature_not_contained_in_allowed_features_claim(
         #[case] config: Arc<Configuration>,
         #[case] allowed_features: Vec<AllowedFeature>,
@@ -1553,6 +1564,92 @@ mod tests {
             Err(ApolloRouterError::LicenseViolation(_))
         );
         assert_eq!(shutdown_receivers.0.lock().len(), 0);
+    }
+
+    #[test(tokio::test)]
+    async fn require_authentication_unlicensed() {
+        let router_factory = create_mock_router_configurator(0);
+        let (server_factory, shutdown_receivers) = create_mock_server_factory(0);
+
+        assert_matches!(
+            execute(
+                server_factory,
+                router_factory,
+                stream::iter(vec![
+                    UpdateConfiguration(test_config_with_require_authentication()),
+                    UpdateSchema(example_schema()),
+                    UpdateLicense(Arc::new(LicenseState::Unlicensed)),
+                    Shutdown
+                ])
+            )
+            .await,
+            Err(ApolloRouterError::LicenseViolation(_))
+        );
+        assert_eq!(shutdown_receivers.0.lock().len(), 0);
+    }
+
+    // The refused reload never reaches the router factory, so the router built at startup
+    // keeps serving.
+    #[test(tokio::test)]
+    async fn require_authentication_reload_with_new_config_refused_when_license_omits_authorization()
+     {
+        let router_factory = create_mock_router_configurator(1);
+        let (server_factory, shutdown_receivers) = create_mock_server_factory(1);
+
+        assert_matches!(
+            execute(
+                server_factory,
+                router_factory,
+                stream::iter(vec![
+                    UpdateConfiguration(Arc::new(Configuration::builder().build().unwrap())),
+                    UpdateSchema(example_schema()),
+                    UpdateLicense(Arc::new(LicenseState::Licensed {
+                        limits: Some(LicenseLimits {
+                            tps: None,
+                            allowed_features: HashSet::from_iter(vec![
+                                AllowedFeature::Authentication
+                            ])
+                        })
+                    })),
+                    UpdateConfiguration(test_config_with_require_authentication()),
+                    Shutdown
+                ])
+            )
+            .await,
+            Ok(())
+        );
+        assert_eq!(shutdown_receivers.0.lock().len(), 1);
+    }
+
+    // The router built at startup, which enforces `require_authentication`, keeps serving.
+    #[test(tokio::test)]
+    async fn require_authentication_reload_with_new_license_omitting_authorization_refused() {
+        let router_factory = create_mock_router_configurator(1);
+        let (server_factory, shutdown_receivers) = create_mock_server_factory(1);
+
+        assert_matches!(
+            execute(
+                server_factory,
+                router_factory,
+                stream::iter(vec![
+                    UpdateConfiguration(test_config_with_require_authentication()),
+                    UpdateSchema(example_schema()),
+                    UpdateLicense(Arc::new(LicenseState::Licensed { limits: None })),
+                    UpdateLicense(Arc::new(LicenseState::Licensed {
+                        limits: Some(LicenseLimits {
+                            tps: None,
+                            allowed_features: HashSet::from_iter(vec![
+                                AllowedFeature::Authentication
+                            ])
+                        })
+                    })),
+                    Shutdown
+                ])
+            )
+            .await,
+            Ok(())
+        );
+        assert_eq!(shutdown_receivers.0.lock().len(), 1);
     }
 
     // NB: this behavior may change once all licenses contain an `allowed_features` claim

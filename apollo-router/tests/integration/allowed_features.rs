@@ -51,6 +51,22 @@ static JWT_WITH_COPROCESSORS_SUBSCRIPTION_IN_ALLOWED_FEATURES: LazyLock<String> 
         )
     });
 
+static JWT_WITH_AUTHENTICATION_IN_ALLOWED_FEATURES: LazyLock<String> = LazyLock::new(|| {
+    mint_license_jwt(
+        Some(&["authentication"]),
+        LICENSE_SIX_MONTHS_SECS,
+        LICENSE_SIX_MONTHS_SECS,
+    )
+});
+
+static JWT_WITH_AUTHORIZATION_IN_ALLOWED_FEATURES: LazyLock<String> = LazyLock::new(|| {
+    mint_license_jwt(
+        Some(&["authorization"]),
+        LICENSE_SIX_MONTHS_SECS,
+        LICENSE_SIX_MONTHS_SECS,
+    )
+});
+
 static JWT_WITH_ALLOWED_FEATURES_NONE: LazyLock<String> =
     LazyLock::new(|| mint_license_jwt(None, LICENSE_SIX_MONTHS_SECS, LICENSE_SIX_MONTHS_SECS));
 
@@ -113,6 +129,11 @@ static JWT_PAST_WARN_AT_BUT_NOT_EXPIRED_WITH_COPROCESSORS_SUBSCRIPTIONS_IN_ALLOW
     )
 });
 
+const REQUIRE_AUTHENTICATION_CONFIG: &str = r#"
+authorization:
+  require_authentication: true
+"#;
+const REQUIRE_AUTHENTICATION_SETTING: &str = "authorization.require_authentication";
 const SUBSCRIPTION_CONFIG: &str = include_str!("subscriptions/fixtures/subscription.router.yaml");
 const SUBSCRIPTION_COPROCESSOR_CONFIG: &str =
     include_str!("subscriptions/fixtures/subscription_coprocessor.router.yaml");
@@ -731,4 +752,66 @@ async fn feature_violation_when_license_past_warn_at_but_not_expired_allowed_fea
     router
         .assert_error_log_contained(LICENSE_ALLOWED_FEATURES_DOES_NOT_INCLUDE_FEATURE_MSG)
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn feature_violation_when_allowed_features_omits_authorization_with_require_authentication() {
+    let mut router = IntegrationTest::builder()
+        .config(REQUIRE_AUTHENTICATION_CONFIG)
+        .env_entry(
+            "APOLLO_TEST_INTERNAL_UPLINK_JWKS",
+            TEST_JWKS_ENDPOINT.as_os_str(),
+        )
+        .jwt(JWT_WITH_AUTHENTICATION_IN_ALLOWED_FEATURES.to_string())
+        .build()
+        .await;
+
+    router.start().await;
+    router
+        .assert_error_log_contained(REQUIRE_AUTHENTICATION_SETTING)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reload_adding_require_authentication_refused_when_allowed_features_omits_authorization() {
+    let mut router = IntegrationTest::builder()
+        .config("supergraph:\n  introspection: false\n")
+        .env_entry(
+            "APOLLO_TEST_INTERNAL_UPLINK_JWKS",
+            TEST_JWKS_ENDPOINT.as_os_str(),
+        )
+        .jwt(JWT_WITH_AUTHENTICATION_IN_ALLOWED_FEATURES.to_string())
+        .build()
+        .await;
+
+    router.start().await;
+    router.assert_started().await;
+
+    router.update_config(REQUIRE_AUTHENTICATION_CONFIG).await;
+    router.assert_not_reloaded().await;
+    router
+        .assert_error_log_contained(REQUIRE_AUTHENTICATION_SETTING)
+        .await;
+}
+
+#[rstest::rstest]
+#[case::authorization_in_allowed_features(&JWT_WITH_AUTHORIZATION_IN_ALLOWED_FEATURES)]
+#[case::allowed_features_none(&JWT_WITH_ALLOWED_FEATURES_NONE)]
+#[tokio::test(flavor = "multi_thread")]
+async fn require_authentication_rejects_request_without_token(#[case] license: &LazyLock<String>) {
+    let mut router = IntegrationTest::builder()
+        .config(REQUIRE_AUTHENTICATION_CONFIG)
+        .env_entry(
+            "APOLLO_TEST_INTERNAL_UPLINK_JWKS",
+            TEST_JWKS_ENDPOINT.as_os_str(),
+        )
+        .jwt(license.to_string())
+        .build()
+        .await;
+
+    router.start().await;
+    router.assert_started().await;
+
+    let (_, response) = router.execute_default_query().await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }

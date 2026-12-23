@@ -333,6 +333,15 @@ impl LicenseEnforcementReport {
                     .name("Authorization directives")
                     .build(),
             );
+            configuration_restrictions.push(
+                ConfigurationRestriction::builder()
+                    .path("$.authorization.require_authentication")
+                    .value(true)
+                    .name(
+                        "Rejecting unauthenticated requests (authorization.require_authentication)",
+                    )
+                    .build(),
+            );
         }
         if !allowed_features.contains(&AllowedFeature::Batching) {
             configuration_restrictions.push(
@@ -1224,6 +1233,53 @@ mod test {
             "should have found restricted features"
         );
         assert_snapshot!(report.to_string());
+    }
+
+    fn licensed_with(allowed_features: Vec<AllowedFeature>) -> LicenseState {
+        LicenseState::Licensed {
+            limits: Some(LicenseLimits {
+                tps: None,
+                allowed_features: HashSet::from_iter(allowed_features),
+            }),
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::unlicensed(LicenseState::Unlicensed)]
+    #[case::authentication_only(licensed_with(vec![AllowedFeature::Authentication]))]
+    fn test_require_authentication_is_restricted(#[case] license: LicenseState) {
+        let report = check(
+            "authorization:\n  require_authentication: true",
+            include_str!("testdata/oss.graphql"),
+            license,
+        );
+
+        assert_eq!(
+            report.restricted_features_in_use(),
+            ["Rejecting unauthenticated requests (authorization.require_authentication)"]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::authorization_allowed(
+        "authorization:\n  require_authentication: true",
+        licensed_with(vec![AllowedFeature::Authorization])
+    )]
+    #[case::no_feature_list(
+        "authorization:\n  require_authentication: true",
+        LicenseState::Licensed { limits: None }
+    )]
+    #[case::disabled(
+        "authorization:\n  require_authentication: false",
+        LicenseState::Unlicensed
+    )]
+    fn test_require_authentication_is_not_restricted(
+        #[case] router_yaml: &str,
+        #[case] license: LicenseState,
+    ) {
+        let report = check(router_yaml, include_str!("testdata/oss.graphql"), license);
+
+        assert!(!report.uses_restricted_features());
     }
 
     #[test]
