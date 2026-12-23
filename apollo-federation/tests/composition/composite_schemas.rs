@@ -4813,6 +4813,123 @@ cannot be satisfied by the subgraphs because:
     }
 
     #[test]
+    fn requirement_is_not_fetched_through_the_declaring_schema() {
+        // `owner` comes from `b`, but only `a`, which declares the requirement, can resolve
+        // `User.name`: `c` declares it too, but nothing can enter `c`.
+        assert_unsatisfied_requirement(
+            &[
+                (
+                    "a",
+                    r#"
+                    type Query {
+                      productById(id: ID!): Product @lookup
+                      userById(id: ID!): User @lookup
+                    }
+                    type Product @key(fields: "id") {
+                      id: ID!
+                      label(ownerName: String @require(field: "owner.name")): String
+                    }
+                    type User @key(fields: "id") { id: ID! name: String @shareable }
+                    "#,
+                ),
+                (
+                    "b",
+                    r#"
+                    type Query { productByIdInB(id: ID!): Product @lookup }
+                    type Product @key(fields: "id") { id: ID! owner: User }
+                    type User @key(fields: "id") { id: ID! }
+                    "#,
+                ),
+                (
+                    "c",
+                    r#"
+                    type Query { thing(id: ID!): Thing @lookup }
+                    type Thing @key(fields: "id") { id: ID! }
+                    type User @key(fields: "id") { id: ID! name: String @shareable @inaccessible }
+                    "#,
+                ),
+            ],
+            "Product.label",
+        );
+    }
+
+    #[test]
+    fn requirement_is_routed_through_the_declaring_schema() {
+        // `name` comes from `c`, which is entered by a `handle` that only `a`, the schema
+        // declaring the requirement, can resolve from the `id` that `b` has.
+        compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query {
+                  productById(id: ID!): Product @lookup
+                  userById(id: ID!): User @lookup @internal
+                }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  label(ownerName: String @require(field: "owner.name")): String
+                }
+                type User @key(fields: "id") @key(fields: "handle") { id: ID! handle: String! }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productByIdInB(id: ID!): Product @lookup @internal }
+                type Product @key(fields: "id") { id: ID! owner: User }
+                type User @key(fields: "id") { id: ID! }
+                "#,
+            ),
+            (
+                "c",
+                r#"
+                type Query { userByHandle(handle: String!): User @lookup @internal }
+                type User @key(fields: "handle") { handle: String! name: String }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
+    fn requirement_on_a_nested_field_the_declaring_schema_shares() {
+        // Both `a` and `c` can be entered for `User.name`. `a` declares the requirement, so it has
+        // to come from `c`.
+        compose_sources(&[
+            (
+                "a",
+                r#"
+                type Query {
+                  productById(id: ID!): Product @lookup
+                  userById(id: ID!): User @lookup
+                }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  label(ownerName: String @require(field: "owner.name")): String
+                }
+                type User @key(fields: "id") { id: ID! name: String @shareable }
+                "#,
+            ),
+            (
+                "b",
+                r#"
+                type Query { productByIdInB(id: ID!): Product @lookup @internal }
+                type Product @key(fields: "id") { id: ID! owner: User }
+                type User @key(fields: "id") { id: ID! }
+                "#,
+            ),
+            (
+                "c",
+                r#"
+                type Query { userByIdInC(id: ID!): User @lookup @internal }
+                type User @key(fields: "id") { id: ID! name: String @shareable }
+                "#,
+            ),
+        ])
+        .expect("composes");
+    }
+
+    #[test]
     fn unsatisfiable_requirement_points_at_an_external_key_field() {
         // `reviews` cannot resolve its own `sku`, so it cannot use the key to reach `products`.
         let errors = errors(&[

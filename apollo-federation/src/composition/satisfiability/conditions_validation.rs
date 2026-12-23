@@ -8,6 +8,7 @@ use crate::error::SingleFederationError;
 use crate::operation::Selection;
 use crate::operation::SelectionSet;
 use crate::query_graph::QueryGraph;
+use crate::query_graph::QueryGraphEdgeTransition;
 use crate::query_graph::condition_resolver::CachingConditionResolver;
 use crate::query_graph::condition_resolver::ConditionResolution;
 use crate::query_graph::condition_resolver::ConditionResolverCache;
@@ -61,14 +62,36 @@ pub(super) fn resolve_condition_plan(
         query_graph.clone(),
         initial_option,
         conditions.iter().cloned(),
+        requirement_declared_by(&query_graph, edge)?,
         condition_resolver_cache,
     );
     traversal.find_resolution()
 }
 
+/// The GraphQL Federation source schema declaring the `@require` that `edge` has as its conditions.
+/// `None` for keys and for the fields of other subgraphs.
+fn requirement_declared_by(
+    query_graph: &QueryGraph,
+    edge: EdgeIndex,
+) -> Result<Option<Arc<str>>, FederationError> {
+    let QueryGraphEdgeTransition::FieldCollection { source, .. } =
+        &query_graph.edge_weight(edge)?.transition
+    else {
+        return Ok(None);
+    };
+    let is_source_schema = query_graph
+        .schema_by_source(source)?
+        .subgraph_metadata()
+        .is_some_and(|metadata| metadata.is_composite_schema());
+    Ok(is_source_schema.then(|| source.clone()))
+}
+
 struct ConditionValidationTraversal<'a> {
     /// The federated query graph for the supergraph schema.
     query_graph: Arc<QueryGraph>,
+    /// The source schema declaring the requirement being resolved, which cannot supply any of its
+    /// fields. Paths may still go through it, to get the key another schema is entered by.
+    excluded_supplier: Option<Arc<str>>,
     /// The cache for condition resolution.
     condition_resolver_cache: &'a mut ConditionResolverCache,
     /// The stack of open branches left to plan, along with state indicating the next selection to
@@ -82,10 +105,12 @@ impl<'a> ConditionValidationTraversal<'a> {
         query_graph: Arc<QueryGraph>,
         initial_option: SimultaneousPathsWithLazyIndirectPaths,
         selections: impl IntoIterator<Item = Selection>,
+        excluded_supplier: Option<Arc<str>>,
         condition_resolver_cache: &'a mut ConditionResolverCache,
     ) -> Self {
         Self {
             query_graph,
+            excluded_supplier,
             condition_resolver_cache,
             open_branches: vec![OpenBranchAndSelections {
                 selections: selections.into_iter().collect(),
@@ -146,6 +171,16 @@ impl<'a> ConditionValidationTraversal<'a> {
                 continue;
             };
             new_options.extend(options);
+        }
+        if let (Some(source), Selection::Field(_)) = (&self.excluded_supplier, selection) {
+            // A path that just collected a field ends in the source that supplied it.
+            new_options.retain(|option| {
+                option.paths.0.iter().all(|path| {
+                    self.query_graph
+                        .node_weight(path.tail())
+                        .is_ok_and(|tail| tail.source != *source)
+                })
+            });
         }
         if new_options.is_empty() {
             // If we got no options, it means that particular selection of the conditions cannot be
