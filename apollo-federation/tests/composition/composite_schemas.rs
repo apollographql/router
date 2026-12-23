@@ -4883,113 +4883,112 @@ cannot be satisfied by the subgraphs because:
     "#;
 
     #[test]
-    fn requirement_with_one_satisfiable_alternative() {
-        // `city` cannot be fetched, but `zip` is enough to supply the argument.
-        compose_sources(&[
-            ("products", PRODUCTS),
-            ("shipping", SHIPPING_BY_LOCATION),
-            (
-                "geo",
-                r#"
-                type Query { productById(id: ID!): Product @lookup @internal }
-                type Product @key(fields: "id") { id: ID! zip: String }
-                "#,
-            ),
-            (
-                "cities",
-                r#"
-                type Query { stock(id: ID!): Stock @lookup }
-                type Stock @key(fields: "id") { id: ID! }
-                type Product @key(fields: "id") { id: ID! city: String @inaccessible }
-                "#,
-            ),
-        ])
-        .expect("composes");
-    }
-
-    #[test]
-    fn requirement_without_satisfiable_alternative() {
+    fn every_alternative_of_a_requirement_has_to_be_satisfiable() {
+        // Whether `zip` is enough to supply the argument is only known once it is fetched, so
+        // `city` has to be reachable too.
+        let geo = r#"
+            type Query { productById(id: ID!): Product @lookup @internal }
+            type Product @key(fields: "id") { id: ID! zip: String }
+        "#;
+        let cities_without_lookup = r#"
+            type Query { stock(id: ID!): Stock @lookup }
+            type Stock @key(fields: "id") { id: ID! }
+            type Product @key(fields: "id") { id: ID! city: String @inaccessible }
+        "#;
         assert_unsatisfied_requirement(
             &[
                 ("products", PRODUCTS),
                 ("shipping", SHIPPING_BY_LOCATION),
-                (
-                    "geo",
-                    r#"
-                    type Query { stock(id: ID!): Stock @lookup }
-                    type Stock @key(fields: "id") { id: ID! }
-                    type Product @key(fields: "id") {
-                      id: ID!
-                      zip: String @inaccessible
-                      city: String @inaccessible
-                    }
-                    "#,
-                ),
+                ("geo", geo),
+                ("cities", cities_without_lookup),
             ],
             "Product.cost",
         );
-    }
 
-    /// A `shipping` schema whose `cost` has two `@require` arguments, each with `n` alternatives,
-    /// and an `inventory` schema with every field they read.
-    fn requirements_with_alternatives(n: usize) -> [(&'static str, String); 2] {
-        let fields: Vec<String> = (0..n).map(|i| format!("f{i}: Int")).collect();
-        let fields = fields.join(" ");
-        let map: Vec<String> = (0..n).map(|i| format!("{{ f{i} }}")).collect();
-        let map = map.join(" | ");
-        [
-            (
-                "shipping",
-                format!(
-                    r#"
-                    type Query {{ productById(id: ID!): Product @lookup @internal }}
-                    input Choice @oneOf {{ {fields} }}
-                    type Product @key(fields: "id") {{
-                      id: ID!
-                      cost(a: Choice @require(field: "{map}"), b: Choice @require(field: "{map}")): Int
-                    }}
-                    "#
-                ),
-            ),
-            (
-                "inventory",
-                format!(
-                    r#"
-                    type Query {{ productById(id: ID!): Product @lookup @internal }}
-                    type Product @key(fields: "id") {{ id: ID! {fields} }}
-                    "#
-                ),
-            ),
-        ]
-    }
-
-    #[test]
-    fn requirements_at_the_alternatives_limit_compose() {
-        let [shipping, inventory] = requirements_with_alternatives(10);
+        // Control: each alternative can come from a schema of its own.
+        let cities = r#"
+            type Query { productById(id: ID!): Product @lookup @internal }
+            type Product @key(fields: "id") { id: ID! city: String @inaccessible }
+        "#;
         compose_sources(&[
             ("products", PRODUCTS),
-            (shipping.0, &shipping.1),
-            (inventory.0, &inventory.1),
+            ("shipping", SHIPPING_BY_LOCATION),
+            ("geo", geo),
+            ("cities", cities),
         ])
         .expect("composes");
     }
 
     #[test]
-    fn requirements_over_the_alternatives_limit_are_an_error() {
-        let [shipping, inventory] = requirements_with_alternatives(11);
-        assert_errors(
+    fn every_type_condition_of_a_requirement_has_to_be_satisfiable() {
+        // `related` can be a `Movie` at runtime, so a reachable `Book.isbn` is not enough.
+        let shop = r#"
+            type Query { productById(id: ID!): Product @lookup }
+            type Product @key(fields: "id") {
+              id: ID!
+              label(code: String @require(field: "related<Book>.isbn | related<Movie>.upc")): String
+            }
+        "#;
+        let catalog = r#"
+            type Query { productById(id: ID!): Product @lookup @internal }
+            type Product @key(fields: "id") { id: ID! related: Media }
+            interface Media { id: ID! }
+            type Book implements Media @key(fields: "id") { id: ID! isbn: String }
+            type Movie implements Media @key(fields: "id") { id: ID! }
+        "#;
+        let movies_without_lookup = r#"
+            type Query { thing(id: ID!): Thing @lookup }
+            type Thing @key(fields: "id") { id: ID! }
+            type Movie @key(fields: "id") { id: ID! upc: String @inaccessible }
+        "#;
+        assert_unsatisfied_requirement(
             &[
-                ("products", PRODUCTS),
-                (shipping.0, &shipping.1),
-                (inventory.0, &inventory.1),
+                ("shop", shop),
+                ("catalog", catalog),
+                ("movies", movies_without_lookup),
             ],
-            &[(
-                "REQUIRE_INVALID_USAGE",
-                "The @require arguments of field \"Product.cost\" can be supplied in more than 100 \
-                 ways. The alternatives of their selection maps multiply, so reduce the number of \
-                 @oneOf alternatives.",
-            )],
+            "Product.label",
         );
+
+        // Control: a lookup of `Movie` makes the second alternative reachable.
+        let movies = r#"
+            type Query { movieById(id: ID!): Movie @lookup }
+            type Movie @key(fields: "id") { id: ID! upc: String @inaccessible }
+        "#;
+        compose_sources(&[("shop", shop), ("catalog", catalog), ("movies", movies)])
+            .expect("composes");
+    }
+
+    #[test]
+    fn requirements_reading_a_field_with_different_arguments() {
+        // Both alternatives read `size`, each with its own argument and its own sub-selection.
+        compose_sources(&[
+            ("products", PRODUCTS),
+            (
+                "shipping",
+                r#"
+                type Query { productById(id: ID!): Product @lookup @internal }
+                input Size @oneOf { cm: Float inches: Float }
+                type Product @key(fields: "id") {
+                  id: ID!
+                  cost(
+                    size: Size @require(field: "{ cm: size(unit: CM).width } | { inches: size(unit: INCH).height }")
+                    width: Float @require(field: "size(unit: INCH).width")
+                  ): Int
+                }
+                "#,
+            ),
+            (
+                "inventory",
+                r#"
+                type Query { productById(id: ID!): Product @lookup @internal }
+                type Product @key(fields: "id") { id: ID! size(unit: Unit!): Dimensions }
+                type Dimensions { width: Float height: Float }
+                enum Unit { CM INCH }
+                "#,
+            ),
+        ])
+        .expect("composes");
     }
 
     #[test]

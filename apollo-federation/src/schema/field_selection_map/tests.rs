@@ -428,6 +428,34 @@ fn computes_key_selections_per_type() {
 }
 
 #[test]
+fn merges_the_alternatives_of_a_selection_map() {
+    let schema = schema();
+    let merged = |map: &str, concrete: apollo_compiler::Name| {
+        super::value::merged_selection_for_type(
+            &parse(map).expect("map should parse"),
+            &schema,
+            &concrete,
+        )
+    };
+    let by_type = "{ bookId: <Book>.isbn } | { movieId: <Movie>.id }";
+    assert_eq!(merged(by_type, name!("Book")).as_deref(), Some("isbn"));
+    assert_eq!(merged(by_type, name!("Movie")).as_deref(), Some("id"));
+    assert_eq!(merged(by_type, name!("Product")), None);
+    assert_eq!(
+        merged(
+            "{ id } | { addressId: author.id } | { title }",
+            name!("Book")
+        )
+        .as_deref(),
+        Some("id author { id } title")
+    );
+    assert_eq!(
+        merged("mediaById<Book>.isbn | mediaById<Movie>.id", name!("Query")).as_deref(),
+        Some("mediaById { ... on Book { isbn } } mediaById { ... on Movie { id } }")
+    );
+}
+
+#[test]
 fn checks_mappability_per_alternative() {
     let schema = schema();
     let mappable = |map: &str, concrete| {

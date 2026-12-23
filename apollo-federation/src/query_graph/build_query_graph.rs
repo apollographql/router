@@ -17,7 +17,6 @@ use strum::IntoEnumIterator;
 
 use crate::bail;
 use crate::composite_schemas::CompositeNames;
-use crate::composite_schemas::lookups::MAX_KEYS_PER_TYPE;
 use crate::error::FederationError;
 use crate::error::SingleFederationError;
 use crate::link::federation_spec_definition::FederationSpecDefinition;
@@ -35,8 +34,7 @@ use crate::query_graph::QueryGraphNode;
 use crate::query_graph::QueryGraphNodeType;
 use crate::query_plan::query_planning_traversal::non_local_selections_estimation::precompute_non_local_selection_metadata;
 use crate::schema::ValidFederationSchema;
-use crate::schema::field_selection_map::value::cross_product;
-use crate::schema::field_selection_map::value::selections_for_type;
+use crate::schema::field_selection_map::value::merged_selection_for_type;
 use crate::schema::field_set::parse_field_set;
 use crate::schema::position::AbstractTypeDefinitionPosition;
 use crate::schema::position::CompositeTypeDefinitionPosition;
@@ -1545,7 +1543,6 @@ impl FederatedQueryGraphBuilder {
     fn handle_requires(&mut self) -> Result<(), FederationError> {
         // We'll look at any field-collecting edges with @requires and adding their conditions to
         // those edges.
-        let mut new_edges = Vec::new();
         for edge in self.base.query_graph.graph.edge_indices() {
             let edge_weight = self.base.query_graph.edge_weight(edge)?;
             let QueryGraphEdgeTransition::FieldCollection {
@@ -1589,128 +1586,89 @@ impl FederatedQueryGraphBuilder {
                 )?;
                 all_conditions.push(conditions);
             }
-            let require_conditions =
-                self.require_conditions(subgraph_data, field_definition_position, field)?;
-            if all_conditions.is_empty() && require_conditions.is_empty() {
+            if let Some(conditions) =
+                self.require_conditions(subgraph_data, field_definition_position, field)?
+            {
+                all_conditions.push(conditions);
+            }
+            if all_conditions.is_empty() {
                 continue;
             }
-            let mut conditions = if require_conditions.is_empty() {
-                vec![merge_conditions(all_conditions)?]
-            } else {
-                require_conditions
-                    .into_iter()
-                    .map(|require| {
-                        let mut conditions = all_conditions.clone();
-                        conditions.push(require);
-                        merge_conditions(conditions)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            // Each other way to meet the requirements gets an edge of its own, so a path can take
-            // the field when any one of them is satisfied.
-            let transition = edge_weight.transition.clone();
-            let (head, tail) = self.base.query_graph.edge_endpoints(edge)?;
-            for other in conditions.split_off(1) {
-                new_edges.push(QueryGraphEdgeData {
-                    head,
-                    tail,
-                    transition: transition.clone(),
-                    conditions: Some(Arc::new(other)),
-                });
-            }
-            let new_conditions =
-                conditions
+            // PORT_NOTE: I'm not sure when this list will ever not be a singleton list, but it's
+            // like this way in the JS codebase, so we'll mimic the behavior for now.
+            //
+            // TODO: This is an optimization to avoid unnecessary inter-conversion between
+            // the apollo-rs operation representation and the apollo-federation one. This wasn't a
+            // problem in the JS codebase, as it would use its own operation representation from
+            // the start. Eventually when operation processing code is ready and we make the switch
+            // to using the apollo-federation representation everywhere, we can probably simplify
+            // this.
+            let new_conditions = if all_conditions.len() == 1 {
+                all_conditions
                     .pop()
                     .ok_or_else(|| SingleFederationError::Internal {
-                        message: "Field conditions were unexpectedly empty".to_owned(),
-                    })?;
+                        message: "Singleton list was unexpectedly empty".to_owned(),
+                    })?
+            } else {
+                merge_selection_sets(all_conditions)?
+            };
             let edge_weight_mut = self.base.query_graph.edge_weight_mut(edge)?;
             edge_weight_mut.conditions = Some(Arc::new(new_conditions));
-        }
-        for new_edge in new_edges {
-            new_edge.add_to(&mut self.base)?;
         }
         Ok(())
     }
 
-    /// The ways to fetch what the `@require` arguments of a field read, as selection sets: one per
-    /// combination of the alternatives of their selection maps, since supplying an argument takes
-    /// only one alternative of its map. Empty when no argument applies `@require`.
+    /// Everything the `@require` arguments of a field read, as one selection set. Which
+    /// alternative of a selection map supplies the argument depends on the fetched data, so all of
+    /// them have to be reachable. `None` when no argument applies `@require`.
     fn require_conditions(
         &self,
         subgraph_data: &FederatedQueryGraphBuilderSubgraphData,
         field_definition_position: &FieldDefinitionPosition,
         field: &FieldDefinition,
-    ) -> Result<Vec<SelectionSet>, FederationError> {
+    ) -> Result<Option<SelectionSet>, FederationError> {
         let Some(require_name) = &subgraph_data.require_directive_definition_name else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
-        // An interface field gets no edge when it or an implementation applies `@require` (see
-        // `has_require_argument`), so its requirements are always read for a concrete type.
-        if let FieldDefinitionPosition::Interface(_) = field_definition_position
-            && field
-                .arguments
-                .iter()
-                .any(|a| a.directives.has(require_name))
-        {
-            bail!("Interface field \"{field_definition_position}\" unexpectedly has an edge");
-        }
-        let too_many = || SingleFederationError::RequireInvalidUsage {
-            message: format!(
-                "The @require arguments of field \"{field_definition_position}\" can be supplied \
-                 in more than {MAX_KEYS_PER_TYPE} ways. The alternatives of their selection maps \
-                 multiply, so reduce the number of @oneOf alternatives."
-            ),
-        };
-        let mut combinations: Option<Vec<String>> = None;
+        let parent = field_definition_position.parent().type_name().clone();
+        let mut selections = Vec::new();
         for argument in &field.arguments {
             let Some(directive) = argument.directives.get(require_name) else {
                 continue;
             };
+            // An interface field gets no edge when it or an implementation applies `@require` (see
+            // `has_require_argument`), so its requirements are always read for a concrete type.
+            if let FieldDefinitionPosition::Interface(_) = field_definition_position {
+                bail!("Interface field \"{field_definition_position}\" unexpectedly has an edge");
+            }
             // Extraction has validated every selection map, so one that does not parse here is a
             // bug rather than a user error.
-            let map = directive
+            let Some(text) = directive
                 .specified_argument_by_name("field")
                 .and_then(|value| value.as_str())
-                .ok_or_else(|| SingleFederationError::Internal {
-                    message: format!(
-                        "@require on argument \"{field_definition_position}({}:)\" has no selection map",
-                        argument.name
-                    ),
-                })
-                .and_then(|text| {
-                    crate::schema::field_selection_map::parse(text).map_err(|error| {
-                        SingleFederationError::Internal {
-                            message: format!(
-                                "@require on argument \"{field_definition_position}({}:)\" has an invalid selection map: {error}",
-                                argument.name
-                            ),
-                        }
-                    })
-                })?;
-            let ways = selections_for_type(
+            else {
+                bail!(
+                    "@require on argument \"{field_definition_position}({}:)\" has no selection map",
+                    argument.name
+                );
+            };
+            let map = match crate::schema::field_selection_map::parse(text) {
+                Ok(map) => map,
+                Err(error) => bail!(
+                    "@require on argument \"{field_definition_position}({}:)\" has an invalid selection map: {error}",
+                    argument.name
+                ),
+            };
+            selections.extend(merged_selection_for_type(
                 &map,
                 self.supergraph_schema.schema(),
-                field_definition_position.parent().type_name(),
-                MAX_KEYS_PER_TYPE,
-            )
-            .ok_or_else(too_many)?;
-            if ways.is_empty() {
-                continue;
-            }
-            combinations = Some(match combinations {
-                None => ways,
-                Some(combinations) => {
-                    cross_product(&combinations, &ways, MAX_KEYS_PER_TYPE).ok_or_else(too_many)?
-                }
-            });
+                &parent,
+            ));
         }
-        let parent = field_definition_position.parent().type_name().clone();
-        combinations
-            .unwrap_or_default()
-            .into_iter()
-            .map(|fields| parse_field_set(&self.supergraph_schema, parent.clone(), &fields, true))
-            .collect()
+        if selections.is_empty() {
+            return Ok(None);
+        }
+        parse_field_set(&self.supergraph_schema, parent, &selections.join(" "), true).map(Some)
     }
 
     /// Handling progressive overrides here. For each progressive @override
@@ -2040,7 +1998,7 @@ impl FederatedQueryGraphBuilder {
             let source = source.clone();
             let schema = self.base.query_graph.schema_by_source(&source)?;
             let subgraph_data = self.subgraphs.get(&source)?;
-            if self.ignore_source_schema_provides && subgraph_data.is_source_schema() {
+            if self.ignore_source_schema_provides && subgraph_data.is_source_schema {
                 continue;
             }
             let field = field_definition_position.get(schema.schema())?;
@@ -2121,14 +2079,11 @@ impl FederatedQueryGraphBuilder {
             for selection in selection_set.selections.values().rev() {
                 match selection {
                     Selection::Field(field_selection) => {
-                        // A field has several edges when its `@require` arguments can be
-                        // supplied in several ways. They share a tail, and all of them must lead
-                        // to the copy.
-                        let existing_edges: Vec<(EdgeIndex, NodeIndex)> = base
+                        let existing_edge_info = base
                             .query_graph
                             .out_edges_with_federation_self_edges(node)
                             .into_iter()
-                            .filter_map(|edge_ref| {
+                            .find_map(|edge_ref| {
                                 let edge_weight = edge_ref.weight();
                                 let QueryGraphEdgeTransition::FieldCollection {
                                     field_definition_position,
@@ -2144,17 +2099,14 @@ impl FederatedQueryGraphBuilder {
                                 } else {
                                     None
                                 }
-                            })
-                            .collect();
-                        if let Some(&(_, tail)) = existing_edges.first() {
+                            });
+                        if let Some((edge, tail)) = existing_edge_info {
                             // If this is a leaf field, then we don't really have anything to do.
                             // Otherwise, we need to copy the tail and continue propagating the
                             // provided selections from there.
                             if let Some(selections) = &field_selection.selection_set {
                                 let new_tail = Self::copy_for_provides(base, tail, provide_id)?;
-                                for (edge, _) in existing_edges {
-                                    Self::update_edge_tail(base, edge, new_tail)?;
-                                }
+                                Self::update_edge_tail(base, edge, new_tail)?;
                                 stack.push((new_tail, selections))
                             }
                         } else {
@@ -2562,6 +2514,9 @@ impl FederatedQueryGraphBuilderSubgraphs {
                 .from_context_directive_definition(schema)?
                 .name
                 .clone();
+            let is_source_schema = schema
+                .subgraph_metadata()
+                .is_some_and(|metadata| metadata.is_composite_schema());
             let require_directive_definition_name =
                 source_schema_require_name(schema, federation_spec_definition);
             subgraphs.map.insert(
@@ -2575,6 +2530,7 @@ impl FederatedQueryGraphBuilderSubgraphs {
                     overrides_directive_definition_name,
                     context_directive_definition_name,
                     from_context_directive_definition_name,
+                    is_source_schema,
                     require_directive_definition_name,
                 },
             );
@@ -2604,27 +2560,10 @@ struct FederatedQueryGraphBuilderSubgraphData {
     overrides_directive_definition_name: Name,
     context_directive_definition_name: Name,
     from_context_directive_definition_name: Name,
+    /// Whether the subgraph is a GraphQL Federation source schema.
+    is_source_schema: bool,
     /// `@require`, when the subgraph is a GraphQL Federation source schema.
     require_directive_definition_name: Option<Name>,
-}
-
-impl FederatedQueryGraphBuilderSubgraphData {
-    fn is_source_schema(&self) -> bool {
-        self.require_directive_definition_name.is_some()
-    }
-}
-
-/// The conditions of one edge as a single selection set.
-fn merge_conditions(mut conditions: Vec<SelectionSet>) -> Result<SelectionSet, FederationError> {
-    if conditions.len() == 1 {
-        return conditions.pop().ok_or_else(|| {
-            SingleFederationError::Internal {
-                message: "Singleton list was unexpectedly empty".to_owned(),
-            }
-            .into()
-        });
-    }
-    merge_selection_sets(conditions)
 }
 
 #[derive(Debug)]

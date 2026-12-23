@@ -210,6 +210,9 @@ struct Collector<'a> {
     concrete: &'a Name,
     /// The most field sets any combination may produce.
     limit: usize,
+    /// Whether the alternatives of a value are read together, as one field set, rather than as one
+    /// field set each.
+    merge_alternatives: bool,
     /// Set when a combination would exceed `limit`, which stops it from growing.
     exceeded: Cell<bool>,
 }
@@ -223,11 +226,15 @@ impl Collector<'_> {
     /// conditions leave out the alternatives that do not apply to the concrete type. Below a path
     /// the runtime type is unknown statically, so a type condition is kept as a fragment.
     fn value(&self, value: &SelectedValue, at_root: bool) -> Vec<String> {
-        value
+        let selections: Vec<String> = value
             .alternatives
             .iter()
             .flat_map(|entry| self.entry(entry, at_root))
-            .collect()
+            .collect();
+        if self.merge_alternatives && !selections.is_empty() {
+            return vec![selections.join(" ")];
+        }
+        selections
     }
 
     fn entry(&self, entry: &SelectedValueEntry, at_root: bool) -> Vec<String> {
@@ -354,8 +361,27 @@ pub(crate) fn selections_for_type(
         schema,
         concrete,
         limit,
+        merge_alternatives: false,
         exceeded: Cell::new(false),
     };
     let selections = collector.value(value, true);
     (!collector.exceeded.get() && selections.len() <= limit).then_some(selections)
+}
+
+/// Every output field `value` reads when the root object has the concrete type `concrete`, over all
+/// of its alternatives, as the text of one field set. `None` when no alternative applies.
+pub(crate) fn merged_selection_for_type(
+    value: &SelectedValue,
+    schema: &Schema,
+    concrete: &Name,
+) -> Option<String> {
+    let collector = Collector {
+        schema,
+        concrete,
+        // Merged alternatives never multiply.
+        limit: 1,
+        merge_alternatives: true,
+        exceeded: Cell::new(false),
+    };
+    collector.value(value, true).pop()
 }
