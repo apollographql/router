@@ -538,6 +538,127 @@ async fn defer() {
     crate::plugin::test::await_mock_driver(driver_y).await;
 }
 
+/// A deferred node with no dependencies (`depends: []`) sends its fetch without waiting for the
+/// primary, and its response still comes after the primary one, merged with the primary data.
+#[tokio::test]
+async fn deferred_node_without_dependencies_starts_before_primary_completes() {
+    // plan for { t { x } ... @defer { slow } }
+    let root_fetch = |service: &str, operation: &str, id: &str| {
+        PlanNode::Fetch(FetchNode {
+            service_name: service.into(),
+            kind: FetchKind::Root,
+            variable_usages: vec![],
+            operation: SerializableDocument::from_string(operation),
+            operation_name: None,
+            operation_kind: OperationKind::Query,
+            id: Some(id.into()),
+            output_rewrites: None,
+            schema_aware_hash: Default::default(),
+            authorization: Default::default(),
+            node_id: Default::default(),
+        })
+    };
+    let query_plan: QueryPlan = QueryPlan {
+        formatted_query_plan: Default::default(),
+        root: Some(Arc::new(PlanNode::Defer {
+            primary: Primary {
+                subselection: Some("{ t { x } }".to_string()),
+                node: Some(Box::new(root_fetch("X", "{ t { x } }", "fetch1"))),
+            },
+            deferred: vec![DeferredNode {
+                depends: vec![],
+                label: Some("slow".to_string()),
+                query_path: Path::default(),
+                subselection: Some("{ slow }".to_string()),
+                node: Some(Arc::new(root_fetch("Y", "{ slow }", "fetch2"))),
+            }],
+            node_id: Default::default(),
+        })),
+        usage_reporting: UsageReporting::Error("this is a test report key".to_string()).into(),
+        query: Arc::new(Query::empty_for_tests()),
+        estimated_size: Default::default(),
+    };
+
+    let (deferred_fetch_sent, deferred_fetch_seen) = tokio::sync::oneshot::channel::<()>();
+
+    // The primary subgraph answers only once the deferred fetch has reached its subgraph. If the
+    // deferred node waited for the primary, that never happens and the guard below fails.
+    let (mock_x_service, mut handle_x) = tower_test::mock::pair::<
+        crate::services::SubgraphRequest,
+        crate::services::SubgraphResponse,
+    >();
+    let driver_x = tokio::spawn(async move {
+        let (_req, responder) = handle_x.next_request().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), deferred_fetch_seen)
+            .await
+            .expect("the deferred fetch was not sent while the primary was still running")
+            .unwrap();
+        responder.send_response(
+            SubgraphResponse::fake_builder()
+                .data(serde_json::json! {{ "t": {"x": "X"} }})
+                .build(),
+        );
+    });
+
+    let (mock_y_service, mut handle_y) = tower_test::mock::pair::<
+        crate::services::SubgraphRequest,
+        crate::services::SubgraphResponse,
+    >();
+    let driver_y = tokio::spawn(async move {
+        let (_req, responder) = handle_y.next_request().await.unwrap();
+        deferred_fetch_sent.send(()).unwrap();
+        responder.send_response(
+            SubgraphResponse::fake_builder()
+                .data(serde_json::json! {{ "slow": "S" }})
+                .build(),
+        );
+    });
+
+    let (sender, receiver) = tokio::sync::mpsc::channel(10);
+
+    let schema = include_str!("testdata/defer_schema.graphql");
+    let schema = Arc::new(Schema::parse(schema, &Default::default()).unwrap());
+    let ssf = subgraph_services(vec![
+        ("X".into(), mock_x_service.boxed_clone()),
+        ("Y".into(), mock_y_service.boxed_clone()),
+    ]);
+    let sf = FetchService::new(
+        schema.clone(),
+        Arc::new(ssf),
+        Arc::new(ConnectorServices::empty(schema.clone())),
+        None,
+        Arc::new(SubgraphConfiguration::<HoistOrphanErrors>::default()),
+    );
+
+    let primary = query_plan
+        .execute(
+            &Context::new(),
+            &sf,
+            &Default::default(),
+            &schema,
+            &Default::default(),
+            sender,
+            None,
+            &None,
+            None,
+        )
+        .await;
+    let deferred = ReceiverStream::new(receiver).next().await.unwrap();
+    crate::plugin::test::await_mock_driver(driver_x).await;
+    crate::plugin::test::await_mock_driver(driver_y).await;
+
+    assert_eq!(
+        serde_json::to_value(&primary).unwrap(),
+        serde_json::json! {{"data":{"t":{"x":"X"}}}}
+    );
+    // The deferred response is merged with the primary data, which is only available once the
+    // primary has completed; response formatting later keeps the deferred subselection.
+    assert_eq!(
+        serde_json::to_value(&deferred).unwrap(),
+        serde_json::json! {{"label":"slow","data":{"slow":"S","t":{"x":"X"}},"path":[]}}
+    );
+}
+
 #[tokio::test]
 async fn defer_if_condition() {
     let query = r#"
