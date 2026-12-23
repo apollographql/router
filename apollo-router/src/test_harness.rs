@@ -413,8 +413,11 @@ impl<'a> TestHarness<'a> {
 
     /// Build the HTTP service
     pub async fn build_http_service(self) -> Result<HttpService, BoxError> {
+        use std::sync::atomic::AtomicBool;
+
         use crate::axum_factory::ListenAddrAndRouter;
         use crate::axum_factory::axum_http_server_factory::make_axum_router;
+        use crate::axum_factory::connection_service;
         use crate::axum_factory::utils::connection_router_service;
 
         let (config, schema, plugins, supergraph_service) = self.build_common().await?;
@@ -448,7 +451,7 @@ impl<'a> TestHarness<'a> {
             }),
         )?;
         let ListenAddrAndRouter(_listener, router) = routers.main;
-        Ok(router.boxed())
+        Ok(connection_service(router, None, Arc::new(AtomicBool::new(false))).boxed())
     }
 }
 

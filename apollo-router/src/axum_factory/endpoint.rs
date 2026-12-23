@@ -1,12 +1,21 @@
 //! Custom web endpoints that plugins register through [`Plugin::web_endpoints`](crate::plugin::Plugin::web_endpoints).
 
+use std::convert::Infallible;
+
 use axum::response::IntoResponse;
+use axum::response::Response;
 use http::StatusCode;
 use tower::ServiceExt;
 use tower::service_fn;
+use tower::util::BoxCloneSyncService;
 
 use crate::plugin::Handler;
 use crate::services::router;
+
+/// A plugin endpoint as a service. It is `Sync`, so one copy can serve every connection on a
+/// listener.
+pub(super) type EndpointService =
+    BoxCloneSyncService<http::Request<axum::body::Body>, Response, Infallible>;
 
 #[derive(Clone)]
 /// A path and a handler to be exposed as a web_endpoint for plugins
@@ -72,15 +81,39 @@ impl Endpoint {
         }
     }
 
+    /// The path patterns this endpoint answers on its listener. An axum router endpoint answers
+    /// its path and every path below it.
+    pub(super) fn paths(&self) -> Vec<String> {
+        match self.handler {
+            EndpointHandler::Router(_) => vec![
+                self.path.clone(),
+                format!("{}/{{*rest}}", self.path.trim_end_matches('/')),
+            ],
+            EndpointHandler::Service(_) => vec![self.path.clone()],
+        }
+    }
+
     pub(crate) fn into_router(self) -> axum::Router {
         match self.handler {
             // If we already have a router, just nest it at the path
             EndpointHandler::Router(router) => axum::Router::new().nest(&self.path, router),
             // Legacy service handling with path-based routing
+            EndpointHandler::Service(_) => {
+                axum::Router::new().route_service(&self.path.clone(), self.into_service())
+            }
+        }
+    }
+
+    /// The endpoint as a service that does not check the request path, except that an endpoint
+    /// built from an axum router still routes below its own path.
+    pub(super) fn into_service(self) -> EndpointService {
+        match self.handler {
+            EndpointHandler::Router(router) => {
+                EndpointService::new(axum::Router::new().nest(&self.path, router))
+            }
             EndpointHandler::Service(handler) => {
-                let handler_clone = handler.clone();
-                let handler = move |req: http::Request<axum::body::Body>| {
-                    let endpoint = handler_clone.clone();
+                EndpointService::new(service_fn(move |req: http::Request<axum::body::Body>| {
+                    let endpoint = handler.clone();
                     async move {
                         Ok(endpoint
                             .oneshot(req.into())
@@ -89,9 +122,7 @@ impl Endpoint {
                             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
                             .into_response())
                     }
-                };
-
-                axum::Router::new().route_service(self.path.as_str(), service_fn(handler))
+                }))
             }
         }
     }
