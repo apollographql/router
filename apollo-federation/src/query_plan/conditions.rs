@@ -255,6 +255,25 @@ impl Conditions {
         }
     }
 
+    /// Returns the conditions common to both inputs: those implied by `self` *and* by `other`.
+    ///
+    /// This is the condition under which "`self` or `other`" can hold, so it is what can be
+    /// required of a set of alternatives as a whole. `false` (never included) is the identity,
+    /// `true` (no condition) is absorbing, and variable conditions are intersected: a variable is
+    /// kept only if both sides have it with the same kind.
+    pub(crate) fn common_with(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Conditions::Boolean(true), _) | (_, Conditions::Boolean(true)) => Self::always(),
+            (Conditions::Boolean(false), x) | (x, Conditions::Boolean(false)) => x.clone(),
+            (Conditions::Variables(a), Conditions::Variables(b)) => Self::from_variables(
+                a.0.iter()
+                    .filter(|&(name, &kind)| b.condition_kind(name) == Some(kind))
+                    .map(|(name, &kind)| (name.clone(), kind))
+                    .collect(),
+            ),
+        }
+    }
+
     /// Merge two sets of conditions. The new conditions evaluate to true only if both input
     /// conditions evaluate to true.
     pub(crate) fn merge(self, other: Self) -> Self {
@@ -650,6 +669,88 @@ mod tests {
             parse("@include(if: false)").merge(parse("@include(if: $a)")),
             Conditions::never(),
             "@include with hardcoded if: false can never evaluate to true"
+        );
+    }
+
+    #[test]
+    fn common_conditions() {
+        let skip_a = || parse("@skip(if: $a)");
+        let skip_a_include_b = || parse("@skip(if: $a) @include(if: $b)");
+        let skip_a_include_c = || parse("@skip(if: $a) @include(if: $c)");
+
+        assert_eq!(skip_a().common_with(&skip_a()), skip_a(), "identical");
+        assert_eq!(
+            skip_a_include_b().common_with(&skip_a_include_b()),
+            skip_a_include_b(),
+            "identical, multiple"
+        );
+        assert_eq!(
+            skip_a_include_b().common_with(&skip_a_include_c()),
+            skip_a(),
+            "partial overlap"
+        );
+        assert_eq!(
+            skip_a_include_b().common_with(&skip_a()),
+            skip_a(),
+            "subset"
+        );
+        assert_eq!(
+            parse("@skip(if: $a)").common_with(&parse("@skip(if: $b)")),
+            Conditions::always(),
+            "no overlap"
+        );
+        assert_eq!(
+            parse("@skip(if: $a)").common_with(&parse("@include(if: $a)")),
+            Conditions::always(),
+            "opposite kinds on the same variable"
+        );
+        assert_eq!(
+            skip_a_include_b()
+                .common_with(&parse("@include(if: $a)").merge(parse("@include(if: $b)"))),
+            parse("@include(if: $b)"),
+            "opposite kind dropped, same kind kept"
+        );
+        assert_eq!(
+            skip_a().common_with(&Conditions::always()),
+            Conditions::always(),
+            "`true` is absorbing"
+        );
+        assert_eq!(
+            Conditions::always().common_with(&skip_a()),
+            Conditions::always(),
+            "`true` is absorbing"
+        );
+        assert_eq!(
+            skip_a().common_with(&Conditions::never()),
+            skip_a(),
+            "`false` is the identity"
+        );
+        assert_eq!(
+            Conditions::never().common_with(&skip_a()),
+            skip_a(),
+            "`false` is the identity"
+        );
+        assert_eq!(
+            Conditions::never().common_with(&Conditions::never()),
+            Conditions::never(),
+            "all `false`"
+        );
+        assert_eq!(
+            Conditions::always().common_with(&Conditions::never()),
+            Conditions::always(),
+            "`true` and `false`"
+        );
+        // Literal conditions are not tracked as variable conditions: `@skip(if: false)` is `true`,
+        // and `@include(if: false)` is `false`.
+        assert_eq!(
+            skip_a().common_with(&parse("@skip(if: false)")),
+            Conditions::always(),
+            "literal always-true condition"
+        );
+        assert_eq!(
+            skip_a().common_with(&parse("@include(if: false)")),
+            skip_a(),
+            "literal never-true condition is ignored"
         );
     }
 
