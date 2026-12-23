@@ -667,6 +667,8 @@ mod tests {
     use crate::json_ext::Object;
     use crate::metrics::FutureMetricsExt;
     use crate::plugins::coprocessor::test::assert_coprocessor_operations_metrics;
+    use crate::plugins::coprocessor::test::assert_fails_unless_200;
+    use crate::plugins::coprocessor::test::echoing_coprocessor;
     use crate::plugins::telemetry::config_new::conditions::SelectorOrValue;
     use crate::services::http::HttpRequest;
     use crate::services::http::HttpResponse;
@@ -1913,5 +1915,57 @@ mod tests {
         let body = res.response.body_mut().next().await.unwrap();
         assert_eq!(body.data.unwrap()["test"], "valid_response");
         crate::plugin::test::await_mock_driver(supergraph_driver).await;
+    }
+
+    #[rstest::rstest]
+    #[case::ok(StatusCode::OK)]
+    #[case::unauthorized(StatusCode::UNAUTHORIZED)]
+    #[tokio::test]
+    async fn supergraph_request_stage_fails_unless_coprocessor_replies_200(
+        #[case] status: StatusCode,
+    ) {
+        let (http_client, http_driver) = echoing_coprocessor(status);
+        let (supergraph_mock, supergraph_driver) = create_mock_supergraph_service();
+        let service = create_supergraph_stage_for_request_validation_test().as_service(
+            http_client,
+            supergraph_mock.boxed_clone(),
+            "http://test".to_string(),
+            Arc::default(),
+            true,
+        );
+
+        let result = service
+            .oneshot(supergraph::Request::fake_builder().build().unwrap())
+            .await;
+
+        assert_fails_unless_200(status, result);
+        crate::plugin::test::await_mock_driver(supergraph_driver).await;
+        crate::plugin::test::await_mock_driver(http_driver).await;
+    }
+
+    #[rstest::rstest]
+    #[case::ok(StatusCode::OK)]
+    #[case::unauthorized(StatusCode::UNAUTHORIZED)]
+    #[tokio::test]
+    async fn supergraph_response_stage_fails_unless_coprocessor_replies_200(
+        #[case] status: StatusCode,
+    ) {
+        let (http_client, http_driver) = echoing_coprocessor(status);
+        let (supergraph_mock, supergraph_driver) = create_mock_supergraph_service();
+        let service = create_supergraph_stage_for_response_validation_test().as_service(
+            http_client,
+            supergraph_mock.boxed_clone(),
+            "http://test".to_string(),
+            Arc::default(),
+            true,
+        );
+
+        let result = service
+            .oneshot(supergraph::Request::fake_builder().build().unwrap())
+            .await;
+
+        assert_fails_unless_200(status, result);
+        crate::plugin::test::await_mock_driver(supergraph_driver).await;
+        crate::plugin::test::await_mock_driver(http_driver).await;
     }
 }
