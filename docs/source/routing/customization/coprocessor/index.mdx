@@ -187,12 +187,43 @@ If you're upgrading from router 1.x, the [context key names changed](/graphos/ro
 
 <Note>
 
-`context: true` from router 1.x is still supported by the configuration, and is an alias for `context: deprecated`.
-We strongly recommend using `context: deprecated` or `context: all` instead.
+{/* SCRIBE: On request stages, only `context: deprecated` translates returned 1.x key names back to 2.x names; `context: true` doesn't. Is that a bug? */}
+
+`context: true` from router 1.x is still supported by the configuration. Use `context: all` or `selective` instead. Use `context: deprecated` only while your coprocessor still expects 1.x key names.
+
+The router logs a deprecation warning at startup for `context: true`, and since router v2.18.0 also for `context: deprecated`.
 
 </Note>
 
-Example:
+The `context` setting works the same way on request and response stages:
+
+- Only the Apollo keys in the [renamed context keys](/graphos/routing/upgrade/from-router-v1#renamed-context-keys) table are ever translated. The router never renames your custom keys, so you can list them under `selective` as they are.
+- `context: false` stops the router from sending context. It doesn't block returned entries: the router still adds or updates any keys your coprocessor returns, and deletes nothing.
+- The router merges returned context key by key. On response stages, omitting a key that was sent deletes it. See [the merge and delete rules](/graphos/routing/customization/coprocessor/reference#context).
+
+{/* SCRIBE: Is it intended that request stages never delete context keys, while response stages do? */}
+
+Since router v2.10.0, keys that a coprocessor deletes no longer reappear in later stages. Since router v2.16.0, a stage can only delete keys that the router sent to it, so keys added by parallel subgraph calls are kept. Since router v2.13.0, `context: true` no longer causes returned keys to be deleted by mistake.
+
+For example, to write a custom key at the `SubgraphResponse` stage and read it at the `RouterResponse` stage, list it under `selective` for both:
+
+```yaml title="router.yaml"
+coprocessor:
+  url: http://127.0.0.1:8081
+  router:
+    response:
+      context:
+        selective:
+          - myCustomKey
+  subgraph:
+    all:
+      response:
+        context:
+          selective:
+            - myCustomKey
+```
+
+Another example combines the different `context` values:
 
 ```yaml title="router.yaml"
 coprocessor:
