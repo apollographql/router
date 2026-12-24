@@ -1340,6 +1340,26 @@ mod tests {
     #[case::or_true_skips_arg_error(r#"$(true)->or($(1)->gt("x"))"#, true)]
     #[case::and_false_skips_arg_error(r#"$(false)->and($(1)->gt("x"))"#, true)]
     #[case::or_true_skips_non_bool(r#"$(true)->or("not a bool")"#, true)]
+    #[case::if_then_true_skips_else_error(r#"$(true)->ifThen(1, $(1)->gt("x"))"#, true)]
+    #[case::if_then_false_skips_then_error(r#"$(false)->ifThen($(1)->gt("x"), 2)"#, true)]
+    #[case::if_then_false_no_else_skips_then_error(r#"$(false)->ifThen($(1)->gt("x"))"#, true)]
+    #[case::if_then_true_then_error(r#"$(true)->ifThen($(1)->gt("x"), 2)"#, false)]
+    #[case::if_then_false_else_error(r#"$(false)->ifThen(1, $(1)->gt("x"))"#, false)]
+    #[case::if_then_non_bool_condition(r#"$("x")->ifThen(1, 2)"#, false)]
+    // A union condition is checked member by member, as for ->and, ->or and
+    // ->not, and the "x" member is reported however the branch shapes combine,
+    // including boolean branches whose results would simplify to `Bool`.
+    #[case::if_then_union_condition(r#"$->match([2, true], [@, "x"])->ifThen("a", "b")"#, false)]
+    #[case::if_then_union_condition_bool_branches(
+        r#"$->match([2, true], [@, "x"])->ifThen(true, false)"#,
+        false
+    )]
+    // The same holds where the non-boolean ->ifThen is a ->match value
+    // alongside a boolean one.
+    #[case::if_then_non_bool_in_match_value(
+        r#"$->match([1, $("x")->ifThen(true, false)], [@, true])"#,
+        false
+    )]
     fn shapes_agree_with_runtime(#[case] selection: &str, #[case] valid: bool) {
         for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4, ConnectSpec::V0_5] {
             let (_, runtime_errors) = JSONSelection::parse_with_spec(selection, spec)
@@ -1351,6 +1371,31 @@ mod tests {
                 "{spec:?} runtime errors: {runtime_errors:?}"
             );
 
+            let result = validate_with_context(selection, Shape::unknown([]), spec);
+            assert_eq!(result.is_ok(), valid, "{spec:?} validation: {result:?}");
+        }
+    }
+
+    // A condition that is a union with a non-boolean member is rejected by every
+    // method that requires a boolean input, since the method is checked
+    // against each member. An unresolved `$args.string` could still be a
+    // boolean, so it is accepted, as is a union in argument position.
+    #[rstest]
+    #[case::and_input(r#"$args.string->match(["a", true], [@, "x"])->and(true)"#, false)]
+    #[case::or_input(r#"$args.string->match(["a", true], [@, "x"])->or(false)"#, false)]
+    #[case::not_input(r#"$args.string->match(["a", true], [@, "x"])->not"#, false)]
+    #[case::if_then_input(
+        r#"$args.string->match(["a", true], [@, "x"])->ifThen("a", "b")"#,
+        false
+    )]
+    #[case::if_then_input_bool_branches(
+        r#"$args.string->match(["a", true], [@, "x"])->ifThen(true, false)"#,
+        false
+    )]
+    #[case::if_then_unresolved_input(r#"$args.string->ifThen("a", "b")"#, true)]
+    #[case::and_union_arg(r#"$(true)->and($args.string->match(["a", true], [@, "x"]))"#, true)]
+    fn union_conditions_checked_per_member(#[case] selection: &str, #[case] valid: bool) {
+        for spec in [ConnectSpec::V0_3, ConnectSpec::V0_4, ConnectSpec::V0_5] {
             let result = validate_with_context(selection, Shape::unknown([]), spec);
             assert_eq!(result.is_ok(), valid, "{spec:?} validation: {result:?}");
         }
