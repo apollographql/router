@@ -190,7 +190,16 @@ By default, the `RouterResponse` stage returns _redacted_ errors within the `err
 
 An object representing the router's shared context for the corresponding client request.
 
-If your coprocessor [returns a _different_ value](#responding-to-coprocessor-requests) for `context`, the router replaces the existing context with that value.
+If your coprocessor [returns](#responding-to-coprocessor-requests) `context`, the router merges it into the existing context key by key:
+
+| What your coprocessor returns | Request stages | Response stages |
+| --- | --- | --- |
+| A key with a value | Added or updated | Added or updated |
+| `context` without a key that the router sent | Key is kept | **Key is deleted** |
+| `context` without a key that the router didn't send | Key is kept | Key is kept |
+| No `context` property | Nothing changes | Nothing changes |
+
+On response stages, return every key you received and want to keep, or omit `context` entirely.
 
 </td>
 </tr>
