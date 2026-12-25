@@ -82,7 +82,14 @@ impl<'schema> Errors<'schema> {
     /// Runs [`ErrorsMessage::type_check`] and [`ErrorsExtensions::type_check`]
     ///
     /// TODO: Return some type checking results, like extracted keys?
-    pub(super) fn type_check(self, schema: &SchemaInfo) -> Result<(), Vec<Message>> {
+    ///
+    /// `root_shape` is what's known about `$`, such as that a streamed response is a list of
+    /// events. With `None`, nothing is assumed.
+    pub(super) fn type_check(
+        self,
+        schema: &SchemaInfo,
+        root_shape: Option<&Shape>,
+    ) -> Result<(), Vec<Message>> {
         let Self {
             message,
             extensions,
@@ -90,11 +97,11 @@ impl<'schema> Errors<'schema> {
 
         let mut errors = Vec::new();
         if let Some(message) = message {
-            errors.extend(message.type_check(schema).err());
+            errors.extend(message.type_check(schema, root_shape).err());
         }
 
         if let Some(extensions) = extensions {
-            errors.extend(extensions.type_check(schema).err());
+            errors.extend(extensions.type_check(schema, root_shape).err());
         }
 
         if errors.is_empty() {
@@ -154,22 +161,28 @@ impl<'schema> ErrorsMessage<'schema> {
     }
 
     /// Check that only available variables are used, and the expression results in a string
-    pub(super) fn type_check(self, schema: &SchemaInfo) -> Result<(), Message> {
+    pub(super) fn type_check(
+        self,
+        schema: &SchemaInfo,
+        root_shape: Option<&Shape>,
+    ) -> Result<(), Message> {
         let Self {
             mapping,
             coordinate,
         } = self;
         let context = match coordinate.coordinate {
             ErrorsCoordinate::Source { .. } => {
-                &Context::for_source_response(schema, &mapping.node, Code::InvalidErrorsMessage)
+                Context::for_source_response(schema, &mapping.node, Code::InvalidErrorsMessage)
             }
-            ErrorsCoordinate::Connect { connect } => &Context::for_connect_response(
+            ErrorsCoordinate::Connect { connect } => Context::for_connect_response(
                 schema,
                 connect,
                 &mapping.node,
                 Code::InvalidErrorsMessage,
             ),
-        };
+        }
+        .with_root_shape(root_shape);
+        let context = &context;
 
         expression::validate(&mapping.expression, context, &Shape::string([])).map_err(
             |mut message| {
@@ -267,7 +280,11 @@ impl<'schema> ErrorsExtensions<'schema> {
     }
 
     /// Check that the selection only uses allowed variables and evaluates to an object
-    pub(super) fn type_check(self, schema: &SchemaInfo) -> Result<(), Message> {
+    pub(super) fn type_check(
+        self,
+        schema: &SchemaInfo,
+        root_shape: Option<&Shape>,
+    ) -> Result<(), Message> {
         let Self {
             selection,
             node,
@@ -275,12 +292,14 @@ impl<'schema> ErrorsExtensions<'schema> {
         } = self;
         let context = match coordinate.coordinate {
             ErrorsCoordinate::Source { .. } => {
-                &Context::for_source_response(schema, &node, Code::InvalidErrorsMessage)
+                Context::for_source_response(schema, &node, Code::InvalidErrorsMessage)
             }
             ErrorsCoordinate::Connect { connect } => {
-                &Context::for_connect_response(schema, connect, &node, Code::InvalidErrorsMessage)
+                Context::for_connect_response(schema, connect, &node, Code::InvalidErrorsMessage)
             }
-        };
+        }
+        .with_root_shape(root_shape);
+        let context = &context;
 
         expression::validate(
             &Expression {
@@ -387,15 +406,24 @@ impl<'schema> IsSuccessArgument<'schema> {
     /// result in a boolean. At runtime, any other value (including no value)
     /// counts as failure, so only an expression that is never a boolean is an
     /// error here.
-    pub(crate) fn type_check(self, schema: &SchemaInfo<'_>) -> Result<(), Message> {
+    ///
+    /// `root_shape` is what's known about `$`, such as that a streamed response is a list of
+    /// events. With `None`, nothing is assumed.
+    pub(crate) fn type_check(
+        self,
+        schema: &SchemaInfo<'_>,
+        root_shape: Option<&Shape>,
+    ) -> Result<(), Message> {
         let context = match self.coordinate.coordinate {
             ErrorsCoordinate::Source { .. } => {
-                &Context::for_source_response(schema, &self.node, Code::InvalidIsSuccess)
+                Context::for_source_response(schema, &self.node, Code::InvalidIsSuccess)
             }
             ErrorsCoordinate::Connect { connect } => {
-                &Context::for_connect_response(schema, connect, &self.node, Code::InvalidIsSuccess)
+                Context::for_connect_response(schema, connect, &self.node, Code::InvalidIsSuccess)
             }
-        };
+        }
+        .with_root_shape(root_shape);
+        let context = &context;
         expression::validate_could_satisfy(&self.expression, context, &Shape::bool([])).map_err(
             |mut message| {
                 message.message = format!(

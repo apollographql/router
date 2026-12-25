@@ -80,25 +80,24 @@ impl JSONSelection {
     }
 
     pub fn shape(&self) -> Shape {
+        // If we don't know anything about the shape of the input data, we can
+        // represent the data symbolically using the $root variable shape.
+        // Subproperties needed from this shape will show up as subpaths like
+        // $root.books.4.isbn in the output shape.
+        //
+        // While we do not currently have a $root variable available as a
+        // KnownVariable during apply_to_path execution, we might consider
+        // adding it, since it would align with the way we process other
+        // variable shapes. For now, $root exists only as a shape name that we
+        // are inventing right here.
+        self.shape_with_input(Shape::name("$root", Vec::new()))
+    }
+
+    /// The shape of what this selection produces when `$` has the given shape.
+    pub(crate) fn shape_with_input(&self, input_shape: Shape) -> Shape {
         let context =
             ShapeContext::new(SourceId::Other("JSONSelection".into())).with_spec(self.spec());
-
-        self.compute_output_shape(
-            // Relatively static/unchanging inputs to compute_output_shape,
-            // passed down by immutable shared reference.
-            &context,
-            // If we don't know anything about the shape of the input data, we
-            // can represent the data symbolically using the $root variable
-            // shape. Subproperties needed from this shape will show up as
-            // subpaths like $root.books.4.isbn in the output shape.
-            //
-            // While we do not currently have a $root variable available as a
-            // KnownVariable during apply_to_path execution, we might consider
-            // adding it, since it would align with the way we process other
-            // variable shapes. For now, $root exists only as a shape name that
-            // we are inventing right here.
-            Shape::name("$root", Vec::new()),
-        )
+        self.compute_output_shape(&context, input_shape)
     }
 
     pub(crate) fn compute_output_shape(&self, context: &ShapeContext, input_shape: Shape) -> Shape {
