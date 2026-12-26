@@ -1,6 +1,7 @@
 use test_log::test;
 
 use super::ServiceDefinition;
+use super::assert_composition_errors;
 use super::compose;
 use super::compose_as_fed2_subgraphs;
 
@@ -1500,5 +1501,200 @@ fn from_context_field_in_all_subgraphs_preserves_join_field() {
       id: ID!
       f: Int! @join__field(graph: S1, contextArguments: [{context: "s1__ctx", name: "a", type: "String", selection: "{ prop }"}]) @join__field(graph: S2)
     }
+    "#);
+}
+
+#[test]
+fn errors_if_context_type_matches_no_type_condition() {
+    let result = compose_as_fed2_subgraphs(&[
+        ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+            type Query {
+              foo: Foo!
+              bar: Bar!
+            }
+
+            type Foo @key(fields: "id") @context(name: "context") {
+              id: ID!
+              u: U!
+              prop: String!
+            }
+
+            type Bar @key(fields: "id") @context(name: "context") {
+              id: ID!
+              u: U!
+            }
+
+            type U @key(fields: "id") {
+              id: ID!
+              field(a: String @fromContext(field: "$context ... on Foo { prop }")): Int!
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "Subgraph2",
+            type_defs: r#"
+            type U @key(fields: "id") {
+              id: ID!
+            }
+            "#,
+        },
+    ]);
+    assert_composition_errors(
+        &result,
+        &[(
+            "CONTEXT_SELECTION_INVALID",
+            r#"[Subgraph1] Context "context" is used in "U.field(a:)" but the selection is invalid: no type condition matches the location "Bar""#,
+        )],
+    );
+}
+
+#[test]
+fn accepts_context_on_interface_with_type_condition_for_some_implementations() {
+    // `Bar` has no value for the argument, which is then null.
+    let result = compose_as_fed2_subgraphs(&[
+        ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+            type Query {
+              i: I!
+            }
+
+            interface I @context(name: "context") {
+              id: ID!
+              u: U!
+            }
+
+            type Foo implements I @key(fields: "id") {
+              id: ID!
+              u: U!
+              prop: String!
+            }
+
+            type Bar implements I @key(fields: "id") {
+              id: ID!
+              u: U!
+            }
+
+            type U @key(fields: "id") {
+              id: ID!
+              field(a: String @fromContext(field: "$context ... on Foo { prop }")): Int!
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "Subgraph2",
+            type_defs: r#"
+            type U @key(fields: "id") {
+              id: ID!
+            }
+            "#,
+        },
+    ]);
+    result.expect("a nullable argument does not need a value for every implementation");
+}
+
+#[test]
+fn accepts_context_on_union_with_type_condition_for_some_members() {
+    // `Bar` has no value for the argument, which is then null.
+    let result = compose_as_fed2_subgraphs(&[
+        ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+            type Query {
+              i: I!
+            }
+
+            union I @context(name: "context") = Foo | Bar
+
+            type Foo @key(fields: "id") {
+              id: ID!
+              u: U!
+              prop: String!
+            }
+
+            type Bar @key(fields: "id") {
+              id: ID!
+              u: U!
+            }
+
+            type U @key(fields: "id") {
+              id: ID!
+              field(a: String @fromContext(field: "$context ... on Foo { prop }")): Int!
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "Subgraph2",
+            type_defs: r#"
+            type U @key(fields: "id") {
+              id: ID!
+            }
+            "#,
+        },
+    ]);
+    result.expect("a nullable argument does not need a value for every member");
+}
+
+#[test]
+fn errors_if_non_null_context_argument_has_no_value_for_some_implementations() {
+    let result = compose_as_fed2_subgraphs(&[
+        ServiceDefinition {
+            name: "Subgraph1",
+            type_defs: r#"
+            type Query {
+              i: I!
+            }
+
+            interface I @context(name: "context") {
+              id: ID!
+              u: U!
+            }
+
+            type Foo implements I @key(fields: "id") {
+              id: ID!
+              u: U!
+              prop: String!
+            }
+
+            type Bar implements I @key(fields: "id") {
+              id: ID!
+              u: U!
+            }
+
+            type U @key(fields: "id") {
+              id: ID!
+              field(a: String! @fromContext(field: "$context ... on Foo { prop }")): Int!
+            }
+            "#,
+        },
+        ServiceDefinition {
+            name: "Subgraph2",
+            type_defs: r#"
+            type U @key(fields: "id") {
+              id: ID!
+            }
+            "#,
+        },
+    ]);
+    let errors = result
+        .expect_err("a non-null argument needs a value for every implementation")
+        .errors;
+    assert_eq!(errors.len(), 1);
+    insta::assert_snapshot!(errors[0].to_string(), @r#"
+    The following supergraph API query:
+    {
+      i {
+        ... on Bar {
+          u {
+            field
+          }
+        }
+      }
+    }
+    cannot be satisfied by the subgraphs because:
+    - from subgraph "Subgraph1": could not find a match for required context for field "U.field".
+    - from subgraph "Subgraph2": cannot find field "U.field".
     "#);
 }

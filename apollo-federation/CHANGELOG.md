@@ -106,6 +106,17 @@ the JavaScript composition does.
 
 By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11121>
 
+### Report `@context` types that no type condition matches ([PR #11154](https://github.com/apollographql/router/pull/11154))
+
+A `@fromContext` selection with type conditions must now have one matching each
+type setting the context. Previously only one of those types had to match, and
+composition failed with an internal error for the others. The type conditions
+can still cover only some implementations of an interface, or members of a
+union, when the argument is nullable. The argument then has no value for the
+other types.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11154>
+
 ### Reject circular `@requires` instead of overflowing the stack ([PR #11132](https://github.com/apollographql/router/pull/11132))
 
 When `f @requires(fields: "g")` in one subgraph and `g @requires(fields: "f")`

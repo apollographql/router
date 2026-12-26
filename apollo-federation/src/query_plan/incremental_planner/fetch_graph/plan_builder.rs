@@ -1617,14 +1617,19 @@ fn context_rewrite_paths(
     Ok(schema
         .possible_runtime_types(ancestor_type.clone())?
         .iter()
-        .map(|runtime_type| {
+        .filter_map(|runtime_type| {
+            let inner = selections_for_runtime_type(selection, &runtime_type.type_name);
+            // No type condition covers this type. A path ending at the type itself would pass the
+            // whole object as the argument.
+            if inner.is_empty() {
+                return None;
+            }
             let mut path = base.clone();
             path.push(FetchDataPathElement::TypenameEquals(
                 runtime_type.type_name.clone(),
             ));
-            let inner = selections_for_runtime_type(selection, &runtime_type.type_name);
             build_rewrite_path_from_selections(&inner, &mut path);
-            path
+            Some(path)
         })
         .collect())
 }
