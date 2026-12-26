@@ -289,9 +289,8 @@ impl Merger {
                 }
             }
 
-            if self.subgraphs[*idx]
-                .schema()
-                .try_get_type(&dest.type_name)
+            if self
+                .merged_type_in_subgraph(&self.subgraphs[*idx], &dest.type_name)
                 .is_some()
             {
                 // Our needsJoinField logic adds @join__field if any subgraphs define

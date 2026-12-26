@@ -71,7 +71,7 @@ impl Merger {
             let source: DirectiveTargetPosition = source.clone().into();
             let subgraph = &self.subgraphs[*idx];
             for directive in source.get_all_applied_directives(subgraph.schema()) {
-                if self.is_merged_directive(&subgraph.name, directive) {
+                if self.is_merged_directive(*idx, &directive.name) {
                     names.insert(directive.name.clone());
                 }
             }
@@ -162,6 +162,11 @@ impl Merger {
                     return vec![];
                 };
 
+                // Another subgraph applying a merged directive is not enough, since this subgraph
+                // may use the same name for a directive of its own.
+                if !self.is_merged_directive(*idx, name) {
+                    return vec![];
+                }
                 let subgraph = &self.subgraphs[*idx];
                 let Some(subgraph_definition) =
                     subgraph.schema().schema().directive_definitions.get(name)
