@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -10,6 +11,7 @@ use std::time::Instant;
 
 use axum::Router;
 use axum::response::*;
+use bytes::Bytes;
 use bytesize::ByteSize;
 use futures::channel::oneshot;
 use futures::prelude::*;
@@ -26,17 +28,21 @@ use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tokio_util::time::FutureExt;
-use tower::Layer;
+use tower::BoxError;
 use tower::ServiceBuilder;
 use tower::ServiceExt;
+use tower::util::BoxCloneService;
 use tower_http::add_extension::AddExtensionLayer;
 use tower_http::normalize_path::NormalizePathLayer;
 use tower_service::Service;
 
 use crate::ListenAddr;
 use crate::axum_factory::Endpoint;
+use crate::axum_factory::axum_http_server_factory::GraphQLService;
 use crate::axum_factory::connection_handle::ConnectionHandle;
 use crate::axum_factory::connection_handle::listener_attributes;
+use crate::axum_factory::endpoint::EndpointService;
+use crate::axum_factory::routing::Routing;
 use crate::axum_factory::utils::ConnectionInfo;
 use crate::configuration::Configuration;
 use crate::http_server_factory::Listener;
@@ -52,10 +58,8 @@ use crate::services::router::pipeline_handle::PipelineHandle;
 
 static MAX_FILE_HANDLES_WARN: AtomicBool = AtomicBool::new(false);
 
-#[derive(Clone, Debug)]
-pub(crate) struct ListenAddrAndRouter(pub(crate) ListenAddr, pub(crate) Router);
+pub(crate) struct ListenAddrAndRouter(pub(crate) ListenAddr, pub(crate) Routing<GraphQLService>);
 
-#[derive(Debug)]
 pub(crate) struct ListenersAndRouters {
     pub(crate) main: ListenAddrAndRouter,
     pub(crate) extra: MultiMap<ListenAddr, Router>,
@@ -117,7 +121,7 @@ pub(super) fn extra_endpoints(
     mm
 }
 
-/// Builds a plugin endpoint's router, on any listener.
+/// Builds a plugin endpoint's router, which answers only on the endpoint's paths.
 ///
 /// Plugin endpoints don't go through the router service stack, where graph requests get the HTTP/2
 /// header-list check, so they get the limits plugin's endpoint layer instead. HTTP/1.1 header
@@ -126,6 +130,16 @@ pub(super) fn endpoint_router(endpoint: Endpoint, plugins: &Plugins) -> Router {
     endpoint.into_router().layer(
         ServiceBuilder::new()
             .apply_plugin_layer(plugins, LimitsPlugin::endpoint_header_list_limit_layer),
+    )
+}
+
+/// Builds a plugin endpoint's service, which does not check the request path, with the same
+/// header-list check as [`endpoint_router`].
+pub(super) fn endpoint_service(endpoint: Endpoint, plugins: &Plugins) -> EndpointService {
+    EndpointService::new(
+        ServiceBuilder::new()
+            .apply_plugin_layer(plugins, LimitsPlugin::endpoint_header_list_limit_layer)
+            .service(endpoint.into_service()),
     )
 }
 
@@ -336,33 +350,47 @@ async fn process_error(io_error: std::io::Error) {
     }
 }
 
-fn with_connection_state<S, ReqBody, ResBody>(
-    app: S,
+/// Wraps a listener's service for one connection: trims trailing slashes from the request path,
+/// adds the connection's addresses when they are known, and records whether the connection has
+/// received a request.
+pub(crate) fn connection_service<S, B>(
+    service: S,
     connection_info: Option<ConnectionInfo>,
     received_first_request: Arc<AtomicBool>,
-) -> tower::util::BoxCloneService<http::Request<ReqBody>, http::Response<ResBody>, S::Error>
+) -> BoxCloneService<http::Request<B>, Response, Infallible>
 where
-    S: Service<http::Request<ReqBody>, Response = http::Response<ResBody>> + Clone + Send + 'static,
-    S::Error: 'static,
+    S: Service<http::Request<axum::body::Body>, Response = Response, Error = Infallible>
+        + Clone
+        + Send
+        + 'static,
     S::Future: Send + 'static,
-    ReqBody: 'static,
-    ResBody: 'static,
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
 {
     ServiceBuilder::new()
         .option_layer(connection_info.map(AddExtensionLayer::new))
         .layer_fn(|inner| IdleConnectionChecker::new(received_first_request.clone(), inner))
-        .service(app)
+        .layer(NormalizePathLayer::trim_trailing_slash())
+        .map_request(|request: http::Request<B>| request.map(axum::body::Body::new))
+        .service(service)
         .boxed_clone()
 }
 
-pub(super) fn serve_router_on_listen_addr(
-    router: axum::Router,
+pub(super) fn serve_router_on_listen_addr<S>(
+    service: S,
     pipeline_handle: Arc<PipelineHandle>,
     address: ListenAddr,
     mut listener: Listener,
     configuration: Arc<Configuration>,
     all_connections_stopped_sender: mpsc::Sender<()>,
-) -> (impl Future<Output = Listener>, oneshot::Sender<()>) {
+) -> (impl Future<Output = Listener>, oneshot::Sender<()>)
+where
+    S: Service<http::Request<axum::body::Body>, Response = Response, Error = Infallible>
+        + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+{
     let opt_max_http1_headers = configuration.limits.router.http1_max_request_headers;
     let opt_max_http1_buf_size = configuration.limits.router.http1_max_request_buf_size;
     let http2_max_headers_list_bytes = configuration.limits.router.http2_header_list_limit();
@@ -387,7 +415,7 @@ pub(super) fn serve_router_on_listen_addr(
                     break;
                 }
                 res = listener.accept() => {
-                    let app = NormalizePathLayer::trim_trailing_slash().layer(router.clone());
+                    let service = service.clone();
                     let connection_shutdown = connection_shutdown.clone();
                     let connection_stop_signal = all_connections_stopped_sender.clone();
                     let address = address.clone();
@@ -427,8 +455,8 @@ pub(super) fn serve_router_on_listen_addr(
                                     NetworkStream::Tcp(stream) => {
                                         let received_first_request = Arc::new(AtomicBool::new(false));
 
-                                        let app = with_connection_state(
-                                            app,
+                                        let service = connection_service(
+                                            service,
                                             Some(ConnectionInfo {
                                                 peer_address: stream.peer_addr().ok(),
                                                 server_address: stream.local_addr().ok(),
@@ -442,7 +470,7 @@ pub(super) fn serve_router_on_listen_addr(
                                                 "this should not fail unless the socket is invalid",
                                             );
                                         let tokio_stream = TokioIo::new(stream);
-                                        let hyper_service = TowerToHyperService::new(app);
+                                        let hyper_service = TowerToHyperService::new(service);
 
                                         let mut builder = Builder::new(TokioExecutor::new());
                                         let config = configure_connection(&mut builder, header_read_timeout, opt_max_http1_headers, opt_max_http1_buf_size, http2_max_headers_list_bytes);
@@ -452,13 +480,13 @@ pub(super) fn serve_router_on_listen_addr(
                                     #[cfg(unix)]
                                     NetworkStream::Unix(stream) => {
                                         let received_first_request = Arc::new(AtomicBool::new(false));
-                                        let app = with_connection_state(
-                                            app,
+                                        let service = connection_service(
+                                            service,
                                             None,
                                             received_first_request.clone(),
                                         );
                                         let tokio_stream = TokioIo::new(stream);
-                                        let hyper_service = TowerToHyperService::new(app);
+                                        let hyper_service = TowerToHyperService::new(service);
                                         let mut builder = Builder::new(TokioExecutor::new());
                                         let config = configure_connection(&mut builder, header_read_timeout, opt_max_http1_headers, opt_max_http1_buf_size, http2_max_headers_list_bytes);
                                         let connection = config.serve_connection_with_upgrades(tokio_stream, hyper_service);
@@ -487,8 +515,8 @@ pub(super) fn serve_router_on_listen_addr(
                                         };
 
                                         let received_first_request = Arc::new(AtomicBool::new(false));
-                                        let app = with_connection_state(
-                                            app,
+                                        let service = connection_service(
+                                            service,
                                             None,
                                             received_first_request.clone(),
                                         );
@@ -499,7 +527,7 @@ pub(super) fn serve_router_on_listen_addr(
                                                 "this should not fail unless the socket is invalid",
                                             );
 
-                                        let hyper_service = TowerToHyperService::new(app);
+                                        let hyper_service = TowerToHyperService::new(service);
 
                                         let tokio_stream = TokioIo::new(tls_stream);
 

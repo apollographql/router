@@ -575,6 +575,7 @@ dependencies = [
  "log",
  "lru",
  "maplit",
+ "matchit",
  "mediatype",
  "memchr",
  "miette",
