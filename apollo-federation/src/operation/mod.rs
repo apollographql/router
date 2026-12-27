@@ -1370,37 +1370,27 @@ impl SelectionSet {
     /// Returns the conditions for inclusion of this selection set.
     ///
     /// This tries to be smart about including or excluding the whole selection set.
-    /// - If all selections have the same condition, returns that condition.
-    /// - If selections in the set have different conditions, the selection set must always be
-    ///   included, so the individual selections can be evaluated.
+    /// - Returns the conditions common to all selections (the intersection of their variable
+    ///   conditions). The set is needed only if at least one selection is, and every selection
+    ///   implies the common conditions, so they can safely be hoisted onto the whole set.
+    /// - If there are no common conditions, the selection set must always be included, so the
+    ///   individual selections can be evaluated.
+    /// - Selections that can never be included (constant `false` conditions) are ignored.
     ///
     /// # Errors
     /// Returns an error if the selection set contains a fragment spread, or if any of the
     /// @skip/@include directives are invalid (per GraphQL validation rules).
     pub(crate) fn conditions(&self) -> Result<Conditions, FederationError> {
-        // If the conditions of all the selections within the set are the same,
-        // then those are conditions of the whole set and we return it.
-        // Otherwise, we just return `true`
-        // (which essentially translate to "that selection always need to be queried").
-        // Note that for the case where the set has only 1 selection,
-        // then this just mean we return the condition of that one selection.
-        // Also note that in theory we could be a tad more precise,
-        // and when all the selections have variable conditions,
-        // we could return the intersection of all of them,
-        // but we don't bother for now as that has probably extremely rarely an impact in practice.
-        let mut selections = self.selections.values();
-        let Some(first_selection) = selections.next() else {
-            // we shouldn't really get here for well-formed selection, so whether we return true or false doesn't matter
-            // too much, but in principle, if there is no selection, we should be cool not including it.
-            return Ok(Conditions::Boolean(false));
-        };
-        let conditions = first_selection.conditions()?;
-        for selection in selections {
-            if selection.conditions()? != conditions {
-                return Ok(Conditions::Boolean(true));
+        // With no selection (which shouldn't happen for a well-formed selection set), we should be
+        // cool not including it, hence the `false` starting point (the identity of `common_with`).
+        let mut common = Conditions::never();
+        for selection in self.selections.values() {
+            common = common.common_with(&selection.conditions()?);
+            if common == Conditions::always() {
+                break;
             }
         }
-        Ok(conditions)
+        Ok(common)
     }
 
     /// Build a selection by merging all items in the given selections (slice).
