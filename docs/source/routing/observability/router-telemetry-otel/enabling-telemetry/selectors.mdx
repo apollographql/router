@@ -54,6 +54,7 @@ The router service is the initial entrypoint for all requests. It is HTTP centri
 | `router_overhead`     | No          | `true` \| `false`             | Router processing overhead duration in seconds (excludes subgraph wait time) |
 | `active_subgraph_requests` | No     | `count` \| `bool`            | The number of active subgraph requests (`count`) or whether any are active (`bool`) |
 | `request_duration`    | No          | `seconds` \| `milliseconds` \| `nanoseconds` | Total request duration from when the router received the request |
+| `request_body_receive_duration` | No | `true` \| `false`           | Time in seconds the router waited to receive the request body, from its first read until its last byte was received. Only available once the body was fully received |
 
 ### Supergraph
 
@@ -487,6 +488,18 @@ telemetry:
             lt:
               - request_duration: seconds
               - 10
+```
+
+Example using `request_body_receive_duration` selector to add the request body receive time to the router span:
+
+```yaml title="router.yaml"
+telemetry:
+  instrumentation:
+    spans:
+      router:
+        attributes:
+          apollo.router.request.body.receive_duration:
+            request_body_receive_duration: true
 ```
 
 ### Capture HTTP client request and response headers

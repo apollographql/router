@@ -23,6 +23,7 @@ use crate::plugins::telemetry::config_new::instruments::CustomInstruments;
 use crate::plugins::telemetry::config_new::instruments::DefaultedStandardInstrument;
 use crate::plugins::telemetry::config_new::instruments::SubscriptionsTerminatedAttributes;
 use crate::plugins::telemetry::config_new::instruments::SubscriptionsTerminatedCounter;
+use crate::plugins::telemetry::config_new::request_body_receive::RequestBodyReceiveAttributes;
 use crate::plugins::telemetry::config_new::router::attributes::RouterAttributes;
 use crate::plugins::telemetry::config_new::router_overhead::RouterOverheadAttributes;
 use crate::plugins::telemetry::otlp::TelemetryDataKind;
@@ -55,6 +56,13 @@ pub(crate) struct RouterInstrumentsConfig {
     pub(crate) router_overhead:
         DefaultedStandardInstrument<Extendable<RouterOverheadAttributes, RouterSelector>>,
 
+    /// Histogram of the time the router waited to receive the request body, from the first read
+    /// of the body until its last byte was received. This time is also part of
+    /// `apollo.router.overhead`.
+    #[serde(rename = "apollo.router.request.body.receive.duration")]
+    pub(crate) request_body_receive_duration:
+        DefaultedStandardInstrument<Extendable<RequestBodyReceiveAttributes, RouterSelector>>,
+
     /// Counter of subscriptions terminated
     #[serde(rename = "apollo.router.operations.subscriptions.terminated.client")]
     pub(crate) subscriptions_terminated:
@@ -76,6 +84,8 @@ impl DefaultForLevel for RouterInstrumentsConfig {
         self.http_server_response_body_size
             .defaults_for_levels(requirement_level, kind);
         self.router_overhead
+            .defaults_for_levels(requirement_level, kind);
+        self.request_body_receive_duration
             .defaults_for_levels(requirement_level, kind);
         self.subscriptions_terminated
             .defaults_for_levels(requirement_level, kind);
@@ -99,6 +109,15 @@ pub(crate) struct RouterInstruments {
             router::Response,
             (),
             RouterOverheadAttributes,
+            RouterSelector,
+        >,
+    >,
+    pub(crate) request_body_receive_duration: Option<
+        CustomHistogram<
+            router::Request,
+            router::Response,
+            (),
+            RequestBodyReceiveAttributes,
             RouterSelector,
         >,
     >,
@@ -127,6 +146,9 @@ impl Instrumented for RouterInstruments {
         if let Some(router_overhead) = &self.router_overhead {
             router_overhead.on_request(request);
         }
+        if let Some(request_body_receive_duration) = &self.request_body_receive_duration {
+            request_body_receive_duration.on_request(request);
+        }
         if let Some(subscriptions_terminated) = &self.subscriptions_terminated {
             subscriptions_terminated.on_request(request);
         }
@@ -149,6 +171,9 @@ impl Instrumented for RouterInstruments {
         if let Some(router_overhead) = &self.router_overhead {
             router_overhead.on_response(response);
         }
+        if let Some(request_body_receive_duration) = &self.request_body_receive_duration {
+            request_body_receive_duration.on_response(response);
+        }
         if let Some(subscriptions_terminated) = &self.subscriptions_terminated {
             subscriptions_terminated.on_response(response);
         }
@@ -170,6 +195,9 @@ impl Instrumented for RouterInstruments {
         }
         if let Some(router_overhead) = &self.router_overhead {
             router_overhead.on_error(error, ctx);
+        }
+        if let Some(request_body_receive_duration) = &self.request_body_receive_duration {
+            request_body_receive_duration.on_error(error, ctx);
         }
         if let Some(subscriptions_terminated) = &self.subscriptions_terminated {
             subscriptions_terminated.on_error(error, ctx);

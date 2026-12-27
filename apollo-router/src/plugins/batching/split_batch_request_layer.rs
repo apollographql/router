@@ -10,11 +10,9 @@ use futures::future::join_all;
 use http::Method;
 use http::StatusCode;
 use http::header;
-use http_body::Body as _;
 use tower::BoxError;
 use tower::Service;
 use tower::ServiceExt as _;
-use tracing::Instrument as _;
 
 use crate::Context;
 use crate::graphql;
@@ -131,16 +129,9 @@ where
 
             // In the future, we should have a `HttpToBytesLayer`, but until then, we need to read
             // the body here first and wrap it back up after.
-            // We only want to record the "receive_body" span if we haven't received the body yet,
-            // to prevent having multiple of those spans.
-            let is_fixed_size = body.size_hint().exact().is_some();
-            let bytes = if is_fixed_size {
-                router::body::into_bytes(body).await?
-            } else {
-                router::body::into_bytes(body)
-                    .instrument(tracing::debug_span!("receive_body"))
-                    .await?
-            };
+            // The time spent receiving the body is measured by telemetry, see
+            // `plugins::telemetry::config_new::request_body_receive`.
+            let bytes = router::body::into_bytes(body).await?;
 
             let batch = match service.parse_batch_request(&bytes) {
                 Ok(None) => {

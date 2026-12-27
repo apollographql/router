@@ -16,13 +16,11 @@ use http::StatusCode;
 use http::header::CONTENT_TYPE;
 use http::header::VARY;
 use http::request::Parts;
-use http_body::Body as _;
 use mime::APPLICATION_JSON;
 use opentelemetry::KeyValue;
 use opentelemetry_semantic_conventions::trace::HTTP_REQUEST_METHOD;
 use tower::BoxError;
 use tower_service::Service;
-use tracing::Instrument;
 
 use super::Body;
 use super::ClientRequestAccepts;
@@ -106,25 +104,15 @@ where
         let mut inner = std::mem::replace(&mut self.inner, inner);
 
         Box::pin(async move {
-            // XXX(@goto-bus-stop): a better implementation of this might be to wrap the body
-            // type, and log automatically once it is out of data. It also wouldn't require the
-            // `is_fixed_size` workaround below.
             let RouterRequest {
                 context,
                 router_request,
             } = req;
             let (parts, body) = router_request.into_parts();
 
-            // Only show the "receive_body" span if we haven't received the body yet, to prevent
-            // having multiple of those spans
-            let is_fixed_size = body.size_hint().exact().is_some();
-            let bytes = if is_fixed_size {
-                router::body::into_bytes(body).await?
-            } else {
-                router::body::into_bytes(body)
-                    .instrument(tracing::debug_span!("receive_body"))
-                    .await?
-            };
+            // The time spent receiving the body is measured by telemetry, see
+            // `plugins::telemetry::config_new::request_body_receive`.
+            let bytes = router::body::into_bytes(body).await?;
 
             let mut attrs = Vec::with_capacity(5);
             #[cfg(test)]
@@ -466,16 +454,9 @@ where
         let graphql_request = if parts.method == Method::GET {
             Self::translate_query_request(parts)
         } else {
-            // Only show the "receive_body" span if we haven't received the body yet, to prevent
-            // having multiple of those spans
-            let is_fixed_size = body.size_hint().exact().is_some();
-            let bytes = if is_fixed_size {
-                router::body::into_bytes(body).await?
-            } else {
-                router::body::into_bytes(body)
-                    .instrument(tracing::debug_span!("receive_body"))
-                    .await?
-            };
+            // The time spent receiving the body is measured by telemetry, see
+            // `plugins::telemetry::config_new::request_body_receive`.
+            let bytes = router::body::into_bytes(body).await?;
 
             Self::translate_bytes_request(&bytes)
         };

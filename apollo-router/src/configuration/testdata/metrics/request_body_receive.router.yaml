@@ -1,0 +1,17 @@
+telemetry:
+  instrumentation:
+    spans:
+      router:
+        receive_body: true
+    instruments:
+      router:
+        apollo.router.request.body.receive.duration:
+          attributes:
+            my.request.method:
+              request_method: true
+        acme.slow.uploads:
+          value:
+            request_body_receive_duration: true
+          type: histogram
+          unit: s
+          description: "Time spent receiving request bodies"
