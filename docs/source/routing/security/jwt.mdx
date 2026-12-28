@@ -420,6 +420,8 @@ A [`RouterService` coprocessor](/router/customizations/coprocessor#how-it-works)
 - insert additional data in the claims list
 - return the claims list to the router
 
+Before reading claims, check that `context.entries` contains the `apollo::authentication::jwt_claims` key. The key is missing when the request has no valid JWT, so don't compare its value to detect that case. The coprocessor only receives the key if the stage's [`context`](/router/customizations/coprocessor#context-configuration) setting sends it.
+
 For example, if you use this [router configuration](/router/configuration/overview#yaml-config-file):
 
 ```yaml title="router.yaml"
