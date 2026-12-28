@@ -261,10 +261,15 @@ The default value is `false`.
 
 After the GraphOS Router validates a client request's JWT, it adds that token's **claims** to the request's context at this key: `apollo::authentication::jwt_claims`
 
-> - If no JWT is present for a client request, this context value is the empty tuple, `()`.
+> - If no JWT is present for a client request, the router doesn't add this key.
 > - If a JWT _is_ present but validation of the JWT fails,
 >     - When `on_error` is set to `Error` or `RedactedError`, the router _rejects_ the request.
->     - When `on_error` is set to `Continue`, the router _continues_ processing the request, and the context value is the empty tuple, `()`.
+>     - When `on_error` is set to `Continue`, the router _continues_ processing the request and doesn't add this key.
+
+What a missing key looks like depends on the customization:
+
+- In a Rhai script, reading the key gives the empty tuple, `()`.
+- In the request sent to a coprocessor, the key is absent from `context.entries`.
 
 If unauthenticated requests should be rejected, the router can be configured like this:
 
