@@ -24,12 +24,15 @@ To export metrics to Datadog, you must configure both the router to send traces 
 
 ### Router configuration
 
-You should enable the [OTLP exporter](/router/configuration/telemetry/exporters/metrics/otlp#configuration) and set both `temporality: delta` and `endpoint: <datadog-agent-endpoint>`. For example: 
+You should enable the [OTLP exporter](/router/configuration/telemetry/exporters/metrics/otlp#configuration) and set both `temporality: delta` and `endpoint: <datadog-agent-endpoint>`. Also set `service_name`, so you can filter for the router's metrics in Datadog. Without it, the service name defaults to `unknown_service:router`, or `unknown_service` if the router can't determine the executable name. For example:
 
 ```yaml title="router.yaml"
 telemetry:
   exporters:
     metrics:
+      common:
+        # Name used to find the router's metrics in Datadog
+        service_name: apollo-router
       otlp:
         enabled: true
         # Temporality MUST be set to delta. Failure to do this will result in incorrect metrics.
@@ -57,3 +60,13 @@ otlp_config:
 ```
 
 For more details about Datadog configuration, see [Datadog's docs on Agent configuration](https://docs.datadoghq.com/opentelemetry/otlp_ingest_in_the_agent/?tab=host).
+
+## Verify your metrics in Datadog
+
+1. Start your router with the updated configuration, then send it a few queries.
+2. In Datadog, go to [Metrics > Explorer](https://app.datadoghq.com/metric/explorer).
+3. Search for `http.server.request.duration` and filter by `service:apollo-router`.
+
+{/* SCRIBE: Someone with a Datadog account needs to confirm that the metric appears under this name and filter when sent through the Datadog Agent. */}
+
+The router emits `http.server.request.duration` by default. To find other metrics, see [OpenTelemetry standard instruments](/graphos/routing/observability/router-telemetry-otel/enabling-telemetry/instruments#opentelemetry-standard-instruments) and [Router Instruments](/graphos/routing/observability/router-telemetry-otel/enabling-telemetry/standard-instruments).
