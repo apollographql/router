@@ -11,13 +11,11 @@ apq:
         pool_size: 1
         required_to_start: false
         reset_ttl: true
-        timeout: null
         tls:
           certificate_authorities: null
           client_authentication:
             certificate_chain: example_certificate_chain
             key: example_key
-        ttl: null
         urls:
           - http://example.com/urls_item
         username: example_username
@@ -38,10 +36,9 @@ authentication:
           headers:
             - name: example_name
               value: example_value
-          issuer: example_issuer
-          poll_interval:
-            secs: 60
-            nanos: 0
+          issuers:
+            - example_issuer
+          poll_interval: 60s
           url: http://service.example.com/url
       on_error: Continue
       sources:
@@ -170,17 +167,13 @@ coprocessor:
       headers: false
       sdl: false
       status_code: false
-  timeout:
-    secs: 1
-    nanos: 0
+  timeout: 1s
   url: http://service.example.com/url
 cors:
   allow_any_origin: false
   allow_credentials: false
   allow_headers: []
   expose_headers: null
-  match_origins: null
-  max_age: null
   methods:
     - GET
     - POST
@@ -200,8 +193,7 @@ demand_control:
       list_size: 0
       max: 0.0
       actual_cost_mode: by_subgraph
-experimental_chaos:
-  force_reload: null
+experimental_chaos: {}
 experimental_hoist_orphan_errors:
   all:
     enabled: false
@@ -212,9 +204,10 @@ forbid_mutations: false
 headers:
   all:
     request:
-      - insert:
-          name: example_name
-          value: example_value
+      operations:
+        - insert:
+            name: example_name
+            value: example_value
   subgraphs: {}
 health_check:
   enabled: true
@@ -258,7 +251,7 @@ persisted_queries:
   safelist:
     enabled: false
     require_id: false
-plugins: unknown_type_plugins
+plugins: {}
 preview_entity_cache:
   enabled: false
   expose_keys_in_context: false
@@ -284,13 +277,11 @@ preview_entity_cache:
         pool_size: 1
         required_to_start: false
         reset_ttl: true
-        timeout: null
         tls:
           certificate_authorities: null
           client_authentication:
             certificate_chain: example_certificate_chain
             key: example_key
-        ttl: null
         urls:
           - http://example.com/urls_item
         username: example_username
@@ -315,7 +306,9 @@ rhai:
 sandbox:
   enabled: false
 subscription:
-  enable_deduplication: true
+  deduplication:
+    all:
+      enabled: true
   enabled: true
   max_opened_subscriptions: null
   mode:
@@ -351,15 +344,12 @@ supergraph:
         pool_size: 1
         required_to_start: false
         reset_ttl: true
-        timeout: null
         tls:
           certificate_authorities: null
           client_authentication:
             certificate_chain: example_certificate_chain
             key: example_key
-        ttl:
-          secs: 2592000
-          nanos: 0
+        ttl: 2592000s
         urls:
           - http://example.com/urls_item
         username: example_username
@@ -370,16 +360,13 @@ supergraph:
   strict_variable_validation: enforce
 telemetry:
   apollo:
-    batch_processor:
-      max_concurrent_exports: 1
-      max_export_batch_size: 512
-      max_export_timeout:
-        secs: 30
-        nanos: 0
-      max_queue_size: 2048
-      scheduled_delay:
-        secs: 5
-        nanos: 0
+    tracing:
+      batch_processor:
+        max_concurrent_exports: 1
+        max_export_batch_size: 512
+        max_export_timeout: 30s
+        max_queue_size: 2048
+        scheduled_delay: 5s
     buffer_size: 10000
     client_name_header: apollographql-client-name
     client_version_header: apollographql-client-version
@@ -431,9 +418,7 @@ telemetry:
         rate_limit:
           capacity: 1
           enabled: false
-          interval:
-            secs: 1
-            nanos: 0
+          interval: 1s
         tty_format:
           json:
             display_current_span: false
@@ -481,13 +466,9 @@ telemetry:
         batch_processor:
           max_concurrent_exports: 1
           max_export_batch_size: 512
-          max_export_timeout:
-            secs: 30
-            nanos: 0
+          max_export_timeout: 30s
           max_queue_size: 2048
-          scheduled_delay:
-            secs: 5
-            nanos: 0
+          scheduled_delay: 5s
         enabled: false
         endpoint: example_endpoint
         grpc:
@@ -521,13 +502,9 @@ telemetry:
         batch_processor:
           max_concurrent_exports: 1
           max_export_batch_size: 512
-          max_export_timeout:
-            secs: 30
-            nanos: 0
+          max_export_timeout: 30s
           max_queue_size: 2048
-          scheduled_delay:
-            secs: 5
-            nanos: 0
+          scheduled_delay: 5s
         enable_span_mapping: true
         enabled: false
         endpoint: example_endpoint
@@ -553,13 +530,9 @@ telemetry:
         batch_processor:
           max_concurrent_exports: 1
           max_export_batch_size: 512
-          max_export_timeout:
-            secs: 30
-            nanos: 0
+          max_export_timeout: 30s
           max_queue_size: 2048
-          scheduled_delay:
-            secs: 5
-            nanos: 0
+          scheduled_delay: 5s
         enabled: false
         endpoint: example_endpoint
         grpc:
@@ -586,13 +559,9 @@ telemetry:
         batch_processor:
           max_concurrent_exports: 1
           max_export_batch_size: 512
-          max_export_timeout:
-            secs: 30
-            nanos: 0
+          max_export_timeout: 30s
           max_queue_size: 2048
-          scheduled_delay:
-            secs: 5
-            nanos: 0
+          scheduled_delay: 5s
         enabled: false
         endpoint: example_endpoint
   instrumentation:
@@ -1086,7 +1055,6 @@ traffic_shaping:
     global_rate_limit:
       capacity: 1
       interval: 30s
-    timeout: null
   connector:
     all:
       compression: gzip
@@ -1095,7 +1063,6 @@ traffic_shaping:
       global_rate_limit:
         capacity: 1
         interval: 30s
-      timeout: null
     sources: {}
   deduplicate_variables: null
   router:
@@ -1103,6 +1070,5 @@ traffic_shaping:
     global_rate_limit:
       capacity: 1
       interval: 30s
-    timeout: null
   subgraphs: {}
 ```
