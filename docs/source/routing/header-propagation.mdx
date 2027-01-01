@@ -27,6 +27,14 @@ headers:
               value: "products"
 ```
 
+<Note>
+
+Router v2.16.0 changed the header configuration format. Put request rules in a list under `request.operations`, not directly under `request`.
+
+If your configuration uses the old format, the router updates it at startup and logs a warning that asks you to update your file. The `router config validate` command rejects the old format.
+
+</Note>
+
 ## Supported header rules
 
 The router supports the following types of header rules:
@@ -132,9 +140,10 @@ With this configuration:
 headers:
   all:
     request:
-      - insert:
-          name: from_app_name
-          path: .extensions.metadata[0].app_name
+      operations:
+        - insert:
+            name: from_app_name
+            path: .extensions.metadata[0].app_name
 ```
 
 You will pass a header to all your subgraphs: `"from_app_name": "random_app_name"`
@@ -149,10 +158,11 @@ Header rules are applied in the same order they're declared, and later rules can
 headers:
   all:
     request:
-      - remove:
-          named: "test"
-      - propagate:
-          matching: .*
+      operations:
+        - remove:
+            named: "test"
+        - propagate:
+            matching: .*
 ```
 
 In this example, first any header named `test` is removed from the list of headers to propagate. However, _the list of headers to propagate is currently empty!_ Next, the `propagate` rule adds _all_ headers to the propagation list, _including_ `test`.
@@ -165,10 +175,11 @@ To correctly remove a header from the propagation list, make sure to define your
 headers:
   all:
     request:
-      - propagate:
-          matching: .*
-      - remove:
-          named: "test"
+      operations:
+        - propagate:
+            matching: .*
+        - remove:
+            named: "test"
 ```
 
 With this ordering, first all headers are added to the propagation list, then the `test` header is removed.
@@ -183,12 +194,13 @@ Headers will only propagate to a target header once via the first matching rule 
 headers:
   all:
     request:
-      - propagate:
-          named: "some-header"
-          default: "some default"
-      - propagate:
-          named: "some-other-header"
-          rename: "some-header"
+      operations:
+        - propagate:
+            named: "some-header"
+            default: "some default"
+        - propagate:
+            named: "some-other-header"
+            rename: "some-header"
 ```
 
 In this example, `some-other-header` will not be propagated to `some-header` because it has already been defaulted by the previous rule.
@@ -201,12 +213,13 @@ To correctly have fallthrough of rules make sure that any defaulting is done in 
 headers:
   all:
     request:
-      - propagate:
-          named: "some-header"
-      - propagate:
-          named: "some-other-header"
-          rename: "some-header"
-          default: "some default"
+      operations:
+        - propagate:
+            named: "some-header"
+        - propagate:
+            named: "some-other-header"
+            rename: "some-header"
+            default: "some default"
 ```
 
 With this ordering, the `some-other-header` will be propagated to `some-header` if `some-header` is not present. If no header is present, `some-header` will be set to the default.

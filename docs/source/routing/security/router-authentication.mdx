@@ -89,8 +89,9 @@ To pass `Authentication` headers from client requests to your subgraphs, add the
 headers:
   all:
     request:
-      - propagate:
-          named: authorization
+      operations:
+        - propagate:
+            named: authorization
 ```
 
 #### Pros
