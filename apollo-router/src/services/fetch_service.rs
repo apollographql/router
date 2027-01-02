@@ -21,7 +21,6 @@ use crate::configuration::subgraph::SubgraphConfiguration;
 use crate::error::FetchError;
 use crate::graphql::Request as GraphQLRequest;
 use crate::http_ext;
-use crate::json_ext::Object;
 use crate::json_ext::Path;
 use crate::json_ext::ValueExt;
 use crate::plugins::batching::BatchQuery;
@@ -31,8 +30,9 @@ use crate::plugins::subscription::SubscriptionConfig;
 use crate::plugins::subscription::fetch_service_handle_subscription;
 use crate::query_planner::FETCH_SPAN_NAME;
 use crate::query_planner::batch_operation::BatchMember;
-use crate::query_planner::fetch::FetchNode;
-use crate::query_planner::fetch::blamed_fetches;
+use crate::query_planner::fetch::BatchErrorOwners;
+use crate::query_planner::fetch::BatchRetry;
+use crate::query_planner::fetch::blamed_members;
 use crate::query_planner::fetch::expand_flattened_errors;
 use crate::query_planner::fetch::send_to_subgraph;
 use crate::query_planner::fetch::split_response;
@@ -395,7 +395,10 @@ impl FetchService {
         subgraph_request.is_deferred_fetch = is_deferred;
         match fetches.as_mut_slice() {
             [fetch] => {
-                use_own_operation(&mut subgraph_request, fetch);
+                subgraph_request.use_own_operation(
+                    &fetch.fetch_node,
+                    std::mem::take(&mut fetch.variables.variables),
+                );
                 if let Some(member) = member {
                     subgraph_request
                         .subgraph_request
@@ -404,23 +407,16 @@ impl FetchService {
                 }
             }
             fetches => {
-                let mut variables = Object::new();
-                // Each fetch keeps its variables in case it goes out again without a batch-mate
-                // that failed.
-                for fetch in fetches.iter() {
-                    for (name, value) in &fetch.variables.variables {
-                        let name = fetch
-                            .shared_variable(name.as_str())
-                            .map_or_else(|| name.clone(), |shared| shared.as_ref().into());
-                        variables.insert(name, value.clone());
-                    }
-                }
                 let sent = subgraph_request.send_fetches(
                     fetches
                         .iter()
-                        .filter_map(|fetch| fetch.batch_member.clone())
+                        .filter_map(|fetch| {
+                            Some((
+                                fetch.batch_member.clone()?,
+                                fetch.variables.variables.clone(),
+                            ))
+                        })
                         .collect(),
-                    variables,
                 );
                 if let Err(reason) = sent {
                     let error = FetchError::SubrequestHttpError {
@@ -442,7 +438,7 @@ impl FetchService {
         let subfetch_trace =
             SubfetchTrace::capture(body.query.as_deref().unwrap_or_default(), &body.variables);
         Box::pin(async move {
-            let response = match send_to_subgraph(
+            let (response, mut extensions) = match send_to_subgraph(
                 service,
                 subgraph_request,
                 &service_name,
@@ -457,7 +453,18 @@ impl FetchService {
                     return Ok((Value::default(), errors.collect()));
                 }
             };
-            let Some(blamed) = blamed_fetches(&fetches, &response) else {
+            let ownership = extensions.remove::<BatchErrorOwners>();
+            let (retry, counts) = extensions
+                .remove::<BatchRetry>()
+                .map_or((None, None), |retry| (Some(retry.0), Some(retry.1)));
+            let retry = retry.or_else(|| {
+                blamed_members(
+                    fetches.iter().map(|fetch| fetch.batch_member.as_deref()),
+                    &response,
+                )
+                .map(|blamed| blamed.into_iter().map(Some).collect())
+            });
+            let Some(blamed) = retry else {
                 // A fetch sent alone goes out in its own operation.
                 let shared = fetches.len() > 1;
                 return Ok(merge_responses(
@@ -466,27 +473,39 @@ impl FetchService {
                     response,
                     shared,
                     hoist_orphan_errors,
+                    ownership.as_ref(),
                 ));
             };
             // A failed member nulls the data of the whole response, so the others go out again
             // for the data they would have had on their own. An error on a nullable field does
             // not null the response, so when several members have errors each goes out alone to
             // learn whether it was the one that did. One member with errors is the one that did.
-            let (mut failed, unaffected): (Vec<_>, Vec<_>) = fetches
-                .into_iter()
-                .zip(blamed)
-                .partition(|(_, blamed)| *blamed);
-            let mut resent: Vec<Vec<FetchWithVariables>> = Vec::new();
-            if !unaffected.is_empty() {
-                resent.push(unaffected.into_iter().map(|(fetch, _)| fetch).collect());
+            let retry_alone = blamed
+                .iter()
+                .filter(|blamed| **blamed == Some(true))
+                .count()
+                != 1;
+            let mut completed = Vec::new();
+            let mut together = Vec::new();
+            let mut resent = Vec::new();
+            for (fetch, blamed) in fetches.into_iter().zip(blamed) {
+                match blamed {
+                    Some(false) => together.push(fetch),
+                    Some(true) if retry_alone => resent.push(vec![fetch]),
+                    _ => completed.push(fetch),
+                }
             }
-            let (mut value, mut errors) = if let [_] = failed.as_slice() {
-                let failed: Vec<_> = failed.drain(..).map(|(fetch, _)| fetch).collect();
-                merge_responses(&schema, &failed, response, true, hoist_orphan_errors)
-            } else {
-                resent.extend(failed.into_iter().map(|(fetch, _)| vec![fetch]));
-                (Value::default(), Vec::new())
-            };
+            if !together.is_empty() {
+                resent.insert(0, together);
+            }
+            let (mut value, mut errors) = merge_responses(
+                &schema,
+                &completed,
+                response,
+                true,
+                hoist_orphan_errors,
+                ownership.as_ref(),
+            );
             let (supergraph_request, context) = retry_request;
             let retries = resent.into_iter().map(|fetches| {
                 Self::fetch_with_subgraph_service(
@@ -502,7 +521,11 @@ impl FetchService {
                     None,
                 )
             });
-            for retried in futures::future::join_all(retries).await {
+            let retried = futures::future::join_all(retries).await;
+            if let Some(counts) = counts {
+                counts.record(&context, &service_name);
+            }
+            for retried in retried {
                 let (retried_value, retried_errors) = retried?;
                 value.type_aware_deep_merge(retried_value, &schema);
                 errors.extend(retried_errors);
@@ -519,6 +542,7 @@ fn merge_responses(
     response: crate::graphql::Response,
     shared: bool,
     hoist_orphan_errors: bool,
+    ownership: Option<&BatchErrorOwners>,
 ) -> (Value, Vec<crate::graphql::Error>) {
     let mut value = Value::default();
     let mut errors = Vec::new();
@@ -529,7 +553,7 @@ fn merge_responses(
     let mut reported_by_member = HashSet::new();
     for (fetch, response) in fetches
         .iter()
-        .zip(split_response(fetches, response, shared))
+        .zip(split_response(fetches, response, shared, ownership))
     {
         let (fetched, fetch_errors) = fetch.merge_response(schema, response, hoist_orphan_errors);
         value.type_aware_deep_merge(fetched, schema);
@@ -553,22 +577,6 @@ fn merge_responses(
         errors.extend(fetch_errors);
     }
     (value, errors)
-}
-
-/// Makes `subgraph_request` the request for `fetch` alone, in its own operation.
-fn use_own_operation(subgraph_request: &mut SubgraphRequest, fetch: &mut FetchWithVariables) {
-    let FetchNode {
-        operation,
-        operation_name,
-        ..
-    } = &fetch.fetch_node;
-    let body = subgraph_request.subgraph_request.body_mut();
-    body.query = Some(operation.as_serialized().to_string());
-    body.operation_name = operation_name.as_ref().map(|name| name.to_string());
-    body.variables = std::mem::take(&mut fetch.variables.variables);
-    subgraph_request.executable_document = operation.as_parsed().ok().cloned();
-    subgraph_request.query_hash = fetch.fetch_node.schema_aware_hash.clone();
-    subgraph_request.authorization = fetch.fetch_node.authorization.clone();
 }
 
 #[cfg(test)]

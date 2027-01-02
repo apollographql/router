@@ -35,12 +35,16 @@ use crate::json_ext::PathElement;
 use crate::metrics::FutureMetricsExt;
 use crate::plugin::test::MockSubgraph;
 use crate::query_planner;
+use crate::query_planner::batch_test_support::STOCK_BOOKS_AND_FILMS;
 use crate::query_planner::batch_test_support::answer_inventory;
 use crate::query_planner::batch_test_support::batch_harness;
+use crate::query_planner::batch_test_support::catalog_fetch;
 use crate::query_planner::batch_test_support::first_response;
+use crate::query_planner::batch_test_support::inventory_member;
 use crate::query_planner::batch_test_support::inventory_requests;
 use crate::query_planner::batch_test_support::per_request;
 use crate::query_planner::batch_test_support::send;
+use crate::query_planner::batch_test_support::stock_books_and_films_plan;
 use crate::query_planner::fetch::EntitySelection;
 use crate::query_planner::fetch::FetchKind;
 use crate::query_planner::fetch::FetchNode;
@@ -3019,88 +3023,6 @@ fn item_member(paths: serde_json::Value, field: &str) -> serde_json::Value {
         &[],
     )
 }
-
-fn inventory_member(
-    paths: serde_json::Value,
-    operation: &str,
-    variable_usages: &[&str],
-) -> serde_json::Value {
-    let kind = if operation.contains("_entities") {
-        serde_json::json!({
-            "kind": "Entities",
-            "requires": [{
-                "kind": "InlineFragment",
-                "typeCondition": "Item",
-                "selections": [
-                    { "kind": "Field", "name": "__typename" },
-                    { "kind": "Field", "name": "id" },
-                ],
-            }],
-            "inputRewrites": null,
-            "contextRewrites": null,
-        })
-    } else {
-        serde_json::json!({ "kind": "Root" })
-    };
-    serde_json::json!({
-        "paths": paths,
-        "fetch": {
-            "serviceName": "inventory",
-            "fetchKind": kind,
-            "variableUsages": variable_usages,
-            "operation": operation,
-            "operationName": operation
-                .strip_prefix("query ")
-                .and_then(|rest| rest.split(['(', ' ']).next()),
-            "operationKind": "query",
-        },
-    })
-}
-
-fn catalog_fetch(operation: &str) -> serde_json::Value {
-    serde_json::json!({
-        "kind": "Fetch",
-        "serviceName": "catalog",
-        "fetchKind": { "kind": "Root" },
-        "variableUsages": [],
-        "operation": operation,
-        "operationKind": "query",
-    })
-}
-
-/// The stock count under `nested`, through a top-level spread, book items' pages through a
-/// fragment, and film items' minutes and pages, fetched as one batch. The films path ends in a
-/// type condition its entities' paths don't carry, which still merges their fields.
-fn stock_books_and_films_plan() -> serde_json::Value {
-    serde_json::json!({
-        "kind": "Sequence",
-        "nodes": [
-            catalog_fetch("{ books { item { __typename id } } films { item { __typename id } } nested { __typename } }"),
-            {
-                "kind": "Flatten",
-                "members": [
-                    inventory_member(
-                        serde_json::json!([["nested"]]),
-                        "query Shelf__inventory__1 { ...Stock } fragment Stock on Query { stockCount }",
-                        &[],
-                    ),
-                    inventory_member(
-                        serde_json::json!([["books", "@", "item"]]),
-                        "query Shelf__inventory__2($representations: [_Any!]!, $first: Int) { _entities(representations: $representations) { ...Pages } } fragment Pages on Item { pages(first: $first) }",
-                        &["first"],
-                    ),
-                    inventory_member(
-                        serde_json::json!([["films", "@", "item", "... on Item"]]),
-                        "query Shelf__inventory__3($representations: [_Any!]!, $first: Int) { _entities(representations: $representations) { ... on Item { minutes pages(first: $first) } } }",
-                        &["first"],
-                    ),
-                ],
-            },
-        ],
-    })
-}
-
-const STOCK_BOOKS_AND_FILMS: &str = "query Shelf($first: Int) { nested { stockCount } books { item { pages(first: $first) } } films { item { minutes pages(first: $first) } } }";
 
 /// Runs `plan` for `query`, with inventory answered by `inventory`, and returns the client's
 /// response with every request inventory received.

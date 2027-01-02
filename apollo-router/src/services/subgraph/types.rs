@@ -37,8 +37,10 @@ use crate::plugins::authorization::CacheKeyMetadata;
 use crate::plugins::batching::BatchQuery;
 use crate::plugins::batching::RequestBatchMember;
 use crate::plugins::response_cache::cache_control::CacheControl;
+use crate::plugins::traffic_shaping::BatchDeadline;
 use crate::query_planner::batch_operation::BatchMember;
 use crate::query_planner::batch_operation::join;
+use crate::query_planner::fetch::FetchNode;
 use crate::query_planner::fetch::OperationKind;
 use crate::spec::QueryHash;
 
@@ -58,6 +60,8 @@ impl Display for SubgraphRequestId {
 #[derive(Debug, PartialEq)]
 pub(crate) struct FetchBatch {
     pub(crate) sent: Vec<Arc<BatchMember>>,
+    pub(crate) query: String,
+    pub(crate) variable_order: Vec<Vec<ByteString>>,
 }
 
 assert_impl_all!(Request: Send);
@@ -226,6 +230,10 @@ impl Clone for Request {
             .cloned()
         {
             subgraph_request.extensions_mut().insert(member);
+        }
+
+        if let Some(deadline) = self.subgraph_request.extensions().get::<BatchDeadline>() {
+            subgraph_request.extensions_mut().insert(*deadline);
         }
 
         Self {
@@ -466,19 +474,43 @@ impl Response {
 }
 
 impl Request {
-    /// Makes this the request for `sent`, given `variables` under their names in the operation
-    /// the fetches share. They go out in the operation their batch members make, and the request
-    /// carries their batch. Fails when `sent` is empty, as there is no operation to send.
+    pub(crate) fn use_own_operation(&mut self, fetch: &FetchNode, variables: Object) {
+        let body = self.subgraph_request.body_mut();
+        body.query = Some(fetch.operation.as_serialized().to_string());
+        body.operation_name = fetch.operation_name.as_deref().map(str::to_owned);
+        body.variables = variables;
+        self.executable_document = fetch.operation.as_parsed().ok().cloned();
+        self.query_hash = fetch.schema_aware_hash.clone();
+        self.authorization = fetch.authorization.clone();
+        self.fetch_batch = None;
+    }
+
     pub(crate) fn send_fetches(
         &mut self,
-        sent: Vec<Arc<BatchMember>>,
-        variables: Object,
+        requests: Vec<(Arc<BatchMember>, Object)>,
     ) -> Result<(), &'static str> {
+        let (sent, own_variables): (Vec<_>, Vec<_>) = requests.into_iter().unzip();
         let (Some(first), Some(document)) =
             (sent.first(), join(sent.iter().map(|member| &**member)))
         else {
             return Err("a batch has no member to send");
         };
+        let mut variables = Object::new();
+        let variable_order = sent
+            .iter()
+            .zip(own_variables)
+            .map(|(member, own)| {
+                own.into_iter()
+                    .map(|(name, value)| {
+                        let shared = member
+                            .shared_variable(name.as_str())
+                            .map_or_else(|| name.clone(), |shared| shared.as_ref().into());
+                        variables.insert(shared, value);
+                        name
+                    })
+                    .collect()
+            })
+            .collect();
         let first = first.fetch.clone();
         let body = self.subgraph_request.body_mut();
         debug_assert!(
@@ -492,7 +524,8 @@ impl Request {
             }),
             "a variable sent with a batch is defined by its operation"
         );
-        body.query = Some(document.serialize().no_indent().to_string());
+        let query = document.serialize().no_indent().to_string();
+        body.query = Some(query.clone());
         body.operation_name = first.operation_name.as_deref().map(str::to_string);
         body.variables = variables;
         self.executable_document = Some(Arc::new(document));
@@ -501,7 +534,11 @@ impl Request {
         self.authorization = Arc::new(CacheKeyMetadata::combined(
             sent.iter().map(|member| &*member.fetch.authorization),
         ));
-        self.fetch_batch = Some(Arc::new(FetchBatch { sent }));
+        self.fetch_batch = Some(Arc::new(FetchBatch {
+            sent,
+            query,
+            variable_order,
+        }));
         Ok(())
     }
 
@@ -1032,7 +1069,7 @@ mod tests {
     #[test]
     fn sending_no_fetches_fails() {
         let mut request = Request::fake_builder().build();
-        assert!(request.send_fetches(Vec::new(), Object::new()).is_err());
+        assert!(request.send_fetches(Vec::new()).is_err());
         assert!(request.fetch_batch.is_none());
     }
 }

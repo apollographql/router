@@ -238,3 +238,85 @@ pub(crate) async fn first_response(response: supergraph::Response) -> graphql::R
         .await
         .expect("a response")
 }
+
+pub(crate) fn inventory_member(
+    paths: serde_json::Value,
+    operation: &str,
+    variable_usages: &[&str],
+) -> serde_json::Value {
+    let kind = if operation.contains("_entities") {
+        serde_json::json!({
+            "kind": "Entities",
+            "requires": [{
+                "kind": "InlineFragment",
+                "typeCondition": "Item",
+                "selections": [
+                    { "kind": "Field", "name": "__typename" },
+                    { "kind": "Field", "name": "id" },
+                ],
+            }],
+            "inputRewrites": null,
+            "contextRewrites": null,
+        })
+    } else {
+        serde_json::json!({ "kind": "Root" })
+    };
+    serde_json::json!({
+        "paths": paths,
+        "fetch": {
+            "serviceName": "inventory",
+            "fetchKind": kind,
+            "variableUsages": variable_usages,
+            "operation": operation,
+            "operationName": operation
+                .strip_prefix("query ")
+                .and_then(|rest| rest.split(['(', ' ']).next()),
+            "operationKind": "query",
+        },
+    })
+}
+
+pub(crate) fn catalog_fetch(operation: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "Fetch",
+        "serviceName": "catalog",
+        "fetchKind": { "kind": "Root" },
+        "variableUsages": [],
+        "operation": operation,
+        "operationKind": "query",
+    })
+}
+
+/// The stock count under `nested`, through a top-level spread, book items' pages through a
+/// fragment, and film items' minutes and pages, fetched as one batch. The films path ends in a
+/// type condition its entities' paths don't carry, which still merges their fields.
+pub(crate) fn stock_books_and_films_plan() -> serde_json::Value {
+    serde_json::json!({
+        "kind": "Sequence",
+        "nodes": [
+            catalog_fetch("{ books { item { __typename id } } films { item { __typename id } } nested { __typename } }"),
+            {
+                "kind": "Flatten",
+                "members": [
+                    inventory_member(
+                        serde_json::json!([["nested"]]),
+                        "query Shelf__inventory__1 { ...Stock } fragment Stock on Query { stockCount }",
+                        &[],
+                    ),
+                    inventory_member(
+                        serde_json::json!([["books", "@", "item"]]),
+                        "query Shelf__inventory__2($representations: [_Any!]!, $first: Int) { _entities(representations: $representations) { ...Pages } } fragment Pages on Item { pages(first: $first) }",
+                        &["first"],
+                    ),
+                    inventory_member(
+                        serde_json::json!([["films", "@", "item", "... on Item"]]),
+                        "query Shelf__inventory__3($representations: [_Any!]!, $first: Int) { _entities(representations: $representations) { ... on Item { minutes pages(first: $first) } } }",
+                        &["first"],
+                    ),
+                ],
+            },
+        ],
+    })
+}
+
+pub(crate) const STOCK_BOOKS_AND_FILMS: &str = "query Shelf($first: Int) { nested { stockCount } books { item { pages(first: $first) } } films { item { minutes pages(first: $first) } } }";
