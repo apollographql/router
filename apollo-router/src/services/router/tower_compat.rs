@@ -77,6 +77,15 @@ where
                 }
                 .boxed()
             }
+            ApqStep::Register(req, registration) => {
+                let response = self.inner.call(req);
+                async move {
+                    let response = response.await?;
+                    registration.complete(&response);
+                    Ok(response)
+                }
+                .boxed()
+            }
         }
     }
 }
