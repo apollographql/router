@@ -289,11 +289,7 @@ impl FieldRoutingSearchSpace {
             Some(key_conditions) => {
                 let locally_resolvable =
                     matches!(choice, RoutingChoice::KeyHopWithProvidedKey { .. })
-                        || self.can_resolve_in_place(
-                            pending.query_graph_node,
-                            key_conditions,
-                            &source,
-                        )?;
+                        || self.can_resolve_in_place(pending.query_graph_node, key_conditions)?;
                 let split =
                     self.split_anchor_key(state, pending, key_conditions, locally_resolvable)?;
                 (locally_resolvable, split)
@@ -473,7 +469,11 @@ impl FieldRoutingSearchSpace {
         new_group: NodeIndex,
         key_input: Arc<InputContribution>,
     ) -> Result<(), FederationError> {
-        if !self.can_satisfy(key_conditions, &source.type_pos, &source.schema) {
+        if !self
+            .cached_query_graph
+            .index
+            .can_satisfy(pending.query_graph_node, key_conditions)
+        {
             return Err(FederationError::internal(format!(
                 "circular key conditions unsatisfiable at {}: {}",
                 source.type_pos.type_name(),
@@ -567,8 +567,7 @@ impl FieldRoutingSearchSpace {
                     .with_op_path(hop_path.clone())
                     .with_response_path(SharedPath::new())
                     .with_provides_anchor(None);
-                let resolvable_in_place =
-                    self.can_resolve_in_place(hop.target_node, key_conds, &hop_source)?;
+                let resolvable_in_place = self.can_resolve_in_place(hop.target_node, key_conds)?;
                 let (in_place, routed) =
                     self.split_in_place(state, &hop_anchor, key_conds, resolvable_in_place);
                 self.append_entity_inputs_at(
@@ -1152,31 +1151,6 @@ impl FieldRoutingSearchSpace {
         merge_at
     }
 
-    /// Sorted possible runtime type names of a composite type in the
-    /// supergraph schema, cached per session (see
-    /// `PlannerCaches::possible_type_names`).
-    fn possible_type_names(
-        &self,
-        ty: &CompositeTypeDefinitionPosition,
-    ) -> Result<Arc<Vec<Name>>, FederationError> {
-        if let Some(cached) = self.caches.possible_type_names.borrow().get(ty.type_name()) {
-            return Ok(cached.clone());
-        }
-        let mut names: Vec<Name> = self
-            .supergraph_schema
-            .possible_runtime_types(ty.clone())?
-            .into_iter()
-            .map(|pos| pos.type_name)
-            .collect();
-        names.sort();
-        let names = Arc::new(names);
-        self.caches
-            .possible_type_names
-            .borrow_mut()
-            .insert(ty.type_name().clone(), names.clone());
-        Ok(names)
-    }
-
     /// Possible-types tracking for a committed selection's children: a field
     /// resets both sets to its output type's runtime types; a typed inline
     /// fragment narrows the current set; a condition-only fragment inherits.
@@ -1199,7 +1173,7 @@ impl FieldRoutingSearchSpace {
                 let Ok(pos) = CompositeTypeDefinitionPosition::try_from(ty) else {
                     return Ok((None, None));
                 };
-                let names = self.possible_type_names(&pos)?;
+                let names = self.cached_query_graph.index.possible_type_names(&pos)?;
                 Ok((Some(names.clone()), Some(names)))
             }
             Selection::InlineFragment(frag_sel) => {
@@ -1209,7 +1183,7 @@ impl FieldRoutingSearchSpace {
                         pending.narrowing.possible_types_after_last_field.clone(),
                     ));
                 };
-                let cond_names = self.possible_type_names(cond)?;
+                let cond_names = self.cached_query_graph.index.possible_type_names(cond)?;
                 let narrowed = match &pending.narrowing.possible_types {
                     Some(parent) => Arc::new(
                         parent
@@ -1280,7 +1254,9 @@ impl FieldRoutingSearchSpace {
             return Ok(None);
         };
         let target_subgraph = &target_data.source;
-        Ok(self.allowed_inconsistent_members(target_pos.type_name(), target_subgraph))
+        Ok(self.cached_query_graph.index.members(target_node, || {
+            self.allowed_inconsistent_members(target_pos.type_name(), target_subgraph)
+        }))
     }
 
     /// True when this field has routing options in more than one subgraph
@@ -1336,42 +1312,10 @@ impl FieldRoutingSearchSpace {
         };
         let parent_type_name = source_pos.type_name();
         let field_name = field_sel.field.field_position.field_name();
-        let key = (parent_type_name.clone(), field_name.clone());
-        if let Some(&cached) = self.caches.fields_in_multiple_subgraphs.borrow().get(&key) {
-            return Ok(cached);
-        }
-        let mut count = 0u32;
-        for (_source, schema) in self.qg().subgraph_schemas() {
-            let Ok(parent_type) = schema.get_type(parent_type_name) else {
-                continue;
-            };
-            let Ok(composite): Result<CompositeTypeDefinitionPosition, _> = parent_type.try_into()
-            else {
-                continue;
-            };
-            let Ok(field_pos) = composite.field(field_name.clone()) else {
-                continue;
-            };
-            if field_pos.get(schema.schema()).is_err() {
-                continue;
-            }
-            if schema
-                .subgraph_metadata()
-                .is_some_and(|meta| meta.is_field_external(&field_pos))
-            {
-                continue;
-            }
-            count += 1;
-            if count > 1 {
-                break;
-            }
-        }
-        let in_multiple = count > 1;
-        self.caches
-            .fields_in_multiple_subgraphs
-            .borrow_mut()
-            .insert(key, in_multiple);
-        Ok(in_multiple)
+        Ok(self
+            .cached_query_graph
+            .index
+            .field_in_multiple_subgraphs(parent_type_name, field_name))
     }
 
     /// Shareable-fork propagation for children: whether some field on this

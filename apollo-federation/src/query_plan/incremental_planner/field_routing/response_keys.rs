@@ -9,9 +9,12 @@
 //! are indexed up front: the client's selections, and the @requires
 //! conditions of every field it selects, which sit beside that field.
 
+use std::sync::OnceLock;
+
 use apollo_compiler::Name;
 use hashbrown::HashMap;
 
+use crate::link::join_spec_definition::JOIN_REQUIRES_ARGUMENT_NAME;
 use crate::link::join_spec_definition::JoinSpecDefinition;
 use crate::operation::ArgumentList;
 use crate::operation::Field;
@@ -99,15 +102,9 @@ pub(crate) struct OperationResponseKeys {
 }
 
 impl OperationResponseKeys {
-    pub(crate) fn new(selection_set: &SelectionSet, supergraph: &ValidFederationSchema) -> Self {
+    pub(crate) fn new(selection_set: &SelectionSet, requires: &RequiresLookup) -> Self {
         let mut keys = Self::default();
-        let mut requires = RequiresLookup::new(supergraph);
-        keys.collect(
-            selection_set,
-            &mut Vec::new(),
-            &mut requires,
-            &mut Vec::new(),
-        );
+        keys.collect(selection_set, &mut Vec::new(), requires, &mut Vec::new());
         keys
     }
 
@@ -117,7 +114,7 @@ impl OperationResponseKeys {
         &mut self,
         selection_set: &SelectionSet,
         path: &mut Vec<Name>,
-        requires: &mut RequiresLookup,
+        requires: &RequiresLookup,
         expanding: &mut Vec<(Name, Name)>,
     ) {
         for selection in selection_set.selections.values() {
@@ -139,7 +136,7 @@ impl OperationResponseKeys {
                             continue;
                         }
                         expanding.push(site);
-                        self.collect(&conditions, path, requires, expanding);
+                        self.collect(conditions, path, requires, expanding);
                         expanding.pop();
                     }
                     if let Some(sub) = &field_sel.selection_set {
@@ -211,35 +208,66 @@ impl OperationResponseKeys {
     }
 }
 
-/// The supergraph's @requires conditions by object field, parsed once each.
-struct RequiresLookup<'a> {
-    supergraph: &'a ValidFederationSchema,
+/// Index only coordinates that declare requirements. Parsing all their field
+/// sets at planner construction retains selections that may never be used.
+pub(crate) struct RequiresLookup {
+    supergraph: ValidFederationSchema,
     join: Option<(&'static JoinSpecDefinition, Name)>,
-    parsed: HashMap<(Name, Name), Vec<SelectionSet>>,
+    fields: hashbrown::HashSet<Name>,
+    parsed: HashMap<(Name, Name), OnceLock<Vec<SelectionSet>>>,
 }
 
-impl<'a> RequiresLookup<'a> {
-    fn new(supergraph: &'a ValidFederationSchema) -> Self {
-        // A schema without the join spec has no @requires to find.
-        let join = crate::validate_supergraph_for_query_planning(supergraph)
-            .ok()
-            .and_then(|(_, join, _)| {
-                let directive = join.field_directive_definition(supergraph).ok()?;
-                Some((join, directive.name.clone()))
-            });
-        Self {
-            supergraph,
-            join,
+impl RequiresLookup {
+    pub(super) fn new(supergraph: &ValidFederationSchema) -> Self {
+        let mut lookup = Self {
+            supergraph: supergraph.clone(),
+            join: None,
+            fields: Default::default(),
             parsed: HashMap::new(),
+        };
+        let Ok((_, join, _)) = crate::validate_supergraph_for_query_planning(supergraph) else {
+            return lookup;
+        };
+        let Ok(directive) = join.field_directive_definition(supergraph) else {
+            return lookup;
+        };
+        lookup.join = Some((join, directive.name.clone()));
+        for site in supergraph
+            .referencers()
+            .get_directive(&directive.name)
+            .object_or_interface_fields()
+        {
+            let Some(definition) = site.try_get(supergraph.schema()) else {
+                continue;
+            };
+            if definition
+                .directives
+                .get_all(&directive.name)
+                .any(|application| {
+                    application
+                        .specified_argument_by_name(&JOIN_REQUIRES_ARGUMENT_NAME)
+                        .is_some()
+                })
+            {
+                lookup.fields.insert(site.field_name().clone());
+                lookup.parsed.insert(
+                    (site.type_name().clone(), site.field_name().clone()),
+                    OnceLock::new(),
+                );
+            }
         }
+        lookup
     }
 
     /// Each @requires on `field`, for every object type it can be selected
     /// on and the interfaces those implement, with the field it belongs to.
-    fn conditions_of(&mut self, field: &Field) -> Vec<((Name, Name), SelectionSet)> {
+    fn conditions_of(&self, field: &Field) -> Vec<((Name, Name), &SelectionSet)> {
         let Some((join, directive)) = &self.join else {
             return Vec::new();
         };
+        if !self.fields.contains(field.name()) {
+            return Vec::new();
+        }
         let Ok(objects) = self
             .supergraph
             .possible_runtime_types(field.field_position.parent())
@@ -262,10 +290,12 @@ impl<'a> RequiresLookup<'a> {
         let mut found = Vec::new();
         for type_name in types {
             let site = (type_name, field.name().clone());
-            let conditions = self.parsed.entry(site.clone()).or_insert_with(|| {
-                parse_requires(self.supergraph, join, directive, &site.0, field.name())
-            });
-            found.extend(conditions.iter().map(|c| (site.clone(), c.clone())));
+            if let Some(slot) = self.parsed.get(&site) {
+                let conditions = slot.get_or_init(|| {
+                    parse_requires(&self.supergraph, join, directive, &site.0, &site.1)
+                });
+                found.extend(conditions.iter().map(|c| (site.clone(), c)));
+            }
         }
         found
     }
@@ -314,6 +344,32 @@ mod tests {
     use super::*;
     use crate::schema::ValidFederationSchema;
 
+    #[test]
+    fn requirements_are_parsed_only_for_selected_fields() {
+        let schema = crate::Supergraph::new(include_str!("../fixtures/requires.graphql"))
+            .unwrap()
+            .schema;
+        let lookup = RequiresLookup::new(&schema);
+        let site = (name!("Product"), name!("shippingCost"));
+        assert!(lookup.parsed[&site].get().is_none());
+        let operation = crate::operation::Operation::parse(
+            schema,
+            "{ product { shippingCost } }",
+            "test.graphql",
+        )
+        .unwrap();
+        OperationResponseKeys::new(&operation.selection_set, &lookup);
+        assert_eq!(lookup.parsed[&site].get().unwrap().len(), 1);
+        assert_eq!(
+            lookup
+                .parsed
+                .values()
+                .filter(|slot| slot.get().is_some())
+                .count(),
+            1
+        );
+    }
+
     fn schema() -> ValidFederationSchema {
         let sdl = r#"
             type Query { t: T }
@@ -330,7 +386,7 @@ mod tests {
     fn keys_for(operation: &str) -> OperationResponseKeys {
         let op = crate::operation::Operation::parse(schema(), operation, "op.graphql")
             .expect("valid operation");
-        OperationResponseKeys::new(&op.selection_set, &schema())
+        OperationResponseKeys::new(&op.selection_set, &RequiresLookup::new(&schema()))
     }
 
     /// The first field of a condition parsed on `T`.

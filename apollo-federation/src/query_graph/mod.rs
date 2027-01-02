@@ -219,7 +219,10 @@ impl QueryGraphEdge {
         }
     }
 
-    fn satisfies_override_conditions(&self, conditions_to_check: &OverrideConditions) -> bool {
+    pub(crate) fn satisfies_override_conditions(
+        &self,
+        conditions_to_check: &OverrideConditions,
+    ) -> bool {
         if let Some(override_condition) = &self.override_condition {
             override_condition.check(conditions_to_check)
         } else {

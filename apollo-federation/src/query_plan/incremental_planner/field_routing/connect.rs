@@ -172,7 +172,7 @@ impl FieldRoutingSearchSpace {
                 // the connector group merges at the pending's response path.
                 let source = self.node_source(pending.query_graph_node)?;
                 let key_locally_resolvable =
-                    self.can_resolve_in_place(pending.query_graph_node, key_conditions, &source)?;
+                    self.can_resolve_in_place(pending.query_graph_node, key_conditions)?;
                 let (local_key, routed_key) =
                     self.split_anchor_key(state, pending, key_conditions, key_locally_resolvable)?;
                 let (input_path, needed_under) = input_gate(pending)?;

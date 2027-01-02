@@ -30,39 +30,6 @@ use crate::schema::ValidFederationSchema;
 use crate::schema::position::CompositeTypeDefinitionPosition;
 
 impl FieldRoutingSearchSpace {
-    /// Can this subgraph resolve every field in `conditions` at `type_pos`?
-    pub(super) fn can_satisfy(
-        &self,
-        conditions: &SelectionSet,
-        type_pos: &CompositeTypeDefinitionPosition,
-        schema: &ValidFederationSchema,
-    ) -> bool {
-        can_satisfy_conditions(conditions, type_pos, schema)
-    }
-
-    /// Cached wrapper around `can_satisfy`: keyed by (Arc pointer of
-    /// conditions, type name, subgraph name) so repeated checks for the
-    /// same condition set at the same position short-circuit.
-    pub(super) fn cached_can_satisfy(
-        &self,
-        conditions: &Arc<SelectionSet>,
-        type_pos: &CompositeTypeDefinitionPosition,
-        subgraph: &Arc<str>,
-        schema: &ValidFederationSchema,
-    ) -> bool {
-        let key = (
-            super::ConditionsKey::new(conditions),
-            type_pos.type_name().clone(),
-            subgraph.clone(),
-        );
-        if let Some(&cached) = self.caches.can_satisfy.borrow().get(&key) {
-            return cached;
-        }
-        let result = self.can_satisfy(conditions, type_pos, schema);
-        self.caches.can_satisfy.borrow_mut().insert(key, result);
-        result
-    }
-
     /// Can every field in `conditions` be resolved at `node` via outgoing edges?
     pub(super) fn conditions_resolvable_at_node(
         &self,
