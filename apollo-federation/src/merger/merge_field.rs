@@ -295,17 +295,6 @@ impl Merger {
 
         self.merge_description(&without_external, dest)?;
         self.record_applied_directives_to_merge(&without_external, dest)?;
-        let arg_names = self.add_arguments_shallow(&without_external, dest)?;
-
-        for arg_name in arg_names {
-            let subgraph_args = map_sources(&without_external, |field| {
-                field
-                    .as_ref()
-                    .map(|f| f.argument_position(arg_name.clone()))
-            });
-            let dest_arg = dest.argument_position(arg_name);
-            self.merge_argument(&subgraph_args, &dest_arg)?;
-        }
 
         // Note that due to @interfaceObject, it's possible that `withoutExternal` is "empty" (has no
         // non-undefined at all) but to still get here. That is, we can have:
@@ -335,26 +324,40 @@ impl Merger {
         // But because the first subgraph is the only one to have `T` and `x` is
         // external there, `withoutExternal` will be false.
         //
-        // Anyway, we still need to merge a type in the supergraph, so in that case
-        // we use merge the external declarations directly.
-
-        // Use sources with defined values if available, otherwise fall back to original sources
-        // This mirrors the TypeScript logic: someSources(withoutExternal, isDefined) ? withoutExternal : sources
-        let sources_for_type_merge =
+        // The @interfaceObject fields are what resolves the field in that case, so its type and
+        // arguments come from them and not from the external declarations.
+        let interface_object_sources =
             if Self::some_sources(&without_external, |source, _| source.is_some()) {
-                &without_external
+                None
             } else {
-                sources
+                Some(self.interface_object_field_sources(sources, dest)?)
             };
+        let resolving_sources = interface_object_sources
+            .as_ref()
+            .unwrap_or(&without_external);
 
-        let all_types_equal = self.merge_type_reference(sources_for_type_merge, dest, false)?;
+        let arg_names = self.add_arguments_shallow(resolving_sources, dest)?;
+        for arg_name in arg_names {
+            let subgraph_args = map_sources(resolving_sources, |field| {
+                field
+                    .as_ref()
+                    .map(|f| f.argument_position(arg_name.clone()))
+            });
+            let dest_arg = dest.argument_position(arg_name);
+            self.merge_argument(&subgraph_args, &dest_arg)?;
+        }
+
+        let all_types_equal = self.merge_type_reference(resolving_sources, dest, false)?;
 
         // Convert to FieldDefinitionPosition types for external field validation
         let field_sources: Sources<FieldDefinitionPosition> = sources
             .iter()
             .map(|(idx, source)| {
-                let field_pos = source.clone().map(|pos| pos.into());
-                (*idx, field_pos)
+                // Mismatch errors should also name the subgraphs that resolve the field.
+                let source = source
+                    .as_ref()
+                    .or_else(|| interface_object_sources.as_ref()?.get(idx)?.as_ref());
+                (*idx, source.cloned().map(Into::into))
             })
             .collect();
 
@@ -364,6 +367,28 @@ impl Merger {
         self.add_join_field(sources, dest, all_types_equal, merge_context)?;
         self.add_join_directive_directives(sources, dest)?;
         Ok(())
+    }
+
+    /// The non-external `@interfaceObject` fields providing `dest` in the subgraphs that do not
+    /// define its parent type.
+    fn interface_object_field_sources(
+        &self,
+        sources: &Sources<ObjectOrInterfaceFieldDefinitionPosition>,
+        dest: &ObjectOrInterfaceFieldDefinitionPosition,
+    ) -> Result<Sources<ObjectOrInterfaceFieldDefinitionPosition>, FederationError> {
+        let mut interface_object_sources = Sources::default();
+        for idx in sources.keys() {
+            // A subgraph has at most one such field, since the @interfaceObject types of a
+            // subgraph can not share an implementation type.
+            let field = self
+                .fields_in_source_if_abstracted_by_interface_object(dest, *idx)?
+                .into_iter()
+                .find(|field| !self.is_field_external(*idx, &field.clone().into()));
+            if let Some(field) = field {
+                interface_object_sources.insert(*idx, Some(field.into()));
+            }
+        }
+        Ok(interface_object_sources)
     }
 
     /// Given a supergraph field `f` for an object type `T` and a given subgraph (identified by its index) where

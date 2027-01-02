@@ -614,6 +614,308 @@ fn interface_object_field_tag_propagates_to_locally_external_field() {
 }
 
 #[test]
+fn interface_object_field_arguments_kept_on_locally_external_field() {
+    // `Book.name` is only external where `Book` is defined, since subgraph-a provides it through
+    // the `@interfaceObject`. Its arguments must still reach the supergraph, or the `@requires`
+    // argument can not be validated against it.
+    let subgraph_a = r#"
+        extend schema
+            @link(url: "https://specs.apollo.dev/federation/v2.5", import: ["@key", "@interfaceObject"])
+
+        type Query {
+            product: Product
+        }
+
+        enum Format {
+            SHORT
+            LONG
+        }
+
+        type Product @key(fields: "id") @interfaceObject {
+            id: ID!
+            name(format: Format): String
+        }
+    "#;
+
+    let subgraph_b = r#"
+        extend schema
+            @link(url: "https://specs.apollo.dev/federation/v2.5", import: ["@key", "@external", "@requires"])
+
+        type Query {
+            book: Book
+        }
+
+        enum Format {
+            SHORT
+            LONG
+        }
+
+        interface Product @key(fields: "id") {
+            id: ID!
+        }
+
+        type Book implements Product @key(fields: "id") {
+            id: ID!
+            name(format: Format): String @external
+            description: String @requires(fields: "name(format: LONG)")
+        }
+    "#;
+
+    let parsed_a =
+        Subgraph::parse("subgraph-a", "http://example.com", subgraph_a).expect("valid subgraph");
+    let parsed_b =
+        Subgraph::parse("subgraph-b", "http://example.com", subgraph_b).expect("valid subgraph");
+
+    let supergraph = compose(vec![parsed_a, parsed_b]).expect("Expected composition to succeed");
+
+    let name_field = supergraph
+        .schema()
+        .schema()
+        .type_field("Book", "name")
+        .expect("Book.name field should exist");
+    assert_eq!(
+        name_field.to_string(),
+        r#"name(format: Format): String @join__field(graph: SUBGRAPH_B, external: true)"#,
+    );
+}
+
+/// Composes `Book.name`, declared `@external` with `external_args`, with one subgraph per entry of
+/// `provided_args`, each providing `name` with those arguments through an `@interfaceObject`.
+fn compose_external_field_provided_by_interface_objects(
+    external_args: &str,
+    provided_args: &[&str],
+    requires: &str,
+) -> Result<Supergraph<Satisfiable>, CompositionFailure> {
+    let book = format!(
+        r#"
+        type Query {{
+          book: Book
+        }}
+
+        interface Product @key(fields: "id") {{
+          id: ID!
+        }}
+
+        type Book implements Product @key(fields: "id") {{
+          id: ID!
+          name{external_args}: String @external
+          description: String @requires(fields: "{requires}")
+        }}
+        "#
+    );
+    let providers: Vec<_> = provided_args
+        .iter()
+        .map(|args| {
+            format!(
+                r#"
+                type Product @key(fields: "id") @interfaceObject {{
+                  id: ID!
+                  name{args}: String @shareable
+                }}
+                "#
+            )
+        })
+        .collect();
+    let mut services = vec![ServiceDefinition {
+        name: "books",
+        type_defs: &book,
+    }];
+    for (name, type_defs) in ["provider1", "provider2"].into_iter().zip(&providers) {
+        services.push(ServiceDefinition { name, type_defs });
+    }
+    compose_as_fed2_subgraphs(&services)
+}
+
+fn book_name_field(supergraph: &Supergraph<Satisfiable>) -> String {
+    supergraph
+        .schema()
+        .schema()
+        .type_field("Book", "name")
+        .expect("Book.name field should exist")
+        .to_string()
+}
+
+#[test]
+fn interface_object_field_arguments_win_over_external_declaration() {
+    // The external declaration accepts more than the `@interfaceObject` field that resolves it.
+    let supergraph = compose_external_field_provided_by_interface_objects(
+        "(max: Int, unknown: Int)",
+        &["(max: Int!)"],
+        "name(max: 1)",
+    )
+    .expect("Expected composition to succeed");
+    assert_snapshot!(
+        book_name_field(&supergraph),
+        @"name(max: Int!): String @join__field(graph: BOOKS, external: true)"
+    );
+}
+
+#[test]
+fn interface_object_field_arguments_are_intersected() {
+    let supergraph = compose_external_field_provided_by_interface_objects(
+        "(max: Int, only1: Int)",
+        &["(max: Int, only1: Int)", "(max: Int)"],
+        "name(max: 1)",
+    )
+    .expect("Expected composition to succeed");
+    assert_snapshot!(
+        book_name_field(&supergraph),
+        @"name(max: Int): String @join__field(graph: BOOKS, external: true)"
+    );
+}
+
+#[test]
+fn rejects_external_declaration_missing_interface_object_field_argument() {
+    let result = compose_external_field_provided_by_interface_objects("", &["(max: Int)"], "name");
+    assert_composition_errors(
+        &result,
+        &[(
+            "EXTERNAL_ARGUMENT_MISSING",
+            r#"Field "Book.name" is missing argument "Book.name(max:)" in some subgraphs where it is marked @external: argument "Book.name(max:)" is declared in subgraph "provider1" but not in subgraph "books" (where "Book.name" is @external)."#,
+        )],
+    );
+}
+
+#[test]
+fn rejects_external_argument_type_incompatible_with_interface_object_field() {
+    let result = compose_external_field_provided_by_interface_objects(
+        "(max: String)",
+        &["(max: Int)"],
+        "name",
+    );
+    assert_composition_errors(
+        &result,
+        &[(
+            "EXTERNAL_ARGUMENT_TYPE_MISMATCH",
+            r#"Type of argument "Book.name(max:)" is incompatible across subgraphs (where "Book.name" is marked @external): it has type "Int" in subgraph "provider1" but type "String" in subgraph "books""#,
+        )],
+    );
+}
+
+#[test]
+fn rejects_external_argument_default_different_from_interface_object_field() {
+    let result = compose_external_field_provided_by_interface_objects(
+        "(max: Int = 1)",
+        &["(max: Int = 2)"],
+        "name",
+    );
+    assert_composition_errors(
+        &result,
+        &[(
+            "EXTERNAL_ARGUMENT_DEFAULT_MISMATCH",
+            r#"Argument "Book.name(max:)" has incompatible defaults across subgraphs (where "Book.name" is marked @external): it has default value 2 in subgraph "provider1" but default value 1 in subgraph "books""#,
+        )],
+    );
+}
+
+/// Composes `Book.pet`, declared `@external` with `external_type`, with one subgraph per entry of
+/// `provided_types`, each providing `pet` with that type through an `@interfaceObject`.
+fn compose_external_field_type_provided_by_interface_objects(
+    external_type: &str,
+    provided_types: &[&str],
+) -> Result<Supergraph<Satisfiable>, CompositionFailure> {
+    let pets = r#"
+        interface Animal {
+          name: String
+        }
+
+        type Dog implements Animal {
+          name: String @shareable
+        }
+    "#;
+    let books = format!(
+        r#"
+        {pets}
+
+        type Query {{
+          book: Book
+        }}
+
+        interface Product @key(fields: "id") {{
+          id: ID!
+        }}
+
+        type Book implements Product @key(fields: "id") {{
+          id: ID!
+          pet: {external_type} @external
+          description: String @requires(fields: "pet {{ name }}")
+        }}
+        "#
+    );
+    let providers: Vec<_> = provided_types
+        .iter()
+        .map(|ty| {
+            format!(
+                r#"
+                {pets}
+
+                type Product @key(fields: "id") @interfaceObject {{
+                  id: ID!
+                  pet: {ty} @shareable
+                }}
+                "#
+            )
+        })
+        .collect();
+    let mut services = vec![ServiceDefinition {
+        name: "books",
+        type_defs: &books,
+    }];
+    for (name, type_defs) in ["provider1", "provider2"].into_iter().zip(&providers) {
+        services.push(ServiceDefinition { name, type_defs });
+    }
+    compose_as_fed2_subgraphs(&services)
+}
+
+fn book_pet_field(supergraph: &Supergraph<Satisfiable>) -> String {
+    supergraph
+        .schema()
+        .schema()
+        .type_field("Book", "pet")
+        .expect("Book.pet field should exist")
+        .to_string()
+}
+
+#[test]
+fn interface_object_field_type_wins_over_narrower_external_type() {
+    // `books` never resolves `Book.pet`, so the supergraph can not promise its narrower type.
+    let supergraph =
+        compose_external_field_type_provided_by_interface_objects("Dog!", &["Dog", "Dog!"])
+            .expect("Expected composition to succeed");
+    assert_snapshot!(
+        book_pet_field(&supergraph),
+        @r#"pet: Dog @join__field(graph: BOOKS, external: true, type: "Dog!")"#
+    );
+
+    let supergraph =
+        compose_external_field_type_provided_by_interface_objects("Dog", &["Animal", "Dog"])
+            .expect("Expected composition to succeed");
+    assert_snapshot!(
+        book_pet_field(&supergraph),
+        @r#"pet: Animal @join__field(graph: BOOKS, external: true, type: "Dog")"#
+    );
+}
+
+#[test]
+fn rejects_external_type_incompatible_with_interface_object_field() {
+    for (external_type, provided_type) in [
+        ("Dog!", "Dog"),
+        ("Dog", "Dog!"),
+        ("Dog", "Animal"),
+        ("Animal", "Dog"),
+    ] {
+        let result = compose_external_field_type_provided_by_interface_objects(
+            external_type,
+            &[provided_type],
+        );
+        let message = format!(
+            r#"Type of field "Book.pet" is incompatible across subgraphs (where marked @external): it has type "{provided_type}" in subgraph "provider1" but type "{external_type}" in subgraph "books""#
+        );
+        assert_composition_errors(&result, &[("EXTERNAL_TYPE_MISMATCH", &message)]);
+    }
+}
+
+#[test]
 fn interface_with_non_resolvable_key_does_not_require_all_implementations() {
     // subgraphA defines the interface with a resolvable key and all implementations
     let subgraph_a = ServiceDefinition {
