@@ -1716,9 +1716,9 @@ dependencies = [
 
 [[package]]
 name = "ci_info"
-version = "0.14.15"
+version = "0.14.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d502ead02cc105c33a87aa76817cdca915a7576b59caba5eeb4e7abdd633f23"
+checksum = "4786158b75fc29eaf8755f0d1220a5620aed28f488e4f53ace16081f60d7bfd9"
 dependencies = [
  "envmnt",
  "serde",
