@@ -147,21 +147,7 @@ impl<'schema> Selection<'schema> {
                 let concrete_type_refs = match return_type_ref.extended() {
                     ExtendedType::Object(_) => vec![return_type_ref],
 
-                    ExtendedType::Interface(interface_type) => schema
-                        .types
-                        .values()
-                        .filter_map(|t| {
-                            if let ExtendedType::Object(o) = t {
-                                if o.implements_interfaces.contains(&interface_type.name) {
-                                    SchemaTypeRef::new(schema, &o.name)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        })
-                        .collect(),
+                    ExtendedType::Interface(_) => interface_selection_types(return_type_ref),
 
                     ExtendedType::Union(union_type) => union_type
                         .members
@@ -474,6 +460,24 @@ pub(super) fn validate_selection_variables<'a>(
     Ok(())
 }
 
+/// The types to validate a selection on an interface against: each object that implements it, or
+/// the interface itself if there are none, so that the selected fields are still checked.
+fn interface_selection_types(interface: SchemaTypeRef<'_>) -> Vec<SchemaTypeRef<'_>> {
+    let schema = interface.schema();
+    let objects: Vec<_> = schema
+        .types
+        .values()
+        .filter_map(|ty| ty.as_object())
+        .filter(|object| object.implements_interfaces.contains(interface.name()))
+        .filter_map(|object| SchemaTypeRef::new(schema, &object.name))
+        .collect();
+    if objects.is_empty() {
+        vec![interface]
+    } else {
+        objects
+    }
+}
+
 struct SelectionValidator<'schema> {
     schema: &'schema SchemaInfo<'schema>,
     root: PathPart<'schema>,
@@ -735,28 +739,8 @@ impl<'schema> SelectionValidator<'schema> {
                                         self.walk_selection_with_shape(concrete_ref, field_shape)?;
                                     }
                                 }
-                                (ExtendedType::Interface(interface_type), true) => {
-                                    // Expand interface to concrete implementing
-                                    // types and validate against each.
-                                    let concrete_refs: Vec<_> = self
-                                        .schema
-                                        .types
-                                        .values()
-                                        .filter_map(|t| {
-                                            if let ExtendedType::Object(o) = t {
-                                                if o.implements_interfaces
-                                                    .contains(&interface_type.name)
-                                                {
-                                                    SchemaTypeRef::new(self.schema, &o.name)
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .collect();
-                                    for concrete_ref in concrete_refs {
+                                (ExtendedType::Interface(_), true) => {
+                                    for concrete_ref in interface_selection_types(field_type_ref) {
                                         self.walk_selection_with_shape(concrete_ref, field_shape)?;
                                     }
                                 }

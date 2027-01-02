@@ -552,6 +552,8 @@ impl SchemaQueryGraphBuilder {
                 // avoids unnecessary type exploding in practice).
                 if self.subgraph.is_some() {
                     self.maybe_add_interface_fields_edges(pos.clone(), node)?;
+                } else {
+                    self.maybe_add_unimplemented_interface_fields_edges(pos.clone(), node)?;
                 }
                 self.add_abstract_type_edges(pos.into(), node)?;
             }
@@ -755,6 +757,40 @@ impl SchemaQueryGraphBuilder {
         //
         // Note that __typename will never be external and will always provided by all local runtime
         // types, so we unconditionally add the edge here.
+        self.add_edge_for_field(
+            interface_type_definition_position
+                .introspection_typename_field()
+                .into(),
+            head,
+            false,
+        )
+    }
+
+    /// The fields of a supergraph interface are normally validated through its implementations. An
+    /// interface without any is still valid GraphQL and its fields can be queried, so they need
+    /// edges of their own or satisfiability would never look at them.
+    fn maybe_add_unimplemented_interface_fields_edges(
+        &mut self,
+        interface_type_definition_position: InterfaceTypeDefinitionPosition,
+        head: NodeIndex,
+    ) -> Result<(), FederationError> {
+        let schema = self.base.query_graph.schema()?;
+        if !schema
+            .possible_runtime_types(interface_type_definition_position.clone().into())?
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let fields = interface_type_definition_position
+            .get(schema.schema())?
+            .fields
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        for field_name in fields {
+            let pos = interface_type_definition_position.field(field_name);
+            self.add_edge_for_field(pos.into(), head, false)?;
+        }
         self.add_edge_for_field(
             interface_type_definition_position
                 .introspection_typename_field()

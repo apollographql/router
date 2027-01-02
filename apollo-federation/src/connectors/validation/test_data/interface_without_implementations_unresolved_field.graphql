@@ -1,0 +1,27 @@
+extend schema
+  @link(
+    url: "https://specs.apollo.dev/federation/v2.11"
+    import: ["@key", "@external"]
+  )
+  @link(
+    url: "https://specs.apollo.dev/connect/v0.4"
+    import: ["@connect", "@source"]
+  )
+  @source(name: "api", http: { baseURL: "https://api.example.com/" })
+
+type Query {
+  ping: String @connect(source: "api", http: { GET: "/ping" }, selection: "$")
+  item: Item @connect(source: "api", http: { GET: "/item" }, selection: "id")
+}
+
+# No connector returns `Node`. Its key can't resolve anything either, as entities are objects.
+interface Node @key(fields: "id") {
+  id: ID!
+  secret: String
+}
+
+# A connector returns `Item` without selecting `name`.
+interface Item {
+  id: ID!
+  name: String
+}

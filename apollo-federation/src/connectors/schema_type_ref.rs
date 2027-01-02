@@ -261,7 +261,14 @@ impl<'schema> SchemaTypeRef<'schema> {
                             .flat_map(|type_ref| type_ref.get_fields(field_name))
                             .collect::<IndexMap<_, _>>()
                     })
-                    .unwrap_or_default(),
+                    // Nothing implements the interface, so only its own fields are left.
+                    .unwrap_or_else(|| {
+                        i.fields
+                            .get(field_name)
+                            .map(|field_def| (i.name.to_string(), field_def))
+                            .into_iter()
+                            .collect()
+                    }),
 
                 ExtendedType::Union(u) => u
                     .members

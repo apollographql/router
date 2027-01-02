@@ -1,0 +1,14 @@
+---
+source: apollo-federation/src/connectors/validation/mod.rs
+expression: errors
+input_file: apollo-federation/src/connectors/validation/test_data/interface_without_implementations_missing_field.graphql
+---
+[
+    Message {
+        code: SelectedFieldNotFound,
+        message: "`@connect(selection:)` on `Query.node` contains field `missing`, which does not exist on `Node`.",
+        locations: [
+            14:68..14:75,
+        ],
+    },
+]

@@ -977,8 +977,15 @@ impl TransitionPathWithLazyIndirectPaths {
                                     )
                                 })
                                 .process_results(|iter| iter.collect::<Vec<_>>())?;
+                            // Entities are always objects, so an interface that nothing implements
+                            // can't be resolved, whatever its keys say.
+                            let has_no_implementations = parent_type_pos_in_subgraph
+                                .is_interface_type()
+                                && subgraph_schema
+                                    .possible_runtime_types(parent_type_pos_in_subgraph.clone())?
+                                    .is_empty();
                             ensure!(
-                                key_resolvables.iter().all(Not::not),
+                                has_no_implementations || key_resolvables.iter().all(Not::not),
                                 "After transition {}, expected type {} in {} to have no resolvable keys",
                                 transition,
                                 parent_type_pos_in_subgraph,
@@ -995,6 +1002,12 @@ impl TransitionPathWithLazyIndirectPaths {
                                 // recalls the entity by them.
                                 format!(
                                     "no @lookup field in subgraph \"{subgraph}\" resolves {kind_of_type} \"{tail_type_pos}\"",
+                                )
+                            } else if has_no_implementations
+                                && key_resolvables.iter().any(|resolvable| *resolvable)
+                            {
+                                format!(
+                                    "no type implements interface \"{tail_type_pos}\" in subgraph \"{subgraph}\", so none of its @key can be resolved",
                                 )
                             } else if key_resolvables.is_empty() {
                                 format!(

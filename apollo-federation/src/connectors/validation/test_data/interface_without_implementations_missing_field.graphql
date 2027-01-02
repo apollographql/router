@@ -1,0 +1,19 @@
+extend schema
+  @link(
+    url: "https://specs.apollo.dev/federation/v2.11"
+    import: ["@key", "@external"]
+  )
+  @link(
+    url: "https://specs.apollo.dev/connect/v0.4"
+    import: ["@connect", "@source"]
+  )
+  @source(name: "api", http: { baseURL: "https://api.example.com/" })
+
+type Query {
+  node: Node
+    @connect(source: "api", http: { GET: "/node" }, selection: "id missing")
+}
+
+interface Node {
+  id: ID!
+}

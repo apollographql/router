@@ -1,0 +1,28 @@
+---
+source: apollo-federation/src/connectors/validation/mod.rs
+expression: errors
+input_file: apollo-federation/src/connectors/validation/test_data/interface_without_implementations_unresolved_field.graphql
+---
+[
+    Message {
+        code: ConnectorsUnresolvedField,
+        message: "No connector resolves field `Node.id`. It must have a `@connect` directive or appear in `@connect(selection:)`.",
+        locations: [
+            19:3..19:10,
+        ],
+    },
+    Message {
+        code: ConnectorsUnresolvedField,
+        message: "No connector resolves field `Node.secret`. It must have a `@connect` directive or appear in `@connect(selection:)`.",
+        locations: [
+            20:3..20:17,
+        ],
+    },
+    Message {
+        code: ConnectorsUnresolvedField,
+        message: "No connector resolves field `Item.name`. It must have a `@connect` directive or appear in `@connect(selection:)`.",
+        locations: [
+            26:3..26:15,
+        ],
+    },
+]
