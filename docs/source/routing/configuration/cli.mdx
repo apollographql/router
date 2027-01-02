@@ -191,7 +191,9 @@ An OCI reference to a graph artifact that contains the supergraph schema for the
 The reference can use a SHA256 digest or a [tag](/graphos/platform/schema-management/delivery/graph-artifacts/tags). Tag references require `--hot-reload`. Digest references can't be used with `--hot-reload`.<br/><br/>
 
 When you set this option, the router uses the schema from the specified graph artifact instead of Apollo Uplink.
-The router also fetches its entitlement from the same registry when the graph artifact manifest carries an entitlement identifier; persisted queries still come from Uplink.<br/><br/>
+The router also fetches its entitlement from the same registry when the graph artifact manifest carries an entitlement identifier; persisted queries always come from Uplink on this path.<br/><br/>
+
+This option is deprecated and will be removed in a future release; declare the reference as [`registry.artifacts.graph`](/graphos/routing/configuration/yaml#registry) in `router.yaml` instead. Setting this option together with a `registry` section in `router.yaml` is a configuration error. The `registry` section is also the only way to declare the persisted-queries artifact.<br/><br/>
 
 </td>
 </tr>
