@@ -210,6 +210,9 @@ struct Collector<'a> {
     concrete: &'a Name,
     /// The most field sets any combination may produce.
     limit: usize,
+    /// Whether the alternatives of a value are read together, as one field set, rather than as one
+    /// field set each.
+    merge_alternatives: bool,
     /// Set when a combination would exceed `limit`, which stops it from growing.
     exceeded: Cell<bool>,
 }
@@ -223,11 +226,15 @@ impl Collector<'_> {
     /// conditions leave out the alternatives that do not apply to the concrete type. Below a path
     /// the runtime type is unknown statically, so a type condition is kept as a fragment.
     fn value(&self, value: &SelectedValue, at_root: bool) -> Vec<String> {
-        value
+        let selections: Vec<String> = value
             .alternatives
             .iter()
             .flat_map(|entry| self.entry(entry, at_root))
-            .collect()
+            .collect();
+        if self.merge_alternatives && !selections.is_empty() {
+            return vec![selections.join(" ")];
+        }
+        selections
     }
 
     fn entry(&self, entry: &SelectedValueEntry, at_root: bool) -> Vec<String> {
@@ -255,7 +262,7 @@ impl Collector<'_> {
             if let Some(type_condition) = &segment.type_condition {
                 text = Some(inline_fragment(type_condition, text.as_deref()));
             }
-            let field = segment.field.to_string();
+            let field = field_text(&segment.field, &segment.arguments);
             text = Some(match text {
                 Some(selection) => format!("{field} {{ {selection} }}"),
                 None => field,
@@ -276,7 +283,9 @@ impl Collector<'_> {
             .fold(vec![String::new()], |combinations, selected| {
                 let options = match selected {
                     SelectedObjectField::Labeled(_, value) => self.value(value, at_root),
-                    SelectedObjectField::Shorthand(name, _) => vec![name.to_string()],
+                    SelectedObjectField::Shorthand(name, arguments) => {
+                        vec![field_text(name, arguments)]
+                    }
                 };
                 cross_product(&combinations, &options, self.limit).unwrap_or_else(|| {
                     self.exceeded.set(true);
@@ -314,6 +323,20 @@ pub(crate) fn cross_product(
     )
 }
 
+/// A field with the arguments the selection map gives it, as they would be written in a field set.
+/// A `@require` map may read a field with arguments, so dropping them would select a different
+/// (or an invalid) field.
+fn field_text(name: &Name, arguments: &[Node<ast::Argument>]) -> String {
+    if arguments.is_empty() {
+        return name.to_string();
+    }
+    let arguments: Vec<String> = arguments
+        .iter()
+        .map(|a| format!("{}: {}", a.name, a.value))
+        .collect();
+    format!("{name}({})", arguments.join(", "))
+}
+
 fn inline_fragment(type_condition: &Name, selection: Option<&str>) -> String {
     format!(
         "... on {type_condition} {{ {} }}",
@@ -338,8 +361,27 @@ pub(crate) fn selections_for_type(
         schema,
         concrete,
         limit,
+        merge_alternatives: false,
         exceeded: Cell::new(false),
     };
     let selections = collector.value(value, true);
     (!collector.exceeded.get() && selections.len() <= limit).then_some(selections)
+}
+
+/// Every output field `value` reads when the root object has the concrete type `concrete`, over all
+/// of its alternatives, as the text of one field set. `None` when no alternative applies.
+pub(crate) fn merged_selection_for_type(
+    value: &SelectedValue,
+    schema: &Schema,
+    concrete: &Name,
+) -> Option<String> {
+    let collector = Collector {
+        schema,
+        concrete,
+        // Merged alternatives never multiply.
+        limit: 1,
+        merge_alternatives: true,
+        exceeded: Cell::new(false),
+    };
+    collector.value(value, true).pop()
 }

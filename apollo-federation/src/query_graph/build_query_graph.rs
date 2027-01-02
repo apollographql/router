@@ -6,6 +6,7 @@ use apollo_compiler::collections::IndexMap;
 use apollo_compiler::collections::IndexSet;
 use apollo_compiler::schema::DirectiveList;
 use apollo_compiler::schema::ExtendedType;
+use apollo_compiler::schema::FieldDefinition;
 use apollo_compiler::validation::Valid;
 use itertools::Itertools;
 use petgraph::Direction;
@@ -15,6 +16,7 @@ use petgraph::visit::EdgeRef;
 use strum::IntoEnumIterator;
 
 use crate::bail;
+use crate::composite_schemas::CompositeNames;
 use crate::error::FederationError;
 use crate::error::SingleFederationError;
 use crate::link::federation_spec_definition::FederationSpecDefinition;
@@ -32,6 +34,7 @@ use crate::query_graph::QueryGraphNode;
 use crate::query_graph::QueryGraphNodeType;
 use crate::query_plan::query_planning_traversal::non_local_selections_estimation::precompute_non_local_selection_metadata;
 use crate::schema::ValidFederationSchema;
+use crate::schema::field_selection_map::value::merged_selection_for_type;
 use crate::schema::field_set::parse_field_set;
 use crate::schema::position::AbstractTypeDefinitionPosition;
 use crate::schema::position::CompositeTypeDefinitionPosition;
@@ -408,6 +411,21 @@ struct SchemaQueryGraphBuilder {
 struct SchemaQueryGraphBuilderSubgraphData {
     federation_spec_definition: &'static FederationSpecDefinition,
     api_schema: ValidFederationSchema,
+    /// `@require`, when the subgraph is a GraphQL Federation source schema.
+    require_directive_name: Option<Name>,
+}
+
+/// The name of `@require` in a GraphQL Federation source schema, or `None` for any other subgraph.
+fn source_schema_require_name(
+    schema: &ValidFederationSchema,
+    federation_spec_definition: &'static FederationSpecDefinition,
+) -> Option<Name> {
+    schema
+        .subgraph_metadata()
+        .is_some_and(|metadata| metadata.is_composite_schema())
+        .then(|| CompositeNames::new(schema, federation_spec_definition))
+        .flatten()
+        .map(|names| names.require)
 }
 
 impl SchemaQueryGraphBuilder {
@@ -426,6 +444,10 @@ impl SchemaQueryGraphBuilder {
             Some(SchemaQueryGraphBuilderSubgraphData {
                 federation_spec_definition,
                 api_schema,
+                require_directive_name: source_schema_require_name(
+                    &schema,
+                    federation_spec_definition,
+                ),
             })
         } else {
             None
@@ -746,7 +768,10 @@ impl SchemaQueryGraphBuilder {
                     is_provided_by_all_local_types = false;
                 }
             }
-            if is_external || !is_provided_by_all_local_types {
+            if is_external
+                || !is_provided_by_all_local_types
+                || self.has_require_argument(&pos.clone().into())?
+            {
                 continue;
             }
             self.add_edge_for_field(pos.into(), head, false)?;
@@ -794,7 +819,29 @@ impl SchemaQueryGraphBuilder {
         } else {
             false
         };
-        Ok(!is_external && !has_requires)
+        let has_require = self.has_require_argument(&object_field_definition_position.into())?;
+        Ok(!is_external && !has_requires && !has_require)
+    }
+
+    /// Whether a field of a GraphQL Federation source schema applies `@require` to an argument.
+    /// Like a `@requires`, it has to be fetched per implementation of an interface, after its
+    /// requirements.
+    fn has_require_argument(
+        &self,
+        field_definition_position: &FieldDefinitionPosition,
+    ) -> Result<bool, FederationError> {
+        let Some(require_name) = self
+            .subgraph
+            .as_ref()
+            .and_then(|subgraph| subgraph.require_directive_name.as_ref())
+        else {
+            return Ok(false);
+        };
+        Ok(field_definition_position
+            .get(self.base.query_graph.schema()?.schema())?
+            .arguments
+            .iter()
+            .any(|argument| argument.directives.has(require_name)))
     }
 
     fn add_abstract_type_edges(
@@ -1539,6 +1586,11 @@ impl FederatedQueryGraphBuilder {
                 )?;
                 all_conditions.push(conditions);
             }
+            if let Some(conditions) =
+                self.require_conditions(subgraph_data, field_definition_position, field)?
+            {
+                all_conditions.push(conditions);
+            }
             if all_conditions.is_empty() {
                 continue;
             }
@@ -1564,6 +1616,59 @@ impl FederatedQueryGraphBuilder {
             edge_weight_mut.conditions = Some(Arc::new(new_conditions));
         }
         Ok(())
+    }
+
+    /// Everything the `@require` arguments of a field read, as one selection set. Which
+    /// alternative of a selection map supplies the argument depends on the fetched data, so all of
+    /// them have to be reachable. `None` when no argument applies `@require`.
+    fn require_conditions(
+        &self,
+        subgraph_data: &FederatedQueryGraphBuilderSubgraphData,
+        field_definition_position: &FieldDefinitionPosition,
+        field: &FieldDefinition,
+    ) -> Result<Option<SelectionSet>, FederationError> {
+        let Some(require_name) = &subgraph_data.require_directive_definition_name else {
+            return Ok(None);
+        };
+        let parent = field_definition_position.parent().type_name().clone();
+        let mut selections = Vec::new();
+        for argument in &field.arguments {
+            let Some(directive) = argument.directives.get(require_name) else {
+                continue;
+            };
+            // An interface field gets no edge when it or an implementation applies `@require` (see
+            // `has_require_argument`), so its requirements are always read for a concrete type.
+            if let FieldDefinitionPosition::Interface(_) = field_definition_position {
+                bail!("Interface field \"{field_definition_position}\" unexpectedly has an edge");
+            }
+            // Extraction has validated every selection map, so one that does not parse here is a
+            // bug rather than a user error.
+            let Some(text) = directive
+                .specified_argument_by_name("field")
+                .and_then(|value| value.as_str())
+            else {
+                bail!(
+                    "@require on argument \"{field_definition_position}({}:)\" has no selection map",
+                    argument.name
+                );
+            };
+            let map = match crate::schema::field_selection_map::parse(text) {
+                Ok(map) => map,
+                Err(error) => bail!(
+                    "@require on argument \"{field_definition_position}({}:)\" has an invalid selection map: {error}",
+                    argument.name
+                ),
+            };
+            selections.extend(merged_selection_for_type(
+                &map,
+                self.supergraph_schema.schema(),
+                &parent,
+            ));
+        }
+        if selections.is_empty() {
+            return Ok(None);
+        }
+        parse_field_set(&self.supergraph_schema, parent, &selections.join(" "), true).map(Some)
     }
 
     /// Handling progressive overrides here. For each progressive @override
@@ -2412,6 +2517,8 @@ impl FederatedQueryGraphBuilderSubgraphs {
             let is_source_schema = schema
                 .subgraph_metadata()
                 .is_some_and(|metadata| metadata.is_composite_schema());
+            let require_directive_definition_name =
+                source_schema_require_name(schema, federation_spec_definition);
             subgraphs.map.insert(
                 source.clone(),
                 FederatedQueryGraphBuilderSubgraphData {
@@ -2424,6 +2531,7 @@ impl FederatedQueryGraphBuilderSubgraphs {
                     context_directive_definition_name,
                     from_context_directive_definition_name,
                     is_source_schema,
+                    require_directive_definition_name,
                 },
             );
         }
@@ -2454,6 +2562,8 @@ struct FederatedQueryGraphBuilderSubgraphData {
     from_context_directive_definition_name: Name,
     /// Whether the subgraph is a GraphQL Federation source schema.
     is_source_schema: bool,
+    /// `@require`, when the subgraph is a GraphQL Federation source schema.
+    require_directive_definition_name: Option<Name>,
 }
 
 #[derive(Debug)]
@@ -2513,6 +2623,90 @@ mod tests {
     use crate::schema::position::SchemaRootDefinitionKind;
 
     const SCHEMA_NAME: &str = "test";
+
+    /// The fields that have an edge in the planning query graph of the supergraph composed from
+    /// `sources`, as `subgraph: Type.field` with the edge's conditions.
+    fn planning_field_edges(sources: &[(&str, &str)]) -> Vec<String> {
+        let subgraphs = sources
+            .iter()
+            .map(|(name, sdl)| {
+                crate::subgraph::typestate::Subgraph::parse(name, &format!("http://{name}"), sdl)
+                    .expect("parses")
+            })
+            .collect();
+        let composed =
+            crate::composition::compose(subgraphs, Default::default()).expect("composes");
+        let supergraph =
+            crate::Supergraph::new(&composed.schema().schema().to_string()).expect("supergraph");
+        let api_schema = supergraph
+            .to_api_schema(Default::default())
+            .expect("api schema");
+        let query_graph =
+            build_federated_query_graph(supergraph.schema.clone(), api_schema, None, Some(true))
+                .expect("query graph");
+        let mut edges: Vec<String> = query_graph
+            .graph
+            .edge_references()
+            .filter_map(|edge| {
+                let QueryGraphEdgeTransition::FieldCollection {
+                    source,
+                    field_definition_position,
+                    ..
+                } = &edge.weight().transition
+                else {
+                    return None;
+                };
+                let conditions = edge
+                    .weight()
+                    .conditions
+                    .as_ref()
+                    .map(|conditions| format!(" {conditions}"))
+                    .unwrap_or_default();
+                Some(format!("{source}: {field_definition_position}{conditions}"))
+            })
+            .collect();
+        edges.sort();
+        edges
+    }
+
+    #[test]
+    fn interface_field_with_require_on_an_implementation_has_no_edge() {
+        // Like `@requires`, a `@require` on an implementation means the interface field has to be
+        // fetched per implementation, so the requirement is fetched first.
+        let edges = planning_field_edges(&[
+            (
+                "accounts",
+                r#"
+                type Query { accountById(id: ID!): Account @lookup }
+                interface Account @key(fields: "id") {
+                  id: ID!
+                  displayName(locale: String @require(field: "<User>.preferredLocale")): String
+                }
+                type User implements Account @key(fields: "id") {
+                  id: ID!
+                  displayName(locale: String @require(field: "preferredLocale")): String
+                }
+                "#,
+            ),
+            (
+                "users",
+                r#"
+                type Query { userById(id: ID!): User @lookup }
+                type User @key(fields: "id") { id: ID! preferredLocale: String }
+                "#,
+            ),
+        ]);
+        let display_name: Vec<&str> = edges
+            .iter()
+            .map(String::as_str)
+            .filter(|edge| edge.contains("displayName"))
+            .collect();
+        assert_eq!(
+            display_name,
+            ["accounts: User.displayName { preferredLocale }"],
+            "{edges:#?}"
+        );
+    }
 
     fn test_query_graph_from_schema_sdl(sdl: &str) -> Result<QueryGraph, FederationError> {
         let schema =
