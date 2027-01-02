@@ -19,17 +19,6 @@
 #![warn(unreachable_pub)]
 #![warn(missing_docs)]
 
-// Install the crypto provider explicitly, before any TLS client is built. The
-// workspace standardizes on aws-lc-rs across all rustls-backed dependencies; an
-// explicit install avoids relying on rustls' own auto-detection. The equivalent call
-// for the router binary itself lives in `executable::main`; this one covers `cargo
-// test`/`cargo nextest` unit test binaries, which never go through that entry point.
-#[cfg(test)]
-#[ctor::ctor(unsafe)]
-fn install_default_crypto_provider_for_tests() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-}
-
 #[macro_use]
 mod json_ext;
 #[macro_use]
@@ -65,6 +54,7 @@ pub mod services;
 pub(crate) mod spec;
 mod state_machine;
 pub mod test_harness;
+pub(crate) mod tls;
 pub mod tracer;
 mod uplink;
 

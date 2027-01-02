@@ -7,6 +7,7 @@ use http::StatusCode;
 use hyper_util::rt::TokioExecutor;
 use rstest::rstest;
 use rustls::RootCertStore;
+use rustls::crypto::CryptoProvider;
 use tower::BoxError;
 
 use crate::integration::IntegrationTest;
@@ -42,9 +43,12 @@ async fn test_router_server_negotiates_http2_with_client() -> Result<(), BoxErro
     let https_addr = router.bind_address();
 
     let root_store = load_cert_to_root_store(SERVER_CERT);
-    let tls_config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let tls_config =
+        rustls::ClientConfig::builder_with_provider(CryptoProvider::get_default().unwrap().clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
 
     // NOTE: both http1 and http2 are enabled
     let https_connector = hyper_rustls::HttpsConnectorBuilder::new()
@@ -97,9 +101,12 @@ async fn test_router_server_falls_back_to_http1_with_client() -> Result<(), BoxE
     let https_addr = router.bind_address();
 
     let root_store = load_cert_to_root_store(SERVER_CERT);
-    let tls_config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let tls_config =
+        rustls::ClientConfig::builder_with_provider(CryptoProvider::get_default().unwrap().clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
 
     let https_connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls_config)
@@ -156,9 +163,12 @@ async fn test_http2_max_header_list_size_exceeded() -> Result<(), BoxError> {
     let https_addr = router.bind_address();
 
     let root_store = load_cert_to_root_store(SERVER_CERT);
-    let tls_config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let tls_config =
+        rustls::ClientConfig::builder_with_provider(CryptoProvider::get_default().unwrap().clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
 
     let https_connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls_config)
@@ -224,9 +234,12 @@ async fn test_http2_max_header_list_size_within_limit() -> Result<(), BoxError> 
     let https_addr = router.bind_address();
 
     let root_store = load_cert_to_root_store(SERVER_CERT);
-    let tls_config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let tls_config =
+        rustls::ClientConfig::builder_with_provider(CryptoProvider::get_default().unwrap().clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
 
     let https_connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls_config)

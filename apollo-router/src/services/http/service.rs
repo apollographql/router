@@ -575,7 +575,7 @@ pub(crate) fn generate_tls_client_config(
     tls_cert_store: RootCertStore,
     client_cert_config: Option<&TlsClientAuth>,
 ) -> Result<rustls::ClientConfig, BoxError> {
-    let tls_builder = rustls::ClientConfig::builder();
+    let tls_builder = crate::tls::client_config_builder();
 
     Ok(match client_cert_config {
         Some(client_auth_config) => tls_builder
@@ -897,7 +897,7 @@ mod tests {
         let http_client_service = HttpClientService::new(
             HttpClientInputs::new(
                 service_target,
-                rustls::ClientConfig::builder()
+                crate::tls::client_config_builder()
                     .with_native_roots()
                     .expect("Able to load native roots")
                     .with_no_client_auth(),
@@ -1037,7 +1037,7 @@ telemetry:
         let http_client_service = HttpClientService::new(
             HttpClientInputs::new(
                 service_target,
-                rustls::ClientConfig::builder()
+                crate::tls::client_config_builder()
                     .with_native_roots()
                     .expect("Able to load native roots")
                     .with_no_client_auth(),
@@ -1137,7 +1137,7 @@ telemetry:
         let http_client_service = HttpClientService::new(
             HttpClientInputs::new(
                 service_target,
-                rustls::ClientConfig::builder()
+                crate::tls::client_config_builder()
                     .with_native_roots()
                     .expect("read native TLS root certificates")
                     .with_no_client_auth(),

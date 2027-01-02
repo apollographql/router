@@ -284,7 +284,6 @@ mod tests {
     use std::time::Duration;
 
     use futures::channel::oneshot;
-    use rustls::ServerConfig;
     use test_log::test;
     use tokio::net::TcpStream;
     use tokio::time::timeout;
@@ -369,7 +368,7 @@ mod tests {
         let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket_addr = tcp_listener.local_addr().unwrap();
 
-        let mut tls_config = ServerConfig::builder()
+        let mut tls_config = crate::tls::server_config_builder()
             .with_no_client_auth()
             .with_single_cert(certificates, key)
             .expect("built our tls config");

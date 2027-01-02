@@ -506,7 +506,7 @@ impl SnapshotServer {
 
         let http_service = HttpClientService::test_new(
             "test",
-            rustls::ClientConfig::builder()
+            crate::tls::client_config_builder()
                 .with_native_roots()
                 .expect("Able to load native roots")
                 .with_no_client_auth(),
