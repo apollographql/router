@@ -346,6 +346,8 @@ mod helpers {
     use super::filter_directives;
     use super::visitors::GroupVisitor;
     use super::visitors::SchemaVisitor;
+    use super::visitors::interface::add_implemented_interfaces;
+    use super::visitors::interface::known_interfaces;
     use super::visitors::selection::walk_type_with_shape;
     use super::visitors::try_insert;
     use super::visitors::try_pre_insert;
@@ -628,6 +630,12 @@ mod helpers {
                     )?;
                 }
             }
+
+            add_implemented_interfaces(
+                self.original_schema,
+                &mut schema,
+                &self.directive_deny_list,
+            )?;
 
             Ok(schema)
         }
@@ -973,7 +981,10 @@ mod helpers {
                 Node::new(ObjectType {
                     description: parent_type.description.clone(),
                     name: parent_type.name.clone(),
-                    implements_interfaces: parent_type.implements_interfaces.clone(),
+                    implements_interfaces: known_interfaces(
+                        to_schema,
+                        &parent_type.implements_interfaces,
+                    ),
                     directives: filter_directives(
                         &self.directive_deny_list,
                         &parent_type.directives,

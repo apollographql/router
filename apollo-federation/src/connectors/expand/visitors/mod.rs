@@ -4,6 +4,7 @@
 //! adding needed types to a mutable schema.
 
 pub(crate) mod input;
+pub(crate) mod interface;
 pub(crate) mod selection;
 
 use std::collections::VecDeque;
