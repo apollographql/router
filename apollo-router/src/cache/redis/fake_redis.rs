@@ -77,6 +77,7 @@ enum State {
 pub(crate) struct NodeStats {
     connections: AtomicUsize,
     reads: AtomicUsize,
+    pings: AtomicUsize,
     state: watch::Sender<State>,
 }
 
@@ -85,6 +86,7 @@ impl Default for NodeStats {
         Self {
             connections: AtomicUsize::default(),
             reads: AtomicUsize::default(),
+            pings: AtomicUsize::default(),
             state: watch::Sender::new(State::Serving),
         }
     }
@@ -99,6 +101,11 @@ impl NodeStats {
     /// `GET` and `MGET` commands served.
     pub(crate) fn reads(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
+    }
+
+    /// `PING` commands received, including any that [`Self::stall`] holds unanswered.
+    pub(crate) fn pings(&self) -> usize {
+        self.pings.load(Ordering::SeqCst)
     }
 
     /// Stops answering commands, on open connections and new ones (a paused replica).
@@ -297,6 +304,12 @@ async fn serve_connection(
             },
             _ = node_state.wait_for(|state| *state == State::Restarting) => return,
         };
+        if args
+            .first()
+            .is_some_and(|word| word.eq_ignore_ascii_case(b"PING"))
+        {
+            stats.pings.fetch_add(1, Ordering::SeqCst);
+        }
         let state_after_stall = node_state
             .wait_for(|state| *state != State::Stalled)
             .await

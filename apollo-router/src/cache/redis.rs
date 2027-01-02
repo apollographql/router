@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::num::NonZeroU32;
 use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -14,12 +16,12 @@ use fred::mocks::Mocks;
 use fred::prelude::ClientLike;
 use fred::prelude::Error as RedisError;
 use fred::prelude::ErrorKind as RedisErrorKind;
-use fred::prelude::HeartbeatInterface;
 use fred::prelude::KeysInterface;
 use fred::prelude::Options;
 use fred::prelude::Pool as RedisPool;
 use fred::prelude::TcpConfig;
 use fred::types::Builder;
+use fred::types::ClientState;
 use fred::types::Expiration;
 use fred::types::FromValue;
 use fred::types::cluster::ClusterRouting;
@@ -61,11 +63,14 @@ const SUPPORTED_REDIS_SCHEMES: [&str; 6] = [
     "rediss-sentinel",
 ];
 
-/// Timeout applied to internal Redis operations, such as TCP connection initialization, TLS handshakes, AUTH or HELLO, cluster health checks, etc.
+/// Timeout applied to internal Redis operations, such as TCP connection initialization, TLS handshakes, AUTH or HELLO, cluster health checks, and the QUIT sent when a pool is dropped.
 // NOTE: In practice we've found that 5s is too low, so we've set it to 10s. Do some sanity checking before tweaking it to a lower value
 const DEFAULT_INTERNAL_REDIS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Interval on which we send PING commands to the Redis servers.
 const REDIS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+/// Heartbeat ticks in a row on which a client must count as stuck (see [`stuck_reason`]) before
+/// the heartbeat recreates its pool. At [`REDIS_HEARTBEAT_INTERVAL`], that's about a minute.
+const REDIS_STUCK_CLIENT_TICKS: NonZeroU32 = NonZeroU32::new(6).unwrap();
 /// Sentinel argument sent with the replica keep-alive `PING`. Redis echoes it back and it shows up
 /// verbatim in `MONITOR`, so the ping is attributable to us when debugging (and in tests).
 const REPLICA_HEARTBEAT_PING_MSG: &str = "apollo-router-replica-heartbeat";
@@ -127,6 +132,10 @@ where
 
 /// `DropSafeRedisPool` is a wrapper for `fred::prelude::RedisPool` which closes the pool's Redis
 /// connections when it is dropped.
+///
+/// Dropping it sends QUIT to each client and waits at most [`DEFAULT_INTERNAL_REDIS_TIMEOUT`] for
+/// the replies. It then aborts the pool's connection tasks. Each task ends the next time it yields.
+/// A routing task that stopped taking commands never processes the QUIT. Only the abort ends it.
 //
 // Dev notes:
 // * the inner `RedisPool` must be wrapped in an `Arc` because closing the connections happens
@@ -147,6 +156,7 @@ struct DropSafeRedisPool {
     #[cfg(test)]
     replica_filter: Option<Arc<RouteableReplicaFilter>>,
     watcher_abort_handle: AbortHandle,
+    connection_task_abort_handles: Vec<AbortHandle>,
     // Held so the metrics polling task is aborted (via the collector's Drop) when the
     // pool is dropped.
     _metrics_collector: RedisMetricsCollector,
@@ -164,6 +174,7 @@ impl Drop for DropSafeRedisPool {
     fn drop(&mut self) {
         let inner = self.pool.clone();
         let caller = self.caller;
+        let connection_tasks = std::mem::take(&mut self.connection_task_abort_handles);
         self.heartbeat_abort_handle.abort();
         if let Some(handle) = &self.replica_heartbeat_abort_handle {
             handle.abort();
@@ -172,10 +183,16 @@ impl Drop for DropSafeRedisPool {
 
         tokio::spawn(async move {
             let clients_aborted = inner.clients().len() as u64;
-            let _ = inner
-                .quit()
-                .await
-                .inspect_err(|err| record_redis_error(err, caller, "shutdown"));
+            // A stuck routing task never answers the QUIT. fred waits for the answer for the Redis
+            // `timeout`. With `timeout: 0s`, it waits forever.
+            if let Ok(Err(err)) =
+                tokio::time::timeout(DEFAULT_INTERNAL_REDIS_TIMEOUT, inner.quit()).await
+            {
+                record_redis_error(&err, caller, "shutdown");
+            }
+            for task in connection_tasks {
+                task.abort();
+            }
             ACTIVE_CLIENT_COUNT.fetch_sub(clients_aborted, Ordering::Relaxed);
         });
         // Metrics collector will be dropped automatically and its Drop impl will abort the task
@@ -212,6 +229,10 @@ struct RedisClientConfig {
     caller: &'static str,
     metrics_interval: Duration,
     required_to_start: bool,
+    // The heartbeat's tick and limit. They're `REDIS_HEARTBEAT_INTERVAL` and
+    // `REDIS_STUCK_CLIENT_TICKS` except in tests. tokio panics on a zero interval.
+    heartbeat_interval: Duration,
+    stuck_client_ticks: NonZeroU32,
 }
 
 fn get_type_of<T>(_: &T) -> &'static str {
@@ -334,6 +355,8 @@ impl RedisCacheStorage {
             caller,
             metrics_interval: config.metrics_interval,
             required_to_start: config.required_to_start,
+            heartbeat_interval: REDIS_HEARTBEAT_INTERVAL,
+            stuck_client_ticks: REDIS_STUCK_CLIENT_TICKS,
         };
 
         Ok(Self {
@@ -385,6 +408,8 @@ impl RedisCacheStorage {
             caller,
             metrics_interval: config.metrics_interval,
             required_to_start: config.required_to_start,
+            heartbeat_interval: REDIS_HEARTBEAT_INTERVAL,
+            stuck_client_ticks: REDIS_STUCK_CLIENT_TICKS,
         };
 
         let storage = Self {
@@ -494,6 +519,10 @@ impl RedisCacheStorage {
 
         // NB: error is not recorded here as it will be observed by the task following `client.error_rx()`
         let client_handles = client_pool.connect_pool();
+        let connection_task_abort_handles: Vec<AbortHandle> = client_handles
+            .iter()
+            .map(tokio::task::JoinHandle::abort_handle)
+            .collect();
         if self.redis_client_config.required_to_start {
             // Drive each pre-subscribed receiver to its first event. If any
             // client's connect attempts ultimately fail, surface that error so the
@@ -525,10 +554,13 @@ impl RedisCacheStorage {
             }
             tracing::trace!("redis connections established");
         }
+        let pooled_client_arc = Arc::new(client_pool);
 
         // We spawn a task for watching pool shutdown; shutdown can happen either when reconnection
         // attempts are exhausted or, if configured to never stop trying to reconnect, when quit()
-        // is called by us (it's never called within fred)
+        // is called by us (it's never called within fred). The heartbeat below also takes the pool
+        // out of `inner`, when one of its clients stops processing commands. Each of them takes it
+        // only while `inner` still holds this pool: an old pool's task must never take a newer one.
         //
         // Don't mistake connections for clients. This is a pool of clients that handles
         // connections, and if a connection breaks, fred will internally (attempt to) recreate it.
@@ -543,29 +575,36 @@ impl RedisCacheStorage {
         // we have to upgrade() to see if that data still exists; this means that we can drop the
         // RedisCacheStorage from the previous config without leaking it
         let client_pool_downgraded = Arc::downgrade(&self.inner);
+        let watched_pool = Arc::downgrade(&pooled_client_arc);
         let watcher_handle = tokio::spawn(async move {
             // WARN: the client_handles returning is the signal that fred has been aborted; don't
             // remove it!
             let _fred_aborted = join_all(client_handles).await;
             if let Some(inner) = client_pool_downgraded.upgrade() {
-                inner.write().take();
-                tracing::info!("redis client aborted; marking for recreation");
+                let taken = inner.write().take_if(|current| {
+                    std::ptr::eq(Arc::as_ptr(&current.pool), watched_pool.as_ptr())
+                });
+                if taken.is_some() {
+                    tracing::info!("redis client aborted; marking for recreation");
+                }
             }
         });
 
-        let client_heartbeats = client_pool.clone();
-        let heartbeat_handle = tokio::spawn(async move {
-            client_heartbeats
-                .enable_heartbeat(REDIS_HEARTBEAT_INTERVAL, false)
-                .await
-        });
+        let heartbeat_handle = tokio::spawn(heartbeat(
+            pooled_client_arc.clone(),
+            Arc::downgrade(&self.inner),
+            self.redis_client_config.heartbeat_interval,
+            self.redis_client_config.stuck_client_ticks,
+            self.redis_client_config.timeout,
+            self.redis_client_config.caller,
+        ));
 
-        // fred's heartbeat above only reaches the primary connection (its PING doesn't set
+        // The heartbeat above only reaches the primary connection (its PING doesn't set
         // `use_replica`). In cluster mode we also hold eager replica connections, so we run a
         // second heartbeat to keep those sockets warm and prevent server-side idle reaping, and to
         // stop routing to replicas that stop answering.
         let replica_heartbeat_handle = replica_filter.clone().map(|filter| {
-            let client_heartbeats = client_pool.clone();
+            let client_heartbeats = pooled_client_arc.clone();
             let caller = self.redis_client_config.caller;
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval_at(
@@ -581,7 +620,6 @@ impl RedisCacheStorage {
             })
         });
 
-        let pooled_client_arc = Arc::new(client_pool);
         let metrics_collector = RedisMetricsCollector::new(
             pooled_client_arc.clone(),
             self.redis_client_config.caller,
@@ -598,6 +636,7 @@ impl RedisCacheStorage {
             #[cfg(test)]
             replica_filter,
             watcher_abort_handle: watcher_handle.abort_handle(),
+            connection_task_abort_handles,
             _metrics_collector: metrics_collector,
         };
 
@@ -962,6 +1001,118 @@ fn configure_cluster_replicas(replica: &mut ReplicaConfig, filter: Arc<Routeable
     // (by removing unrouteable replicas from what we try to route to)
     replica.lazy_connections = false;
     replica.filter = Some(filter);
+}
+
+/// Takes the pool out of `slot` once one of its clients stops processing commands. The next
+/// command then recreates the pool through [`RedisCacheStorage::client`].
+///
+/// Every `interval`, the loop PINGs each client of `pool`. A tick counts against a client when
+/// fred reports the client connected and its PING was either:
+///
+/// - refused, because the client's command queue is full
+/// - unanswered within the PING's deadline
+///
+/// Any other result puts the client's count back to zero. When a client's count reaches `limit`,
+/// the loop takes the pool out of `slot`, if `slot` still holds it. It logs a warning for each
+/// client at the limit when it takes the pool. Then it stops, whether or not it took the pool.
+///
+/// The watcher in [`RedisCacheStorage::create_client_pool`] replaces a client only when its
+/// routing task ends. A routing task that stays alive but stops taking commands never ends. Only
+/// this loop notices it.
+async fn heartbeat(
+    pool: Arc<RedisPool>,
+    slot: Weak<RwLock<Option<DropSafeRedisPool>>>,
+    interval: Duration,
+    limit: NonZeroU32,
+    timeout: Duration,
+    caller: &'static str,
+) {
+    // Each PING gets its own deadline, because `timeout: 0s` would make it wait forever. The
+    // deadline is at least the `timeout` callers get. A client that answers callers in time
+    // therefore never counts. `fail_fast` answers a PING to a client that isn't connected at once,
+    // without queueing it.
+    let options = &Options {
+        timeout: Some((interval / 2).max(timeout)),
+        fail_fast: true,
+        ..Default::default()
+    };
+    let mut counts = vec![0_u32; pool.clients().len()];
+    let mut ticker = tokio::time::interval_at(Instant::now() + interval, interval);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    let stuck = loop {
+        ticker.tick().await;
+        let results = join_all(pool.clients().iter().map(|client| async move {
+            let result = client.with_options(options).ping::<()>(None).await;
+            // Read the state right after this client's own result. A state change during another
+            // client's PING then can't count on this tick.
+            (client, stuck_reason(&result, &client.state()))
+        }))
+        .await;
+
+        let mut stuck = Vec::new();
+        for ((client, reason), count) in results.into_iter().zip(&mut counts) {
+            let Some(reason) = reason else {
+                *count = 0;
+                continue;
+            };
+            *count += 1;
+            // Not `record_redis_error`: it would log an ERROR on every tick. It would also change
+            // what `apollo.router.cache.redis.errors` counts.
+            tracing::debug!(
+                caller = caller,
+                client_id = client.id(),
+                ticks = *count,
+                reason = reason,
+                "Redis client failed its heartbeat PING"
+            );
+            if *count >= limit.get() {
+                stuck.push((client, reason));
+            }
+        }
+        if !stuck.is_empty() {
+            break stuck;
+        }
+    };
+
+    let Some(slot) = slot.upgrade() else {
+        return;
+    };
+    // Deciding and taking under one write lock keeps this from taking a newer pool.
+    let taken = slot
+        .write()
+        .take_if(|current| Arc::ptr_eq(&current.pool, &pool));
+    if taken.is_some() {
+        for (client, reason) in stuck {
+            tracing::warn!(
+                caller = caller,
+                client_id = client.id(),
+                ticks = limit.get(),
+                reason = reason,
+                "Redis client is not processing commands; recreating its client pool"
+            );
+        }
+    }
+}
+
+/// Why a heartbeat PING's result counts against its client, or `None` if it doesn't.
+///
+/// A result counts only while fred reports the client connected. It counts when the PING was:
+///
+/// - refused because the client's command queue is full (`"backpressure"`)
+/// - unanswered within its deadline (`"timeout"`)
+///
+/// A client that fred doesn't report connected is reconnecting or closing. The heartbeat leaves
+/// those to fred.
+fn stuck_reason(result: &Result<(), RedisError>, state: &ClientState) -> Option<&'static str> {
+    let Err(error) = result else {
+        return None;
+    };
+    match (error.kind(), state) {
+        (RedisErrorKind::Backpressure, ClientState::Connected) => Some("backpressure"),
+        (RedisErrorKind::Timeout, ClientState::Connected) => Some("timeout"),
+        _ => None,
+    }
 }
 
 /// Send a keep-alive `PING` to the replica connections held by the pool, so eager replica sockets
@@ -1713,6 +1864,1286 @@ mod test {
             );
             assert_pool_kept(&storage);
             Ok(())
+        }
+    }
+
+    /// Holds a client's routing task inside a fred mock. To the router, that looks like a client
+    /// that stopped taking commands from its queue. The tests check that:
+    ///
+    /// - the heartbeat recreates that client's pool
+    /// - the heartbeat and the watcher leave a newer pool alone
+    /// - dropping a pool ends its connection tasks
+    ///
+    /// The mock replaces fred's routing loop and the network. A full queue refuses commands before
+    /// they reach the routing loop. That path is the same in both modes. fred's mock mode never
+    /// marks a client connected. The tests mark clients themselves.
+    mod stuck_client {
+        use std::cell::RefCell;
+        use std::collections::BTreeMap;
+        use std::num::NonZeroU32;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicU32;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        use fred::clients::Client;
+        use fred::interfaces::MetricsInterface;
+        use fred::mocks::MockCommand;
+        use fred::mocks::Mocks;
+        use fred::prelude::ClientLike;
+        use fred::prelude::KeysInterface;
+        use fred::prelude::Options;
+        use fred::types::ClientState;
+        use fred::types::Value;
+        use futures::future::join_all;
+        use parking_lot::Condvar;
+        use parking_lot::Mutex;
+        use tokio::runtime::Runtime;
+        use tokio::task::AbortHandle;
+        use tokio::time::Instant;
+        use tower::BoxError;
+        use tracing::Level;
+        use tracing::Subscriber;
+        use tracing::dispatcher::DefaultGuard;
+        use tracing::field::Field;
+        use tracing::field::Visit;
+        use tracing_subscriber::Layer;
+        use tracing_subscriber::Registry;
+        use tracing_subscriber::layer::Context;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        use crate::cache::redis::RedisCacheStorage;
+        use crate::cache::redis::RedisError;
+        use crate::cache::redis::RedisErrorKind;
+        use crate::cache::redis::RedisPool;
+        use crate::cache::redis::stuck_reason;
+        use crate::configuration::RedisCache;
+
+        /// The key whose GET holds a client's routing task in the mock.
+        const BLOCK_KEY: &str = "stuck-client-block";
+        /// The Redis `timeout` of the tests that fill a queue. The GETs that fill it must time out.
+        const TIMEOUT: Duration = Duration::from_millis(200);
+        /// How long a test waits for a condition before it fails.
+        const WAIT: Duration = Duration::from_secs(10);
+        const POLL: Duration = Duration::from_millis(10);
+
+        /// Holds every GET of [`BLOCK_KEY`] until released.
+        #[derive(Debug, Default)]
+        struct Gate {
+            released: Mutex<bool>,
+            released_changed: Condvar,
+            entered: AtomicBool,
+        }
+
+        impl Gate {
+            fn wait(&self) {
+                self.entered.store(true, Ordering::SeqCst);
+                let mut released = self.released.lock();
+                while !*released {
+                    self.released_changed.wait(&mut released);
+                }
+            }
+
+            fn release(&self) {
+                *self.released.lock() = true;
+                self.released_changed.notify_all();
+            }
+        }
+
+        /// Releases the gate when the test ends, including when an assertion fails. A runtime
+        /// can't shut down while one of its threads is still held in the mock.
+        struct ReleaseOnDrop(Arc<Gate>);
+
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        /// Answers PING, holds a GET of [`BLOCK_KEY`] at the gate, and answers anything else with
+        /// nil. A pool that a test rebuilds shares it.
+        #[derive(Debug, Default)]
+        struct BlockingMock {
+            gate: Arc<Gate>,
+            heartbeat_pings: AtomicU32,
+        }
+
+        impl BlockingMock {
+            /// The heartbeat PINGs answered so far. The tests use them as a clock: only a client
+            /// whose routing task runs answers one.
+            fn heartbeat_pings(&self) -> u32 {
+                self.heartbeat_pings.load(Ordering::SeqCst)
+            }
+        }
+
+        impl Mocks for BlockingMock {
+            fn process_command(&self, command: MockCommand) -> Result<Value, RedisError> {
+                match &*command.cmd {
+                    "PING" => {
+                        // The tests' own PINGs carry an argument. The heartbeat's don't.
+                        if command.args.is_empty() {
+                            self.heartbeat_pings.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Ok(Value::from_static_str("PONG"))
+                    }
+                    "GET"
+                        if command.args.first().and_then(Value::as_str).as_deref()
+                            == Some(BLOCK_KEY) =>
+                    {
+                        tokio::task::block_in_place(|| self.gate.wait());
+                        Ok(Value::Null)
+                    }
+                    _ => Ok(Value::Null),
+                }
+            }
+        }
+
+        fn config(pool_size: u32, timeout: Duration) -> RedisCache {
+            RedisCache {
+                urls: vec![],
+                username: None,
+                password: None,
+                timeout,
+                ttl: None,
+                namespace: None,
+                tls: None,
+                required_to_start: false,
+                reset_ttl: false,
+                pool_size,
+                metrics_interval: Duration::from_secs(1),
+            }
+        }
+
+        /// A storage whose heartbeat ticks every `interval` and recreates the pool after `limit`
+        /// stuck ticks in a row.
+        async fn storage(
+            mock: &Arc<BlockingMock>,
+            pool_size: u32,
+            timeout: Duration,
+            interval: Duration,
+            limit: u32,
+        ) -> Result<RedisCacheStorage, BoxError> {
+            let mut storage = RedisCacheStorage::from_mocks_and_config(
+                mock.clone(),
+                config(pool_size, timeout),
+                "test",
+                false,
+            )
+            .await?;
+            storage.redis_client_config.heartbeat_interval = interval;
+            storage.redis_client_config.stuck_client_ticks =
+                NonZeroU32::new(limit).ok_or("the limit must not be zero")?;
+            // Replaces the pool that `from_mocks_and_config` built with the production timings.
+            storage.create_client_pool().await?;
+            Ok(storage)
+        }
+
+        /// The storage's current pool, and the handle of that pool's heartbeat.
+        fn current(storage: &RedisCacheStorage) -> Result<(Arc<RedisPool>, AbortHandle), BoxError> {
+            let inner = storage.inner.read();
+            let inner = inner.as_ref().ok_or("the storage has no pool")?;
+            Ok((inner.pool.clone(), inner.heartbeat_abort_handle.clone()))
+        }
+
+        /// Whether the storage still holds `pool`.
+        fn holds(storage: &RedisCacheStorage, pool: &Arc<RedisPool>) -> bool {
+            storage
+                .inner
+                .read()
+                .as_ref()
+                .is_some_and(|inner| Arc::ptr_eq(&inner.pool, pool))
+        }
+
+        /// Holds `client`'s routing task in the mock until the test ends. The GET runs in its own
+        /// task because it never returns when the Redis `timeout` is 0.
+        async fn hold(mock: &BlockingMock, client: &Client) -> Result<(), BoxError> {
+            let held = client.clone();
+            tokio::spawn(async move { held.get::<Option<String>, _>(BLOCK_KEY).await });
+            wait_until("the mock to hold the routing task", || {
+                mock.gate.entered.load(Ordering::SeqCst)
+            })
+            .await
+        }
+
+        /// Fills the command queue of a held client. It sends more GETs than the queue holds, all
+        /// at once. The queued ones time out and the others are refused.
+        async fn fill(client: &Client) -> Result<(), BoxError> {
+            let capacity = client.connection_config().max_command_buffer_len;
+            join_all(
+                (0..capacity + 50).map(|i| client.get::<Option<String>, _>(format!("fill-{i}"))),
+            )
+            .await;
+            wait_until("the queue to fill", || {
+                client.command_queue_len() >= capacity
+            })
+            .await
+        }
+
+        /// Sets the state fred reports for `client`. fred's mock routing task never marks its
+        /// client connected. The heartbeat counts only a client fred reports connected.
+        fn mark(client: &Client, state: ClientState) {
+            client.inner().set_client_state(state);
+        }
+
+        /// The tests' own PING. It doesn't set `fail_fast`. It therefore reaches a client whatever
+        /// state fred reports for it.
+        async fn probe(client: &Client) -> Result<(), RedisError> {
+            let options = Options {
+                timeout: Some(Duration::from_secs(1)),
+                ..Default::default()
+            };
+            client
+                .with_options(&options)
+                .ping::<()>(Some("probe".to_string()))
+                .await
+        }
+
+        /// Waits until `done` holds, and fails after [`WAIT`].
+        async fn wait_until(what: &str, mut done: impl FnMut() -> bool) -> Result<(), BoxError> {
+            let deadline = Instant::now() + WAIT;
+            while !done() {
+                if Instant::now() > deadline {
+                    return Err(format!("timed out waiting for {what}").into());
+                }
+                tokio::time::sleep(POLL).await;
+            }
+            Ok(())
+        }
+
+        /// A connected client whose queue stays full has its heartbeat PINGs refused. After
+        /// `limit` ticks in a row, the heartbeat takes the pool out of `inner`. The next command
+        /// recreates it through the existing path.
+        #[rstest::rstest]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn refused_pings_recreate_the_pool(
+            #[values(1, 2)] pool_size: u32,
+        ) -> Result<(), BoxError> {
+            let mock = Arc::new(BlockingMock::default());
+            let _release = ReleaseOnDrop(mock.gate.clone());
+            let storage = storage(&mock, pool_size, TIMEOUT, Duration::from_millis(100), 3).await?;
+            let (old_pool, old_heartbeat) = current(&storage)?;
+            let stuck = old_pool.clients().first().ok_or("the pool has no client")?;
+            hold(&mock, stuck).await?;
+            fill(stuck).await?;
+            for client in old_pool.clients() {
+                mark(client, ClientState::Connected);
+            }
+
+            // After the take, `inner` stays empty until something calls `client()`.
+            wait_until("the heartbeat to take the pool", || {
+                storage.inner.read().is_none()
+            })
+            .await?;
+            wait_until("the old heartbeat to stop", || old_heartbeat.is_finished()).await?;
+
+            let first = storage
+                .client()
+                .await
+                .err()
+                .ok_or("the first command after the take should fail")?;
+            assert_eq!(*first.kind(), RedisErrorKind::Unknown);
+            assert_eq!(
+                first.details(),
+                "client pool being recreated after connection interrupt"
+            );
+            wait_until("the pool to be recreated", || {
+                current(&storage).is_ok_and(|(pool, _)| !Arc::ptr_eq(&pool, &old_pool))
+            })
+            .await?;
+            probe(&storage.client().await?).await?;
+            Ok(())
+        }
+
+        /// A connected client whose queue has room accepts its heartbeat PINGs but never answers
+        /// them. Each PING times out at its own deadline, also when the Redis `timeout` is 0.
+        /// Unanswered PINGs therefore count too.
+        #[rstest::rstest]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn unanswered_pings_recreate_the_pool(
+            #[values(Duration::ZERO, Duration::from_millis(50))] timeout: Duration,
+        ) -> Result<(), BoxError> {
+            let mock = Arc::new(BlockingMock::default());
+            let _release = ReleaseOnDrop(mock.gate.clone());
+            let storage = storage(&mock, 1, timeout, Duration::from_millis(100), 3).await?;
+            let (pool, _) = current(&storage)?;
+            let stuck = pool.clients().first().ok_or("the pool has no client")?;
+            hold(&mock, stuck).await?;
+            mark(stuck, ClientState::Connected);
+
+            wait_until("the heartbeat to take the pool", || {
+                storage.inner.read().is_none()
+            })
+            .await
+        }
+
+        /// A pool whose clients answer their heartbeat PINGs keeps running.
+        #[rstest::rstest]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn answering_pool_is_kept(#[values(1, 2)] pool_size: u32) -> Result<(), BoxError> {
+            const LIMIT: u32 = 3;
+            let mock = Arc::new(BlockingMock::default());
+            let storage =
+                storage(&mock, pool_size, TIMEOUT, Duration::from_millis(500), LIMIT).await?;
+            let (pool, heartbeat) = current(&storage)?;
+            for client in pool.clients() {
+                mark(client, ClientState::Connected);
+            }
+
+            wait_until("every client to answer limit + 2 heartbeats", || {
+                mock.heartbeat_pings() >= (LIMIT + 2) * pool_size
+            })
+            .await?;
+            assert!(
+                holds(&storage, &pool),
+                "the heartbeat took a pool that answers"
+            );
+            assert!(!heartbeat.is_finished(), "the heartbeat stopped");
+            Ok(())
+        }
+
+        /// The heartbeat neither counts nor queues PINGs to a client that fred doesn't report
+        /// connected, as during one of fred's reconnect cycles.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn client_not_connected_is_not_counted() -> Result<(), BoxError> {
+            let mock = Arc::new(BlockingMock::default());
+            let _release = ReleaseOnDrop(mock.gate.clone());
+            let storage = storage(&mock, 2, TIMEOUT, Duration::from_millis(500), 3).await?;
+            let (pool, _) = current(&storage)?;
+            let [held, answering] = pool.clients() else {
+                return Err("the pool should have two clients".into());
+            };
+            hold(&mock, held).await?;
+            fill(held).await?;
+            let queued = held.command_queue_len();
+            mark(answering, ClientState::Connected);
+
+            // The answering client's PINGs are the clock, one per tick.
+            let start = mock.heartbeat_pings();
+            wait_until("limit + 2 ticks", || mock.heartbeat_pings() >= start + 5).await?;
+            if !holds(&storage, &pool) {
+                return Err("the heartbeat counted a client that isn't connected".into());
+            }
+            let queue_len = held.command_queue_len();
+            if queue_len != queued {
+                return Err(format!(
+                    "the heartbeat queued PINGs to a client that isn't connected: the queue went from {queued} to {queue_len}"
+                )
+                .into());
+            }
+
+            // Control: the same client counts once it's connected.
+            mark(held, ClientState::Connected);
+            wait_until("the heartbeat to take the pool", || {
+                storage.inner.read().is_none()
+            })
+            .await
+        }
+
+        /// A tick on which the client isn't connected puts its count back to zero. The heartbeat
+        /// takes the pool on the tick where the count reaches the limit, not before or after.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn count_resets_and_trips_at_the_limit() -> Result<(), BoxError> {
+            let mock = Arc::new(BlockingMock::default());
+            let _release = ReleaseOnDrop(mock.gate.clone());
+            let storage = storage(&mock, 2, TIMEOUT, Duration::from_millis(500), 3).await?;
+            let (pool, _) = current(&storage)?;
+            // The held client must come first. A refused or canceled PING resolves at once. The
+            // heartbeat therefore has the held client's result and state before it sends the
+            // answering client's PING. Once the clock reaches a tick, that tick's result is in.
+            let [held, answering] = pool.clients() else {
+                return Err("the pool should have two clients".into());
+            };
+            hold(&mock, held).await?;
+            fill(held).await?;
+            mark(answering, ClientState::Connected);
+
+            // Each state change comes right after a tick, most of an interval before the next one.
+            wait_until("a tick", || mock.heartbeat_pings() > 0).await?;
+            let start = mock.heartbeat_pings();
+            mark(held, ClientState::Connected);
+            wait_until("2 counted ticks", || mock.heartbeat_pings() >= start + 2).await?;
+            mark(held, ClientState::Disconnected);
+            wait_until("a tick while not connected", || {
+                mock.heartbeat_pings() >= start + 3
+            })
+            .await?;
+            mark(held, ClientState::Connected);
+            wait_until("2 more counted ticks", || {
+                mock.heartbeat_pings() >= start + 5
+            })
+            .await?;
+            if !holds(&storage, &pool) {
+                return Err("the tick while not connected didn't reset the count".into());
+            }
+
+            wait_until("the heartbeat to take the pool", || {
+                storage.inner.read().is_none()
+            })
+            .await?;
+            let pings = mock.heartbeat_pings();
+            let third = start + 6;
+            if pings != third {
+                return Err(format!(
+                    "the pool should be taken on the third counted tick in a row: taken at heartbeat PING {pings}, not {third}"
+                )
+                .into());
+            }
+            Ok(())
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum DropBy {
+            EmptyingInner,
+            DroppingStorage,
+        }
+
+        /// Dropping a pool ends its connection tasks, including a routing task that was held
+        /// while the pool dropped. A client clone that outlives the pool then can't send commands.
+        #[rstest::rstest]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn dropping_a_pool_ends_its_connection_tasks(
+            #[values(DropBy::EmptyingInner, DropBy::DroppingStorage)] drop_by: DropBy,
+            #[values(true, false)] full_queue: bool,
+        ) -> Result<(), BoxError> {
+            let mock = Arc::new(BlockingMock::default());
+            let release = ReleaseOnDrop(mock.gate.clone());
+            let storage = RedisCacheStorage::from_mocks_and_config(
+                mock.clone(),
+                config(1, TIMEOUT),
+                "test",
+                false,
+            )
+            .await?;
+            let client = storage.client().await?;
+            hold(&mock, &client).await?;
+            if full_queue {
+                fill(&client).await?;
+            }
+            match drop_by {
+                DropBy::EmptyingInner => drop(storage.inner.write().take()),
+                DropBy::DroppingStorage => drop(storage),
+            }
+            drop(release);
+
+            // `Unknown` means fred couldn't hand the PING to the routing task: the task is gone.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let result = probe(&client).await;
+                if matches!(&result, Err(err) if *err.kind() == RedisErrorKind::Unknown) {
+                    return Ok(());
+                }
+                if Instant::now() > deadline {
+                    return Err(format!(
+                        "the dropped pool's connection task kept running: a PING got {result:?}"
+                    )
+                    .into());
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        }
+
+        /// The heartbeat of a pool that a newer pool replaced leaves the newer pool in `inner`
+        /// when it reaches its limit.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn stale_heartbeat_keeps_a_newer_pool() -> Result<(), BoxError> {
+            let mock = Arc::new(BlockingMock::default());
+            let _release = ReleaseOnDrop(mock.gate.clone());
+            let storage = storage(&mock, 1, TIMEOUT, Duration::from_millis(100), 3).await?;
+            let old = storage
+                .inner
+                .write()
+                .take()
+                .ok_or("the storage has no pool")?;
+            storage.create_client_pool().await?;
+            let (new_pool, _) = current(&storage)?;
+
+            let stuck = old.pool.clients().first().ok_or("the pool has no client")?;
+            hold(&mock, stuck).await?;
+            fill(stuck).await?;
+            // The heartbeat stops only at its limit. Nothing counts before this client is
+            // connected.
+            if old.heartbeat_abort_handle.is_finished() {
+                return Err("the old heartbeat stopped before its client counted".into());
+            }
+            mark(stuck, ClientState::Connected);
+
+            wait_until("the old heartbeat to reach its limit", || {
+                old.heartbeat_abort_handle.is_finished()
+            })
+            .await?;
+            if !holds(&storage, &new_pool) {
+                return Err("the old pool's heartbeat took the newer pool".into());
+            }
+            Ok(())
+        }
+
+        /// The watcher of a pool that a newer pool replaced leaves the newer pool in `inner` when
+        /// its routing task ends.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn stale_watcher_keeps_a_newer_pool() -> Result<(), BoxError> {
+            let mock = Arc::new(BlockingMock::default());
+            let storage = RedisCacheStorage::from_mocks_and_config(
+                mock.clone(),
+                config(1, TIMEOUT),
+                "test",
+                false,
+            )
+            .await?;
+            let old = storage
+                .inner
+                .write()
+                .take()
+                .ok_or("the storage has no pool")?;
+            storage.create_client_pool().await?;
+            let (new_pool, _) = current(&storage)?;
+
+            // fred's mock routing loop ends on any message that isn't a command. The reconnect
+            // therefore ends the old pool's routing task. Its own result doesn't matter.
+            let client = old.pool.clients().first().ok_or("the pool has no client")?;
+            let _ = client.force_reconnection().await;
+            wait_until("the old watcher to stop", || {
+                old.watcher_abort_handle.is_finished()
+            })
+            .await?;
+            if !holds(&storage, &new_pool) {
+                return Err("the old pool's watcher took the newer pool".into());
+            }
+            Ok(())
+        }
+
+        /// Only a refused or unanswered PING to a connected client counts. The cases that aren't
+        /// connected use `Connecting`, a client in one of fred's reconnect cycles. The tests above
+        /// use the mock's `Disconnected`.
+        #[rstest::rstest]
+        #[case::ok_connected(Ok(()), ClientState::Connected, None)]
+        #[case::backpressure_connected(
+            Err(RedisErrorKind::Backpressure),
+            ClientState::Connected,
+            Some("backpressure")
+        )]
+        #[case::timeout_connected(
+            Err(RedisErrorKind::Timeout),
+            ClientState::Connected,
+            Some("timeout")
+        )]
+        #[case::canceled_connected(Err(RedisErrorKind::Canceled), ClientState::Connected, None)]
+        #[case::io_connected(Err(RedisErrorKind::IO), ClientState::Connected, None)]
+        #[case::unknown_connected(Err(RedisErrorKind::Unknown), ClientState::Connected, None)]
+        #[case::ok_connecting(Ok(()), ClientState::Connecting, None)]
+        #[case::backpressure_connecting(
+            Err(RedisErrorKind::Backpressure),
+            ClientState::Connecting,
+            None
+        )]
+        #[case::timeout_connecting(Err(RedisErrorKind::Timeout), ClientState::Connecting, None)]
+        #[case::canceled_connecting(Err(RedisErrorKind::Canceled), ClientState::Connecting, None)]
+        #[case::io_connecting(Err(RedisErrorKind::IO), ClientState::Connecting, None)]
+        #[case::unknown_connecting(Err(RedisErrorKind::Unknown), ClientState::Connecting, None)]
+        fn heartbeat_result_classification(
+            #[case] result: Result<(), RedisErrorKind>,
+            #[case] state: ClientState,
+            #[case] expected: Option<&str>,
+        ) {
+            let result = result.map_err(|kind| RedisError::new(kind, "test"));
+            assert_eq!(stuck_reason(&result, &state), expected);
+        }
+
+        /// R1.2 over its whole domain: `Ok` and every fred `ErrorKind`, each in every
+        /// `ClientState`. Only a refused or unanswered PING to a connected client counts.
+        #[test]
+        fn heartbeat_classification_covers_every_kind_and_state() {
+            // Neither `match` has a wildcard, so a kind or state that fred adds stops this test
+            // compiling until it's put in its chain.
+            fn next_kind(kind: &RedisErrorKind) -> Option<RedisErrorKind> {
+                match kind {
+                    RedisErrorKind::Config => Some(RedisErrorKind::Auth),
+                    RedisErrorKind::Auth => Some(RedisErrorKind::Routing),
+                    RedisErrorKind::Routing => Some(RedisErrorKind::IO),
+                    RedisErrorKind::IO => Some(RedisErrorKind::InvalidCommand),
+                    RedisErrorKind::InvalidCommand => Some(RedisErrorKind::InvalidArgument),
+                    RedisErrorKind::InvalidArgument => Some(RedisErrorKind::Url),
+                    RedisErrorKind::Url => Some(RedisErrorKind::Protocol),
+                    RedisErrorKind::Protocol => Some(RedisErrorKind::Tls),
+                    RedisErrorKind::Tls => Some(RedisErrorKind::Canceled),
+                    RedisErrorKind::Canceled => Some(RedisErrorKind::Unknown),
+                    RedisErrorKind::Unknown => Some(RedisErrorKind::Timeout),
+                    RedisErrorKind::Timeout => Some(RedisErrorKind::Cluster),
+                    RedisErrorKind::Cluster => Some(RedisErrorKind::Parse),
+                    RedisErrorKind::Parse => Some(RedisErrorKind::Sentinel),
+                    RedisErrorKind::Sentinel => Some(RedisErrorKind::NotFound),
+                    RedisErrorKind::NotFound => Some(RedisErrorKind::Backpressure),
+                    RedisErrorKind::Backpressure => Some(RedisErrorKind::Replica),
+                    RedisErrorKind::Replica => None,
+                }
+            }
+            fn next_state(state: &ClientState) -> Option<ClientState> {
+                match state {
+                    ClientState::Disconnected => Some(ClientState::Disconnecting),
+                    ClientState::Disconnecting => Some(ClientState::Connected),
+                    ClientState::Connected => Some(ClientState::Connecting),
+                    ClientState::Connecting => None,
+                }
+            }
+
+            // R1.2's table: these two kinds count while the client is connected. Nothing else does.
+            let counted = [
+                (RedisErrorKind::Backpressure, "backpressure"),
+                (RedisErrorKind::Timeout, "timeout"),
+            ];
+            let kinds = std::iter::successors(Some(RedisErrorKind::Config), next_kind);
+            let mut checked = 0;
+            let mut wrong = Vec::new();
+            for result in std::iter::once(Ok(())).chain(kinds.map(Err)) {
+                for state in std::iter::successors(Some(ClientState::Disconnected), next_state) {
+                    let expected = match (&result, &state) {
+                        (Err(kind), ClientState::Connected) => counted
+                            .iter()
+                            .find(|(counts, _)| counts == kind)
+                            .map(|(_, reason)| *reason),
+                        _ => None,
+                    };
+                    let error = result.clone().map_err(|kind| RedisError::new(kind, "test"));
+                    let got = stuck_reason(&error, &state);
+                    if got != expected {
+                        wrong.push((result.clone(), state, got, expected));
+                    }
+                    checked += 1;
+                }
+            }
+            // `Ok` and 18 kinds, in 4 states.
+            assert_eq!(checked, 76, "the sweep didn't reach the whole domain");
+            assert!(wrong.is_empty(), "classified against R1.2: {wrong:?}");
+        }
+
+        /// A cache `timeout` longer than the interval sets the PING's deadline. Each counted PING
+        /// waits the whole `timeout`, so the pool is taken no earlier than the first tick plus
+        /// `limit` timeouts: R1.10's 190 s row at test scale.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn long_timeout_sets_the_deadline() -> Result<(), BoxError> {
+            const INTERVAL: Duration = Duration::from_millis(100);
+            const LONG_TIMEOUT: Duration = Duration::from_millis(300);
+            const LIMIT: u32 = 3;
+            let mock = Arc::new(BlockingMock::default());
+            let _release = ReleaseOnDrop(mock.gate.clone());
+            let start = Instant::now();
+            let storage = storage(&mock, 1, LONG_TIMEOUT, INTERVAL, LIMIT).await?;
+            let (pool, _) = current(&storage)?;
+            let stuck = pool.clients().first().ok_or("the pool has no client")?;
+            hold(&mock, stuck).await?;
+            mark(stuck, ClientState::Connected);
+
+            wait_until("the heartbeat to take the pool", || {
+                storage.inner.read().is_none()
+            })
+            .await?;
+            // A deadline of half the interval would take it after about 350 ms.
+            let earliest = INTERVAL + LONG_TIMEOUT * LIMIT;
+            let taken = start.elapsed();
+            if taken < earliest {
+                return Err(
+                    format!("the pool was taken after {taken:?}, before {earliest:?}").into(),
+                );
+            }
+            Ok(())
+        }
+
+        /// N4 without the fill, so the held client's queue has room. A heartbeat PING to a client
+        /// that isn't connected is answered at once, so it takes no queue slot even when one is
+        /// free.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn client_not_connected_gets_no_queued_ping() -> Result<(), BoxError> {
+            let mock = Arc::new(BlockingMock::default());
+            let _release = ReleaseOnDrop(mock.gate.clone());
+            let storage = storage(&mock, 2, TIMEOUT, Duration::from_millis(100), 3).await?;
+            let (pool, _) = current(&storage)?;
+            let [held, answering] = pool.clients() else {
+                return Err("the pool should have two clients".into());
+            };
+            hold(&mock, held).await?;
+            let queued = held.command_queue_len();
+            mark(answering, ClientState::Connected);
+
+            // The answering client's PINGs are the clock, one per tick.
+            let start = mock.heartbeat_pings();
+            wait_until("limit + 2 ticks", || mock.heartbeat_pings() >= start + 5).await?;
+            if !holds(&storage, &pool) {
+                return Err("the heartbeat counted a client that isn't connected".into());
+            }
+            let queue_len = held.command_queue_len();
+            if queue_len != queued {
+                return Err(format!(
+                    "the heartbeat queued PINGs to a client that isn't connected: the queue went from {queued} to {queue_len}"
+                )
+                .into());
+            }
+
+            // Control: once the client is connected, its PINGs take queue slots, and they count.
+            mark(held, ClientState::Connected);
+            wait_until("a heartbeat PING in the queue", || {
+                held.command_queue_len() > queued
+            })
+            .await?;
+            wait_until("the heartbeat to take the pool", || {
+                storage.inner.read().is_none()
+            })
+            .await
+        }
+
+        /// A cache `timeout` under half the interval leaves the PING's deadline at half the
+        /// interval. With a limit of 1, R1.10 puts the take one and a half intervals after the
+        /// pool starts.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn short_timeout_leaves_half_the_interval() -> Result<(), BoxError> {
+            const INTERVAL: Duration = Duration::from_secs(3);
+            // For scheduling. A deadline of twice the interval would take the pool after 9 s.
+            const SLACK: Duration = Duration::from_secs(2);
+            let mock = Arc::new(BlockingMock::default());
+            let _release = ReleaseOnDrop(mock.gate.clone());
+            let start = Instant::now();
+            let storage = storage(&mock, 1, TIMEOUT, INTERVAL, 1).await?;
+            let (pool, _) = current(&storage)?;
+            let stuck = pool.clients().first().ok_or("the pool has no client")?;
+            hold(&mock, stuck).await?;
+            mark(stuck, ClientState::Connected);
+
+            wait_until("the heartbeat to take the pool", || {
+                storage.inner.read().is_none()
+            })
+            .await?;
+            let bound = INTERVAL + INTERVAL / 2;
+            let taken = start.elapsed();
+            if taken < bound || taken > bound + SLACK {
+                return Err(format!(
+                    "the pool was taken after {taken:?}, not within {SLACK:?} after {bound:?}"
+                )
+                .into());
+            }
+            Ok(())
+        }
+
+        /// The largest cache `timeout` the config accepts makes the heartbeat wait on an
+        /// unanswered PING for as long as callers would wait, without panicking. It carries on
+        /// once the client answers.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn largest_timeout_waits_for_the_answer() -> Result<(), BoxError> {
+            let config: RedisCache = serde_json::from_value(serde_json::json!({
+                "urls": [],
+                "timeout": "18446744073709551615s",
+            }))?;
+            let largest = Duration::from_secs(u64::MAX);
+            if config.timeout != largest {
+                return Err(format!(
+                    "the config parser read the timeout as {:?}, not {largest:?}",
+                    config.timeout
+                )
+                .into());
+            }
+            let mock = Arc::new(BlockingMock::default());
+            let release = ReleaseOnDrop(mock.gate.clone());
+            let storage = storage(&mock, 2, config.timeout, Duration::from_millis(100), 3).await?;
+            let (pool, heartbeat) = current(&storage)?;
+            let held = pool.clients().first().ok_or("the pool has no client")?;
+            hold(&mock, held).await?;
+            for client in pool.clients() {
+                mark(client, ClientState::Connected);
+            }
+
+            // The other client's answer shows that the first tick sent its PINGs. The held
+            // client's PING keeps that tick open until the client answers.
+            wait_until("the first tick", || mock.heartbeat_pings() > 0).await?;
+            drop(release);
+            wait_until("two more ticks", || mock.heartbeat_pings() >= 5).await?;
+            if !holds(&storage, &pool) {
+                return Err("the heartbeat took a pool whose clients answer".into());
+            }
+            if heartbeat.is_finished() {
+                return Err("the heartbeat stopped".into());
+            }
+            Ok(())
+        }
+
+        /// An event a test captured, with its `message` kept apart from its other fields.
+        #[derive(Debug)]
+        struct Logged {
+            level: Level,
+            target: String,
+            message: Option<String>,
+            fields: BTreeMap<String, String>,
+        }
+
+        /// Captures the events of each thread it's the default subscriber of.
+        #[derive(Clone, Default)]
+        struct EventLog(Arc<Mutex<Vec<Logged>>>);
+
+        impl<S: Subscriber> Layer<S> for EventLog {
+            fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+                struct Fields(BTreeMap<String, String>);
+
+                impl Visit for Fields {
+                    fn record_str(&mut self, field: &Field, value: &str) {
+                        self.0.insert(field.name().to_string(), value.to_string());
+                    }
+
+                    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                        self.0
+                            .insert(field.name().to_string(), format!("{value:?}"));
+                    }
+                }
+
+                let mut fields = Fields(BTreeMap::new());
+                event.record(&mut fields);
+                let mut fields = fields.0;
+                self.0.lock().push(Logged {
+                    level: *event.metadata().level(),
+                    target: event.metadata().target().to_string(),
+                    message: fields.remove("message"),
+                    fields,
+                });
+            }
+        }
+
+        /// A runtime like the other tests' (multi-thread, 4 workers) whose threads all send
+        /// their events to `log`, so the heartbeat's events reach it. Nothing is installed for
+        /// the whole process: the repo's review rules flag a global subscriber in a test.
+        fn runtime_logging_to(log: &EventLog) -> Result<Runtime, BoxError> {
+            thread_local! {
+                static LOGGING: RefCell<Option<DefaultGuard>> = const { RefCell::new(None) };
+            }
+            let dispatch = tracing::Dispatch::new(Registry::default().with(log.clone()));
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .on_thread_start(move || {
+                    LOGGING.set(Some(tracing::dispatcher::set_default(&dispatch)));
+                })
+                .on_thread_stop(|| LOGGING.set(None))
+                .build()?;
+            Ok(runtime)
+        }
+
+        /// R1.7's four fields, which the heartbeat's DEBUG and WARN lines carry. No other field
+        /// is allowed: no URL, key or value.
+        fn heartbeat_fields(client_id: &str, ticks: u32) -> BTreeMap<String, String> {
+            [
+                ("caller", "test".to_string()),
+                ("client_id", client_id.to_string()),
+                ("reason", "backpressure".to_string()),
+                ("ticks", ticks.to_string()),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect()
+        }
+
+        /// The fields of the heartbeat's DEBUG lines, in the order they were logged.
+        fn counted_ticks(log: &[Logged]) -> Vec<&BTreeMap<String, String>> {
+            log.iter()
+                .filter(|event| {
+                    event.level == Level::DEBUG
+                        && event.target == "apollo_router::cache::redis"
+                        && event.fields.contains_key("client_id")
+                })
+                .map(|event| &event.fields)
+                .collect()
+        }
+
+        /// Two connected clients whose queues stay full reach the limit on the same tick. The
+        /// heartbeat logs a DEBUG line for each counted tick of each, then one WARN for each as
+        /// it takes the pool. It records no Redis error (R1.7, R1.8).
+        #[test]
+        fn stuck_clients_get_one_warning_each() -> Result<(), BoxError> {
+            const LIMIT: u32 = 3;
+            let log = EventLog::default();
+            let runtime = runtime_logging_to(&log)?;
+            let stuck_ids = runtime.block_on(async {
+                let mock = Arc::new(BlockingMock::default());
+                let _release = ReleaseOnDrop(mock.gate.clone());
+                let storage = storage(&mock, 3, TIMEOUT, Duration::from_millis(500), LIMIT).await?;
+                let (pool, heartbeat) = current(&storage)?;
+                let [first, second, answering] = pool.clients() else {
+                    return Err("the pool should have three clients".into());
+                };
+                hold(&mock, first).await?;
+                // `hold` waits for the gate's flag, which the first client raised.
+                mock.gate.entered.store(false, Ordering::SeqCst);
+                hold(&mock, second).await?;
+                fill(first).await?;
+                fill(second).await?;
+                mark(answering, ClientState::Connected);
+
+                // A tick just ended and the next is half a second away. Both count from it.
+                let start = mock.heartbeat_pings();
+                wait_until("a tick", || mock.heartbeat_pings() > start).await?;
+                mark(first, ClientState::Connected);
+                mark(second, ClientState::Connected);
+                wait_until("the heartbeat to stop", || heartbeat.is_finished()).await?;
+                if storage.inner.read().is_some() {
+                    return Err("the heartbeat stopped without taking the pool".into());
+                }
+                Ok::<_, BoxError>([first.id().to_string(), second.id().to_string()])
+            })?;
+            drop(runtime);
+
+            let log = log.0.lock();
+            let expected: Vec<_> = (1..=LIMIT)
+                .flat_map(|ticks| stuck_ids.iter().map(move |id| heartbeat_fields(id, ticks)))
+                .collect();
+            let counted = counted_ticks(&log);
+            if counted != expected.iter().collect::<Vec<_>>() {
+                return Err(format!(
+                    "one DEBUG line for each counted tick of each stuck client: logged {counted:?}, expected {expected:?}"
+                )
+                .into());
+            }
+            let warnings: Vec<_> = log
+                .iter()
+                .filter(|event| event.level == Level::WARN)
+                .map(|event| (&*event.target, event.message.as_deref(), &event.fields))
+                .collect();
+            let expected: Vec<_> = stuck_ids
+                .iter()
+                .map(|id| heartbeat_fields(id, LIMIT))
+                .collect();
+            let message = "Redis client is not processing commands; recreating its client pool";
+            let expected_warnings: Vec<_> = expected
+                .iter()
+                .map(|fields| ("apollo_router::cache::redis", Some(message), fields))
+                .collect();
+            if warnings != expected_warnings {
+                return Err(format!(
+                    "one WARN for each stuck client: logged {warnings:?}, expected {expected_warnings:?}"
+                )
+                .into());
+            }
+            let errors: Vec<_> = log
+                .iter()
+                .filter(|event| event.level == Level::ERROR)
+                .collect();
+            if !errors.is_empty() {
+                return Err(format!("the heartbeat logged errors: {errors:?}").into());
+            }
+            Ok(())
+        }
+
+        /// The heartbeat of a pool that a newer pool replaced counts its stuck client to the
+        /// limit but takes nothing, so it logs no WARN (R1.7). Its DEBUG lines show that the test
+        /// sees its events.
+        #[test]
+        fn stale_heartbeat_logs_no_warning() -> Result<(), BoxError> {
+            const LIMIT: u32 = 3;
+            let log = EventLog::default();
+            let runtime = runtime_logging_to(&log)?;
+            let stuck_id = runtime.block_on(async {
+                let mock = Arc::new(BlockingMock::default());
+                let _release = ReleaseOnDrop(mock.gate.clone());
+                let storage = storage(&mock, 1, TIMEOUT, Duration::from_millis(100), LIMIT).await?;
+                let old = storage
+                    .inner
+                    .write()
+                    .take()
+                    .ok_or("the storage has no pool")?;
+                storage.create_client_pool().await?;
+                let stuck = old.pool.clients().first().ok_or("the pool has no client")?;
+                hold(&mock, stuck).await?;
+                fill(stuck).await?;
+                mark(stuck, ClientState::Connected);
+                wait_until("the old heartbeat to reach its limit", || {
+                    old.heartbeat_abort_handle.is_finished()
+                })
+                .await?;
+                Ok::<_, BoxError>(stuck.id().to_string())
+            })?;
+            drop(runtime);
+
+            let log = log.0.lock();
+            let expected: Vec<_> = (1..=LIMIT)
+                .map(|ticks| heartbeat_fields(&stuck_id, ticks))
+                .collect();
+            let counted = counted_ticks(&log);
+            if counted != expected.iter().collect::<Vec<_>>() {
+                return Err(format!(
+                    "the test didn't see the old heartbeat count its client: logged {counted:?}, expected {expected:?}"
+                )
+                .into());
+            }
+            let warnings: Vec<_> = log
+                .iter()
+                .filter(|event| event.level == Level::WARN)
+                .collect();
+            if !warnings.is_empty() {
+                return Err(format!("a heartbeat that took nothing logged {warnings:?}").into());
+            }
+            Ok(())
+        }
+
+        /// The tests above replace fred's routing loop and the network with a mock. These run
+        /// fred's routing loop over loopback sockets to the in-process fake Redis. A stalled
+        /// node keeps the connection open and holds the commands it reads, so its clients stay
+        /// connected while their PINGs go unanswered.
+        mod fake_server {
+            use std::num::NonZeroU32;
+            use std::sync::Arc;
+            use std::time::Duration;
+
+            use fred::prelude::ClientLike;
+            use fred::types::ClientState;
+            use serde_json::json;
+            use tokio::time::Instant;
+            use tower::BoxError;
+            use tracing::Level;
+
+            use super::EventLog;
+            use super::POLL;
+            use super::WAIT;
+            use super::current;
+            use super::heartbeat_fields;
+            use super::holds;
+            use super::probe;
+            use super::runtime_logging_to;
+            use super::wait_until;
+            use crate::cache::redis::DEFAULT_INTERNAL_REDIS_TIMEOUT;
+            use crate::cache::redis::REDIS_HEARTBEAT_INTERVAL;
+            use crate::cache::redis::REDIS_STUCK_CLIENT_TICKS;
+            use crate::cache::redis::RedisCacheStorage;
+            use crate::cache::redis::RedisErrorKind;
+            use crate::cache::redis::fake_redis::FakeRedis;
+            use crate::cache::redis::fake_redis::Topology;
+
+            const INTERVAL: Duration = Duration::from_millis(100);
+            const LIMIT: u32 = 3;
+
+            /// A storage connected to `redis` whose heartbeat ticks every `interval` and
+            /// recreates the pool after `limit` stuck ticks in a row. The heartbeat starts with
+            /// the pool, so the timings are set before the pool is built.
+            async fn connect(
+                redis: &FakeRedis,
+                required_to_start: bool,
+                pool_size: usize,
+                timeout: &str,
+                interval: Duration,
+                limit: u32,
+            ) -> Result<RedisCacheStorage, BoxError> {
+                let config = json!({
+                    "urls": [redis.url],
+                    "required_to_start": required_to_start,
+                    "pool_size": pool_size,
+                    "timeout": timeout,
+                });
+                let mut storage =
+                    RedisCacheStorage::new(serde_json::from_value(config)?, "test").await?;
+                storage.redis_client_config.heartbeat_interval = interval;
+                storage.redis_client_config.stuck_client_ticks =
+                    NonZeroU32::new(limit).ok_or("the limit must not be zero")?;
+                tokio::time::timeout(WAIT, storage.create_client_pool())
+                    .await
+                    .map_err(|_| "timed out connecting to the fake Redis")??;
+                Ok(storage)
+            }
+
+            /// A primary that stops answering while its client stays connected. Each heartbeat
+            /// PING is written and then times out at its deadline, so the pool is taken within
+            /// R1.10's bound, and the warning gives `timeout` as the reason (R1.2). Once the
+            /// primary answers again, the next command rebuilds the pool.
+            ///
+            /// Without `required_to_start`, the heartbeat starts before the client connects.
+            #[rstest::rstest]
+            #[case::standalone(Topology::Centralized, true)]
+            #[case::standalone_heartbeat_before_connect(Topology::Centralized, false)]
+            #[case::sentinel(Topology::Sentinel, true)]
+            #[case::cluster(Topology::Cluster, true)]
+            fn stalled_primary_recreates_the_pool(
+                #[case] topology: Topology,
+                #[case] required_to_start: bool,
+            ) -> Result<(), BoxError> {
+                // For scheduling. A heartbeat that never counted would never take the pool.
+                const SLACK: Duration = Duration::from_secs(2);
+                let log = EventLog::default();
+                let runtime = runtime_logging_to(&log)?;
+                let client_id = runtime.block_on(async {
+                    let redis = FakeRedis::start(topology, &[]).await;
+                    // With `timeout: 0s`, the PING's deadline is half the interval.
+                    let storage =
+                        connect(&redis, required_to_start, 1, "0s", INTERVAL, LIMIT).await?;
+                    let (old_pool, old_heartbeat) = current(&storage)?;
+                    let client = old_pool.clients().first().ok_or("the pool has no client")?;
+                    wait_until("the client to connect", || {
+                        client.state() == ClientState::Connected
+                    })
+                    .await?;
+
+                    let stalled = Instant::now();
+                    redis.primary.stall();
+                    wait_until("the heartbeat to take the pool", || {
+                        storage.inner.read().is_none()
+                    })
+                    .await?;
+                    let taken = stalled.elapsed();
+                    // R1.10 with d = I / 2: a tick, then LIMIT - 1 more, then the last deadline.
+                    let bound = INTERVAL + (LIMIT - 1) * INTERVAL + INTERVAL / 2;
+                    if taken > bound + SLACK {
+                        return Err(format!(
+                            "the pool was taken {taken:?} after the stall, not within {SLACK:?} of {bound:?}"
+                        )
+                        .into());
+                    }
+                    wait_until("the old heartbeat to stop", || old_heartbeat.is_finished())
+                        .await?;
+
+                    redis.primary.resume();
+                    let first = storage
+                        .client()
+                        .await
+                        .err()
+                        .ok_or("the first command after the take should fail")?;
+                    if *first.kind() != RedisErrorKind::Unknown
+                        || first.details() != "client pool being recreated after connection interrupt"
+                    {
+                        return Err(format!(
+                            "the first command after the take failed with {first:?}"
+                        )
+                        .into());
+                    }
+                    wait_until("the pool to be recreated", || {
+                        current(&storage).is_ok_and(|(pool, _)| !Arc::ptr_eq(&pool, &old_pool))
+                    })
+                    .await?;
+                    probe(&storage.client().await?).await?;
+                    Ok::<_, BoxError>(client.id().to_string())
+                })?;
+                drop(runtime);
+
+                let message = "Redis client is not processing commands; recreating its client pool";
+                let mut expected = heartbeat_fields(&client_id, LIMIT);
+                expected.insert("reason".to_string(), "timeout".to_string());
+                let log = log.0.lock();
+                let warnings: Vec<_> = log
+                    .iter()
+                    .filter(|event| {
+                        event.level == Level::WARN && event.message.as_deref() == Some(message)
+                    })
+                    .map(|event| (&*event.target, &event.fields))
+                    .collect();
+                if warnings != [("apollo_router::cache::redis", &expected)] {
+                    return Err(format!(
+                        "expected one WARN, for the stalled client, counted as unanswered: {warnings:?}"
+                    )
+                    .into());
+                }
+                Ok(())
+            }
+
+            /// A primary that answers keeps its pool, however long the heartbeat runs. Stalling
+            /// it afterwards shows that the heartbeat was running in this topology.
+            #[rstest::rstest]
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn answering_primary_keeps_the_pool(
+                #[values(Topology::Centralized, Topology::Sentinel, Topology::Cluster)]
+                topology: Topology,
+            ) -> Result<(), BoxError> {
+                const POOL_SIZE: usize = 2;
+                let redis = FakeRedis::start(topology, &[]).await;
+                // A `timeout` under half the interval, as the defaults are against the production
+                // interval. The longer interval gives an answer 100 ms before it counts.
+                let storage = connect(
+                    &redis,
+                    true,
+                    POOL_SIZE,
+                    "10ms",
+                    Duration::from_millis(200),
+                    LIMIT,
+                )
+                .await?;
+                let (pool, heartbeat) = current(&storage)?;
+
+                // Each tick sends one PING per client, so the primary's count is the clock.
+                let ticks = usize::try_from(LIMIT + 2)?;
+                let start = redis.primary.pings();
+                wait_until("limit + 2 ticks, or the take", || {
+                    redis.primary.pings() >= start + ticks * POOL_SIZE
+                        || storage.inner.read().is_none()
+                })
+                .await?;
+                assert!(
+                    holds(&storage, &pool),
+                    "the heartbeat took a pool whose primary answers"
+                );
+                assert!(!heartbeat.is_finished(), "the heartbeat stopped");
+
+                // Control: the same heartbeat takes the pool once the primary stops answering.
+                redis.primary.stall();
+                wait_until("the heartbeat to take the pool", || {
+                    storage.inner.read().is_none()
+                })
+                .await
+            }
+
+            /// fred writes QUIT only after the connection's in-flight commands are answered, and
+            /// with `timeout: 0s` it waits for QUIT's answer forever. So when a pool is dropped
+            /// while its primary holds a command, only the bound on QUIT gets the cleanup to the
+            /// abort. Until the abort, a client that outlived the pool still queues commands,
+            /// which time out; after it, fred can't hand them to the routing task.
+            ///
+            /// fred's unresponsive check, which uses the same 10 s, can't end this wait: it runs
+            /// only while the routing task waits for commands, not while it drains.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn quit_to_a_stalled_primary_is_bounded() -> Result<(), BoxError> {
+                // Time to notice the abort. A failing run still ends well before CI's 30 s mark.
+                const SLACK: Duration = Duration::from_secs(5);
+                let redis = FakeRedis::start(Topology::Centralized, &[]).await;
+                // The production timings: no heartbeat tick before the pool is dropped.
+                let storage = connect(
+                    &redis,
+                    true,
+                    1,
+                    "0s",
+                    REDIS_HEARTBEAT_INTERVAL,
+                    REDIS_STUCK_CLIENT_TICKS.get(),
+                )
+                .await?;
+                let client = storage.client().await?;
+
+                redis.primary.stall();
+                let pings = redis.primary.pings();
+                // With `timeout: 0s` this PING waits as long as its routing task runs.
+                let held = client.clone();
+                tokio::spawn(async move { held.ping::<()>(None).await });
+                wait_until("the primary to hold a PING", || {
+                    redis.primary.pings() > pings
+                })
+                .await?;
+
+                drop(storage.inner.write().take());
+                let dropped = Instant::now();
+                let aborted = loop {
+                    let result = probe(&client).await;
+                    match &result {
+                        // The routing task is gone: fred can't hand it the PING, or the abort
+                        // dropped the PING with the task's queue.
+                        Err(err) if *err.kind() == RedisErrorKind::Unknown => {
+                            break dropped.elapsed();
+                        }
+                        // Queued behind the QUIT, which the routing task never takes.
+                        Err(err) if *err.kind() == RedisErrorKind::Timeout => {}
+                        _ => {
+                            return Err(
+                                format!("a PING through the old client got {result:?}").into()
+                            );
+                        }
+                    }
+                    if dropped.elapsed() > DEFAULT_INTERNAL_REDIS_TIMEOUT + SLACK {
+                        return Err("the dropped pool's routing task was never aborted".into());
+                    }
+                    tokio::time::sleep(POLL).await;
+                };
+                if aborted < DEFAULT_INTERNAL_REDIS_TIMEOUT {
+                    return Err(format!(
+                        "the routing task was aborted {aborted:?} after the drop, before the bound on QUIT"
+                    )
+                    .into());
+                }
+                Ok(())
+            }
         }
     }
 
