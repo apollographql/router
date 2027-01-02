@@ -12,6 +12,8 @@ use apollo_compiler::schema::ExtendedType;
 use hashbrown::HashSet;
 use itertools::Itertools;
 use multi_try::MultiTry;
+use shape::Shape;
+use shape::ShapeCase;
 
 use self::entity::validate_entity_arg;
 use self::selection::Selection;
@@ -23,6 +25,7 @@ use super::errors::IsSuccessArgument;
 use crate::connectors::ConnectSpec;
 use crate::connectors::Namespace;
 use crate::connectors::SourceName;
+use crate::connectors::StreamMode;
 use crate::connectors::id::ConnectedElement;
 use crate::connectors::id::ObjectCategory;
 use crate::connectors::schema_type_ref::SchemaTypeRef;
@@ -357,6 +360,32 @@ impl<'schema> Connect<'schema> {
         }
 
         messages.extend(validate_entity_arg(self.coordinate, self.schema).err());
+
+        // A stream mode decides what `$` is, so the selection, `errors` and `isSuccess` are
+        // checked against that shape
+        let stream = self.http.as_ref().and_then(Http::stream);
+        let input_shape = stream.map(|stream| stream_input_shape(stream.mode));
+        let output_shape = input_shape
+            .clone()
+            .map(|input_shape| self.selection.output_shape(input_shape));
+        if let Some((stream, output_shape)) = stream.zip(output_shape.as_ref()) {
+            // A `$batch` connector maps one response onto many entities, so its selection
+            // returns a list whether it maps one event per entity or one event holding them all
+            if expects_one_value(self.coordinate.element)
+                && !all_variables.contains(&Namespace::Batch)
+                && is_list_shape(output_shape)
+            {
+                messages.push(stream.error(
+                    format_args!(
+                        "makes `$` a list of events, and this selection maps every one of them, \
+                        but `{}` resolves one value. Pick one event, for example with `$->last`.",
+                        self.coordinate.element
+                    ),
+                    self.schema,
+                ));
+            }
+        }
+
         if let Some(http) = self.http {
             messages.extend(http.type_check(self.schema).err().into_iter().flatten());
         } else {
@@ -370,30 +399,35 @@ impl<'schema> Connect<'schema> {
         }
         messages.extend(
             self.errors
-                .type_check(self.schema)
+                .type_check(self.schema, input_shape.as_ref())
                 .err()
                 .into_iter()
                 .flatten(),
         );
 
         if let Some(is_success_argument) = self.is_success {
-            messages.extend(is_success_argument.type_check(self.schema).err());
+            messages.extend(
+                is_success_argument
+                    .type_check(self.schema, input_shape.as_ref())
+                    .err(),
+            );
         }
 
-        let mut seen: Vec<ResolvedField> = match self.selection.type_check(self.schema) {
-            // TODO: use ResolvedField struct at all levels
-            Ok(seen) => seen
-                .into_iter()
-                .map(|(object_name, field_name)| ResolvedField {
-                    object_name,
-                    field_name,
-                })
-                .collect(),
-            Err(message) => {
-                messages.push(message);
-                return Err(messages);
-            }
-        };
+        let mut seen: Vec<ResolvedField> =
+            match self.selection.type_check(self.schema, output_shape) {
+                // TODO: use ResolvedField struct at all levels
+                Ok(seen) => seen
+                    .into_iter()
+                    .map(|(object_name, field_name)| ResolvedField {
+                        object_name,
+                        field_name,
+                    })
+                    .collect(),
+                Err(message) => {
+                    messages.push(message);
+                    return Err(messages);
+                }
+            };
 
         if let ConnectedElement::Field {
             parent_type,
@@ -433,6 +467,41 @@ impl<'schema> Connect<'schema> {
 pub(super) struct ResolvedField {
     pub object_name: Name,
     pub field_name: Name,
+}
+
+/// What `$` is in the selection of a connector with this stream mode.
+fn stream_input_shape(mode: StreamMode) -> Shape {
+    match mode {
+        StreamMode::Array => Shape::list(Shape::unknown([]), []),
+    }
+}
+
+/// Whether the connector resolves a single value rather than a list: a field whose type isn't a
+/// list, or an entity resolved by `@connect` on its type.
+fn expects_one_value(element: ConnectedElement) -> bool {
+    match element {
+        ConnectedElement::Field { field_def, .. } => !field_def.ty.is_list(),
+        ConnectedElement::Type { .. } => true,
+    }
+}
+
+/// Whether every value of this shape is a list, apart from a missing or null one.
+fn is_list_shape(shape: &Shape) -> bool {
+    match shape.case() {
+        ShapeCase::Array { .. } => true,
+        ShapeCase::One(shapes) => {
+            shapes
+                .iter()
+                .any(|shape| matches!(shape.case(), ShapeCase::Array { .. }))
+                && shapes.iter().all(|shape| {
+                    matches!(
+                        shape.case(),
+                        ShapeCase::Array { .. } | ShapeCase::None | ShapeCase::Null
+                    )
+                })
+        }
+        _ => false,
+    }
 }
 
 fn validate_source_name(

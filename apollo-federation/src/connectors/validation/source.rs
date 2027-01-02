@@ -217,7 +217,13 @@ impl<'schema> SourceDirective<'schema> {
     pub(crate) fn type_check(self) -> Vec<Message> {
         let mut messages = Vec::new();
         if let Some(errors) = self.errors {
-            messages.extend(errors.type_check(self.schema).err().into_iter().flatten());
+            messages.extend(
+                errors
+                    .type_check(self.schema, None)
+                    .err()
+                    .into_iter()
+                    .flatten(),
+            );
         }
         if let Some(url) = self.base_url {
             let expression_context =
@@ -236,7 +242,7 @@ impl<'schema> SourceDirective<'schema> {
             }
         }
         if let Some(is_success_argument) = self.is_success {
-            messages.extend(is_success_argument.type_check(self.schema).err());
+            messages.extend(is_success_argument.type_check(self.schema, None).err());
         }
         if let Some(url_properties) = self.url_properties {
             messages.extend(url_properties.type_check(self.schema));
