@@ -3,6 +3,7 @@ use std::ops::Deref;
 use apollo_compiler::Name;
 use apollo_compiler::Node;
 use apollo_compiler::ast::FieldDefinition;
+use apollo_compiler::collections::IndexSet as ApolloIndexSet;
 use apollo_compiler::schema::EnumType;
 use apollo_compiler::schema::ExtendedType;
 use apollo_compiler::schema::InterfaceType;
@@ -642,24 +643,35 @@ impl<'a> TypeShapeWalker<'a> {
         try_pre_insert!(self.to_schema, union_type_pos)?;
 
         let def = union_type_pos.get(self.original_schema.schema())?;
+        self.walk_union_helper(def, shape)?;
+
+        // The selection may map only some of the members, and the union can't refer to members
+        // that were never added to the schema.
+        let members: ApolloIndexSet<_> = def
+            .members
+            .iter()
+            .filter(|member| self.to_schema.try_get_type(member).is_some())
+            .cloned()
+            .collect();
+        if union_type_pos.try_get(self.to_schema.schema()).is_some() {
+            // An earlier part of the selection may have mapped other members of the same union.
+            for member in members {
+                union_type_pos.insert_member(self.to_schema, member)?;
+            }
+            return Ok(());
+        }
+        if members.is_empty() {
+            // Unions can't be empty. A later part of the selection may still map some members, and
+            // if none does, the missing type makes the expanded subgraph invalid.
+            return Ok(());
+        }
         let sub_type = UnionType {
             description: def.description.clone(),
             name: def.name.clone(),
             directives: filter_directives(self.directive_deny_list, &def.directives),
-            members: def.members.clone(),
+            members,
         };
-
-        for member_name in def.members.iter() {
-            if let TypeDefinitionPosition::Object(object_type_pos) =
-                self.original_schema.get_type(member_name)?
-            {
-                try_pre_insert!(self.to_schema, object_type_pos)?;
-            }
-        }
-
-        self.walk_union_helper(def, shape)?;
-
-        try_insert!(self.to_schema, union_type_pos, Node::new(sub_type))?;
+        union_type_pos.insert(self.to_schema, Node::new(sub_type))?;
 
         Ok(())
     }
@@ -1205,8 +1217,8 @@ mod tests {
         )
         .expect("walk should succeed even with all shapes filtered");
 
-        // The snapshot should show Query but Pet union members should not be added
-        // since all shapes were filtered out
+        // The snapshot should show Query but neither Pet nor its members, since all shapes were
+        // filtered out and a union can't be empty
         assert_snapshot!(target.schema().serialize().to_string());
     }
 

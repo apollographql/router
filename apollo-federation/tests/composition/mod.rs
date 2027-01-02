@@ -16,6 +16,7 @@ mod compose_upgrade_subgraphs;
 mod compose_validation;
 mod composite_schemas;
 mod connectors;
+mod connectors_unions;
 mod demand_control;
 mod directive_argument_merge_strategies;
 mod external;
