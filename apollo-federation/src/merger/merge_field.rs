@@ -154,7 +154,9 @@ impl Merger {
 
             // we look up the actual type in the subgraph schema as it can be different than the one in the supergraph
             // (i.e. @interfaceObject in subgraph but an interface in supergraph)
-            if let Some(type_position) = subgraph.schema().try_get_type(obj_or_itf.type_name()) {
+            if let Some(type_position) =
+                self.merged_type_in_subgraph(subgraph, obj_or_itf.type_name())
+            {
                 let object_or_interface_in_subgraph: ObjectOrInterfaceTypeDefinitionPosition =
                     type_position.try_into()?;
                 for field in object_or_interface_in_subgraph.fields(subgraph.schema().schema())? {
@@ -380,9 +382,8 @@ impl Merger {
         if matches!(
             dest_field,
             ObjectOrInterfaceFieldDefinitionPosition::Interface(_)
-        ) || subgraph
-            .schema()
-            .try_get_type(parent_name_in_supergraph)
+        ) || self
+            .merged_type_in_subgraph(subgraph, parent_name_in_supergraph)
             .is_some()
         {
             return Ok(interface_object_fields);
@@ -438,7 +439,7 @@ impl Merger {
         };
 
         for directive in &field_def.directives {
-            if self.is_merged_directive(&self.names[source_idx], directive) {
+            if self.is_merged_directive(source_idx, &directive.name) {
                 // Contrarily to most of the errors during merging that "merge" errors for related elements, we're logging one
                 // error for every application here. But this is because the error is somewhat subgraph specific and is
                 // unlikely to span multiple subgraphs. In fact, we could almost have thrown this error during subgraph validation
@@ -1203,7 +1204,10 @@ impl Merger {
                 // to switch `Sources` to be `IndexMap<usize, T>` instead of holding `Option<T>`.
                 _ => {
                     // This subgraph does not have the field, so if it has the field type, we need a join__field.
-                    if subgraph.schema().try_get_type(parent_name).is_some() {
+                    if self
+                        .merged_type_in_subgraph(subgraph, parent_name)
+                        .is_some()
+                    {
                         return Ok(true);
                     }
                 }

@@ -1502,3 +1502,83 @@ fn from_context_field_in_all_subgraphs_preserves_join_field() {
     }
     "#);
 }
+
+fn subgraph_using_federation_context()
+-> apollo_federation::subgraph::typestate::Subgraph<apollo_federation::subgraph::typestate::Initial>
+{
+    apollo_federation::subgraph::typestate::Subgraph::parse(
+        "A",
+        "http://a",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.8", import: ["@key", "@context"])
+
+        type Query { t: T }
+
+        type T @key(fields: "id") @context(name: "c") { id: ID! }
+        "#,
+    )
+    .expect("parse subgraph A")
+}
+
+#[test]
+fn custom_context_directive_on_other_type_is_not_merged() {
+    let b = apollo_federation::subgraph::typestate::Subgraph::parse(
+        "B",
+        "http://b",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.8", import: ["@key"])
+
+        directive @context(name: Int) on OBJECT
+
+        type Query { u: U }
+
+        type U @context(name: 5) { x: Int }
+        "#,
+    )
+    .expect("parse subgraph B");
+
+    let supergraph =
+        compose(vec![subgraph_using_federation_context(), b]).expect("composition should succeed");
+    let schema = supergraph.schema().schema();
+    insta::assert_snapshot!(schema.types.get("T").expect("T exists").to_string(), @r#"
+    type T @join__type(graph: A, key: "id") @context(name: "A__c") {
+      id: ID!
+    }
+    "#);
+    insta::assert_snapshot!(schema.types.get("U").expect("U exists").to_string(), @r#"
+    type U @join__type(graph: B) {
+      x: Int
+    }
+    "#);
+}
+
+#[test]
+fn custom_context_directive_on_shared_type_is_not_merged() {
+    let b = apollo_federation::subgraph::typestate::Subgraph::parse(
+        "B",
+        "http://b",
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.8", import: ["@key"])
+
+        directive @context(name: Int) on OBJECT
+
+        type T @key(fields: "id") @context(name: 5) { id: ID! }
+        "#,
+    )
+    .expect("parse subgraph B");
+
+    let supergraph =
+        compose(vec![subgraph_using_federation_context(), b]).expect("composition should succeed");
+    let schema = supergraph.schema().schema();
+    insta::assert_snapshot!(schema.types.get("T").expect("T exists").to_string(), @r#"
+    type T @join__type(graph: A, key: "id") @join__type(graph: B, key: "id") @context(name: "A__c") {
+      id: ID!
+    }
+    "#);
+}

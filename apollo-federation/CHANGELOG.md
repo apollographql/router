@@ -12,6 +12,47 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 > Important: X breaking changes below, indicated by **BREAKING**
 
 ## ❗ BREAKING CHANGES ❗
+### Only merge federation directives that a subgraph links ([PR #11133](https://github.com/apollographql/router/pull/11133))
+
+Composition merged a directive as a federation directive when any subgraph
+imported it, even in subgraphs that defined their own directive with the same
+name without importing it. Composition now merges it only in subgraphs that link
+it, either by importing it or with the `@federation__` prefix.
+
+If a subgraph defines `@authenticated`, `@requiresScopes`, `@policy`,
+`@inaccessible`, `@tag` or another federation directive itself without importing
+it, its applications are no longer in the supergraph. **For access control
+directives and `@inaccessible`, this means the elements are no longer protected
+or hidden.** This includes federation 1 subgraphs that define `@authenticated`,
+`@requiresScopes` or `@policy`. Their `@tag` and `@inaccessible` applications
+are still merged.
+
+Composition reports these cases with an `IGNORED_SUBGRAPH_ELEMENT`
+warning. To migrate, import the directive from the federation spec:
+
+```graphql
+extend schema
+  @link(url: "https://specs.apollo.dev/federation/v2.12", import: ["@key", "@authenticated"])
+```
+
+The same hint is reported when a subgraph has a type or directive that is not
+merged while the supergraph has a different one with that name, including
+directives composed with `@composeDirective`.
+
+This also fixes these name collisions:
+
+- A subgraph's own `@context(name: Int)` no longer makes composition panic when
+  another subgraph imports `@context`.
+- An executable directive such as `directive @inaccessible on FIELD` no longer
+  removes the federation directive and its applications from the supergraph.
+- Importing a federation type such as `Policy` or `FieldSet` no longer fails
+  composition with an internal error when another subgraph defines its own type
+  with that name. The imported type is not merged with it.
+- A subgraph's own `@cacheTag` no longer fails composition with an internal error
+  when another subgraph imports `@cacheTag`.
+
+By [@dariuszkuc](https://github.com/dariuszkuc) in <https://github.com/apollographql/router/pull/11133>
+
 ## 🚀 Features
 ## 🐛 Fixes
 ## 🛠 Maintenance

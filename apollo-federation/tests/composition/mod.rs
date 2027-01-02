@@ -21,6 +21,7 @@ mod directive_argument_merge_strategies;
 mod external;
 mod fed1_shareability;
 mod hints;
+mod ignored_subgraph_elements;
 mod override_directive;
 mod subscription;
 mod supergraph_reversibility;

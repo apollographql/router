@@ -45,6 +45,7 @@ pub enum HintCode {
     InterfaceKeyMissingImplementationType,
     LookupReturnsNonNullableType,
     ImplicitlyCoercedAccessControlArgument,
+    IgnoredSubgraphElement,
 }
 
 impl HintCode {
@@ -117,6 +118,7 @@ impl HintCode {
             HintCode::ImplicitlyCoercedAccessControlArgument => {
                 &IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT
             }
+            HintCode::IgnoredSubgraphElement => &IGNORED_SUBGRAPH_ELEMENT,
         }
     }
 
@@ -452,6 +454,14 @@ pub(crate) static IMPLICITLY_COERCED_ACCESS_CONTROL_ARGUMENT: LazyLock<HintCodeD
             "An access control directive argument is not a list of lists and has been coerced into one",
         )
     });
+
+pub(crate) static IGNORED_SUBGRAPH_ELEMENT: LazyLock<HintCodeDefinition> = LazyLock::new(|| {
+    HintCodeDefinition::new(
+        "IGNORED_SUBGRAPH_ELEMENT",
+        HintLevel::Warn,
+        "A directive or type in a subgraph is ignored by composition, although the supergraph has an element with the same name",
+    )
+});
 
 pub(crate) static DEPRECATED_REASON_NULL: LazyLock<HintCodeDefinition> = LazyLock::new(|| {
     HintCodeDefinition::new(
