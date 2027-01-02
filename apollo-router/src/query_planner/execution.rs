@@ -492,12 +492,13 @@ impl DeferredNode {
             }
         }
 
-        // if a deferred node has no depends (ie not waiting for data from fetches) then it has to
-        // wait until the primary response is entirely created.
+        // The inner node starts as soon as the primary fetches it depends on have finished, so a
+        // deferred node with no dependencies starts right away, in parallel with the primary. Its
+        // result is then merged with the primary response, which it waits for, before the
+        // subselection is applied: the deferred response is always sent after the primary one.
         //
-        // If the depends list is not empty, the inner node can start working on the fetched data, then
-        // it is merged into the primary response before applying the subselection
-        let is_depends_empty = self.depends.is_empty();
+        // The query planners leave `depends` empty only when none of the deferred fetches read the
+        // output of a primary fetch, so the inner node does not need the primary data to run.
 
         let mut stream: stream::FuturesUnordered<_> = deferred_receivers.into_iter().collect();
         //FIXME/ is there a solution without cloning the entire node? Maybe it could be moved instead?
@@ -520,21 +521,14 @@ impl DeferredNode {
         async move {
             let mut errors = Vec::new();
 
-            if is_depends_empty {
-                let (primary_value, primary_errors) =
-                    primary_receiver.recv().await.unwrap_or_default();
-                value.type_aware_deep_merge(primary_value, &sc);
-                errors.extend(primary_errors)
-            } else {
-                while let Some((v, _remaining)) = stream.next().await {
-                    // a Err(RecvError) means either that the fetch was not performed and the
-                    // sender was dropped, possibly because there was no need to do it,
-                    // or because it is lagging, but here we only send one message so it
-                    // will not happen
-                    if let Some(Ok((deferred_value, err))) = v {
-                        value.type_aware_deep_merge(deferred_value, &sc);
-                        errors.extend(err)
-                    }
+            while let Some((v, _remaining)) = stream.next().await {
+                // a Err(RecvError) means either that the fetch was not performed and the
+                // sender was dropped, possibly because there was no need to do it,
+                // or because it is lagging, but here we only send one message so it
+                // will not happen
+                if let Some(Ok((deferred_value, err))) = v {
+                    value.type_aware_deep_merge(deferred_value, &sc);
+                    errors.extend(err)
                 }
             }
 
@@ -569,12 +563,10 @@ impl DeferredNode {
                     ))
                     .await;
 
-                if !is_depends_empty {
-                    let (primary_value, primary_errors) =
-                        primary_receiver.recv().await.unwrap_or_default();
-                    v.type_aware_deep_merge(primary_value, &sc);
-                    errors.extend(primary_errors)
-                }
+                let (primary_value, primary_errors) =
+                    primary_receiver.recv().await.unwrap_or_default();
+                v.type_aware_deep_merge(primary_value, &sc);
+                errors.extend(primary_errors);
 
                 if let Err(e) = tx
                     .send(
