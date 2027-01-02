@@ -1298,3 +1298,129 @@ fn set_context_test_efficiently_merge_fetch_groups() {
         ["mid"]
     );
 }
+
+#[test]
+fn set_context_test_with_type_condition_for_some_implementations() {
+    let planner = planner!(
+        Subgraph1: r#"
+        type Query {
+          i: I!
+        }
+
+        interface I @context(name: "context") {
+          id: ID!
+          u: U!
+        }
+
+        type A implements I @key(fields: "id") {
+          id: ID!
+          u: U!
+          prop: String!
+        }
+
+        type B implements I @key(fields: "id") {
+          id: ID!
+          u: U!
+        }
+
+        type U @key(fields: "id") {
+          id: ID!
+          field(a: String @fromContext(field: "$context ... on A { prop }")): Int!
+        }
+        "#,
+        Subgraph2: r#"
+        type Query {
+          a: Int!
+        }
+
+        type U @key(fields: "id") {
+          id: ID!
+        }
+        "#,
+    );
+
+    // `B` has no value for the argument, so no rewrite may point to it. The correctness check is
+    // off because it expects a value for every type.
+    let plan = assert_plan!(validate_correctness = false, planner,
+        r#"
+        {
+          i {
+            u {
+              field
+            }
+          }
+        }
+        "#,
+        @r#"
+    QueryPlan {
+      Sequence {
+        Fetch(service: "Subgraph1") {
+          {
+            i {
+              __typename
+              ... on A {
+                prop
+              }
+              u {
+                __typename
+                id
+              }
+            }
+          }
+        },
+        Flatten(path: "i.u") {
+          Fetch(service: "Subgraph1") {
+            {
+              ... on U {
+                __typename
+                id
+              }
+            } =>
+            {
+              ... on U {
+                field(a: $contextualArgument_1_0)
+              }
+            }
+          },
+        },
+      },
+    }
+    "#
+    );
+    node_assert!(
+        plan,
+        1,
+        "contextualArgument_1_0",
+        ["..", "... on A", "prop"]
+    );
+
+    assert_plan!(planner,
+        r#"
+        {
+          i {
+            ... on B {
+              u {
+                field
+              }
+            }
+          }
+        }
+        "#,
+        @r#"
+    QueryPlan {
+      Fetch(service: "Subgraph1") {
+        {
+          i {
+            __typename
+            ... on B {
+              u {
+                field
+              }
+            }
+          }
+        }
+      },
+    }
+    "#
+    );
+}

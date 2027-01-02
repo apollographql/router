@@ -4797,6 +4797,77 @@ fn rewrite_path(elements: &[&str]) -> Vec<FetchDataPathElement> {
         .collect()
 }
 
+/// An implementation that no type condition covers has no value for the
+/// argument. A rewrite ending at its type would pass the whole object.
+#[test]
+fn inc_from_context_type_condition_for_some_implementations() {
+    let planner = planner!(
+        config = incremental_config(),
+        Subgraph1: r#"
+        type Query {
+          i: I!
+        }
+
+        interface I @context(name: "context") {
+          id: ID!
+          u: U!
+        }
+
+        type A implements I @key(fields: "id") {
+          id: ID!
+          u: U!
+          prop: String!
+        }
+
+        type B implements I @key(fields: "id") {
+          id: ID!
+          u: U!
+        }
+
+        type U @key(fields: "id") {
+          id: ID!
+          field(a: String @fromContext(field: "$context ... on A { prop }")): Int!
+        }
+        "#,
+        Subgraph2: r#"
+        type Query {
+          a: Int!
+        }
+
+        type U @key(fields: "id") {
+          id: ID!
+        }
+        "#,
+    );
+
+    for operation in [
+        "{ i { u { field } } }",
+        "{ i { ... on A { u { field } } ... on B { u { field } } } }",
+    ] {
+        let document = apollo_compiler::ExecutableDocument::parse_and_validate(
+            planner.api_schema().schema(),
+            operation,
+            "operation.graphql",
+        )
+        .expect("valid graphql document");
+        let plan = planner
+            .build_query_plan(&document, None, Default::default())
+            .expect("query plan generated");
+        let paths = find_fetch_nodes_for_subgraph("Subgraph1", &plan)
+            .into_iter()
+            .flat_map(|fetch| fetch.kind.context_rewrites().iter())
+            .map(|rewrite| match &**rewrite {
+                FetchDataRewrite::KeyRenamer(renamer) => renamer.path.clone(),
+                other => panic!("expected KeyRenamer, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert!(!paths.is_empty(), "no context rewrite for {operation}");
+        for path in paths {
+            assert_eq!(path, rewrite_path(&["..", "... on A", "prop"]));
+        }
+    }
+}
+
 /// A context field that is @external in the @context subgraph must be
 /// fetched from the subgraph that resolves it, not selected where it is
 /// external. The search has to back out of the direct append and take the

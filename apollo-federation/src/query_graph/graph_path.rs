@@ -1162,6 +1162,7 @@ where
 
         let mut total_cost = 0.;
         let mut context_map: IndexMap<Name, ContextMapEntry> = IndexMap::default();
+        let mut arguments_without_value: IndexSet<Name> = IndexSet::default();
 
         if !edge_weight.required_contexts.is_empty() {
             let mut was_unsatisfied = false;
@@ -1180,7 +1181,10 @@ where
                         levels_in_data_path += 1;
                     }
                     let Some(e) = (*e).into() else { continue };
-                    if was_unsatisfied || context_map.contains_key(&ctx.argument_name) {
+                    if was_unsatisfied
+                        || context_map.contains_key(&ctx.argument_name)
+                        || arguments_without_value.contains(&ctx.argument_name)
+                    {
                         continue;
                     }
                     // There's a context match if in the supergraph schema, the field's parent type
@@ -1275,6 +1279,20 @@ where
                         })
                         .process_results(|r| r.flatten().collect())?;
 
+                    // The type conditions may only cover some of the runtime types of an abstract
+                    // @context type. There is no value to fetch for the others, so the argument is
+                    // omitted, which is only possible when it is nullable.
+                    if selection_set.selection_set.selections.is_empty() {
+                        if ctx.argument_type.is_non_null() {
+                            debug!("@fromContext has no value for a non-null argument");
+                            return Ok(ConditionResolution::Unsatisfied {
+                                reason: Some(UnsatisfiedConditionReason::NoSetContext),
+                            });
+                        }
+                        arguments_without_value.insert(ctx.argument_name.clone());
+                        continue;
+                    }
+
                     // The field set should be valid now, so we'll validate and convert to our
                     // selection set representation.
                     let selection_set = validate_field_value(&supergraph_schema, selection_set)?;
@@ -1310,11 +1328,10 @@ where
                 }
             }
 
-            if edge_weight
-                .required_contexts
-                .iter()
-                .any(|ctx| !context_map.contains_key(&ctx.argument_name))
-            {
+            if edge_weight.required_contexts.iter().any(|ctx| {
+                !context_map.contains_key(&ctx.argument_name)
+                    && !arguments_without_value.contains(&ctx.argument_name)
+            }) {
                 debug!("@fromContext requires a context that is not set in graph path");
                 return Ok(ConditionResolution::Unsatisfied {
                     reason: Some(UnsatisfiedConditionReason::NoSetContext),
