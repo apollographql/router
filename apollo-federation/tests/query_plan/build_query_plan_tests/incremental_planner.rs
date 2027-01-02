@@ -9654,6 +9654,53 @@ fn inc_a_gated_batch_mate_does_not_wait_on_its_mates() {
     );
 }
 
+#[test]
+fn search_picks_the_plan_with_fewer_batched_requests() {
+    let supergraph = compose_shareable_fork_fixture(&[
+        (
+            "r",
+            r#"type Query { h: H } type H @key(fields: "id") { id: ID! }"#,
+        ),
+        (
+            "s0",
+            r#"
+            type H @key(fields: "id") { id: ID! a: String }
+            type T @key(fields: "id") { id: ID! b: String @shareable }
+            type U @key(fields: "id") { id: ID! c: String @shareable }
+        "#,
+        ),
+        (
+            "s1",
+            r#"
+            type H @key(fields: "id") { id: ID! t: T }
+            type T @key(fields: "id") { id: ID! u: U @shareable }
+            type U @key(fields: "id") { id: ID! }
+        "#,
+        ),
+        (
+            "s2",
+            r#"
+            type T @key(fields: "id") { id: ID! b: String @shareable u: U @shareable }
+            type U @key(fields: "id") { id: ID! c: String @shareable }
+        "#,
+        ),
+    ]);
+    let mut config = QueryPlannerConfig::default();
+    config.incremental_planner.enabled = true;
+    let planner = QueryPlanner::new(&supergraph, config).unwrap();
+    let document = apollo_compiler::ExecutableDocument::parse_and_validate(
+        planner.api_schema().schema(),
+        "{ h { a t { b u { c } } } }",
+        "operation.graphql",
+    )
+    .unwrap();
+    let plan = planner
+        .build_query_plan(&document, None, Default::default())
+        .unwrap();
+    // The root and H fetches precede a single batch for the remaining selections.
+    assert_eq!(plan.to_string().matches("Flatten").count() + 1, 3, "{plan}");
+}
+
 fn compose_shareable_fork_fixture(subgraphs: &[(&str, &str)]) -> Supergraph {
     let subgraphs = subgraphs
         .iter()

@@ -149,6 +149,10 @@ pub(crate) fn build_bulb_plan(
             .clone(),
         connector_index: parameters.connector_index.clone(),
         caches: field_routing::PlannerCaches::new(),
+        has_conditional_selections: selection_set.any_element(&mut |element| {
+            let directives = element.directives();
+            directives.has("include") || directives.has("skip")
+        }),
         disabled_subgraphs: parameters.disabled_subgraphs.clone(),
         // The whole operation, not just this search's selections: mutation
         // planning runs one search per group of root fields.
@@ -298,10 +302,12 @@ fn run_bulb_and_finalize(
         )));
     }
 
-    result
-        .graph
-        .absorb_covered_connector_fetches(&parameters.connector_index);
-    result.graph.merge_and_batch();
+    #[cfg(test)]
+    let score = result.graph.completed_plan_score(
+        &parameters.federated_query_graph,
+        &parameters.connector_index,
+    )?;
+    result.graph.prepare_for_plan(&parameters.connector_index);
 
     // Build DeferInfo from the selection set actually being planned (already
     // typename-restored): for mutations that is one group of root fields
@@ -332,6 +338,11 @@ fn run_bulb_and_finalize(
     let (plan, cost) = result
         .graph
         .to_query_plan_with_defer(&mut build_ctx, defer_info.as_ref())?;
+    #[cfg(test)]
+    assert!(
+        (score.primary.2 - cost).abs() < 1e-6,
+        "score {score:?} vs plan {cost}"
+    );
     naming.counter = build_ctx.operation_counter;
     naming.fetch_id_counter = build_ctx.fetch_id_counter;
 
