@@ -182,8 +182,8 @@ once_cell = "1.19.0"
 # (https://github.com/open-telemetry/opentelemetry-rust/issues/3789).
 # Relax both pins, here and in dev-dependencies, once a release includes the fix
 # (https://github.com/open-telemetry/opentelemetry-rust/pull/3790).
-opentelemetry = { version = "=0.33.0", features = ["trace", "metrics"] }
-opentelemetry_sdk = { version = "=0.33.0", default-features = false, features = [
+opentelemetry = { version = "=0.33.1", features = ["trace", "metrics"] }
+opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = [
     "rt-tokio",
     "trace",
     "metrics",
@@ -191,7 +191,7 @@ opentelemetry_sdk = { version = "=0.33.0", default-features = false, features = 
     "experimental_trace_batch_span_processor_with_async_runtime",
     "experimental_metrics_periodicreader_with_async_runtime",
 ] }
-opentelemetry-aws = "0.21"
+opentelemetry-aws = "0.22"
 rmp = "0.8"
 opentelemetry-http = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = [
@@ -339,8 +339,8 @@ mockall = "0.15.0"
 num-traits = "0.2.19"
 once_cell.workspace = true
 opentelemetry-stdout = { version = "0.33", features = ["trace"] }
-opentelemetry = { version = "=0.33.0", features = ["testing"] }
-opentelemetry_sdk = { version = "=0.33.0", features = ["testing"] }
+opentelemetry = { version = "=0.33.1", features = ["testing"] }
+opentelemetry_sdk = { version = "=0.33.1", features = ["testing"] }
 opentelemetry-proto = { version = "0.33", features = [
     "metrics",
     "trace",
